@@ -57,44 +57,20 @@ jobs:
   # Nix es lo que hace que "instalable en todas las distros" sea cierto de verdad:
   # las librerías vienen del store y no del sistema, así que no importa si el
   # runner es Debian, Fedora o Arch.
+  # Una sola leg. Antes era una matriz de tres (ubuntu-24.04, fedora-40 y
+  # debian-12 en contenedor) que compilaba TRES VECES la misma derivación: la
+  # build de Nix es hermética (las librerías vienen del store, no del runner),
+  # así que la distro del runner no cambia el resultado. El binario portable
+  # multi-distro lo sigue cubriendo `packages.yml` (contenedor Debian 12 +
+  # tests en Debian/Ubuntu/Fedora). Coste: 3x el tiempo del PR y 3 derivaciones
+  # idénticas que subir a la caché.
   linux-nix:
-    name: linux / nix / ${{ matrix.distro }}
-    runs-on: ${{ matrix.runner }}
+    name: linux / nix
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - distro: ubuntu-24.04
-            runner: ubuntu-24.04
-          - distro: fedora-40
-            runner: ubuntu-24.04
-            # `--privileged` no es por comodidad: sin el, el contenedor no expone
-            # los namespaces que Nix necesita para su sandbox. Nix lo deshabilita,
-            # y entonces cada build usa `/homeless-shelter` como HOME; en cuanto un
-            # build lo crea, el siguiente aborta con
-            #   error: home directory "/homeless-shelter" exists; please remove it
-            #   to assure purity of builds without sandboxing
-            # Limpiar el directorio no sirve porque lo crea un build mientras el
-            # anterior aun corre. Con namespaces el sandbox vuelve y el problema
-            # desaparece de raiz.
-            container:
-              image: fedora:40
-              options: --privileged
-          - distro: debian-12
-            runner: ubuntu-24.04
-            container:
-              image: debian:12
-              options: --privileged
 
-    container: ${{ matrix.container }}
-
-    # En un job con contenedor, GitHub ejecuta los pasos con `sh`, que en Debian
-    # es dash. dash no conoce `pipefail`, asi que un `set -euo pipefail` aborta
-    # el paso con "Illegal option". Se declara bash de forma explicita y no se
-    # deja que cada paso adivine con que shell corre.
     defaults:
       run:
         shell: bash
@@ -195,9 +171,25 @@ jobs:
             ~/.nix-profile
             /nix/var/nix/gcroots
             /nix/store
-          key: nix-${{ matrix.distro }}-${{ hashFiles('flake.nix', 'Cargo.lock') }}
+          key: nix-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock') }}
           restore-keys: |
-            nix-${{ matrix.distro }}-
+            nix-
+
+      # Substituter público de lectura: las derivaciones de PORT (vendor,
+      # dependencias y artefactos por crate) que `cache.yml` publica en master.
+      # Es lo que hace que un PR nuevo no compile 700+ crates: las descarga.
+      # Sin acción de terceros (política del repo: solo `actions/*`): se añade
+      # a `nix.conf` con un paso shell.
+      - name: Substituter Cachix
+        run: |
+          set -euo pipefail
+          conf="$HOME/.config/nix/nix.conf"
+          mkdir -p "$(dirname "$conf")"
+          printf '%s\n' \
+            'extra-substituters = https://loon-flakes.cachix.org' \
+            'extra-trusted-public-keys = loon-flakes.cachix.org-1:xsVkmne14tAk2SnsB2PMh9G79tahiPEdytxugEDFoCE=' \
+            >> "$conf"
+          nix config show | grep -E 'substituters|trusted-public-keys'
 
       # Si el sandbox no llega a estar disponible, el directorio que Nix usa como
       # HOME de los builds queda y el siguiente build aborta. Se limpia por si el
@@ -217,7 +209,7 @@ jobs:
       - name: Subir binario
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: port-linux-${{ matrix.distro }}
+          name: port-linux-nix
           path: result/bin/${{ env.BIN }}
           if-no-files-found: error
           retention-days: 7
