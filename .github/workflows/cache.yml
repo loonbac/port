@@ -13,6 +13,12 @@
 #   misma compilación pesada (Rust/GPUI). Sin trigger en PR: no se publican
 #   derivaciones sin mergear.
 # - Archivo NUEVO, `ci.yml` intacto: el CI normal no se toca.
+#   (Actualizado en la unidad de CI rápido, ver `odd/tasks/fast-ci.md`: `ci.yml`
+#   sí se tocó para dejar `linux-nix` en una sola leg y añadir el mismo
+#   substituter de lectura. Este archivo sigue dedicado solo a publicar.)
+# - Publica también los artefactos intermedios de la cadena Crane
+#   (`packages.<sys>._internal.*`): son dependencias de build, no del closure
+#   de runtime, y son lo que evita que un PR compile 700+ crates.
 # - Sin acciones de terceros (hardening del repo: solo `actions/*`): el CLI
 #   de cachix se instala con el nix del propio rev fijado (`NIXPKGS_REV`,
 #   mantener sincronizado con `inputs.nixpkgs.url`).
@@ -148,6 +154,20 @@ jobs:
           restore-keys: |
             nix-cachix-
 
+      # Substituter público de lectura: si otra rama (o este repo antes) ya
+      # publicó estas derivaciones, se descargan en vez de compilarse. Es el
+      # mismo `nix.conf` que añade `ci.yml`, sin acción de terceros.
+      - name: Substituter Cachix
+        run: |
+          set -euo pipefail
+          conf="$HOME/.config/nix/nix.conf"
+          mkdir -p "$(dirname "$conf")"
+          printf '%s\n' \
+            'extra-substituters = https://loon-flakes.cachix.org' \
+            'extra-trusted-public-keys = loon-flakes.cachix.org-1:xsVkmne14tAk2SnsB2PMh9G79tahiPEdytxugEDFoCE=' \
+            >> "$conf"
+          nix config show | grep -E 'substituters|trusted-public-keys'
+
       # Verificación mínima del sandbox (ver `ci.yml`): sin sandbox el build
       # seria impuro y parecería verde.
       - name: Comprobar el sandbox de Nix
@@ -155,10 +175,23 @@ jobs:
           rm -rf /homeless-shelter 2>/dev/null || true
           nix config show sandbox
 
+      # Se construyen y se publican TAMBIÉN los artefactos intermedios de la
+      # cadena Crane (`_internal`): el closure de `.#port` no los incluye porque
+      # son dependencias de build, no de runtime. Son justamente lo que hace
+      # rápido un PR: el vendor, las dependencias compiladas y los artefactos
+      # por crate se sustituyen desde Cachix en vez de recompilarse. Sin esto,
+      # un PR nuevo seguiría compilando 700+ crates desde cero.
       - name: Build
         run: |
           set -o pipefail # un build fallido tras `tee` no debe quedar en verde
           nix build .#port --print-build-logs --print-out-paths | tee /tmp/paths
+          # Los intermedios no se construyen dos veces: ya están en el store
+          # (local o sustituidos), así que esto solo los imprime.
+          for a in depsArtifacts termCoreArtifacts pluginSdkArtifacts \
+                   pluginApiArtifacts binArtifacts; do
+            nix build ".#packages.x86_64-linux._internal.$a" \
+              --no-link --print-out-paths >> /tmp/paths
+          done
 
       - name: Publicar en Cachix
         env:
