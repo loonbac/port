@@ -156,7 +156,9 @@ jobs:
           nix config show sandbox
 
       - name: Build
-        run: nix build .#port --print-build-logs --print-out-paths | tee /tmp/paths
+        run: |
+          set -o pipefail # un build fallido tras `tee` no debe quedar en verde
+          nix build .#port --print-build-logs --print-out-paths | tee /tmp/paths
 
       - name: Publicar en Cachix
         env:
