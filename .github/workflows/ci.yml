@@ -92,15 +92,17 @@ jobs:
       # `/nix/store` queda FUERA a propósito: el substituter de Cachix lo
       # cubre (descarga en vez de restaurar un tarball de ~2 GB), y la cuota
       # de cachés de GitHub (10 GB por repo) ya se había rebasado con él.
+      # La clave va con sufijo 2 para que los archivos viejos (con store)
+      # ya no sean elegibles de restauración (hallazgos R3-001/R3-002).
       - name: Cache de Nix
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.nix-profile
             /nix/var/nix/gcroots
-          key: nix-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock') }}
+          key: nix2-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock') }}
           restore-keys: |
-            nix-
+            nix2-
 
       # Substituter público de lectura: las derivaciones de PORT (vendor,
       # dependencias y artefactos por crate) que `cache.yml` publica en master.
@@ -114,13 +116,7 @@ jobs:
       # paso anterior lo dejo, y se verifica que el sandbox este activo: cuando no
       # lo esta, el resultado seria un build impuro que parece verde.
       - name: Comprobar el sandbox de Nix
-        run: |
-          rm -rf /homeless-shelter 2>/dev/null || true
-          # Assert de verdad (hallazgo R2-002/R3-002): solo imprimir el valor
-          # dejaba pasar un build sin sandbox en verde.
-          val="$(nix config show sandbox)"
-          [ "$val" = "true" ] || { echo "::error::sandbox no activo (sandbox = $val)"; exit 1; }
-
+        run: bash ci/check-sandbox.sh
       - name: Build
         run: nix build .#port --print-build-logs
 
