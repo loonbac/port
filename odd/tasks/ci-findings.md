@@ -50,3 +50,10 @@ Sin cambio en esta unidad.
   viejos con /nix/store seguían restaurables). Se arreglan en el PR #35:
   `ci/check-sandbox.sh` compartido y claves con sufijo 2 (`nix2-`,
   `nix-cachix2-`) en ambos workflows.
+- L4 — Aceleración pedida por el humano tras ver 13m16s en el PR #34:
+  (a) el job `linux-nix` ya no corre `cargo test` (el perfil dev no se
+  cachea en Cachix; la suite la cubre `linux-native`); (b) la fuente Nix
+  pasa de árbol completo a `commonCargoSources` + `assets/`, para que los
+  cambios de CI/docs no invaliden los crates. Verificado en el código de
+  crane fijado: `commonCargoSources` = Cargo.toml/lock + .rs + todo .toml
+  (cubre `agent-detection/*.toml` de `include_str!`).
