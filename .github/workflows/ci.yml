@@ -117,11 +117,12 @@ jobs:
       # lo esta, el resultado seria un build impuro que parece verde.
       - name: Comprobar el sandbox de Nix
         run: bash ci/check-sandbox.sh
+      # Sin paso de test aquí a propósito: `cargo test` en el devShell
+      # recompila todo el workspace en perfil dev sin caché posible (no se
+      # publica en Cachix). La suite completa ya la corre `linux-native`
+      # con su caché de cargo; este job verifica solo el empaquetado Nix.
       - name: Build
         run: nix build .#port --print-build-logs
-
-      - name: Test
-        run: nix develop --command cargo test --workspace --locked
 
       - name: Subir binario
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

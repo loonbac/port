@@ -111,19 +111,19 @@
             };
           };
 
-          # Fuente del workspace. El filtro deja fuera `target/`, `result/` y
-          # `dist/`. Sin eso Nix recorre esos arboles y acaba intentando copiar
-          # /nix/store desde si mismo: "path /nix/store/ is not in the Nix store".
-          # No se usa `craneLib.fileset.commonCargoSources` porque el
-          # `installPhase` instala `assets/` (desktop, iconos), que ese filtro
-          # descarta por no ser fuente de Cargo.
-          src = lib.cleanSourceWith {
-            src = ./.;
-            name = "port-source";
-            filter = path: type:
-              let base = lib.baseNameOf (toString path);
-              in type == "directory"
-                || !(lib.elem base [ "target" "result" "dist" ]);
+          # Fuente del workspace, acotada a lo que Cargo necesita
+          # (`commonCargoSources`: .rs, Cargo.toml/lock y todo .toml — incluye
+          # los `assets/agent-detection/*.toml` que se incrustan con
+          # `include_str!`) más `assets/` del repo, que el `installPhase`
+          # instala (desktop, iconos) y ese filtro descartaría. Acotar la
+          # fuente importa: con el árbol entero, un cambio solo de CI/docs
+          # cambiaba el hash del source y recompilaba los crates propios en
+          # local/remoto en vez de sustituirlos desde Cachix.
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.union
+              (craneLib.fileset.commonCargoSources ./.)
+              (lib.fileset.fileFilter (_: true) ./assets);
           };
 
           # GPUI 0.2.2 ignora `VK_ERROR_OUT_OF_DATE_KHR` al redimensionar y la
