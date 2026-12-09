@@ -233,7 +233,22 @@
           # Paso 1: sólo las dependencias de terceros, con la fuente
           # "dummificada" (Cargo.toml/Cargo.lock, sin código). Su entrada es
           # Cargo.lock, así que sobrevive a cualquier cambio de código.
-          depsArtifacts = craneLib.buildDepsOnly commonArgs;
+          #
+          # `--exclude port` es obligatorio aquí: las dependencias git de los
+          # plugins (`port-plugin-herdr`, `port-plugin-smooth-cursor`) son
+          # dependencias SÓLO del binario `port`, y cada una `use port_term_core::
+          # frame` y `port_term_core::pty`. En esta derivación las crates del
+          # workspace son stubs vacíos generados por `mkDummySrc`, así que
+          # compilar los plugins aquí falla con "unresolved import
+          # port_term_core::frame". Como no son dependencias de
+          # term-core/plugin-sdk/plugin-api, excluir el binario las deja fuera
+          # del grafo: se compilan en `binArtifacts` (contra las fuentes reales)
+          # y quedan cacheadas ahí. Sigue siendo la derivación barata que
+          # depende sólo de Cargo.lock: las deps de los tres crates del
+          # workspace se siguen cacheando completas.
+          depsArtifacts = craneLib.buildDepsOnly (commonArgs // {
+            cargoExtraArgs = "--locked --workspace --exclude port";
+          });
 
           # Pasos 2..N: una derivación por crate del workspace, encadenadas por
           # `cargoArtifacts`. Cambiar `term-core` sólo invalida los artefactos

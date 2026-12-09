@@ -92,3 +92,24 @@ tras el merge, su `cache.yml` publica el path nuevo y su sistema lo descarga
 - L11 — Slice de entrega en un solo PR (431 líneas authored > ~400): T1 y T2
   están acoplados (cache.yml referencia `_internal` de Crane); partirlos
   dejaría un PR intermedio con la matriz 3x compilando la cadena nueva.
+- L12 — FALLO EN CI (PR #32, run 48322997528, job linux/nix, derivación
+  `port-deps`): `buildDepsOnly` compilaba `port-plugin-herdr` y
+  `port-plugin-smooth-cursor` y fallaba con "unresolved import
+  `port_term_core::frame`". Causa: `mkDummySrc` sustituye el código de las
+  crates del workspace por stubs vacíos, y esos dos plugins son dependencias
+  git SÓLO del binario `port` (ver Cargo.lock) que usan `port_term_core::frame`
+  y `port_term_core::pty` de verdad; los stubs satisfacen el grafo de cargo
+  pero no los símbolos.
+  Arreglo: `depsArtifacts` pasa `cargoExtraArgs = "--locked --workspace
+  --exclude port"`. Verificado en la fuente de crane del store
+  (`lib/buildDepsOnly.nix`): `cargoExtraArgs` se interpola tal cual en las TRES
+  invocaciones de la fase de build (`cargoWithProfile check`, `cargoWithProfile
+  build`, `cargoWithProfile test`), así que `--exclude` (que exige
+  `--workspace`, y se pasa) surte efecto en las tres. Por qué funciona: al
+  excluir el binario, los dos plugins git dejan de estar en el grafo de esa
+  derivación —no son dependencias de `port-term-core`/`port-plugin-sdk`/
+  `port-plugin-api`— y se compilan en `binArtifacts` (`--locked -p port`,
+  fuentes reales) quedando cacheados ahí. `depsArtifacts` sigue dependiendo sólo
+  de `Cargo.lock`, que es lo que hace reutilizable la caché entre PRs; se pierde
+  únicamente cachear las compilaciones de los dos plugins en el paso de deps,
+  coste que se paga una vez por cambio de Cargo.lock en `binArtifacts`.
