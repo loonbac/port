@@ -20,7 +20,11 @@
 {
   description = "PORT: Plugin-Oriented Rust Terminal";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  # Fijado al rev exacto que usa el consumidor loon-flakes (rama
+  # feat/nixos-26-11), para que `nix build .#port` en CI publique el mismo
+  # store path que evalúa el sistema con `inputs.nixpkgs.follows`.
+  # Al moverlo, avisar a loon-flakes: si sus revs divergen, la caché no sirve.
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/c8885d2a398f53541d10ffc942829889bb43c941";
 
   # Los plugins viven en su propio repositorio. Se traen como fuente (no como
   # flake) porque PORT no los consume como paquete, pero sí tiene que construir
