@@ -44,3 +44,9 @@ Sin cambio en esta unidad.
 - L2 — Evidencia de cuota: captura del humano 2026-12-09 (11.86/10 GB) y
   dos `Failed to restore` en runs reales. Cachés borradas a mano:
   nix-cachix-d19d33d… (1.14 GiB) y nix-ubuntu-24.04-4f7e98d… (1.11 GiB).
+- L3 — Revisión del PR #34 (aprobada, lineage review-26cfb900a706a254) dejó
+  tres avisos: R2-001 (assert de sandbox duplicado en vez de script
+  compartido) y R3-001/R3-002 (clave de caché sin cambiar: los archivos
+  viejos con /nix/store seguían restaurables). Se arreglan en el PR #35:
+  `ci/check-sandbox.sh` compartido y claves con sufijo 2 (`nix2-`,
+  `nix-cachix2-`) en ambos workflows.
