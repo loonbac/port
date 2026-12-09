@@ -329,11 +329,14 @@
 
           # Artefactos intermedios publicados por `cache.yml`: son lo que hace
           # rápida la build de un PR (dependencias y crates sin cambios se
-          # descargan de Cachix). No forman parte de la API pública del flake.
-          _internal = {
-            inherit depsArtifacts termCoreArtifacts pluginSdkArtifacts
-              pluginApiArtifacts binArtifacts;
-          };
+          # descargan de Cachix). Van planos con prefijo `crane-` porque los
+          # valores de `packages.<system>` deben ser derivaciones: un attrset
+          # anidado (`_internal`) hace fallar a `nix flake check`.
+          crane-depsArtifacts = depsArtifacts;
+          crane-termCoreArtifacts = termCoreArtifacts;
+          crane-pluginSdkArtifacts = pluginSdkArtifacts;
+          crane-pluginApiArtifacts = pluginApiArtifacts;
+          crane-binArtifacts = binArtifacts;
         });
 
       # Verificación hermética del workspace (`nix flake check`).

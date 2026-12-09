@@ -17,7 +17,7 @@
 #   sí se tocó para dejar `linux-nix` en una sola leg y añadir el mismo
 #   substituter de lectura. Este archivo sigue dedicado solo a publicar.)
 # - Publica también los artefactos intermedios de la cadena Crane
-#   (`packages.<sys>._internal.*`): son dependencias de build, no del closure
+#   (`packages.<sys>.crane-*`): son dependencias de build, no del closure
 #   de runtime, y son lo que evita que un PR compile 700+ crates.
 # - Sin acciones de terceros (hardening del repo: solo `actions/*`): el CLI
 #   de cachix se instala con el nix del propio rev fijado (`NIXPKGS_REV`,
@@ -176,7 +176,7 @@ jobs:
           nix config show sandbox
 
       # Se construyen y se publican TAMBIÉN los artefactos intermedios de la
-      # cadena Crane (`_internal`): el closure de `.#port` no los incluye porque
+      # cadena Crane (`crane-*`): el closure de `.#port` no los incluye porque
       # son dependencias de build, no de runtime. Son justamente lo que hace
       # rápido un PR: el vendor, las dependencias compiladas y los artefactos
       # por crate se sustituyen desde Cachix en vez de recompilarse. Sin esto,
@@ -189,7 +189,7 @@ jobs:
           # (local o sustituidos), así que esto solo los imprime.
           for a in depsArtifacts termCoreArtifacts pluginSdkArtifacts \
                    pluginApiArtifacts binArtifacts; do
-            nix build ".#packages.x86_64-linux._internal.$a" \
+            nix build ".#packages.x86_64-linux.crane-$a" \
               --no-link --print-out-paths >> /tmp/paths
           done
 
