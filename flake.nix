@@ -26,6 +26,18 @@
   # Al moverlo, avisar a loon-flakes: si sus revs divergen, la caché no sirve.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/c8885d2a398f53541d10ffc942829889bb43c941";
 
+  # Crane construye cada crate como derivación propia y reutiliza los
+  # artefactos ya compilados (`target/`) entre derivaciones. Con
+  # `buildRustPackage` todo el workspace era UNA derivación: cualquier cambio
+  # recompilaba las 700+ crates, y como el `actions/cache` de cada rama es
+  # aislado, cada PR pagaba la compilación completa (16-22 min por PR).
+  # Con Crane, cache.yml publica en Cachix las derivaciones intermedias
+  # (dependencias, vendor, artefactos por crate) y un PR nuevo las descarga.
+  #
+  # Fijado a rev, no a rama: la rama master de crane rompe la API de `lib` de
+  # vez en cuando y un PR no debe cambiar de comportamiento por eso.
+  inputs.crane.url = "github:ipetkov/crane/5b11710bb76ad7a97764dc630775a89d34d8c019";
+
   # Los plugins viven en su propio repositorio. Se traen como fuente (no como
   # flake) porque PORT no los consume como paquete, pero sí tiene que construir
   # e instalar el ejecutable compatible junto a su propio binario.
@@ -34,7 +46,7 @@
     flake = false;
   };
 
-  outputs = { self, nixpkgs, port-plugins }:
+  outputs = { self, nixpkgs, crane, port-plugins }:
     let
       lib = (import nixpkgs { system = "x86_64-linux"; }).lib;
 
@@ -49,6 +61,8 @@
     {
       packages = forAllSystems (pkgs:
         let
+          craneLib = crane.mkLib pkgs;
+
           # Enlazadas al compilar y cargadas por dlopen al ejecutar.
           # GPUI enlaza de forma explicita contra `libxkbcommon-x11`. En
           # nixpkgs ese `.so` va DENTRO del paquete `libxkbcommon`, asi que no
@@ -73,6 +87,10 @@
           # que corre dentro de un panel, así que tiene que quedar junto al
           # binario de PORT: el plugin lo busca ahí primero y de ese modo la
           # intercepción no depende del `PATH` de quien arranca la terminal.
+          #
+          # Sigue con `buildRustPackage`: es un crate suelto con su propio
+          # `Cargo.lock` y su única dependencia es serde_json. Pasarlo a Crane
+          # añadiría una cadena de derivaciones para una compilación de segundos.
           portHerdr = pkgs.rustPlatform.buildRustPackage {
             pname = "port-herdr";
             version = "0.1.0";
@@ -93,23 +111,87 @@
             };
           };
 
-          port = pkgs.rustPlatform.buildRustPackage {
+          # Fuente del workspace. El filtro deja fuera `target/`, `result/` y
+          # `dist/`. Sin eso Nix recorre esos arboles y acaba intentando copiar
+          # /nix/store desde si mismo: "path /nix/store/ is not in the Nix store".
+          # No se usa `craneLib.fileset.commonCargoSources` porque el
+          # `installPhase` instala `assets/` (desktop, iconos), que ese filtro
+          # descarta por no ser fuente de Cargo.
+          src = lib.cleanSourceWith {
+            src = ./.;
+            name = "port-source";
+            filter = path: type:
+              let base = lib.baseNameOf (toString path);
+              in type == "directory"
+                || !(lib.elem base [ "target" "result" "dist" ]);
+          };
+
+          # GPUI 0.2.2 ignora `VK_ERROR_OUT_OF_DATE_KHR` al redimensionar y la
+          # ventana queda congelada; el arreglo vive en `scripts/patch-gpui.py`
+          # (parchea `blade-graphics` y `gpui`). Con `buildRustPackage` el
+          # script corría una vez sobre `/build`; con Crane hay una derivación
+          # por crate vendorizado, así que el parche se aplica en la derivación
+          # de cada crate afectado. Se aplica en el vendor: los artefactos ya
+          # compilados que se cachean salen del mismo código parcheado.
+          #
+          # El script reconoce el crate por el nombre de un directorio ANCESTRO
+          # (`"blade-graphics" in root`), no por el archivo: dentro de la
+          # derivación del crate ese ancestro no existe. Por eso se parchea
+          # sobre una copia en un directorio temporal con el nombre del crate y
+          # se devuelve el resultado al `sourceRoot` original.
+          patchGpuiCrate = pname: drv: drv.overrideAttrs (old: {
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ];
+            postPatch = (old.postPatch or "") + ''
+              patchRoot=$(mktemp -d)
+              cp -a . "$patchRoot/${pname}"
+              python3 ${./scripts/patch-gpui.py} "$patchRoot"
+              cp -a "$patchRoot/${pname}/." .
+              rm -rf "$patchRoot"
+              # Si el archivo objetivo no estaba, el script avisa pero no falla:
+              # aquí sí es un error. Se exige el parche en el código instalado.
+              ${if pname == "blade-graphics" then ''
+                grep -rq 'pub image_index' src/vulkan/mod.rs \
+                  || { echo "error: blade-graphics sin parchear"; exit 1; }
+              '' else ''
+                grep -rq 'frame.image_index.is_none()' src/ \
+                  || { echo "error: gpui sin parchear"; exit 1; }
+              ''}
+            '';
+          });
+
+          # Dependencias de terceros (crates.io + los dos checkouts git de
+          # port-plugins). Es la derivación que hace reutilizable la caché: su
+          # entrada es `Cargo.lock`, no el código de PORT.
+          cargoVendorDir = craneLib.vendorCargoDeps {
+            inherit src;
+            outputHashes = {
+              # Mismos hashes que usaba `cargoLock.outputHashes`: el vendor es
+              # el checkout completo del repositorio en la revision que fija
+              # Cargo.lock, descargado con el mismo `fetchgit` (con submódulos).
+              # Al mover esa revision hay que actualizarlos con el valor que
+              # reporte el build. Las claves son la fuente completa del lock
+              # (`p.source`), no el nombre del paquete: es lo que usa
+              # `vendorGitDeps` para buscarlas.
+              "git+https://github.com/loonbac/port-plugins.git?branch=master#5cfdfd843f71ab0b12a5c108bc52c19bd7230b6f" =
+                "sha256-6cGooFEQY1w+7XSKfB2B5XFQToSAosybAUQ4jW+qz+g=";
+              "git+https://github.com/loonbac/port-plugins.git?rev=58fbf45597784d65513737552c7c385be4e82d62#58fbf45597784d65513737552c7c385be4e82d62" =
+                "sha256-CPO0NSGc3UUBB9is8E7Tx2lQ1FGV9DwewdkXucewLJk=";
+            };
+            overrideVendorCargoPackage = p: drv:
+              if p.name == "gpui" || p.name == "blade-graphics"
+              then patchGpuiCrate p.name drv
+              else drv;
+          };
+
+          # Común a todas las derivaciones de la cadena. Las variables de
+          # enlazado son las mismas en todas: si difieren, cambian las
+          # huellas de cargo y los artefactos cacheados no se reutilizan.
+          commonArgs = {
+            inherit src cargoVendorDir;
             pname = "port";
             # Fuente única de versión: se toma del Cargo.toml del workspace para
             # evitar que el nombre en el store de Nix difiera de la versión real.
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-
-            # El filtro deja fuera `target/`, `result/` y `dist/`. Sin eso Nix
-            # recorre esos arboles y acaba intentando copiar /nix/store desde si
-            # mismo: "path /nix/store/ is not in the Nix store".
-            src = lib.cleanSourceWith {
-              src = ./.;
-              name = "port-source";
-              filter = path: type:
-                let base = lib.baseNameOf (toString path);
-                in type == "directory"
-                  || !(lib.elem base [ "target" "result" "dist" ]);
-            };
 
             # El sandbox de Nix no lee el shell.nix del repo, asi que las
             # variables de enlazado se declaran aqui. Si el binario no enlaza
@@ -129,24 +211,62 @@
               patchelf
             ]) ++ runtimeLibs;
 
-            buildAndTestSubdir = ".";
+            # portable-pty resuelve el cwd por defecto a traves de $HOME. El
+            # sandbox de Nix deja esa variable en un directorio temporal que
+            # luego borra, y el PTY falla con ENOENT al arrancar el shell.
+            # Se declara y se crea en `preConfigure` (no en `preBuild`):
+            # `buildDepsOnly` corre configure pero ignora los hooks de build
+            # del llamador, y ahí también compila portable-pty.
+            HOME = "/tmp/port-home";
+            preConfigure = ''
+              mkdir -p "$HOME"
+            '';
 
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              outputHashes = {
-                # herdr llega como dependencia git (ruta in-process de
-                # port-plugins). El vendor es el checkout completo del
-                # repositorio, asi que el hash corresponde a la revision que
-                # fija Cargo.lock. Al mover esa revision hay que actualizarlo con
-                # el valor que reporta el build.
-                "port-plugin-herdr-0.1.0" = "sha256-6cGooFEQY1w+7XSKfB2B5XFQToSAosybAUQ4jW+qz+g=";
-                # smooth-cursor llega como dependencia git con `rev` fijo (ver el
-                # Cargo.toml del workspace). El vendor es el checkout completo del
-                # repositorio, asi que el hash corresponde a la revision que fija
-                # Cargo.lock; se rellena con el valor que reporta el build.
-                "port-plugin-smooth-cursor-0.1.0" = "sha256-CPO0NSGc3UUBB9is8E7Tx2lQ1FGV9DwewdkXucewLJk=";
-              };
-            };
+            # `doCheck` queda desactivado a proposito: casi toda la suite de
+            # term-core arranca un PTY de verdad, y el sandbox de Nix no monta
+            # /dev/ptmx, asi que los tests de sesion fallarian por el entorno y
+            # no por el codigo. La suite completa corre en GitHub Actions, donde
+            # si hay PTY.
+            doCheck = false;
+          };
+
+          # Paso 1: sólo las dependencias de terceros, con la fuente
+          # "dummificada" (Cargo.toml/Cargo.lock, sin código). Su entrada es
+          # Cargo.lock, así que sobrevive a cualquier cambio de código.
+          depsArtifacts = craneLib.buildDepsOnly commonArgs;
+
+          # Pasos 2..N: una derivación por crate del workspace, encadenadas por
+          # `cargoArtifacts`. Cambiar `term-core` sólo invalida los artefactos
+          # de term-core y de quien dependa de él; el resto se descarga.
+          crateArgs = extra: commonArgs // { cargoArtifacts = depsArtifacts; doCheck = false; } // extra;
+
+          termCoreArtifacts = craneLib.cargoBuild (crateArgs {
+            pname = "port-term-core";
+            cargoExtraArgs = "--locked -p port-term-core";
+          });
+
+          pluginSdkArtifacts = craneLib.cargoBuild (crateArgs {
+            pname = "port-plugin-sdk";
+            cargoExtraArgs = "--locked -p port-plugin-sdk";
+            cargoArtifacts = termCoreArtifacts;
+          });
+
+          pluginApiArtifacts = craneLib.cargoBuild (crateArgs {
+            pname = "port-plugin-api";
+            cargoExtraArgs = "--locked -p port-plugin-api";
+            cargoArtifacts = pluginSdkArtifacts;
+          });
+
+          binArtifacts = craneLib.cargoBuild (crateArgs {
+            pname = "port-bin";
+            cargoExtraArgs = "--locked -p port";
+            cargoArtifacts = pluginApiArtifacts;
+          });
+
+          # Paso final: empaquetado a partir de los artefactos del binario, así
+          # que la compilación aquí es un no-op (todo viene de la caché).
+          port = craneLib.buildPackage (commonArgs // {
+            cargoArtifacts = binArtifacts;
 
             postInstall = ''
               install -Dm755 ${portHerdr}/bin/port-herdr $out/bin/port-herdr
@@ -174,22 +294,6 @@
               patchelf --add-rpath "${libPaths}:$out/lib" "$out/bin/port"
             '';
 
-            # portable-pty resuelve el cwd por defecto a traves de $HOME. El
-            # sandbox de Nix deja esa variable en un directorio temporal que
-            # luego borra, y el PTY falla con ENOENT al arrancar el shell.
-            HOME = "/tmp/port-home";
-            preBuild = ''
-              mkdir -p "$HOME"
-              python3 scripts/patch-gpui.py /build
-            '';
-
-            # `doCheck` queda desactivado a proposito: casi toda la suite de
-            # term-core arranca un PTY de verdad, y el sandbox de Nix no monta
-            # /dev/ptmx, asi que los tests de sesion fallarian por el entorno y
-            # no por el codigo. La suite completa corre en GitHub Actions, donde
-            # si hay PTY.
-            doCheck = false;
-
             meta = {
               description = "PORT: Plugin-Oriented Rust Terminal";
               longDescription = ''
@@ -201,25 +305,33 @@
               mainProgram = "port";
               platforms = lib.platforms.unix;
             };
-          };
+          });
         in
         {
           inherit port;
           port-herdr = portHerdr;
           default = port;
+
+          # Artefactos intermedios publicados por `cache.yml`: son lo que hace
+          # rápida la build de un PR (dependencias y crates sin cambios se
+          # descargan de Cachix). No forman parte de la API pública del flake.
+          _internal = {
+            inherit depsArtifacts termCoreArtifacts pluginSdkArtifacts
+              pluginApiArtifacts binArtifacts;
+          };
         });
 
       # Verificación hermética del workspace (`nix flake check`).
       #
-      # Se deriva directamente del paquete `port` para heredar todo el cableado
-      # de librerías de GPU (libxcb, libxkbcommon, wayland, vulkan-loader, etc.),
-      # variables de enlazado y el `cargoLock` con `outputHashes` de los plugins git,
-      # evitando duplicar dependencias.
+      # Se deriva del paquete `port` para heredar todo el cableado de librerías
+      # de GPU (libxcb, libxkbcommon, wayland, vulkan-loader, etc.), variables
+      # de enlazado, el vendor y los artefactos ya compilados, evitando
+      # duplicar dependencias.
       #
       # No ejecuta el `installPhase` del paquete ni postFixup (no tiene sentido
       # empaquetar un binario para un check). `buildPhase` se desactiva para no
-      # compilar en modo release antes de que `cargo test --workspace` compile en
-      # modo test.
+      # compilar en modo release antes de que `cargo test --workspace` compile
+      # en modo test.
       checks = forAllSystems (pkgs: {
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.port.overrideAttrs (oldAttrs: {
           pname = "${oldAttrs.pname or "port"}-check";
