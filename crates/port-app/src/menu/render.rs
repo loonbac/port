@@ -95,7 +95,7 @@ pub(crate) fn render_browsing(
     for (i, p) in state.external_plugins.iter().enumerate() {
         let global_idx = compiled_count + i;
         let is_selected = global_idx == state.selected_index;
-        let confirm_uninstall = state.pending_uninstall == Some(i);
+        let confirm_uninstall = state.pending_uninstall() == Some(i);
         list = list.child(render_plugin_row(
             p.name.clone(),
             p.id.clone(),

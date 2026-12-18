@@ -75,7 +75,7 @@ pub(crate) fn route_key(
         let shortcut = crate::menu::MENU_SHORTCUT;
         if keys::matches_shortcut(&key, shortcut) {
             let mut s = menu_state.borrow_mut();
-            if s.open {
+            if s.is_open() {
                 s.close_menu();
             } else {
                 s.open_menu();
@@ -86,13 +86,13 @@ pub(crate) fn route_key(
         }
 
         // Si el menú está abierto, delega la entrada al módulo de menú
-        if menu_state.borrow().open {
+        if menu_state.borrow().is_open() {
             // Pegar no llega como tecla: hay que ir al portapapeles.
             // Sin esto, `Ctrl+V` caía en la rama que ignora las teclas
             // con modificador y no pasaba absolutamente nada.
             let pegando_url = {
                 let s = menu_state.borrow();
-                matches!(s.mode, crate::menu::MenuMode::Adding { .. })
+                matches!(s.phase(), crate::menu::MenuPhase::Adding { .. })
             };
             if pegando_url && key.ctrl && !key.alt && key.key.eq_ignore_ascii_case("v") {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
