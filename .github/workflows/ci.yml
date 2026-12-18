@@ -117,10 +117,9 @@ jobs:
       # lo esta, el resultado seria un build impuro que parece verde.
       - name: Comprobar el sandbox de Nix
         run: bash ci/check-sandbox.sh
-      # Sin paso de test aquí a propósito: `cargo test` en el devShell
-      # recompila todo el workspace en perfil dev sin caché posible (no se
-      # publica en Cachix). La suite completa ya la corre `linux-native`
-      # con su caché de cargo; este job verifica solo el empaquetado Nix.
+      # Sin paso de test aquí a propósito: la suite completa corre antes del
+      # commit con `ci/ci-local` (atestación firmada, §9 del AGENTS.md) y no
+      # se re-corre en remoto; este job verifica solo el empaquetado Nix.
       - name: Build
         run: nix build .#port --print-build-logs
 
@@ -132,81 +131,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # ── Linux nativo: el toolchain del sistema, sin Nix ─────────────────────────
-  # Comprueba que la build no depende de Nix. Es el camino que usaría alguien
-  # que solo tenga cargo y las librerías de desarrollo instaladas.
-  linux-native:
-    name: linux-native / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-22.04]
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      # El workspace trae parches a rutas locales (`../port-plugins/...`) para
-      # desarrollar sin publicar. Ese repositorio hermano no existe en el runner,
-      # así que se retiran antes de resolver dependencias.
-      - name: Retirar parches locales
-        run: ./scripts/disable-local-patch.sh
-
-      - name: Dependencias del sistema
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config cmake nasm python3 \
-            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libvulkan-dev libfreetype-dev \
-            libfontconfig-dev libharfbuzz-dev
-
-      # rustup viene preinstalado en los runners de GitHub. Se usa en lugar de
-      # una acción de terceros para no añadir superficie de ataque.
-      - name: Rust
-        # Los runners ya traen rustup y el toolchain estable preinstalados.
-        # El valor se interpola con la sintaxis de GitHub Actions porque en
-        # PowerShell `$RUST_TOOLCHAIN` no se expande desde el entorno del job.
-        shell: pwsh
-        run: |
-          rustup default "${{ env.RUST_TOOLCHAIN }}"
-          if ($LASTEXITCODE -ne 0) {
-            rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal --no-self-update
-            rustup default "${{ env.RUST_TOOLCHAIN }}"
-          }
-          rustc --version
-          cargo --version
-
-      - name: Cache de compilaciones
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ matrix.os }}-
-
-      - name: Test
-        run: cargo test --workspace --locked
-
-      - name: Build release
-        run: cargo build --release -p port --locked
-
-      - name: Subir binario
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: port-native-${{ matrix.os }}
-          path: target/release/${{ env.BIN }}
-          if-no-files-found: error
-          retention-days: 7
-
   # ── macOS ──────────────────────────────────────────────────────────────────
   # `continue-on-error` porque gpui 0.2.2 todavía no soporta bien macOS; el job
   # informa del estado real en vez de ocultarlo.
@@ -215,6 +139,8 @@ jobs:
     runs-on: macos-14
     timeout-minutes: 45
     continue-on-error: true
+    # Fuera de la puerta de PR: en PRs manda la atestación de ci-local (AGENTS.md §9).
+    if: github.event_name != 'pull_request'
     permissions:
       contents: read
 
@@ -267,6 +193,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     continue-on-error: true
+    # Fuera de la puerta de PR: en PRs manda la atestación de ci-local (AGENTS.md §9).
+    if: github.event_name != 'pull_request'
     permissions:
       contents: read
 
@@ -301,34 +229,3 @@ jobs:
 
       - name: Test del API de plugins
         run: cargo test -p port-plugin-api --lib --locked
-
-  # ── Lint ───────────────────────────────────────────────────────────────────
-  lint:
-    name: fmt + clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      # El workspace trae parches a rutas locales (`../port-plugins/...`) para
-      # desarrollar sin publicar. Ese repositorio hermano no existe en el runner,
-      # así que se retiran antes de resolver dependencias.
-      - name: Retirar parches locales
-        run: ./scripts/disable-local-patch.sh
-
-      - name: Rust
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-
-      - name: Formato
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings

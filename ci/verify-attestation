@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# verify-attestation: succeed only if <rev>'s tree carries a ci-local attestation that is
+# signed by a trusted key, names this exact tree and this exact ci/checks, ran every
+# check and passed them all. CI runs this instead of re-running the checks.
+#
+# Usage: ci/verify-attestation --signers <allowed_signers file> [rev]
+set -euo pipefail
+die() { echo "verify-attestation: FAIL: $*" >&2; exit 1; }
+
+signers=""; rev=HEAD; seen_rev=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --signers)
+      [ -z "$signers" ] || die "repeated --signers"
+      [ $# -ge 2 ] || die "--signers needs a value"
+      signers=$2; shift 2 ;;
+    --*) die "unknown option: $1" ;;
+    *) [ $seen_rev -eq 0 ] || die "multiple revisions given"; rev=$1; seen_rev=1; shift ;;
+  esac
+done
+[ -s "$signers" ] || die "no allowed_signers file given (--signers)"
+
+tree=$(git rev-parse "$rev^{tree}")
+note=$(git notes --ref=ci-local show "$tree" 2>/dev/null) \
+  || die "no attestation for tree $tree ($rev). Run ci/ci-local, commit, then ci/ci-local --push <remote>."
+
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+signer=$(printf '%s\n' "$note" | sed -n '1s/^signer //p')
+printf '%s\n' "$note" | sed '1d' | sed '/^-----BEGIN SSH SIGNATURE-----$/,$d' >"$tmp/att"
+printf '%s\n' "$note" | sed -n '/^-----BEGIN SSH SIGNATURE-----$/,$p' >"$tmp/sig"
+[ -n "$signer" ] && [ -s "$tmp/sig" ] || die "malformed attestation"
+
+ssh-keygen -Y verify -f "$signers" -I "$signer" -n ci-local -s "$tmp/sig" <"$tmp/att" >/dev/null 2>&1 \
+  || die "signature of '$signer' does not verify against the trusted signers"
+
+field() { sed -n "s/^$1 //p" "$tmp/att" | head -1; }
+[ "$(head -1 "$tmp/att")" = "ci-local attestation v1" ] || die "unknown attestation format"
+[ "$(field tree)" = "$tree" ] || die "attestation is for another tree"
+want=$(git show "$tree:ci/checks" | sha256sum | cut -d' ' -f1)
+[ "$(field checks-sha256)" = "$want" ] || die "attestation ran a different ci/checks"
+expected=$(git show "$tree:ci/checks" | grep -cv '^\s*\(#.*\)\?$' || true)
+ran=$(grep -c '^check ' "$tmp/att" || true)
+[ "$ran" = "$expected" ] || die "$ran of $expected checks attested"
+! grep -q '^check [0-9]* [1-9]' "$tmp/att" || die "a check failed"
+[ "$(field result)" = "pass" ] || die "result is not pass"
+
+echo "verify-attestation: OK tree $tree, $ran checks, host $(field host), signer $signer, finished $(field finished)"
