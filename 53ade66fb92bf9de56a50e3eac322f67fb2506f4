@@ -1,0 +1,19 @@
+signer loonbac
+ci-local attestation v1
+repo port
+tree 53ade66fb92bf9de56a50e3eac322f67fb2506f4
+checks-sha256 a0dca8ceb87bd552786ace876cfd01b9b755e6f2763deab55ccd01cff81fbdff
+host local:nixos-pc
+started 2026-12-18T20:28:29Z
+finished 2026-12-18T20:30:38Z
+check 1 0 0s cargo fmt --all -- --check
+check 2 0 11s cargo clippy --workspace --all-targets --locked -- -D warnings
+check 3 0 56s cargo test --workspace --locked
+check 4 0 61s cargo build --release -p port --locked
+result pass
+-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgNjiTj865mKZ49SO55aMVcwdJrk
+3GdFcEvoN/XsdhNiEAAAAIY2ktbG9jYWwAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVk
+MjU1MTkAAABAoua6WDEL7Dei7fTZP/oHFkBpJEwpeOjXXOG6kPhyF7zHPVHTST8Bb2JrUt
++y6tOeBpaeBhg7ImbpxcQrsZraDw==
+-----END SSH SIGNATURE-----
