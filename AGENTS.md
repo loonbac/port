@@ -1,315 +1,386 @@
-# Manifiesto de Arquitectura: Modularidad Cohesiva y Componentes Reutilizables
+# PORT — instrucciones del repositorio
 
-Este documento establece la filosofía, los estándares y los patrones para construir aplicaciones web, móviles y de escritorio con **módulos cohesivos, límites explícitos y piezas componibles**. Está orientado al trabajo de agentes de IA, sin sustituir las especificaciones del producto ni las instrucciones del proyecto.
+Este archivo contiene solo conocimiento de este repositorio. La primera parte es lo
+específico de PORT; la segunda es la plantilla de modularidad de
+`~/manifesto-modularidad.md` con la sección 0 rellenada para este repo (al cambiar el
+canon, se recopia y se vuelven a rellenar esos datos). Las reglas de máquina (entrega
+tras commit, ramas y worktrees, no cerrar ventanas de PORT) están en
+`~/.pi/agent/AGENTS.md`.
 
-**Objetivo:** que una funcionalidad pueda comprenderse, modificarse y verificarse leyendo principalmente su propio módulo y los contratos que consume. La modularidad es obligatoria; la atomización extrema no.
+## PORT es el daily driver del usuario
 
-> **Regla central:** mantener juntas las piezas que cambian por la misma razón y separar las que tienen responsabilidades, dependencias o ciclos de vida diferentes.
+- La terminal que el usuario está usando **no** es el binario del repo: normalmente corre
+  la versión instalada por NixOS (`/run/current-system/sw/bin/port`), que puede ser de
+  semanas antes que `HEAD`. Un cambio commiteado no está a la vista hasta que se compila
+  y se instala o se ejecuta el binario del repo.
+- Nunca afirmar "esto ya se ve distinto" ni "no se puede ver el resultado" por lo que
+  muestre la terminal activa: comprobar qué binario corre (`readlink -f $(which port)`,
+  `ls -la target/release/port`) antes de atribuir un comportamiento al código actual.
+- Esta máquina **tiene display**: sesión Wayland (`WAYLAND_DISPLAY=wayland-1`) con XWayland
+  (`DISPLAY=:0`). El resultado visual de PORT —texto, colores, sixel, kitty graphics— sí se
+  puede verificar; comprobar `$WAYLAND_DISPLAY` y `$DISPLAY` antes de declarar imposible
+  una comprobación de píxel.
 
----
+## Verificar visualmente PORT: el procedimiento que funciona
 
-## 1. Filosofía Central: Modularidad y Componibilidad con Propósito
+Reglas aprendidas a golpes; cada una corrige un error real cometido en una sesión.
 
-1. **Cohesión antes que fragmentación.** Cada módulo representa una capacidad o responsabilidad reconocible. Un archivo puede contener varias funciones estrechamente relacionadas; no debe acumular responsabilidades ajenas.
-2. **Límites explícitos y bajo acoplamiento.** Los módulos colaboran mediante contratos públicos pequeños. No acceden a detalles internos de otros módulos ni forman dependencias circulares.
-3. **Composición sobre duplicación de responsabilidades.** Reutilizar piezas existentes que representen el mismo concepto. Extraer nuevas piezas cuando aporten una frontera útil, no únicamente porque sea posible hacerlo.
-4. **UI presentacional desacoplada.** Los componentes visuales reutilizables reciben datos y configuración, y comunican interacciones. La integración con red, almacenamiento o IPC pertenece a la capa de integración de la funcionalidad.
-5. **Comportamientos headless.** Separar interacciones complejas o reutilizables de su presentación: posicionamiento, arrastre, atajos, observadores y gestión de foco. Mantener locales los manejadores triviales.
-6. **Dependencias hacia contratos y dominio.** La lógica de negocio no importa implementaciones concretas de base de datos, transporte ni interfaz gráfica. Las implementaciones externas se conectan en un punto explícito de composición.
-7. **Reutilización deliberada, no universal.** Una regla de negocio puede ser específica de su dominio. No convertirla en una abstracción genérica para consumidores hipotéticos.
-8. **Verificación por límites.** Cada comportamiento modificado debe poder verificarse; los cambios de contratos o dependencias compartidas requieren comprobar también a sus consumidores.
-
-### 1.1 Alcance y aplicación
-
-- En proyectos nuevos, preferir **monolito modular organizado por funcionalidad**. No crear microservicios, paquetes independientes ni comunicación distribuida solamente para conseguir separación lógica.
-- En proyectos existentes, respetar las convenciones compatibles con estos principios. No reorganizar todo el repositorio como efecto secundario de una tarea localizada.
-- Los árboles, nombres y patrones de este documento son ejemplos, no una plantilla que deba generarse completa. Adaptarlos al lenguaje, framework y tamaño real del proyecto.
-- No imponer JavaScript, Rust, un sistema de estilos, una biblioteca de estado ni un framework propio. Aprovechar las capacidades del stack elegido.
-- Aplicar estas reglas dentro de las instrucciones vigentes de la herramienta y del repositorio. Resolver contradicciones relevantes antes de ampliar el alcance; no inventar una jerarquía alternativa de instrucciones.
-
-### 1.2 Dirección de dependencias
-
-En estos esquemas, `A → B` significa **A depende de B**, no el orden de ejecución:
-
-```text
-UI / Integración de la funcionalidad → API o casos de uso de la funcionalidad
-UI / Integración de la funcionalidad → Componentes presentacionales → Primitivas y tokens
-Componentes presentacionales         → Comportamientos headless, cuando corresponda
-
-Adaptadores de entrada → Casos de uso → Dominio
-Casos de uso          → Puertos que necesitan
-Adaptadores de salida → Puertos que implementan
-Punto de composición  → Casos de uso + adaptadores concretos
-```
-
-**Ni el dominio ni los casos de uso dependen de los adaptadores concretos.** El orden de llamadas en ejecución no cambia esta regla. No crear capas intermedias vacías para reproducir el esquema.
-
----
-
-## 2. Nivel de Modularidad: Criterios del Estándar
-
-| Dimensión | Regla aplicable |
-| :--- | :--- |
-| **Organización** | Primero por capacidad o funcionalidad; dentro de ella, separar responsabilidades cuando lo justifique su complejidad. |
-| **Utilidades** | Agrupar funciones cohesivas por concepto. Un archivo por función es válido, pero no obligatorio. |
-| **Componentes UI** | Separar presentación, integración y comportamientos complejos sin exigir una cadena completa de componentes. |
-| **Casos de uso** | Hacer reconocible cada acción de negocio. Separar archivos cuando tengan lógica, dependencias o pruebas propias. |
-| **Transformaciones** | Usar pipelines cuando existan etapas reales. Mantener funciones directas para secuencias sencillas. |
-| **Estilos** | Tokens compartidos y estilos con ámbito controlado; sin correspondencia obligatoria de un CSS por archivo de código. |
-| **Estado** | Propietario explícito por recurso o funcionalidad, una fuente de verdad y actualizaciones coherentes. |
-| **Reutilización** | Compartir conceptos estables con consumidores reales o una necesidad actual documentada. |
-| **Tamaño** | Evaluar responsabilidades y contexto necesario; no imponer límites universales de líneas, funciones o archivos. |
-
----
-
-## 3. Desglose de la Arquitectura Modular
-
-### Organización principal: funcionalidades y contratos
-
-```text
-src/
-├── app/                     # Arranque, composición, rutas y configuración global
-├── modules/
-│   ├── catalog/
-│   │   ├── public.*          # Contrato público, o equivalente idiomático del lenguaje
-│   │   ├── domain/           # Reglas y tipos propios del catálogo
-│   │   ├── application/      # Casos de uso y puertos necesarios
-│   │   ├── adapters/         # Persistencia, transporte e integraciones
-│   │   ├── ui/               # Vistas, componentes y estado de esta funcionalidad
-│   │   └── tests/            # O pruebas junto al código, según el proyecto
-│   └── media/
-│       └── ...
-├── shared/                  # Solo conceptos genuinamente compartidos
-│   ├── ui/                  # Primitivas visuales y comportamientos reutilizables
-│   └── primitives/          # Tipos y utilidades independientes del negocio
-└── infrastructure/          # Recursos técnicos compartidos cuando sean necesarios
-```
-
-**No crear todas estas carpetas por adelantado.** En una funcionalidad pequeña pueden bastar `domain.*`, `use-cases.*`, un adaptador y sus pruebas. Separar más cuando aparezcan responsabilidades distintas. Si frontend y backend viven en árboles distintos, aplicar los mismos límites dentro de cada uno.
-
-#### Reglas entre módulos
-
-- Consumir únicamente la superficie pública de otro módulo, mediante los mecanismos del lenguaje. No exportar todos sus archivos para aparentar una API pública.
-- Cada módulo es propietario de sus reglas, operaciones y estado. No modificar directamente tablas, almacenes o estructuras internas de otro módulo.
-- Una base de datos compartida no elimina la propiedad de los datos. Resolver consultas transversales mediante contratos o modelos de lectura explícitos, no acceso incidental a detalles internos.
-- No mover código a `shared/` para evitar decidir a quién pertenece. `shared/` no depende de módulos de negocio y no debe convertirse en un contenedor genérico.
-- Ante un ciclo, revisar responsabilidades, dirección de dependencia o un coordinador explícito. No ocultarlo con eventos globales o importaciones diferidas.
-- Los cambios de contratos incluyen sus consumidores y pruebas. Una implementación local puede cambiar sin alterar su interfaz pública.
-
-### 3.1 Frontend: Sistema de Diseño Atómico y UI por Funcionalidad
-
-Conservar el modelo **Átomos → Moléculas → Organismos → Layouts / Vistas** como vocabulario de composición, no como una obligación de crear cinco carpetas o cinco niveles para cada pantalla.
-
-| Pieza | Responsabilidad y ubicación |
-| :--- | :--- |
-| **Átomos** | Botón, icono, input, badge, spinner. Primitivas visuales sin reglas de negocio. |
-| **Moléculas** | Buscador, selector o menú que reúnen primitivas bajo una responsabilidad concreta. |
-| **Organismos** | Secciones completas. Permanecen dentro de su funcionalidad cuando conocen conceptos de negocio. |
-| **Layouts** | Distribución espacial y estructura, sin lógica de negocio innecesaria. |
-| **Vistas / integración** | Coordinación de datos, navegación y acciones mediante las interfaces de la funcionalidad. |
-
-#### Reglas de los componentes
-
-- Los componentes presentacionales reutilizables no acceden directamente a APIs, bases de datos, IPC ni almacenes globales de negocio. Reciben datos y emiten callbacks o eventos definidos.
-- Las vistas pueden coordinar carga de datos mediante los mecanismos del framework y los adaptadores del módulo. No deben implementar protocolos de transporte ni concentrar las reglas de negocio.
-- Un componente específico como `CatalogItemCard` pertenece a `catalog/ui/` hasta que exista una razón real para compartirlo. No necesita ser útil en cualquier aplicación.
-- Extraer subcomponentes cuando tengan responsabilidad, comportamiento, reutilización o complejidad propios. No crear componentes que solo reenvíen propiedades sin aportar semántica ni comportamiento.
-- Encapsular el ciclo de vida: retirar listeners, observadores, suscripciones y recursos al desmontar o destruir la pieza. Usar las convenciones del framework; en UI imperativa puede exponerse `{ el, update, destroy }`.
-- Mantener semántica accesible, etiquetas, navegación por teclado y gestión de foco en los componentes que lo requieren. Los estados de carga, vacío y error forman parte de la funcionalidad.
-
-### 3.2 Frontend: Comportamientos Headless
-
-Ejemplos: `useFloatingPosition`, `useClickOutside`, `useKeyboardShortcuts`, `useIntersection`, `useDragAndDrop` y `useLongPress`.
-
-- Separar el cálculo puro de los efectos sobre DOM, eventos y suscripciones. No exigir pureza a una pieza encargada precisamente de gestionar esos efectos.
-- Recibir referencias, configuración y dependencias necesarias. Evitar buscar nodos de la aplicación por identificadores globales.
-- Definir activación, actualización y limpieza. No dejar listeners, timers ni observadores activos después de su ciclo de vida.
-- Mantener el comportamiento local al módulo hasta que haya una razón para compartirlo.
-- Reutilizar implementaciones existentes adecuadas antes de construir motores propios de posicionamiento, arrastre o accesibilidad.
-
-Un callback sencillo no necesita un módulo headless. Un comportamiento extraído sí debe tener un contrato entendible y verificable.
-
-### 3.3 Utilidades Cohesivas y Efectos Explícitos
-
-Evitar `utils.*` o `helpers.*` como contenedores de funciones no relacionadas. Usar nombres que expliquen el concepto:
-
-```text
-format/
-├── bytes.*       # Formato de tamaños y operaciones directamente relacionadas
-├── duration.*    # Formato y tratamiento de duraciones
-└── dates.*       # Funciones cohesivas de presentación de fechas
-```
-
-- Una función pequeña usada solo dentro de un archivo puede permanecer privada en él.
-- Separar una utilidad cuando tenga uso independiente, complejidad propia o un límite claro de prueba. No extraer únicamente por cantidad de líneas.
-- Mantener puras las transformaciones que no requieren efectos. Pasar dependencias variables, como la hora actual, cuando deban controlarse para verificar el resultado.
-- Identificar explícitamente adaptadores de DOM, almacenamiento, temporizadores o red; no tratarlos como utilidades puras.
-- No unificar dos reglas de negocio distintas porque hoy su código sea parecido. Compartir una regla cuando deba cambiar de forma coordinada en sus consumidores.
-
-### 3.4 Frontend: Estado por Responsabilidad y Señales
-
-- Mantener local el estado efímero de un componente. Elevarlo solo hasta el propietario común que lo necesita.
-- Agrupar el estado de una funcionalidad bajo un propietario claro. Separarlo del estado realmente global, como tema o conectividad.
-- Evitar duplicar datos derivados o mantener copias locales de datos remotos sin una estrategia de sincronización.
-- Elegir señales, stores o mecanismos reactivos del stack existente. No desarrollar `createSignal` ni un event bus propios por defecto.
-- Preservar invariantes: datos que deban actualizarse juntos necesitan una operación coherente, aunque estén representados por varias señales.
-- Suscribir cada consumidor a lo necesario y verificar el comportamiento de actualización con el framework elegido; no asumir que dividir archivos garantiza renderizados selectivos.
-- Usar eventos para notificaciones justificadas, con contratos y limpieza claros. No sustituir todos los flujos directos por un bus global.
-
-### 3.5 Sistema de Estilos: Tokens y Ámbito Controlado
-
-Conservar tokens compartidos para **color, espaciado, tipografía, elevación y movimiento**.
-
-- Mantener los estilos específicos cerca de su componente o funcionalidad, según las convenciones del stack.
-- Usar el mecanismo de aislamiento acordado: estilos con ámbito, módulos CSS, convenciones de nombres o el sistema de utilidades del proyecto.
-- No asumir que mover `.btn` a otro archivo evita colisiones. Controlar explícitamente su ámbito o nomenclatura.
-- Reservar estilos globales para tokens, reset, tipografía base y convenciones deliberadamente globales.
-- Centralizar decisiones visuales repetidas, no cada declaración aislada. No exigir un archivo CSS por átomo ni extraer una abstracción por dos reglas coincidentes.
-- Mantener comportamiento responsive, temas y preferencias de movimiento dentro de la responsabilidad correspondiente, evitando capas de sobrescrituras arbitrarias.
-
-### 3.6 Backend: Dominio, Casos de Uso, Puertos y Pipelines
-
-Organizar primero por capacidad: catálogo, medios, usuarios u otros dominios del producto. Dentro de cada módulo:
-
-- **Dominio:** entidades, invariantes y reglas propias del negocio.
-- **Casos de uso:** acciones del sistema y coordinación de reglas, efectos y límites transaccionales.
-- **Puertos / traits / interfaces:** contratos pequeños definidos según las necesidades del consumidor, cuando se necesite aislar una dependencia externa.
-- **Adaptadores:** implementaciones de persistencia, red, archivos, IPC y demás integraciones.
-- **Composición:** conexión explícita de dependencias concretas con casos de uso.
-
-#### Granularidad de los casos de uso
-
-Separar `get_item_details`, `search_catalog` y `download_media_stream` cuando tengan comportamiento o dependencias diferentes. Las operaciones triviales y estrechamente relacionadas pueden compartir archivo sin perder su identidad.
-
-No crear automáticamente una interfaz, fábrica, servicio, comando, pipeline y repositorio por cada acción. Una función con dependencias explícitas puede ser suficiente. Las interfaces deben proteger límites reales, no envolver toda función interna.
-
-#### Pipelines componibles
-
-Usarlos cuando el problema requiera etapas diferenciadas de transformación, procesamiento en flujo o políticas comunes de ejecución. Ejemplo conceptual:
-
-```text
-Entrada → Decodificación según el formato real → Validación → Transformación → Salida
-```
-
-Cada etapa declara sus entradas, salidas, errores y efectos. El orden de descifrado, descompresión o parseo debe corresponder al formato procesado, no a un ejemplo copiado.
-
-Para una secuencia sencilla, preferir llamadas explícitas. Introducir un ejecutor genérico de pipelines solo cuando sus capacidades sean necesarias para el caso actual.
-
-#### Estado y recursos
-
-Definir propietarios, límites y liberación de cachés, streams, tareas y archivos temporales. En operaciones concurrentes, definir cómo se preservan los invariantes y quién coordina los cambios. No introducir múltiples locks o micro-almacenes por defecto.
-
-Los errores deben conservar su significado entre capas; traducirlos en los adaptadores de entrada. No ocultar fallos con valores por defecto que aparenten éxito.
+1. **El binario que el usuario ve no es el del repo.** Antes de medir nada:
+   `readlink -f "$(command -v port)"` y, por cada proceso, `readlink -f /proc/<pid>/exe`
+   junto con `ps -o lstart=`. Si apunta al store de NixOS, el usuario está viendo el
+   paquete instalado y ningún cambio en `~/Proyectos/port` aparecerá hasta
+   `scripts/bump-port-plugins.sh` + `sudo nixos-rebuild switch --update-input port`.
+   Si dice «reinicié y sigue igual», lo primero es identificar **qué** binario
+   reinició, no volver a tocar el código.
+2. **Compila dentro del devShell**: `cd ~/Proyectos/port && nix develop --command
+   cargo build --release -p port`. Fuera del devShell el enlazado falla con
+   `cannot find -lxcb / -lxkbcommon / -lxkbcommon-x11`.
+3. **Config aparte, nunca la del usuario**: `PORT_CONFIG=/tmp/<algo>/config.md`, con su
+   propia sección `herdr` y al menos dos espacios (`spaces = a:master,b:main`) para que
+   la barra lateral aparezca.
+4. **Captura por id de ventana, no por foco**: lista con `niri msg --json windows`,
+   elige la entrada cuyo `pid` sea el de tu instancia y usa
+   `niri msg action screenshot-window --id <id>`. La captura por foco toma la ventana
+   del usuario y toda la medición termina midiendo otra aplicación.
+5. **Comprueba el tamaño del PNG antes de muestrear** (`magick identify`) y calcula las
+   coordenadas desde `w`/`h`: panel en `100,h/2`, rejilla en `w-200,h/2`, barra
+   superior en `w/2,12`. Fuera de rango, ImageMagick devuelve `(0,0,0,0)` y parece
+   «transparente»: es un falso positivo silencioso.
+6. **El banco headless no sirve para alfa.** Con `WLR_RENDERER=pixman` la ventana de
+   PORT se compone opaca: un píxel que nadie pintó sale con el color del tema y las
+   capturas antes/después salen idénticas. Sirve para geometría, no para
+   transparencia. Para saber si el compositor compone alfa, `foot
+   --override=colors.alpha=0.5` y comprobar que el fondo se mezcla.
+7. **Cierra sólo tu instancia**: `readlink -f /proc/<pid>/exe` debe coincidir con el
+   binario lanzado. Nunca tocar la ventana donde corre la sesión del agente.
+8. **Una prueba unitaria del color no prueba que el elemento tenga área.** Un
+   envoltorio con `bg()` y ancho 0 pinta cero columnas y la prueba pasa igual: es el
+   defecto que se coló en `port` PR #11. Cuando un `bg()` no aparece, pon un color
+   imposible (`gpui::red()`) y vuelve a capturar: distingue «no pinta» de «pinta mal».
+9. **Declara qué queda sin probar.** Si el arreglo no se midió en el compositor real,
+   dilo en el PR y al usuario; no lo llames verificado por pruebas que no tocan píxeles.
 
 ---
 
-## 4. Guía Práctica: ¿Cuándo Extraer una Pieza?
+# Arquitectura modular para edición localizada
 
-Antes de crear un archivo, componente, hook, clase o módulo, aplicar este **test de extracción**:
+Objetivo único: encontrar el archivo exacto, cambiar solo eso y **no romper otra funcionalidad**.
+Este archivo contiene solo las convenciones propias de estos proyectos. Las reglas de git,
+revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí.
 
-1. **Responsabilidad:** ¿representa un concepto o comportamiento que puede nombrarse sin recurrir a «helper», «manager» o «common» genéricos?
-2. **Independencia:** ¿tiene dependencias, ciclo de vida, cambios, pruebas o consumidores que justifican tratarlo por separado?
-3. **Localidad:** ¿la extracción permite comprender su consumidor con menos detalle interno, sin obligar a seguir una cadena de intermediarios triviales?
-4. **Contrato:** ¿puede exponerse una interfaz pequeña sin revelar casi toda la estructura interna de su consumidor?
+## 0. Mapa de este repositorio
 
-**Extraer cuando exista una responsabilidad clara y un beneficio concreto.** La posibilidad de escribir una prueba aislada o de reutilizar algo algún día no basta por sí sola.
+- **Stack:** Rust 2021, workspace Cargo de 4 crates. La UI es GPUI `=0.2.2`
+  (fijado exacto en el `Cargo.toml` raíz: es pre-1.0 y cambia entre versiones);
+  `port-term-core` usa `alacritty_terminal` y `portable-pty` y no depende de
+  ninguna interfaz gráfica. Empaquetado y entorno con Nix (`flake.nix`):
+  fuera del devShell el enlazado falla con
+  `cannot find -lxcb / -lxkbcommon / -lxkbcommon-x11`.
+- **Comandos:** desde la raíz del repo, y los de cargo dentro del devShell
+  (`nix develop --command ...`):
+  - Prueba de un archivo: `nix develop --command cargo test -p port-term-core <nombre_del_test> --locked`
+    (sustituir el crate; las pruebas de integración viven en `crates/<crate>/tests/`)
+  - Pruebas completas: `nix develop --command cargo test --workspace --locked`
+  - Lint / tipos: `cargo fmt --all -- --check` y
+    `cargo clippy --workspace --all-targets --locked -- -D warnings`
+    (en CI se instalan vía rustup stable; el devShell de Nix no los declara)
+  - Build: `nix develop --command cargo build --release -p port`
+    (binario en `target/release/port`); también `nix build .#port`
+- **Checks:** `rustfmt` y `clippy -D warnings`, job `lint` de
+  `.github/workflows/ci.yml`; sin `clippy.toml` ni `rustfmt.toml` propios en
+  la raíz: valen los valores por defecto. Toda acción de CI va fijada a un SHA
+  completo y solo se usan `actions/*`: leer la cabecera de ese workflow antes
+  de tocarlo.
+- **CI local:** no hay `ci/ci-local` en este repo todavía. Hoy la puerta es
+  `.github/workflows/ci.yml`: `linux-nix` (solo build: `nix build .#port`; las pruebas corren en `linux-native`),
+  `linux-native` y `lint`. Quedan en remoto `macos` y `windows` (solo el
+  núcleo, ambos `continue-on-error`), más `cache.yml`, `packages.yml` y `release.yml`,
+  porque no corren en Linux. Adoptar el CI local con atestación es un cambio
+  aparte (sección 9).
+- **Módulos:**
 
-Si no hay ese beneficio, mantener la pieza privada dentro de su unidad cohesiva. Si mezcla responsabilidades o efectos distintos, separar aunque todavía tenga un solo consumidor.
+  | Ruta | Responsabilidad | API pública |
+  | :--- | :--- | :--- |
+  | `crates/term-core/` (`port-term-core`) | La terminal sin UI: sesión y PTY, frame y gráficos (sixel/kitty), input, overlay y estado del programa | `src/lib.rs` |
+  | `crates/plugin-api/` (`port-plugin-api`) | Contrato de los plugins in-process: capacidades, registro, hooks, configuración y servicios del host | `src/lib.rs` |
+  | `crates/plugin-sdk/` (`port-plugin-sdk`) | SDK ligero (solo `serde`) para plugins externos, que son procesos aparte; comparte `protocol` con el núcleo | `src/lib.rs` (`protocol`, `runtime`) |
+  | `crates/port-app/` (paquete `port`) | La aplicación GPUI: arranque y composición en `main.rs`, vista, menú, agentes y métricas | binario `port` (`src/main.rs`) |
 
-### Ubicación de la pieza
+- **No editar a mano:**
+  - `Cargo.lock`: se regenera con cargo; `--locked` en CI detecta desajustes.
+  - Los `[patch]` a `../port-plugins/...` del `Cargo.toml` raíz: desarrollo
+    local, no commitear; `scripts/disable-local-patch.sh` los retira en CI y
+    en el empaquetado.
+  - Los `cargoHash`/`outputHashes` de `flake.nix`: se copian del valor que
+    reporta el build al mover la revisión fijada de un plugin git; no se
+    inventan.
+  - `examples/external-plugin/`: excluido del workspace, con su propio
+    `Cargo.lock`.
 
-```text
-¿Solo pertenece a una funcionalidad? → Dentro de ese módulo.
-¿Es detalle de una sola implementación? → Privada y cercana a su consumidor.
-¿La comparten consumidores reales bajo el mismo contrato? → Evaluar shared/.
-¿Orquesta varias funcionalidades? → Coordinador explícito en el nivel adecuado.
-```
+Si el mapa está incompleto o es incorrecto, corregirlo en el mismo cambio que lo descubre.
 
-### Señales para revisar los límites
+## 1. Dónde está cada cosa
 
-- Un cambio pequeño exige abrir numerosos archivos sin relación clara.
-- Dos módulos se modifican siempre juntos y sus contratos exponen detalles internos.
-- Una pieza acumula variantes y condicionales para servir a consumidores incompatibles.
-- Un archivo mezcla reglas, transporte, almacenamiento y presentación.
+- Un módulo por capacidad del producto: `src/modules/<modulo>/`. Arranque, rutas y registro
+  de dependencias en `src/app/`.
+- **Un archivo por unidad exportada con lógica propia** (caso de uso, componente, hook,
+  transformación, adaptador). El archivo se llama como su símbolo: `search-catalog.*` exporta
+  `searchCatalog`; `CatalogItemCard.*` exporta `CatalogItemCard`.
+- Una exportación principal por archivo. Los auxiliares privados viven en el mismo archivo,
+  debajo de la exportación. Si dos archivos del mismo módulo los necesitan, van a
+  `<modulo>/internal/<concepto>.*`.
+- La prueba va al lado y se llama igual: `search-catalog.test.*` (o la convención del stack).
+- **Dentro de un módulo se organiza por caso de uso, no por capa técnica.** Cada caso de uso
+  es una rebanada: `<modulo>/<caso-de-uso>.*`, o la carpeta `<modulo>/<caso-de-uso>/` cuando
+  tiene su propio adaptador o componente, con su lógica, su E/S y su prueba juntas. Prohibidas
+  las carpetas horizontales `services/`, `repositories/`, `controllers/`, `handlers/`. Lo que
+  comparten varias rebanadas (tipos y reglas del módulo) va en `<modulo>/domain.*`.
+- Desde fuera de un módulo solo se importa su `public.*` (o `index`/`mod.rs`/equivalente).
+- `shared/` solo con dos o más módulos que ya lo consumen. `shared/` no importa módulos.
+- **Nombres únicos en el repo.** Buscar un símbolo debe devolver su definición y sus usos,
+  nada más. Prohibidos `utils`, `helpers`, `common`, `data`, `handle`, `process`, `manager`
+  como nombres de archivo o símbolo exportado. Prohibido construir dinámicamente nombres de
+  funciones, eventos, rutas o claves: si el nombre no aparece literal, no se puede buscar.
 
-Estas señales requieren revisar el diseño, no dividir o fusionar automáticamente. **No optimizar por número de archivos; optimizar por responsabilidad y superficie de cambio.**
+**Cómo localizar:** mapa (sección 0) → módulo → búsqueda del símbolo → archivo. Si esos
+pasos no bastan, el defecto está en el mapa o en el nombre: corregirlo.
 
----
+### Interfaces que revelan intención
 
-## 5. Catálogo de Piezas Reutilizables Bajo Demanda
+El nombre y la firma de lo exportado deben bastar para decidir si usarlo o cambiarlo **sin
+leer su cuerpo**. Si hay que leer la implementación para saber qué hace, la interfaz está mal.
 
-Este catálogo conserva las piezas del manifiesto como **opciones**, no como una lista de infraestructura que deba implementarse al iniciar cada proyecto.
+- **El nombre dice el efecto o el propósito, en el lenguaje del dominio, no el mecanismo:**
+  `reserveSeat`, no `updateSeatRow`; `findOverdueInvoices`, no `filterInvoices`.
+- **Consultas y comandos separados.** Las consultas (`get`, `find`, `list`, `count`, `is`,
+  `has`, `can`) no tienen efectos observables. Los comandos usan un verbo de efecto
+  (`reserve`, `cancel`, `publish`) y su resultado no es su propósito principal. Una función
+  que consulta y modifica a la vez lo dice en su nombre (`takeNextJob`) o se divide.
+- **Si cambia lo que hace, cambia su nombre.** Un nombre que ya no describe el comportamiento
+  es un contrato roto (sección 2). Renombrar hace que el compilador y la búsqueda listen a
+  todos los consumidores que hay que revisar.
+- **La firma también revela intención:** tipos del dominio en vez de primitivos cuando llevan
+  una regla (`Email`, `Money`, `SeatId`); un objeto de opciones con nombre en vez de
+  booleanos posicionales; errores con el nombre de su causa (`SeatAlreadyReserved`), no
+  `Error("failed")`.
+- **Los efectos que no se pueden evitar se declaran:** precondiciones, postcondiciones e
+  invariantes como aserciones en el código o como pruebas con nombre propio.
+- **Diseñar desde el consumidor:** escribir primero la llamada en la prueba, como la leería
+  quien la usa, y después la implementación.
 
-| Pieza | Cuándo incorporarla |
-| :--- | :--- |
-| **Botones, inputs, iconos y tokens** | Cuando formen parte de la interfaz y necesiten un contrato visual consistente. |
-| **Posicionamiento, clic externo y atajos** | Cuando existan interacciones que lo requieran; reutilizar primero la solución adecuada del stack. |
-| **Formato de bytes y duración** | Cuando el producto presente esos datos. |
-| **Debounce / throttle** | Cuando el comportamiento de entrada o la frecuencia de eventos lo justifiquen. |
-| **Builder DOM / señales** | Solo si se ha elegido una UI que los necesite y no los proporcione ya su infraestructura. |
-| **BoundedCache** | Cuando exista una necesidad de caché con límites, política de invalidación y propietario definidos. |
-| **Pipeline** | Cuando haya etapas y requisitos de ejecución que merezcan esa abstracción. |
-| **WorkdirManager** | Cuando se creen archivos temporales cuyo ciclo de vida deba administrarse. |
-| **EventChannel** | Cuando haya notificaciones asíncronas con productores, consumidores y semántica claros. |
+Lo que de esta sección y de la regla de nombres únicos se pueda comprobar con lint (nombres
+prohibidos, prefijos de booleanos, formato por tipo de símbolo) se lleva a lint según el
+paso 2 de la sección 7. La prosa queda solo para lo que requiere criterio.
 
-**Antes de construir:** comprobar el repositorio, el lenguaje y las dependencias existentes. No desarrollar un framework interno para cumplir este catálogo. No implementar criptografía, saneamiento de HTML ni otros mecanismos de seguridad improvisados como micro-utilidades.
+### Estados explícitos: sin máquinas de estado implícitas
 
----
+Un agente que «arregla» un caso tiende a añadir una bandera, un campo opcional o un «si existe
+el archivo X, haz A». Cada uno es un estado escondido, y juntos forman una máquina de estados
+que nadie escribió: combinaciones imposibles que el código permite y transiciones repartidas
+en `if` por todo el repo. Es la fuente más común de «arreglé una cosa y rompí otra».
 
-## 6. Invariantes de Calidad y Anti-Patrones Prohibidos
+**Señales de una máquina de estados implícita:**
+- Dos o más booleanos que describen la misma cosa (`isLoading`, `hasError`, `isDone`).
+- Un campo opcional cuya presencia indica una fase (`paid_at != null` significa «pagado»).
+- La existencia de un archivo, lock o marcador como estado (`if exists(".done")`).
+- Un estado en texto comparado en varios lugares (`status == "sent"`).
+- Banderas de «ya pasó» (`alreadyRan`, `retried`, `initialized`) u orden obligatorio de
+  llamadas («llamar a `init` antes de `run`»).
+- Condiciones combinadas sobre el mismo concepto (`if a && !b && c`).
 
-| Práctica a evitar | Alternativa exigida |
-| :--- | :--- |
-| **Componentes o servicios «Dios»** | Separar responsabilidades reconocibles; conservar juntos los detalles cohesivos. |
-| **Una función = un archivo por obligación** | Extraer según responsabilidad y beneficio, no según una cuota de granularidad. |
-| **Dependencias circulares o acceso a internos ajenos** | Contratos públicos y dirección de dependencias explícita. |
-| **`shared/` como contenedor de todo** | Propiedad por módulo y promoción deliberada de conceptos compartidos. |
-| **Abstracciones para futuros imaginados** | Resolver el requisito actual con puntos de extensión justificados. |
-| **Reglas de negocio duplicadas que deben evolucionar juntas** | Un propietario y un contrato compartido. |
-| **Eventos globales como pegamento universal** | Llamadas explícitas o eventos con propósito y contrato documentados. |
-| **Acceso incidental al DOM global** | Referencias explícitas; overlays o portales mediante una integración controlada. |
-| **Reescrituras ajenas a la tarea** | Cambios acotados; separar las mejoras no necesarias para el objetivo actual. |
-| **Validación aparente** | Evidencia de comprobaciones ejecutadas y límites declarados. |
+**Qué hacer:**
+1. **Un solo tipo con todos los estados,** con los datos de cada uno: `enum` de Rust con
+   payload, unión discriminada en TypeScript. Así no se puede representar una combinación
+   imposible (no hay `Pagado` sin fecha de pago).
+2. **Una sola función de transición** `(estado, evento) → nuevo estado | error`. Es el único
+   lugar que cambia el estado. Una transición no válida devuelve un error con nombre; nunca se
+   ignora en silencio.
+3. **`match`/`switch` exhaustivos, sin comodín** (`_ =>`, `default`) sobre el tipo de estado:
+   cuando se añade un estado, el compilador lista cada lugar que debe decidir qué hacer con él.
+4. **El estado persistido se guarda explícito:** una columna o campo con el valor del tipo,
+   escrito de forma atómica, no deducido de qué archivos o campos existen. Si un sistema externo
+   impone marcadores en disco, una sola función los lee y devuelve el tipo de estado.
+5. **Una prueba por transición,** incluidas las prohibidas.
 
-### 6.1 Correcciones bajo revisión con receipt
+**Reglas para el agente:**
+- **Antes de añadir una bandera,** un opcional-como-fase o un chequeo de existencia de archivo
+  para un concepto que ya tiene estado: no. Se añade un estado o un evento al tipo existente.
+  Si el estado todavía es implícito, hacerlo explícito es parte de la tarea.
+- **Al tocar código que ramifica sobre estado,** buscar las señales de arriba en ese módulo.
+- **Después de editar,** revisar el diff buscando banderas, opcionales y chequeos de archivos
+  nuevos. Cada uno se justifica como independiente o se convierte en estado del tipo.
+- **No sobreaplicarlo:** un booleano realmente independiente (un ajuste on/off) es solo un
+  booleano. El criterio: hay combinaciones que no deberían existir, o la misma condición se
+  repite en dos o más lugares.
+- **Llevarlo a lint** (sección 7, paso 2): `@typescript-eslint/switch-exhaustiveness-check`
+  en TypeScript; `clippy::wildcard_enum_match_arm` en Rust, sobre los tipos de estado.
 
-Cuando una revisión nativa devuelve una corrección, el orden es obligatorio y no se improvisa:
+## 2. Antes de editar: medir el radio de impacto
 
-1. **Registrar el forecast de líneas de corrección antes de editar.**
-2. Aplicar únicamente el fix aceptado dentro de ese presupuesto.
+1. **Listar los archivos que se van a tocar.**
+2. **Buscar los usos de cada símbolo exportado que cambie** y clasificar el cambio:
+   - **Local:** cambia la implementación, no el comportamiento observable.
+   - **De contrato:** cambia la firma, el resultado, los errores o los efectos. Todos los
+     consumidores encontrados entran en el alcance de la tarea.
+3. **Si la unidad no tiene prueba,** escribir primero una que fije su comportamiento actual.
+   Después cambiarla.
+4. **Si lo que necesita un consumidor rompería a otro,** no añadir un parámetro booleano ni
+   un `if` para ese caso en la función compartida. En este orden:
+   1. Resolverlo en el lado del consumidor.
+   2. Crear una función nueva con nombre propio.
+   3. Cambiar el contrato y actualizar a todos los consumidores. Es obligatorio si la regla
+      de negocio debe ser la misma para todos.
+
+## 3. Durante la edición: contención
+
+- Editar solo los archivos de la lista. Si aparece otro, añadirlo y justificarlo en el reporte.
+- No tocar los internos de otro módulo para arreglar el propio. Solo su `public.*`, y si
+  hace falta cambiarlo, es un cambio de contrato (paso 2.2).
+- No mezclar el arreglo con renombres, reformateos, movimientos de archivos ni limpiezas
+  «de paso».
+- **Funcionalidad nueva = archivos nuevos + una línea de registro** en `src/app/`. No añadir
+  ramas a funciones existentes que ya sirven a otros consumidores.
+- Sin estado global mutable ni efectos al importar un archivo. Las dependencias entran por
+  parámetro o constructor.
+- No borrar, saltar ni debilitar pruebas para que pasen. Si falla una prueba ajena, o se
+  rompió algo o el contrato cambió: decidir cuál y declararlo.
+
+## 4. Después de editar: comprobar que no se rompió nada más
+
+1. `git diff --stat` contra la lista del paso 2.1. Cada archivo extra se justifica o se revierte.
+   En el diff, ninguna bandera, opcional-como-fase o chequeo de archivo nuevo sin justificar
+   (sección 1, «Estados explícitos»).
+2. Ejecutar con `ci/ci-local` (sección 9); si el repo todavía no lo tiene, en esta PC:
+   - las pruebas de los archivos tocados;
+   - las pruebas de los consumidores encontrados en el paso 2.2;
+   - lint y tipos del repo completo (los tipos detectan consumidores rotos).
+3. Si cambió un contrato o algo en `shared/`, ejecutar la suite completa.
+4. Reportar: archivos tocados, contratos cambiados, consumidores verificados y qué no se
+   pudo verificar.
+
+## 5. Mantener el repo localizable
+
+- Cada módulo no trivial tiene un `README.md` de 10–30 líneas: responsabilidad, API pública,
+  qué módulos puede importar, invariantes y **dónde añadir** algo nuevo.
+- Al tocar un archivo que tiene varias exportaciones independientes, o que mezcla UI, red y
+  almacenamiento, separarlo como parte de esa tarea. No hacer barridos de reorganización
+  fuera del alcance.
+
+## 6. Correcciones bajo revisión nativa
+
+Cuando la revisión nativa devuelve una corrección, el orden es obligatorio:
+
+1. Registrar el forecast de líneas de corrección **antes de editar**.
+2. Aplicar únicamente el fix aceptado, dentro de ese presupuesto.
 3. Ejecutar y capturar la validación dirigida del fix.
-4. Finalizar la revisión y recién entonces validar/commitear el árbol aprobado.
+4. Finalizar la revisión; solo entonces validar y commitear el árbol aprobado.
 
-> No editar entre la recepción del hallazgo y el forecast. Ese cambio invalida el binding del candidato congelado y bloquea la continuidad de la revisión.
+No editar entre la recepción del hallazgo y el forecast: invalida el binding del candidato
+congelado y bloquea la revisión.
 
-### 6.2 Verificación proporcional al cambio
+## 7. Cuando el agente se equivoca: árbol de corrección
 
-- Probar reglas y transformaciones sin infraestructura cuando sea posible. Verificar también errores, entradas inválidas y límites relevantes.
-- Probar adaptadores con comprobaciones de integración apropiadas. Los mocks por sí solos no sustituyen la validación de persistencia o transporte.
-- Al cambiar un contrato, comprobar los consumidores afectados. Al tocar código compartido, ampliar la validación más allá del módulo editado.
-- Para flujos críticos, comprobar la integración entre módulos y el recorrido de usuario correspondiente. No declarar una funcionalidad completa solo porque pasen sus pruebas unitarias.
-- Ejecutar formato, análisis estático, comprobación de tipos, compilación y pruebas según los comandos disponibles y el alcance del cambio.
-- No inventar comandos ni resultados. Informar qué se ejecutó, qué resultado tuvo y qué no se pudo verificar. No silenciar fallos ni eliminar pruebas para obtener una ejecución verde.
-- Validar entradas y permisos en las fronteras donde corresponda. No confiar únicamente en restricciones de UI; no exponer secretos ni datos sensibles en logs o errores.
+Basado en *All code is slop (except mine)*, de Lauren Tan.
+**Cada corrección se convierte en una comprobación, no en otra línea de este archivo.**
 
-### 6.3 Flujo de Trabajo para Agentes
+Cuando el usuario corrige un error del agente (un bug, un mal patrón, una suposición
+equivocada), arreglar el caso concreto y además responder estas preguntas **en orden**.
+Aplicar la primera que diga «sí»:
 
-**Antes de editar:** leer las instrucciones aplicables, la especificación y el módulo afectado. Identificar su API pública, consumidores, pruebas y comandos reales. Inspeccionar el estado de trabajo para no sobrescribir cambios ajenos.
+1. **¿El código puede hacerlo imposible?** → **Rediseñar.** Una API que no permita el uso
+   incorrecto, tipos que no admitan el estado inválido, o prohibir el patrón en el código
+   del producto.
+2. **¿Lo puede detectar un lint, los tipos, el compilador, una prueba o CI?** →
+   **Añadir el check** con un mensaje de error que diga qué hacer en lugar de eso, y
+   eliminar el patrón viejo en todo el repo.
+   - **Si el repo no tiene linter o no admite esa regla, instalarlo y configurarlo es parte
+     de este paso**, no un motivo para bajar al paso 4. Usar el linter estándar del stack
+     (y su plugin o regla personalizada cuando la regla no exista), con su comando en la
+     sección 0 y en CI si el repo tiene CI.
+   - Una regla nueva nace en modo error, no advertencia. Si hay demasiados casos viejos
+     para limpiarlos en el mismo cambio, limitarla a los archivos nuevos o tocados y
+     declarar la deuda pendiente en el reporte.
+   - Solo bajar al paso 4 si ninguna herramienta del stack puede expresar el check.
+     Decirlo en una frase.
+3. **¿Se detecta ejecutando la app?** → **Verificar.** Añadir la prueba e2e o el paso de
+   verificación (ejecutar la app, captura, salida observable) a la comprobación de la
+   sección 4, con evidencia en el reporte.
+4. **¿Es una decisión de criterio que nada de lo anterior detecta?** → **Escribir una regla**
+   en la sección 8: una línea, no un párrafo.
+5. **¿Nada de lo anterior?** → **Revisión humana.** Declararlo en el reporte como riesgo
+   que solo el usuario puede revisar.
 
-**Delimitar:** establecer objetivo, criterios de aceptación, módulos afectados y cambios de contrato necesarios. Si el proyecto usa SDD u otro proceso de especificación, utilizar sus artefactos existentes; no crear un proceso paralelo.
+Reglas de aplicación:
 
-**Implementar:** hacer el cambio mínimo que resuelva completamente el requisito, no el menor número artificial de líneas. Reutilizar piezas adecuadas y aplicar el test de extracción. No añadir dependencias, capas ni refactors no relacionados sin una necesidad concreta.
+- Los pasos 1 y 2 tocan código fuera de la tarea. Hacerlos como **cambio aparte** (commit o
+  PR propio), no mezclados con el arreglo (sección 3). Si el usuario no lo pidió, proponerlo
+  con la capa elegida y el check concreto, y esperar su respuesta. Instalar un linter o
+  añadir una dependencia de desarrollo entra en esta misma propuesta.
+- Antes de escribir una regla (paso 4), justificar en una frase por qué los pasos 1–3 no
+  sirven.
+- Si una regla de la sección 8 pasa a estar cubierta por un check, se borra de la sección 8.
 
-**Coordinar:** cuando trabajen varios agentes, asignar responsabilidades y acordar contratos antes de editar superficies compartidas. No modificar simultáneamente el mismo contrato, migración o configuración sin coordinación. La validación local no sustituye una comprobación del resultado integrado.
+## 8. Reglas aprendidas (paso 4 del árbol)
 
-**Verificar:** ejecutar las comprobaciones pertinentes de la sección 6.2. Si hay una revisión nativa activa, respetar la secuencia de la sección 6.1; no alterar un candidato congelado fuera de ese flujo.
+Una línea por regla: `- <regla> — <incidente que la originó>`.
 
-**Entregar:** resumir qué cambió, qué contratos fueron afectados y qué evidencia de validación existe. Declarar limitaciones y riesgos pendientes. No hacer commits, publicar ni desplegar salvo autorización de la tarea o del flujo aprobado.
+<!-- vacío hasta que una corrección no pueda resolverse con los pasos 1–3 -->
 
-Cuando un módulo lo necesite, mantener documentación breve sobre su responsabilidad, API pública, dependencias permitidas y cómo probarlo. No duplicar todo este manifiesto en cada carpeta ni documentar trivialidades como si fueran subsistemas.
+## 9. CI local con atestación firmada
 
----
+**Las comprobaciones corren antes del commit y antes del PR, en nixos-laptop o en esta PC.
+CI no las vuelve a ejecutar: solo verifica, en segundos, una atestación firmada de que
+corrieron y pasaron sobre ese árbol exacto.** Nunca mandar trabajo a un runner remoto que
+tarda decenas de minutos para «ver si pasa»: es lento y casi imposible de depurar.
 
-> **Máxima de Modularidad:** una pieza merece independencia cuando tiene una responsabilidad y un contrato propios, no simplemente porque pueda moverse a otro archivo.
->
-> **Máxima para Agentes:** cada cambio debe requerir comprender lo necesario para hacerlo correctamente, sin arrastrar detalles internos de partes no relacionadas del sistema.
+**Montar o cambiar CI, o cuando el proyecto pasa a ser serio** (usuarios reales, despliegue, datos
+o dinero ajenos, varias personas o agentes): cargar antes la skill `ci-rapido`
+(`~/.agents/skills/ci-rapido/SKILL.md`). Fija la meta (veredicto en menos de 1 min de mediana y
+menos de 2 en el p95), las reglas para que el CI no mienta y el método: medir, atacar el tramo
+más lento, un PR por mejora con números de antes y después.
+
+### Dónde corren
+
+1. **nixos-laptop**, por Tailscale: `loonbac@100.81.168.104` (sin contraseña). Es el valor
+   por defecto de `ci/ci-local`; otro host con `CI_LOCAL_HOST`.
+2. **Si no funciona** (no conecta o no puede preparar el árbol), `ci/ci-local` cae solo a
+   esta PC y lo deja escrito en la atestación (`host local:<nombre>`). Decirlo en el reporte.
+- **Sudo en el laptop:** nunca `sudo -S` ni contraseñas en comandos. Si un check necesita
+  sudo allí, detenerse y pedírselo al usuario.
+
+### Flujo, en este orden
+
+1. `git add` del trabajo.
+2. `ci/ci-local`: comprueba el árbol **staged** en una copia limpia y, si todo pasa, firma la
+   atestación. Los cambios sin stage no se comprueban.
+3. `git commit`. El commit tiene el mismo árbol, así que la atestación vale para él. Cualquier
+   cambio posterior (amend, rebase con conflictos) cambia el árbol: volver al paso 2.
+4. `ci/ci-local --push <remote>` y después el push de la rama. El hook `pre-push` rechaza una
+   rama cuyo último commit no tenga atestación válida.
+5. PR. El job `attestation` de CI verifica la firma, el árbol y que corrió `ci/checks`
+   completo.
+
+### Reglas
+
+- **`ci/checks` es la única lista de comprobaciones**, una por línea: lint, tipos, pruebas y
+  build. Lo que hoy corre en un workflow y no está en `ci/checks` es un hueco: moverlo.
+- **Un check falla:** depurar aquí, con el log `.git/ci-local/logs/<árbol>.log`. Nunca empujar
+  para que CI lo descubra.
+- **Prohibido:** firmar o editar notas `refs/notes/ci-local` a mano, `git push --no-verify`
+  para saltarse el hook, y cambiar `ci/allowed_signers` en el mismo PR que necesita esa llave
+  (CI confía solo en las llaves de la rama base).
+- **Lo que no puede correr en Linux** (instalador Windows, firma de release, macOS) se queda en
+  CI como empaquetado o release, nunca como puerta del PR. Anotarlo en la sección 0.
+- **Límite declarado:** la atestación prueba que el dueño de la llave corrió esos checks sobre
+  ese árbol. No protege contra el dueño de la llave: por eso solo `ci/ci-local` firma.
+
+### Adoptarlo en un repo (cambio aparte, propuesto al usuario)
+
+1. Copiar el kit de `~/plantilla-ci-local/`: `ci-local` y `verify-attestation` a `ci/`,
+   `pre-push` a `ci/hooks/`, `attestation.yml` a `.github/workflows/`.
+2. Escribir `ci/checks` con los comandos que corren hoy los workflows y que funcionan en Linux.
+   Opcional: `ci/env` (prefijo, p. ej. `nix develop -c`) y `ci/keep` (cachés entre corridas).
+3. `ci/allowed_signers`: `loonbac namespaces="ci-local" <contenido de ~/.ssh/id_ed25519.pub>`.
+4. `git config core.hooksPath ci/hooks` (revisar antes si el repo ya usa otros hooks).
+5. Correr el flujo completo una vez, con evidencia. Después, quitar de los workflows viejos
+   los jobs que ya están en `ci/checks` y marcar `attestation` como check requerido.
