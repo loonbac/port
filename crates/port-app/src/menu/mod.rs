@@ -216,7 +216,7 @@ impl MenuState {
     }
 
     /// Gestiona la pulsación de Escape según el estado activo del menú.
-    pub fn handle_escape(&mut self) {
+    pub fn press_escape(&mut self) {
         // Desarmar una desinstalación consume el primer Escape en la lista:
         // cancelarla no debe cerrar el menú entero.
         if matches!(self.mode, MenuMode::Browsing) && self.pending_uninstall.take().is_some() {
@@ -250,7 +250,7 @@ impl MenuState {
     }
 
     /// Procesa una pulsación de tecla pura y devuelve la acción a ejecutar.
-    pub fn handle_key(
+    pub fn apply_key(
         &mut self,
         key: &Key,
         total_items: usize,
@@ -263,7 +263,7 @@ impl MenuState {
                         // Un Escape armado solo cancela la confirmación; cerrar
                         // el menú requiere un segundo Escape.
                         let armado = self.pending_uninstall.is_some();
-                        self.handle_escape();
+                        self.press_escape();
                         if armado {
                             MenuAction::Refresh
                         } else {
@@ -329,7 +329,7 @@ impl MenuState {
             }
             MenuMode::Adding { .. } => match key.key.as_str() {
                 "Escape" => {
-                    self.handle_escape();
+                    self.press_escape();
                     MenuAction::Refresh
                 }
                 "Backspace" => {
@@ -363,7 +363,7 @@ impl MenuState {
                 // Durante la instalación, la UI no se bloquea y la lista sigue siendo navegable
                 match key.key.as_str() {
                     "Escape" => {
-                        self.handle_escape();
+                        self.press_escape();
                         MenuAction::Close
                     }
                     "Up" | "k" if !key.ctrl && !key.alt => {
@@ -466,7 +466,7 @@ mod tests {
         let total = state.total_items_count(COMPILADOS);
         state.selected_index = COMPILADOS; // primer externo
 
-        let action = state.handle_key(&Key::new("x"), total, COMPILADOS);
+        let action = state.apply_key(&Key::new("x"), total, COMPILADOS);
         assert_eq!(action, MenuAction::Refresh, "el primer x solo arma");
         assert_eq!(state.pending_uninstall, Some(0));
         assert_eq!(
@@ -483,13 +483,13 @@ mod tests {
         state.selected_index = COMPILADOS + 1; // segundo externo
 
         assert_eq!(
-            state.handle_key(&Key::new("x"), total, COMPILADOS),
+            state.apply_key(&Key::new("x"), total, COMPILADOS),
             MenuAction::Refresh
         );
         // La segunda pulsación en la misma fila ya confirma; `X` mayúscula
         // también vale.
         assert_eq!(
-            state.handle_key(&Key::new("X"), total, COMPILADOS),
+            state.apply_key(&Key::new("X"), total, COMPILADOS),
             MenuAction::UninstallExternal(1)
         );
         assert_eq!(state.pending_uninstall, None, "tras confirmar se desarma");
@@ -501,13 +501,13 @@ mod tests {
         let total = state.total_items_count(COMPILADOS);
         state.selected_index = COMPILADOS; // arma el externo 0
         assert_eq!(
-            state.handle_key(&Key::new("x"), total, COMPILADOS),
+            state.apply_key(&Key::new("x"), total, COMPILADOS),
             MenuAction::Refresh
         );
 
         // Sin cancelar por flecha: el foco se mueve directamente a otra fila.
         state.selected_index = COMPILADOS + 1;
-        let action = state.handle_key(&Key::new("x"), total, COMPILADOS);
+        let action = state.apply_key(&Key::new("x"), total, COMPILADOS);
         assert_ne!(
             action,
             MenuAction::UninstallExternal(0),
@@ -522,12 +522,12 @@ mod tests {
         let total = state.total_items_count(COMPILADOS);
         state.selected_index = COMPILADOS;
         assert_eq!(
-            state.handle_key(&Key::new("x"), total, COMPILADOS),
+            state.apply_key(&Key::new("x"), total, COMPILADOS),
             MenuAction::Refresh
         );
 
         assert_eq!(
-            state.handle_key(&Key::new("Down"), total, COMPILADOS),
+            state.apply_key(&Key::new("Down"), total, COMPILADOS),
             MenuAction::Refresh
         );
         assert_eq!(state.pending_uninstall, None, "moverse desarma");
@@ -539,11 +539,11 @@ mod tests {
         let total = state.total_items_count(COMPILADOS);
         state.selected_index = COMPILADOS;
         assert_eq!(
-            state.handle_key(&Key::new("x"), total, COMPILADOS),
+            state.apply_key(&Key::new("x"), total, COMPILADOS),
             MenuAction::Refresh
         );
 
-        let action = state.handle_key(&Key::new("Escape"), total, COMPILADOS);
+        let action = state.apply_key(&Key::new("Escape"), total, COMPILADOS);
         assert_ne!(action, MenuAction::Close, "cancela sin cerrar el menú");
         assert!(state.open, "el menú sigue abierto");
         assert_eq!(state.pending_uninstall, None);
@@ -555,7 +555,7 @@ mod tests {
         let total = state.total_items_count(COMPILADOS);
         state.selected_index = 0; // compilado (ej. herdr)
 
-        let action = state.handle_key(&Key::new("x"), total, COMPILADOS);
+        let action = state.apply_key(&Key::new("x"), total, COMPILADOS);
         assert_eq!(action, MenuAction::None);
         assert_eq!(state.pending_uninstall, None, "no se arma sobre compilados");
     }
@@ -566,7 +566,7 @@ mod tests {
         let total = state.total_items_count(COMPILADOS);
         state.selected_index = total - 1; // "+ Install plugin"
 
-        let action = state.handle_key(&Key::new("x"), total, COMPILADOS);
+        let action = state.apply_key(&Key::new("x"), total, COMPILADOS);
         assert_eq!(action, MenuAction::None);
         assert_eq!(state.pending_uninstall, None);
     }

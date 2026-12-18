@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use gpui::{App, WindowHandle};
 use port_plugin_api::{PluginConfig, PluginRegistry};
-use port_term_core::session::SessionManager;
+use port_term_core::session::Sessions;
 
 use crate::app::plugins::{apply_mouse_policy, read_external_configs};
 use crate::menu::ExternalPluginInfo;
@@ -112,13 +112,13 @@ pub(crate) fn start_external_plugins(
 /// un cambio real.
 pub(crate) fn spawn_poller(
     cx: &mut App,
-    session_manager: &Rc<RefCell<SessionManager>>,
+    sessions: &Rc<RefCell<Sessions>>,
     plugins: &Rc<RefCell<PluginRegistry>>,
     window: WindowHandle<TerminalView>,
 ) {
     // Latido reactivo: redibuja cuando el PTY tiene datos nuevos, cuando el
     // directorio de trabajo cambia (cd) o cuando cambia el programa en primer plano.
-    let session_for_poller = Rc::clone(session_manager);
+    let session_for_poller = Rc::clone(sessions);
     let plugins_for_poller = Rc::clone(plugins);
     let window_for_poller = window;
     let mut last_cwd = None;
@@ -180,7 +180,7 @@ pub(crate) fn spawn_poller(
 /// la ventana.
 pub(crate) fn spawn_config_watcher(
     cx: &mut App,
-    session_manager: &Rc<RefCell<SessionManager>>,
+    sessions: &Rc<RefCell<Sessions>>,
     plugins: &Rc<RefCell<PluginRegistry>>,
     external_plugins: &Rc<RefCell<Vec<Arc<port_plugin_api::host::ExternalPlugin>>>>,
     config_path: &Path,
@@ -189,7 +189,7 @@ pub(crate) fn spawn_config_watcher(
     // Vigila el archivo de configuración y lo recarga en tiempo real ante cualquier cambio en disco.
     let plugins_for_watcher = Rc::clone(plugins);
     let external_plugins_for_watcher = Rc::clone(external_plugins);
-    let session_for_watcher = Rc::clone(session_manager);
+    let session_for_watcher = Rc::clone(sessions);
     let config_path_for_watcher = config_path.to_path_buf();
     let window_for_watcher = window;
     cx.spawn(async move |cx| loop {

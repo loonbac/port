@@ -23,7 +23,7 @@ pub fn cwd_of(pid: u32) -> Option<std::path::PathBuf> {
 }
 
 /// Grupo de procesos al que pertenece un proceso.
-pub fn process_group_of(pid: u32) -> Option<i32> {
+pub fn group_of(pid: u32) -> Option<i32> {
     #[cfg(target_os = "linux")]
     {
         // El nombre del proceso puede contener espacios y paréntesis, así que

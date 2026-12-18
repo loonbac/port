@@ -120,7 +120,7 @@ fn test_escape_behavior() {
 
     // En Adding: Escape vuelve a Browsing sin cerrar el menú
     state.start_adding();
-    state.handle_escape();
+    state.press_escape();
     assert_eq!(state.mode, MenuMode::Browsing);
     assert!(
         state.open,
@@ -129,7 +129,7 @@ fn test_escape_behavior() {
 
     // En Result: Escape vuelve a Browsing sin cerrar el menú
     state.finish_install(false, "Fallo");
-    state.handle_escape();
+    state.press_escape();
     assert_eq!(state.mode, MenuMode::Browsing);
     assert!(
         state.open,
@@ -137,7 +137,7 @@ fn test_escape_behavior() {
     );
 
     // En Browsing: Escape cierra el menú
-    state.handle_escape();
+    state.press_escape();
     assert!(!state.open, "Escape en Browsing debe cerrar el menú");
 
     // En Installing: Escape cierra la UI del menú (la tarea sigue en background)
@@ -145,7 +145,7 @@ fn test_escape_behavior() {
     state.mode = MenuMode::Installing {
         url: "https://example.com".to_string(),
     };
-    state.handle_escape();
+    state.press_escape();
     assert!(
         !state.open,
         "Escape en Installing debe cerrar la vista del menú"
@@ -153,7 +153,7 @@ fn test_escape_behavior() {
 }
 
 #[test]
-fn test_handle_key_browsing_and_adding() {
+fn test_apply_key_browsing_and_adding() {
     let mut state = MenuState {
         open: true,
         external_plugins: vec![ExternalPluginInfo {
@@ -174,17 +174,17 @@ fn test_handle_key_browsing_and_adding() {
 
     // Enter en índice 0 -> ToggleCompiled(0)
     state.selected_index = 0;
-    let action = state.handle_key(&Key::new("Enter"), total_items, compiled_count);
+    let action = state.apply_key(&Key::new("Enter"), total_items, compiled_count);
     assert_eq!(action, MenuAction::ToggleCompiled(0));
 
     // Enter en índice 2 -> ToggleExternal(0)
     state.selected_index = 2;
-    let action = state.handle_key(&Key::new("Enter"), total_items, compiled_count);
+    let action = state.apply_key(&Key::new("Enter"), total_items, compiled_count);
     assert_eq!(action, MenuAction::ToggleExternal(0));
 
     // Enter en índice 3 (acción fija) -> entra a Adding
     state.selected_index = 3;
-    let action = state.handle_key(&Key::new("Enter"), total_items, compiled_count);
+    let action = state.apply_key(&Key::new("Enter"), total_items, compiled_count);
     assert_eq!(action, MenuAction::Refresh);
     assert_eq!(
         state.mode,
@@ -194,9 +194,9 @@ fn test_handle_key_browsing_and_adding() {
     );
 
     // Escribir texto en Adding
-    let action = state.handle_key(&Key::new("h").with_text("h"), total_items, compiled_count);
+    let action = state.apply_key(&Key::new("h").with_text("h"), total_items, compiled_count);
     assert_eq!(action, MenuAction::Refresh);
-    let action = state.handle_key(&Key::new("i").with_text("i"), total_items, compiled_count);
+    let action = state.apply_key(&Key::new("i").with_text("i"), total_items, compiled_count);
     assert_eq!(action, MenuAction::Refresh);
     assert_eq!(
         state.mode,
@@ -206,7 +206,7 @@ fn test_handle_key_browsing_and_adding() {
     );
 
     // Backspace en Adding
-    let action = state.handle_key(&Key::new("Backspace"), total_items, compiled_count);
+    let action = state.apply_key(&Key::new("Backspace"), total_items, compiled_count);
     assert_eq!(action, MenuAction::Refresh);
     assert_eq!(
         state.mode,
@@ -216,7 +216,7 @@ fn test_handle_key_browsing_and_adding() {
     );
 
     // Enter en Adding -> StartInstall("h")
-    let action = state.handle_key(&Key::new("Enter"), total_items, compiled_count);
+    let action = state.apply_key(&Key::new("Enter"), total_items, compiled_count);
     assert_eq!(action, MenuAction::StartInstall("h".to_string()));
     assert_eq!(
         state.mode,
@@ -227,11 +227,11 @@ fn test_handle_key_browsing_and_adding() {
 
     // Mientras Installing, navegar Up y Down sigue funcionando
     state.selected_index = 1;
-    let action = state.handle_key(&Key::new("Down"), total_items, compiled_count);
+    let action = state.apply_key(&Key::new("Down"), total_items, compiled_count);
     assert_eq!(action, MenuAction::Refresh);
     assert_eq!(state.selected_index, 2);
 
-    let action = state.handle_key(&Key::new("Up"), total_items, compiled_count);
+    let action = state.apply_key(&Key::new("Up"), total_items, compiled_count);
     assert_eq!(action, MenuAction::Refresh);
     assert_eq!(state.selected_index, 1);
 }

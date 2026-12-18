@@ -257,10 +257,10 @@ fn host_preserves_active_session_when_registry_returns_none() {
     //
     // Si `active_session_id()` devuelve `None`, el host omite `session_mgr.select(...)`,
     // preservando la sesión activa en pantalla en lugar de saltar a la sesión 0.
-    use port_term_core::session::{GridSize, SessionManager};
+    use port_term_core::session::{GridSize, Sessions};
 
     let mut session_mgr =
-        SessionManager::new(PtyConfig::default(), GridSize::new(80, 24)).expect("crear manager");
+        Sessions::new(PtyConfig::default(), GridSize::new(80, 24)).expect("crear sesiones");
     let s1 = session_mgr.spawn_session().expect("crear sesion 1");
     assert!(session_mgr.select(s1));
     assert_eq!(session_mgr.active_index(), 1);

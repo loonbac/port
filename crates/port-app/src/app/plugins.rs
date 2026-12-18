@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use port_plugin_api::PluginRegistry;
-use port_term_core::session::SessionManager;
+use port_term_core::session::Sessions;
 
 /// Copia al registro la lista de externos vivos.
 ///
@@ -36,7 +36,7 @@ pub(crate) fn refresh_externals(
 /// punto donde el registro puede cambiar —arranque, encendido o apagado de un
 /// plugin, instalación y recarga de la configuración—. El gestor la guarda como
 /// la vigente y la aplica también a las sesiones que se creen después.
-pub(crate) fn apply_mouse_policy(sessions: &mut SessionManager, registry: &PluginRegistry) {
+pub(crate) fn apply_mouse_policy(sessions: &mut Sessions, registry: &PluginRegistry) {
     sessions.set_mouse_policy(registry.mouse_policy());
 }
 

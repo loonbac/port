@@ -13,7 +13,7 @@ use crate::pty::{PtyConfig, RunningApp};
 use super::{GridSize, MousePolicy, Session};
 
 /// Gestor de múltiples sesiones de terminal vivas (espacios de trabajo / pestañas).
-pub struct SessionManager {
+pub struct Sessions {
     sessions: BTreeMap<usize, Session>,
     active_id: usize,
     next_id: usize,
@@ -26,7 +26,7 @@ pub struct SessionManager {
     mouse_policy: MousePolicy,
 }
 
-impl SessionManager {
+impl Sessions {
     /// Inicia el gestor con una primera sesión interactiva (ID = 0).
     pub fn new(config: PtyConfig, size: GridSize) -> std::io::Result<Self> {
         let first = Session::spawn(config.clone(), size)?;

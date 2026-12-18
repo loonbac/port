@@ -26,7 +26,7 @@ use gpui::{
 };
 use port_plugin_api::PluginRegistry;
 use port_term_core::frame::Rgb;
-use port_term_core::session::{MouseButton as TerminalMouseButton, SessionManager};
+use port_term_core::session::{MouseButton as TerminalMouseButton, Sessions};
 
 use crate::agent::{
     is_known_agent, manifest_id_for_bin, AgentTracker, ScreenSignals, SessionSignals,
@@ -42,7 +42,7 @@ use mouse::{
 use paint::{frame_view, paint_frame};
 
 pub struct TerminalView {
-    session_manager: Rc<RefCell<SessionManager>>,
+    sessions: Rc<RefCell<Sessions>>,
     metrics: Metrics,
     background: Rgb,
     focus_handle: FocusHandle,
@@ -65,16 +65,16 @@ pub struct TerminalView {
 
 impl TerminalView {
     pub fn new(
-        session_manager: Rc<RefCell<SessionManager>>,
+        sessions: Rc<RefCell<Sessions>>,
         metrics: Metrics,
         focus_handle: FocusHandle,
         plugins: Rc<RefCell<PluginRegistry>>,
         menu_state: Rc<RefCell<MenuState>>,
         close_prompt: Rc<RefCell<ClosePromptState>>,
     ) -> Self {
-        let background = session_manager.borrow().default_style().bg;
+        let background = sessions.borrow().default_style().bg;
         Self {
-            session_manager,
+            sessions,
             metrics,
             background,
             focus_handle,
@@ -127,7 +127,7 @@ impl Render for TerminalView {
         let metrics = Metrics::new(font_size, self.metrics.padding);
         let grid = metrics.grid_for(usable_w, usable_h);
 
-        let mut session_mgr = self.session_manager.borrow_mut();
+        let mut session_mgr = self.sessions.borrow_mut();
         // El núcleo no sabe cuánto mide una celda: se lo dice la UI, y con eso
         // traduce una imagen a filas y columnas y sabe cuánto baja el cursor.
         session_mgr.active_session_mut().set_cell_size(
@@ -321,7 +321,7 @@ impl Render for TerminalView {
         // comparten y el clon apunta al mismo estado entre repintados.
         let drag_selecting = Rc::clone(&self.drag_selecting);
         let program_drag = Rc::clone(&self.program_drag);
-        let mouse_session = Rc::clone(&self.session_manager);
+        let mouse_session = Rc::clone(&self.sessions);
         let (cell_width, cell_height, padding) =
             (metrics.cell_width, metrics.cell_height, metrics.padding);
 
@@ -439,7 +439,7 @@ impl Render for TerminalView {
                 // de la terminal, no a la raíz, para que una rueda sobre una
                 // barra lateral de un plugin no desplace la terminal.
                 .on_scroll_wheel({
-                    let wheel_session = Rc::clone(&self.session_manager);
+                    let wheel_session = Rc::clone(&self.sessions);
                     let grid_origin = Rc::clone(&grid_origin);
                     let cell_width = metrics.cell_width;
                     let cell_height = metrics.cell_height;
@@ -556,7 +556,7 @@ impl Render for TerminalView {
                 // pegado entre corchetes son del núcleo. El gesto no toca la
                 // selección local: soltar no es arrastrar sobre la rejilla.
                 .on_drop::<ExternalPaths>({
-                    let session = Rc::clone(&self.session_manager);
+                    let session = Rc::clone(&self.sessions);
                     move |paths: &ExternalPaths, window: &mut Window, _cx: &mut App| {
                         session
                             .borrow_mut()

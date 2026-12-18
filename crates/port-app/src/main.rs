@@ -26,7 +26,7 @@ use port_plugin_api::{CloseDecision, PluginRegistry};
 use port_plugin_herdr::HerdrPlugin;
 use port_plugin_smooth_cursor::SmoothCursorPlugin;
 use port_term_core::pty::PtyConfig;
-use port_term_core::session::SessionManager;
+use port_term_core::session::Sessions;
 
 use crate::app::plugins::apply_mouse_policy;
 use crate::menu::MenuState;
@@ -85,13 +85,13 @@ fn run_terminal() {
         let (width, height) = INITIAL_SIZE;
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
 
-        let session_manager = Rc::new(RefCell::new(
-            SessionManager::new(PtyConfig::default(), metrics.grid_for(width, height))
+        let sessions = Rc::new(RefCell::new(
+            Sessions::new(PtyConfig::default(), metrics.grid_for(width, height))
                 .expect("no se pudo arrancar el shell"),
         ));
         // La primera sesión también nace con la política vigente, no con su
         // default interno: el registro ya compone la lista de externos vivos.
-        apply_mouse_policy(&mut session_manager.borrow_mut(), &plugin_registry);
+        apply_mouse_policy(&mut sessions.borrow_mut(), &plugin_registry);
 
         let external_plugins = Rc::new(RefCell::new(running_external));
         let plugins = Rc::new(RefCell::new(plugin_registry));
@@ -100,7 +100,7 @@ fn run_terminal() {
             ..Default::default()
         }));
 
-        let session_for_view = Rc::clone(&session_manager);
+        let session_for_view = Rc::clone(&sessions);
         let metrics_for_view = metrics.clone();
         let plugins_for_view = Rc::clone(&plugins);
         let menu_state_for_view = Rc::clone(&menu_state);
@@ -132,7 +132,7 @@ fn run_terminal() {
 
         // En una terminal cada tecla le pertenece al PTY, salvo que el menú de plugins
         // esté activo o un plugin decida consumirla.
-        let session_for_keys = Rc::clone(&session_manager);
+        let session_for_keys = Rc::clone(&sessions);
         let plugins_for_keys = Rc::clone(&plugins);
         let menu_state_for_keys = Rc::clone(&menu_state);
         let close_prompt_for_keys = Rc::clone(&close_prompt);
@@ -140,7 +140,7 @@ fn run_terminal() {
         let config_path_for_keys = config_path.clone();
         let window_for_install = window;
         cx.intercept_keystrokes(move |ev, window, cx| {
-            app::input::handle_key(
+            app::input::route_key(
                 ev,
                 window,
                 cx,
@@ -160,7 +160,7 @@ fn run_terminal() {
         // Cierre protegido: si algún plugin detecta trabajo en curso, cancela el
         // cierre y muestra su diálogo. Si no, la ventana se cierra sin preguntar.
         let plugins_for_close = Rc::clone(&plugins);
-        let session_for_close = Rc::clone(&session_manager);
+        let session_for_close = Rc::clone(&sessions);
         let prompt_for_close = Rc::clone(&close_prompt);
         let _ = window.update(cx, move |_, window, inner_cx| {
             let app: &App = inner_cx;
@@ -194,11 +194,11 @@ fn run_terminal() {
             });
         });
 
-        app::bootstrap::spawn_poller(cx, &session_manager, &plugins, window);
+        app::bootstrap::spawn_poller(cx, &sessions, &plugins, window);
 
         app::bootstrap::spawn_config_watcher(
             cx,
-            &session_manager,
+            &sessions,
             &plugins,
             &external_plugins,
             &config_path,

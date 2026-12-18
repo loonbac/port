@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use port_term_core::input::KeyMode;
 use port_term_core::pty::PtyConfig;
-use port_term_core::session::{GridSize, Session, SessionManager};
+use port_term_core::session::{GridSize, Session, Sessions};
 
 use crate::{plain_shell, pump_until_quiet};
 
@@ -196,8 +196,7 @@ fn fish_device_queries_are_replied_automatically_without_blocking() {
 /// salida en la rejilla y queda activa; no arranca el shell por defecto.
 #[test]
 fn spawn_session_with_runs_the_given_program_and_activates_it() {
-    let mut manager =
-        SessionManager::new(plain_shell(), GridSize::new(60, 10)).expect("crear manager");
+    let mut manager = Sessions::new(plain_shell(), GridSize::new(60, 10)).expect("crear sesiones");
     assert_eq!(manager.active_index(), 0);
 
     let program = which("echo").expect("echo debe estar en el PATH");

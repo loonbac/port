@@ -25,16 +25,16 @@ use crate::input::KeyMode;
 use crate::pty::{Pty, PtyConfig, RunningApp};
 
 mod drop;
-mod manager;
 mod mouse;
 mod paste;
 mod selection;
+mod sessions;
 
 use mouse::buttons_are_reported;
 
-pub use manager::SessionManager;
 pub use mouse::{MouseButton, MouseModifiers, MousePolicy};
 pub use selection::SelectionKind;
+pub use sessions::Sessions;
 
 pub use crate::program_status::ProgramStatus;
 
