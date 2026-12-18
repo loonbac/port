@@ -121,6 +121,8 @@ pub struct Session {
     /// Extractor de secuencias gráficas: se ejecuta antes del parser VT porque
     /// ni el parser ni alacritty entienden APC ni DCS.
     graphics_scanner: Scanner,
+    /// Resto de una consulta de tamaño CSI cortada entre segmentos.
+    size_query_pending: Vec<u8>,
     /// Líneas desplazadas desde el arranque: convierte filas de pantalla en
     /// líneas absolutas, que es a lo que se anclan las imágenes.
     line_origin: Cell<i64>,
@@ -152,6 +154,7 @@ impl Session {
             output_seq: 0,
             graphics: Store::new(),
             graphics_scanner: Scanner::new(),
+            size_query_pending: Vec::new(),
             line_origin: Cell::new(0),
             last_history: Cell::new(0),
         })
@@ -176,6 +179,10 @@ impl Session {
     pub fn set_cell_size(&mut self, width: usize, height: usize) {
         if self.graphics.set_cell_size(width, height) {
             self.dirty.set(true);
+            // El winsize en píxeles que lee el programa (TIOCGWINSZ) tiene que
+            // seguir a la celda real: hay clientes que derivan su tamaño de
+            // celda de ahí en vez de preguntar por CSI 16t.
+            let _ = self.pty.resize(self.size, (width.max(1), height.max(1)));
         }
     }
 
@@ -216,6 +223,7 @@ impl Session {
         for segment in scan.segments {
             match segment {
                 Segment::Plain(bytes) => {
+                    let bytes = self.filter_size_queries(&bytes, &mut reply);
                     if bytes.is_empty() {
                         continue;
                     }
@@ -307,7 +315,7 @@ impl Session {
         self.size = size;
         self.term.resize(Dimensions_(size));
         self.dirty.set(true);
-        self.pty.resize(size)
+        self.pty.resize(size, self.graphics.cell_size())
     }
 
     /// Desplaza el viewport sobre el scrollback.
@@ -432,6 +440,64 @@ impl Session {
     ///
     /// El orden importa: el origen se lee ANTES de mover el cursor, porque el
     /// ancla de la imagen es donde estaba el cursor cuando llegó la secuencia.
+    /// Responde las consultas de tamaño CSI 14/16/18t y las saca del flujo.
+    ///
+    /// alacritty_terminal 0.26 no las despacha (los helpers existen pero sin
+    /// llamadores): sin respuesta, los clientes caen a valores por defecto
+    /// (p. ej. la celda 9x18 que asume Pi) y dimensionan mal las imágenes.
+    /// El resto de una secuencia cortada entre segmentos vive en
+    /// `size_query_pending` y se reintenta con el siguiente segmento plano.
+    fn filter_size_queries(&mut self, bytes: &[u8], reply: &mut Vec<u8>) -> Vec<u8> {
+        let mut data = std::mem::take(&mut self.size_query_pending);
+        data.extend_from_slice(bytes);
+        let (cell_w, cell_h) = self.graphics.cell_size();
+        let mut clean = Vec::with_capacity(data.len());
+        let mut i = 0;
+        while i < data.len() {
+            if data[i] == 0x1b && i + 1 < data.len() && data[i + 1] == b'[' {
+                let mut j = i + 2;
+                while j < data.len() && !(0x40..=0x7e).contains(&data[j]) {
+                    j += 1;
+                }
+                if j >= data.len() {
+                    break;
+                }
+                let params = &data[i + 2..j];
+                let code: Option<u32> =
+                    if data[j] == b't' && params.iter().all(|b| b.is_ascii_digit() || *b == b';') {
+                        std::str::from_utf8(params)
+                            .ok()
+                            .and_then(|p| p.split(';').next())
+                            .and_then(|v| v.parse().ok())
+                    } else {
+                        None
+                    };
+                match code {
+                    Some(14) => reply.extend_from_slice(
+                        format!(
+                            "\x1b[4;{};{}t",
+                            self.size.rows * cell_h,
+                            self.size.columns * cell_w
+                        )
+                        .as_bytes(),
+                    ),
+                    Some(16) => {
+                        reply.extend_from_slice(format!("\x1b[6;{};{}t", cell_h, cell_w).as_bytes())
+                    }
+                    Some(18) => reply.extend_from_slice(
+                        format!("\x1b[8;{};{}t", self.size.rows, self.size.columns).as_bytes(),
+                    ),
+                    _ => clean.extend_from_slice(&data[i..=j]),
+                }
+                i = j + 1;
+            } else {
+                clean.push(data[i]);
+                i += 1;
+            }
+        }
+        self.size_query_pending = data[i..].to_vec();
+        clean
+    }
     fn handle_graphics(&mut self, event: GraphicsEvent, reply: &mut Vec<u8>) {
         match event {
             GraphicsEvent::Sixel(image) => {
