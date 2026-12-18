@@ -102,26 +102,26 @@ impl ExternalPlugin {
         })?;
 
         let reply = self.recv()?;
-        match reply {
-            PluginReply::Ready {
-                name,
-                capabilities,
-                bindings,
-                appearance,
-                ..
-            } => {
-                // El saludo es la unica fuente de identidad y de lo que el
-                // plugin puede hacer: se guarda aqui para no volver a
-                // preguntarselo en cada pulsacion.
-                *self.capabilities.lock().unwrap() = capabilities;
-                *self.bindings.lock().unwrap() = bindings;
-                *self.appearance.lock().unwrap() = appearance;
-                let _ = name;
-                Ok(())
-            }
-            other => Err(PluginError::Protocol(format!(
-                "se esperaba Ready, llegó {other:?}"
-            ))),
+        if let PluginReply::Ready {
+            name,
+            capabilities,
+            bindings,
+            appearance,
+            ..
+        } = reply
+        {
+            // El saludo es la unica fuente de identidad y de lo que el
+            // plugin puede hacer: se guarda aqui para no volver a
+            // preguntarselo en cada pulsacion.
+            *self.capabilities.lock().unwrap() = capabilities;
+            *self.bindings.lock().unwrap() = bindings;
+            *self.appearance.lock().unwrap() = appearance;
+            let _ = name;
+            Ok(())
+        } else {
+            Err(PluginError::Protocol(format!(
+                "se esperaba Ready, llegó {reply:?}"
+            )))
         }
     }
 

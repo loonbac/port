@@ -4,6 +4,10 @@
 //! incluyendo transmisión (inline base64, archivo, temporal), visualización,
 //! eliminación, consultas y respuestas sincrónicas solicitadas.
 
+// Los matches de contrato distinguen el caso esperado con panic a propósito:
+// enumerar cada variante en cada assert no aporta sobre la API fijada por
+// contrato. El lint queda en deny para el código de producción.
+#![allow(clippy::wildcard_enum_match_arm)]
 use port_term_core::graphics::kitty::{Command, Delete, Format, Payload, Placement};
 use port_term_core::graphics::store::{Origin, Pixels, Store};
 

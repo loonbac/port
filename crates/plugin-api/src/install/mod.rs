@@ -428,15 +428,17 @@ mod tests {
 
         let error = install_into(&root.to_string_lossy(), &dest)
             .expect_err("un workspace virtual sin selector debe fallar");
-        match &error {
-            InstallError::WorkspaceWithoutSelection { plugins, .. } => {
-                assert!(
-                    plugins.iter().any(|p| p == "plugins/demo"),
-                    "debe listar el plugin disponible: {plugins:?}"
-                );
-            }
-            other => panic!("se esperaba el error de workspace, llegó {other:?}"),
-        }
+        let InstallError::WorkspaceWithoutSelection {
+            source: _source,
+            plugins,
+        } = &error
+        else {
+            panic!("se esperaba el error de workspace, llegó {error:?}")
+        };
+        assert!(
+            plugins.iter().any(|p| p == "plugins/demo"),
+            "debe listar el plugin disponible: {plugins:?}"
+        );
         let message = error.to_string();
         assert!(
             message.contains("port plugin add") && message.contains("#plugins/demo"),
@@ -457,18 +459,19 @@ mod tests {
         // no diría qué subdirectorio falta ni qué había disponible.
         let source = format!("{}#plugins/font", root.display());
         let error = install_into(&source, &dest).expect_err("un selector inexistente debe fallar");
-        match &error {
-            InstallError::UnknownSelection {
-                selector, plugins, ..
-            } => {
-                assert_eq!(selector, "plugins/font");
-                assert!(
-                    plugins.iter().any(|p| p == "plugins/demo"),
-                    "debe listar el plugin disponible: {plugins:?}"
-                );
-            }
-            other => panic!("se esperaba el error de selector, llegó {other:?}"),
-        }
+        let InstallError::UnknownSelection {
+            source: _source,
+            selector,
+            plugins,
+        } = &error
+        else {
+            panic!("se esperaba el error de selector, llegó {error:?}")
+        };
+        assert_eq!(selector, "plugins/font");
+        assert!(
+            plugins.iter().any(|p| p == "plugins/demo"),
+            "debe listar el plugin disponible: {plugins:?}"
+        );
         let message = error.to_string();
         assert!(
             message.contains("plugins/font") && message.contains("plugins/demo"),

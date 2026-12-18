@@ -195,10 +195,10 @@ mod tests {
         let line = serde_json::to_string(&req).unwrap();
         assert_eq!(line, r#"{"t":"hello","api":1}"#);
         let back: HostRequest = serde_json::from_str(&line).unwrap();
-        match back {
-            HostRequest::Hello { api } => assert_eq!(api, PROTOCOL_VERSION),
-            other => panic!("mensaje equivocado: {other:?}"),
-        }
+        let HostRequest::Hello { api } = back else {
+            panic!("mensaje equivocado: {back:?}")
+        };
+        assert_eq!(api, PROTOCOL_VERSION);
     }
 
     #[test]
@@ -221,21 +221,20 @@ mod tests {
         };
         let line = serde_json::to_string(&reply).unwrap();
         let back: PluginReply = serde_json::from_str(&line).unwrap();
-        match back {
-            PluginReply::Ready {
-                name,
-                capabilities,
-                bindings,
-                appearance,
-                ..
-            } => {
-                assert_eq!(name, "statusline");
-                assert_eq!(capabilities.len(), 2);
-                assert_eq!(bindings.len(), 1);
-                assert_eq!(appearance.opacity, Some(0.9));
-            }
-            other => panic!("mensaje equivocado: {other:?}"),
-        }
+        let PluginReply::Ready {
+            name,
+            capabilities,
+            bindings,
+            appearance,
+            ..
+        } = back
+        else {
+            panic!("mensaje equivocado: {back:?}")
+        };
+        assert_eq!(name, "statusline");
+        assert_eq!(capabilities.len(), 2);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(appearance.opacity, Some(0.9));
     }
 
     #[test]

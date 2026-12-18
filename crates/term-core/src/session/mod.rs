@@ -297,13 +297,22 @@ impl Session {
                     let size = alacritty_terminal::event::WindowSize {
                         num_lines: self.size.rows as u16,
                         num_cols: self.size.columns as u16,
-                        cell_width: 8,
-                        cell_height: 19,
+                        cell_width: self.graphics.cell_size().0 as u16,
+                        cell_height: self.graphics.cell_size().1 as u16,
                     };
                     let resp = formatter(size);
                     let _ = self.pty.write(resp.as_bytes());
                 }
-                _ => {}
+                TermEvent::MouseCursorDirty
+                | TermEvent::Title(_)
+                | TermEvent::ResetTitle
+                | TermEvent::ClipboardStore(..)
+                | TermEvent::ClipboardLoad(..)
+                | TermEvent::CursorBlinkingChange
+                | TermEvent::Wakeup
+                | TermEvent::Bell
+                | TermEvent::Exit
+                | TermEvent::ChildExit(_) => {}
             }
         }
     }

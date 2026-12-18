@@ -47,34 +47,44 @@ pub fn resolve_color<T: EventListener>(term: &Term<T>, color: Color) -> Rgb {
 }
 
 fn named_color<T: EventListener>(term: &Term<T>, named: NamedColor) -> Rgb {
-    match named {
+    let base = match named {
         // Estos tres los resuelve la propia terminal según su configuración.
-        NamedColor::Foreground | NamedColor::BrightForeground => Rgb::DEFAULT_FG,
-        NamedColor::Background => Rgb::DEFAULT_BG,
-        NamedColor::Cursor => Rgb::new(0x58, 0xa6, 0xff),
-        NamedColor::DimForeground => Rgb::new(0x8b, 0x94, 0x9e),
-        other => {
-            let base = match other {
-                NamedColor::DimBlack => NamedColor::Black,
-                NamedColor::DimRed => NamedColor::Red,
-                NamedColor::DimGreen => NamedColor::Green,
-                NamedColor::DimYellow => NamedColor::Yellow,
-                NamedColor::DimBlue => NamedColor::Blue,
-                NamedColor::DimMagenta => NamedColor::Magenta,
-                NamedColor::DimCyan => NamedColor::Cyan,
-                NamedColor::DimWhite => NamedColor::White,
-                same => same,
-            };
-            let _ = term;
-            PALETTE
-                .iter()
-                .find(|(candidate, _)| *candidate == base)
-                .map(|(_, rgb)| *rgb)
-                .unwrap_or(Rgb::DEFAULT_FG)
-        }
-    }
+        NamedColor::Foreground | NamedColor::BrightForeground => return Rgb::DEFAULT_FG,
+        NamedColor::Background => return Rgb::DEFAULT_BG,
+        NamedColor::Cursor => return Rgb::new(0x58, 0xa6, 0xff),
+        NamedColor::DimForeground => return Rgb::new(0x8b, 0x94, 0x9e),
+        NamedColor::DimBlack => NamedColor::Black,
+        NamedColor::DimRed => NamedColor::Red,
+        NamedColor::DimGreen => NamedColor::Green,
+        NamedColor::DimYellow => NamedColor::Yellow,
+        NamedColor::DimBlue => NamedColor::Blue,
+        NamedColor::DimMagenta => NamedColor::Magenta,
+        NamedColor::DimCyan => NamedColor::Cyan,
+        NamedColor::DimWhite => NamedColor::White,
+        NamedColor::Black
+        | NamedColor::Red
+        | NamedColor::Green
+        | NamedColor::Yellow
+        | NamedColor::Blue
+        | NamedColor::Magenta
+        | NamedColor::Cyan
+        | NamedColor::White
+        | NamedColor::BrightBlack
+        | NamedColor::BrightRed
+        | NamedColor::BrightGreen
+        | NamedColor::BrightYellow
+        | NamedColor::BrightBlue
+        | NamedColor::BrightMagenta
+        | NamedColor::BrightCyan
+        | NamedColor::BrightWhite => named,
+    };
+    let _ = term;
+    PALETTE
+        .iter()
+        .find(|(candidate, _)| *candidate == base)
+        .map(|(_, rgb)| *rgb)
+        .unwrap_or(Rgb::DEFAULT_FG)
 }
-
 /// Cubo de 6x6x6 (16-231) y escala de grises (232-255), como manda xterm.
 fn indexed_color(index: u8) -> Rgb {
     const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
