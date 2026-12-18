@@ -508,6 +508,22 @@ impl Render for TerminalView {
                         // la bandera un simple pasar por encima movería la
                         // selección.
                         if !drag_selecting.get() {
+                            // Hover sin botón: con 1003 el programa recibe el
+                            // movimiento (la sesión decide por modo/política);
+                            // sin 1003 no pasa nada y el gesto sigue siendo de
+                            // PORT para su selección al arrastrar.
+                            let cell = cell_at_pointer(
+                                &grid_origin,
+                                event.position,
+                                cell_width,
+                                cell_height,
+                                padding,
+                            );
+                            session.borrow_mut().active_session_mut().mouse_motion(
+                                cell,
+                                None,
+                                mouse_modifiers(event.modifiers),
+                            );
                             return;
                         }
                         let cell = cell_at_pointer(
