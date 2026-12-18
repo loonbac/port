@@ -87,6 +87,9 @@ fi
 checks_sha=$(git show "$tree:ci/checks" | sha256sum | cut -d' ' -f1)
 prefix=$(git show "$tree:ci/env" 2>/dev/null | grep -v '^\s*#' | tr '\n' ' ' || true)
 keep=$(git show "$tree:ci/keep" 2>/dev/null | grep -v '^\s*#' || printf 'target\nnode_modules\n.venv\n')
+for w in $keep; do
+  case "$w" in *[!A-Za-z0-9._/@-]*) die "ci/keep token unsafe: $w";; esac
+done
 clean_excludes=$(printf '%s\n' $keep | sed 's/.*/-e &/' | tr '\n' ' ')
 keep_excl=$(printf '%s\n' $keep | sed 's/.*/:!&/' | tr '\n' ' ')
 
@@ -100,7 +103,7 @@ cd "\$1" || exit 3
 # The copy is read-only from here (only target/ is rw): checks cannot rewrite
 # sources mid-run; identity is re-verified at the end against the frozen tree.
 exec 9>"\$1/target/.ci-local.lock" || exit 3
-flock 9 || exit 3
+flock -w 120 9 || exit 3
 echo "@@READY $tree"
 mkdir -p target/ci-check-outputs
 i=0
@@ -110,9 +113,13 @@ while IFS= read -r line || [ -n "\$line" ]; do
   echo "@@BEGIN \$i \$line"
   start=\$(date +%s)
   out="target/ci-check-outputs/check-\$i.log"
-  $p bash -c "\$line" </dev/null >"\$out" 2>&1
+  timeout -k 5s 1800 $p bash -c "\$line" </dev/null >"\$out" 2>&1
   rc=\$?
   echo "@@END \$i \$rc \$((\$(date +%s)-start))"
+  [ -z "\$(git status --porcelain --untracked-files=all -- . $keep_excl)" ] || exit 4
+  tracked_inodes=\$(git ls-files -z | xargs -0 -r stat -c %i 2>/dev/null | sort -u)
+  target_inodes=\$(find target -type f -printf '%i\n' 2>/dev/null | sort -u)
+  [ -z "\$(comm -12 <(printf '%s\n' "\$tracked_inodes") <(printf '%s\n' "\$target_inodes"))" ] || exit 4
 done < <(git show $commit:ci/checks)
 [ "\$(git rev-parse HEAD^{tree})" = "$tree" ] || exit 4
 [ "\$(sha256sum ci/checks | cut -d' ' -f1)" = "$checks_sha" ] || exit 4
@@ -136,6 +143,7 @@ started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 build_bwrap_args() {
   local workpath="$1"
   BWRAP_ARGS=(
+    --clearenv
     --unshare-user --unshare-pid --unshare-ipc --die-with-parent
     --ro-bind /run/current-system/sw /run/current-system/sw
     --ro-bind /nix/store /nix/store
@@ -155,6 +163,8 @@ build_bwrap_args() {
     --setenv TMPDIR /tmp
     --setenv SHELL /bin/sh
     --setenv PATH "$sandbox_path"
+    --setenv HOME "$HOME"
+    --setenv TERM xterm-256color
   )
 }
 run_remote() {
@@ -197,7 +207,10 @@ run_here() {
 # nix print-dev-env evaluates the flake purely and never runs its shellHook
 # (verified empirically), unlike nix develop which would run it on this host.
 envargs=(); sandbox_path=""
-dev_env=$(nix print-dev-env --json "$root" 2>/dev/null | python3 -c 'import sys, json
+capture_dir=$(mktemp -d); attdir=""
+trap 'for d in "$capture_dir" "$attdir"; do [ -n "$d" ] && rm -rf "$d"; done' EXIT
+git archive "$tree" | tar -x -C "$capture_dir"
+dev_env=$(nix print-dev-env --json "$capture_dir" 2>/dev/null | python3 -c 'import sys, json
 want = {"PATH","LIBRARY_PATH","RUSTFLAGS","PKG_CONFIG_PATH","SSL_CERT_FILE","CC","CXX","AR","LD","RANLIB","HOST_CC","HOST_CXX","TARGET_CC","TARGET_CXX"}
 v = json.load(sys.stdin).get("variables", {})
 for k in sorted(want & v.keys()):
@@ -216,7 +229,7 @@ done <<<"$dev_env"
 while IFS= read -r entry; do
   [ -n "$entry" ] && [ ! -e "$entry/fish" ] && sandbox_path="${sandbox_path:+$sandbox_path:}$entry"
 done < <(printf "%s" "$dev_path" | tr ":" "\n")
-for tool in git flock sha256sum mktemp grep sed cat cut tr date readlink dirname basename cargo-fmt cargo-clippy rustfmt clippy-driver env; do
+for tool in git flock sha256sum mktemp grep sed cat cut tr date readlink dirname basename timeout cargo-fmt cargo-clippy rustfmt clippy-driver env; do
   toolbin=$(command -v "$tool" || true)
   [ -n "$toolbin" ] && toolbin=$(readlink -f "$toolbin" || true)
   [ -n "$toolbin" ] && sandbox_path="${sandbox_path:+$sandbox_path:}$(dirname "$toolbin")"
@@ -253,15 +266,15 @@ if [ "$ran" != "$expected" ] || [ "$failed" != 0 ]; then
   for n in $(printf '%s\n' "$results" | awk '$3 != 0 {print $2}'); do
     say "--- check $n output ($where) ---"
     if [ "$where" = "$HOST" ]; then
-      ssh -o BatchMode=yes "$HOST" "tail -30 ~/ci-local/'$repo/target/ci-check-outputs/check-$n.log'" 2>/dev/null || true
+      ssh -o BatchMode=yes "$HOST" "test -f ~/ci-local/'$repo/target/ci-check-outputs/check-$n.log' && test ! -L ~/ci-local/'$repo/target/ci-check-outputs/check-$n.log' && tail -30 ~/ci-local/'$repo/target/ci-check-outputs/check-$n.log'" 2>/dev/null || true
     else
-      tail -30 "$gitdir/ci-local/work/target/ci-check-outputs/check-$n.log" 2>/dev/null || true
+      [ -f "$gitdir/ci-local/work/target/ci-check-outputs/check-$n.log" ] && [ ! -L "$gitdir/ci-local/work/target/ci-check-outputs/check-$n.log" ] && tail -30 "$gitdir/ci-local/work/target/ci-check-outputs/check-$n.log" 2>/dev/null || true
     fi
   done
   exit 1
 fi
 
-attdir=$(mktemp -d); chmod 700 "$attdir"; trap 'rm -rf "$attdir"' EXIT
+attdir=$(mktemp -d); chmod 700 "$attdir"
 att="$attdir/attestation"
 {
   echo "ci-local attestation v1"
@@ -284,7 +297,7 @@ note=$(mktemp)
 { echo "signer $signer"; cat "$att" "$att.sig"; } >"$note"
 git notes --ref="$NOTES_REF" add -f -F "$note" "$tree" 2>/dev/null
 rm -f "$note"
-"$root/ci/verify-attestation" --signers "$root/ci/allowed_signers" "$tree" >/dev/null \
+"$capture_dir/ci/verify-attestation" --signers "$capture_dir/ci/allowed_signers" "$tree" >/dev/null \
   || die "signed attestation does not verify against ci/allowed_signers (signingkey/signer mismatch?)"
 say "PASS: $expected checks on $where. Attestation stored for tree $tree."
 say "next: commit, then 'ci/ci-local --push <remote>' before pushing the branch."

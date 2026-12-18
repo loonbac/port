@@ -7,11 +7,15 @@
 set -euo pipefail
 die() { echo "verify-attestation: FAIL: $*" >&2; exit 1; }
 
-signers=""; rev=HEAD
+signers=""; rev=HEAD; seen_rev=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --signers) signers=$2; shift 2 ;;
-    *) rev=$1; shift ;;
+    --signers)
+      [ -z "$signers" ] || die "repeated --signers"
+      [ $# -ge 2 ] || die "--signers needs a value"
+      signers=$2; shift 2 ;;
+    --*) die "unknown option: $1" ;;
+    *) [ $seen_rev -eq 0 ] || die "multiple revisions given"; rev=$1; seen_rev=1; shift ;;
   esac
 done
 [ -s "$signers" ] || die "no allowed_signers file given (--signers)"
