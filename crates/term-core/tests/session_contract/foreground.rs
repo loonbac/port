@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use port_term_core::pty::PtyConfig;
-use port_term_core::session::{GridSize, Session, Sessions};
+use port_term_core::PtyConfig;
+use port_term_core::{GridSize, Session, Sessions};
 
 use crate::plain_shell;
 

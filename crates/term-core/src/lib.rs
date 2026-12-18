@@ -1,8 +1,11 @@
 //! Superficie pública de `port-term-core`.
 //!
 //! Este crate es la terminal, sin ninguna dependencia de interfaz gráfica. La
-//! aplicación (GPUI) consume únicamente lo que se reexporta aquí, de modo que un
-//! cambio en GPUI o en `alacritty_terminal` no obliga a tocar la UI.
+//! aplicación (GPUI) consume los re-exports de esta raíz; los plugins
+//! externos usan además las rutas de módulo públicas (`frame`, `session`,
+//! `pty`, `graphics`), que son parte estable de la superficie. Así, un
+//! cambio en GPUI o en `alacritty_terminal` no obliga a tocar la UI ni a
+//! los plugins.
 //!
 //! Capacidades, cada una con su propia razón para cambiar:
 //!
@@ -26,4 +29,14 @@ pub mod pty;
 pub mod session;
 pub mod sysinfo;
 
+pub use frame::{build, CursorShape, Frame, PlacedImage, Rgb, Row, Run, SelectionSpan, Style};
+pub use graphics::kitty::{Command, Delete, Format, Payload, Placement, Transmission};
+pub use graphics::store::{EncodedFormat, Origin, Pixels, Store};
+pub use graphics::{GraphicsEvent, Image, Scan, Scanner, Segment, MAX_PENDING_SEQUENCE};
+pub use input::{encode, Key, KeyMode};
+pub use overlay::{Flags, State, Stats};
 pub use program_status::ProgramStatus;
+pub use pty::{PtyConfig, RunningApp, MAX_PENDING_BYTES};
+pub use session::{
+    CellPos, GridSize, MouseButton, MouseModifiers, MousePolicy, SelectionKind, Session, Sessions,
+};

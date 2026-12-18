@@ -3,7 +3,7 @@
 //! Verifica el escáner de secuencias crudas Sixel (DCS) y Kitty (APC), así como
 //! la decodificación directa de píxeles Sixel en mapas RGBA.
 
-use port_term_core::graphics::{GraphicsEvent, Scanner, MAX_PENDING_SEQUENCE};
+use port_term_core::{GraphicsEvent, Scanner, MAX_PENDING_SEQUENCE};
 
 #[test]
 fn plain_bytes_pass_through_unchanged_and_in_order() {

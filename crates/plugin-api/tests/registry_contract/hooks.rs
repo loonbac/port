@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{div, Element};
 use port_plugin_api::{KeyAction, LayoutHook, Plugin, PluginRegistry, SpaceHook};
-use port_term_core::frame::{Frame, Rgb};
-use port_term_core::input::Key;
-use port_term_core::pty::PtyConfig;
-use port_term_core::session::GridSize;
+use port_term_core::GridSize;
+use port_term_core::Key;
+use port_term_core::PtyConfig;
+use port_term_core::{Frame, Rgb};
 
 use crate::{MockFontPlugin, MockShortcutPlugin, MockTintPlugin, MockTransparencyPlugin};
 
@@ -257,7 +257,7 @@ fn host_preserves_active_session_when_registry_returns_none() {
     //
     // Si `active_session_id()` devuelve `None`, el host omite `session_mgr.select(...)`,
     // preservando la sesión activa en pantalla en lugar de saltar a la sesión 0.
-    use port_term_core::session::{GridSize, Sessions};
+    use port_term_core::{GridSize, Sessions};
 
     let mut session_mgr =
         Sessions::new(PtyConfig::default(), GridSize::new(80, 24)).expect("crear sesiones");

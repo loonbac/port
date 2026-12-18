@@ -25,8 +25,8 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollWheelEvent, Window,
 };
 use port_plugin_api::PluginRegistry;
-use port_term_core::frame::Rgb;
-use port_term_core::session::{MouseButton as TerminalMouseButton, Sessions};
+use port_term_core::Rgb;
+use port_term_core::{MouseButton as TerminalMouseButton, Sessions};
 
 use crate::agent::{
     is_known_agent, manifest_id_for_bin, AgentTracker, ProgramReportedState, ScreenSignals,

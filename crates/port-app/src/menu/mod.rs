@@ -13,7 +13,7 @@ use self::render::{render_adding, render_browsing, render_installing, render_res
 use gpui::prelude::*;
 use gpui::{anchored, deferred, div, point, px, rgb, AnyElement, IntoElement};
 use port_plugin_api::PluginInfo;
-use port_term_core::input::Key;
+use port_term_core::Key;
 
 /// Atajo que alterna la visibilidad del menú.
 ///

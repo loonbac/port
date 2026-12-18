@@ -16,8 +16,8 @@ mod sessions;
 
 use std::time::{Duration, Instant};
 
-use port_term_core::pty::PtyConfig;
-use port_term_core::session::{GridSize, Session, Sessions};
+use port_term_core::PtyConfig;
+use port_term_core::{GridSize, Session, Sessions};
 
 /// Arranca un shell no interactivo predecible en vez del del usuario.
 fn plain_shell() -> PtyConfig {

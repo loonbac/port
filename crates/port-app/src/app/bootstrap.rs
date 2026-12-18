@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use gpui::{App, WindowHandle};
 use port_plugin_api::{PluginConfig, PluginRegistry};
-use port_term_core::session::Sessions;
+use port_term_core::Sessions;
 
 use crate::app::plugins::{apply_mouse_policy, read_external_configs};
 use crate::menu::{ExternalPluginInfo, ExternalPluginState};

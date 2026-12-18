@@ -10,8 +10,8 @@
 //! Parsear al cargar el archivo, nunca por cuadro, es lo que mantiene esto fuera
 //! de la ruta caliente: los getters por cuadro solo leen el valor ya resuelto.
 
-use port_term_core::frame::Rgb;
-use port_term_core::session::MousePolicy;
+use port_term_core::MousePolicy;
+use port_term_core::Rgb;
 
 use crate::config::PluginConfig;
 

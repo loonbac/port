@@ -9,10 +9,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::AnyElement;
-use port_term_core::frame::{CursorShape, Frame, Rgb};
-use port_term_core::input::Key;
-use port_term_core::pty::{PtyConfig, RunningApp};
-use port_term_core::session::{GridSize, MousePolicy};
+use port_term_core::Key;
+use port_term_core::{CursorShape, Frame, Rgb};
+use port_term_core::{GridSize, MousePolicy};
+use port_term_core::{PtyConfig, RunningApp};
 
 use crate::config::PluginConfig;
 use crate::services::{Service, Services};

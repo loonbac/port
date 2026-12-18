@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::RenderImage;
-use port_term_core::frame::{Frame, PlacedImage};
-use port_term_core::graphics::store::{EncodedFormat, Pixels};
+use port_term_core::{EncodedFormat, Pixels};
+use port_term_core::{Frame, PlacedImage};
 
 /// Identidad del búfer de píxeles que entrega el núcleo.
 type SourceId = usize;

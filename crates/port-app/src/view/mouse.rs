@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{App, ClipboardItem, Modifiers, MouseButton, Pixels, Point, ScrollDelta};
-use port_term_core::session::{
+use port_term_core::{
     CellPos, MouseButton as TerminalMouseButton, MouseModifiers, MousePolicy, SelectionKind,
     Sessions,
 };
@@ -184,7 +184,7 @@ pub(crate) fn finish_drag(
 mod tests {
     use super::*;
     use gpui::{point, px};
-    use port_term_core::frame::Rgb;
+    use port_term_core::Rgb;
 
     /// Altura de línea de una fuente de 14 px, la misma que produce `Metrics`.
     const LINE_HEIGHT: f32 = 19.0;

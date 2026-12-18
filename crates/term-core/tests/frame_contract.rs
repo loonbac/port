@@ -9,7 +9,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
-use port_term_core::frame::{build, CursorShape, Rgb, SelectionSpan, Style};
+use port_term_core::{build, CursorShape, Rgb, SelectionSpan, Style};
 
 struct Size(usize, usize);
 
@@ -30,7 +30,7 @@ impl Dimensions for Size {
 /// Casi todas las aserciones hablan del texto pintado, no del cursor: el run del
 /// cursor se comprueba en sus propios tests. Omitirlo aquí deja las expectativas
 /// legibles y evita repetir el mismo ajuste en cada caso.
-fn painted_runs(frame: &port_term_core::frame::Frame, row: usize) -> &[port_term_core::frame::Run] {
+fn painted_runs(frame: &port_term_core::Frame, row: usize) -> &[port_term_core::Run] {
     let runs = &frame.rows[row].runs;
     match frame.cursor_run {
         Some(cursor) if cursor.row == row => &runs[..cursor.run_index],

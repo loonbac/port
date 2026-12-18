@@ -2,9 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use port_term_core::input::KeyMode;
-use port_term_core::pty::PtyConfig;
-use port_term_core::session::{GridSize, Session, Sessions};
+use port_term_core::KeyMode;
+use port_term_core::PtyConfig;
+use port_term_core::{GridSize, Session, Sessions};
 
 use crate::{plain_shell, pump_until_quiet};
 
@@ -280,7 +280,7 @@ fn a_firehose_keeps_memory_bounded_and_paints_the_tail() {
     while start.elapsed() < Duration::from_secs(5) {
         let pending = session.pending_output_bytes();
         assert!(
-            pending <= port_term_core::pty::MAX_PENDING_BYTES,
+            pending <= port_term_core::MAX_PENDING_BYTES,
             "la cola creció más allá del tope: {pending} bytes"
         );
         if session.dropped_output_bytes() > 0 {
@@ -315,7 +315,7 @@ fn one_pump_never_parses_more_than_its_budget() {
     ];
     let mut session = Session::spawn(config, GridSize::new(80, 12)).expect("sesión");
 
-    let budget = port_term_core::session::Session::PUMP_BUDGET_BYTES;
+    let budget = port_term_core::Session::PUMP_BUDGET_BYTES;
     let start = Instant::now();
     while session.pending_output_bytes() < budget * 2 {
         assert!(

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use port_term_core::session::{GridSize, Sessions};
+use port_term_core::{GridSize, Sessions};
 
 use crate::plain_shell;
 

@@ -13,11 +13,11 @@
 use std::path::Path;
 
 use gpui::AnyElement;
-use port_term_core::frame::{Frame, Rgb};
-use port_term_core::input::Key;
-use port_term_core::pty::{PtyConfig, RunningApp};
-use port_term_core::session::GridSize;
-use port_term_core::session::MousePolicy;
+use port_term_core::GridSize;
+use port_term_core::Key;
+use port_term_core::MousePolicy;
+use port_term_core::{Frame, Rgb};
+use port_term_core::{PtyConfig, RunningApp};
 
 use crate::hooks::{AgentState, CloseDecision, FrameView, KeyAction, Overlay};
 

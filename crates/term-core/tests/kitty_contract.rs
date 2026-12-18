@@ -1,4 +1,4 @@
-//! Tests del contrato de [`port_term_core::graphics::kitty`].
+//! Tests del contrato de `port_term_core::graphics::kitty`.
 //!
 //! Verifica el parser de comandos del protocolo Kitty Graphics (`ESC _ G ... ST`),
 //! incluyendo transmisión (inline base64, archivo, temporal), visualización,
@@ -8,8 +8,8 @@
 // enumerar cada variante en cada assert no aporta sobre la API fijada por
 // contrato. El lint queda en deny para el código de producción.
 #![allow(clippy::wildcard_enum_match_arm)]
-use port_term_core::graphics::kitty::{Command, Delete, Format, Payload, Placement};
-use port_term_core::graphics::store::{Origin, Pixels, Store};
+use port_term_core::{Command, Delete, Format, Payload, Placement};
+use port_term_core::{Origin, Pixels, Store};
 
 #[test]
 fn payload_must_start_with_g() {

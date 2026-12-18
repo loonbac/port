@@ -16,8 +16,8 @@ use gpui::{
     TextRun, Window,
 };
 use port_plugin_api::hooks::{CellRect, CursorState, FrameView, Overlay};
-use port_term_core::frame::{CursorShape, Frame, PlacedImage, Rgb, Row, Run, Style};
-use port_term_core::session::MousePolicy;
+use port_term_core::MousePolicy;
+use port_term_core::{CursorShape, Frame, PlacedImage, Rgb, Row, Run, Style};
 
 use crate::metrics::Metrics;
 use crate::view::images::ImageCache;

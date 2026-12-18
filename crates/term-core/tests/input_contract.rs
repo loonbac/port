@@ -2,7 +2,7 @@
 //!
 //! Escritos antes de la implementación: definen qué se espera de cada tecla.
 
-use port_term_core::input::{encode, Key, KeyMode};
+use port_term_core::{encode, Key, KeyMode};
 
 fn plain(key: &str) -> Vec<u8> {
     encode(&Key::new(key), KeyMode::default()).expect("tecla manejada")

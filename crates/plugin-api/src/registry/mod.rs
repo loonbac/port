@@ -28,7 +28,7 @@ use crate::hooks::Plugin;
 use crate::host::ExternalPlugin;
 use crate::native;
 use crate::services::Services;
-use port_term_core::session::MousePolicy;
+use port_term_core::MousePolicy;
 
 pub use crate::health::{PluginHealth, DEFAULT_HOOK_BUDGET, DEFAULT_PROBE_COOLDOWN};
 

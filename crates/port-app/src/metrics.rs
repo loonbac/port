@@ -5,7 +5,7 @@
 //! la necesita tanto el pintado como el `resize` del PTY.
 
 use gpui::SharedString;
-use port_term_core::session::GridSize;
+use port_term_core::GridSize;
 
 /// Fuente monoespaciada y altura de línea.
 ///
