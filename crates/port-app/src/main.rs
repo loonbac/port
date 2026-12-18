@@ -95,10 +95,9 @@ fn run_terminal() {
 
         let external_plugins = Rc::new(RefCell::new(running_external));
         let plugins = Rc::new(RefCell::new(plugin_registry));
-        let menu_state = Rc::new(RefCell::new(MenuState {
-            external_plugins: external_infos,
-            ..Default::default()
-        }));
+        let mut initial_menu_state = MenuState::new();
+        initial_menu_state.external_plugins = external_infos;
+        let menu_state = Rc::new(RefCell::new(initial_menu_state));
 
         let session_for_view = Rc::clone(&sessions);
         let metrics_for_view = metrics.clone();

@@ -25,11 +25,23 @@ pub const MENU_SHORTCUT: &str = "ctrl+shift+l";
 /// Título del encabezado del menú.
 pub const MENU_TITLE: &str = "Gestor de Plugins (PORT)";
 
-/// Modos o estados en los que puede encontrarse el menú gestor de plugins.
+/// Fases en las que puede encontrarse el menú gestor de plugins.
+///
+/// Es el único lugar donde vive el estado: «abierto» es cualquier fase
+/// distinta de `Closed`, y la confirmación de desinstalación solo puede
+/// existir dentro de `Browsing`, así que no hay combinaciones imposibles
+/// (cerrado pero armando, o instalando con una desinstalación armada).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MenuMode {
+pub enum MenuPhase {
+    /// El menú no se muestra.
+    Closed,
     /// Vista de lista: permite activar/desactivar plugins y seleccionar acciones fijas.
-    Browsing,
+    ///
+    /// `pending_uninstall` es el índice (relativo a `external_plugins`) cuya
+    /// desinstalación está armada. El primer `x` solo arma; el segundo
+    /// confirma. Se guarda el índice para comprobarlo al ejecutar: si el
+    /// foco cambió de fila, la confirmación no vale.
+    Browsing { pending_uninstall: Option<usize> },
     /// Entrada de texto para la URL del repositorio Git a instalar.
     Adding { input: String },
     /// La instalación y compilación está ejecutándose en segundo plano.
@@ -70,51 +82,79 @@ pub struct ExternalPluginInfo {
 /// Estado global del menú gestor de plugins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuState {
-    /// Indica si la ventana modal del menú está abierta.
-    pub open: bool,
+    /// Fase activa del menú: cerrada o en alguna de sus pantallas.
+    phase: MenuPhase,
     /// Índice del elemento enfocado actualmente.
     pub selected_index: usize,
-    /// Modo o pantalla activa dentro del menú.
-    pub mode: MenuMode,
     /// Plugins externos instalados o cargados en la sesión.
     pub external_plugins: Vec<ExternalPluginInfo>,
-    /// Índice (relativo a `external_plugins`) cuya desinstalación está armada.
-    ///
-    /// El primer `x` solo arma; el segundo confirma. Se guarda el índice para
-    /// comprobarlo al ejecutar: si el foco cambió de fila, la confirmación no vale.
-    pub pending_uninstall: Option<usize>,
 }
 
 impl Default for MenuState {
     fn default() -> Self {
         Self {
-            open: false,
+            phase: MenuPhase::Closed,
             selected_index: 0,
-            mode: MenuMode::Browsing,
             external_plugins: Vec::new(),
-            pending_uninstall: None,
         }
     }
 }
 
 impl MenuState {
-    /// Crea un estado inicial con el menú cerrado y en modo Browsing.
+    /// Crea un estado inicial con el menú cerrado.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Indica si el menú se muestra: cualquier fase distinta de `Closed`.
+    pub fn is_open(&self) -> bool {
+        !matches!(self.phase, MenuPhase::Closed)
+    }
+
+    /// Fase activa del menú.
+    pub fn phase(&self) -> &MenuPhase {
+        &self.phase
+    }
+
+    /// Índice cuya desinstalación está armada, si la hay.
+    ///
+    /// Solo existe en `Browsing`; en cualquier otra fase devuelve `None`.
+    pub fn pending_uninstall(&self) -> Option<usize> {
+        match &self.phase {
+            MenuPhase::Browsing { pending_uninstall } => *pending_uninstall,
+            MenuPhase::Closed
+            | MenuPhase::Adding { .. }
+            | MenuPhase::Installing { .. }
+            | MenuPhase::Result { .. } => None,
+        }
+    }
+
+    /// Desarma la confirmación de desinstalación, si la había.
+    pub fn clear_pending_uninstall(&mut self) {
+        if let MenuPhase::Browsing { pending_uninstall } = &mut self.phase {
+            *pending_uninstall = None;
+        }
+    }
+
+    /// Arma la confirmación de desinstalación sobre la fila indicada.
+    /// Fuera de `Browsing` no hace nada: allí no hay filas que desinstalar.
+    fn arm_pending_uninstall(&mut self, idx: usize) {
+        if let MenuPhase::Browsing { pending_uninstall } = &mut self.phase {
+            *pending_uninstall = Some(idx);
+        }
+    }
+
     /// Abre el menú en modo Browsing, reseteando la selección al primer elemento.
     pub fn open_menu(&mut self) {
-        self.open = true;
         self.selected_index = 0;
-        self.mode = MenuMode::Browsing;
-        self.pending_uninstall = None;
+        self.phase = MenuPhase::Browsing {
+            pending_uninstall: None,
+        };
     }
 
     /// Cierra el menú.
     pub fn close_menu(&mut self) {
-        self.open = false;
-        self.pending_uninstall = None;
+        self.phase = MenuPhase::Closed;
     }
 
     /// Número total de elementos interactivos en la lista en modo Browsing.
@@ -146,14 +186,14 @@ impl MenuState {
 
     /// Cambia el modo a `Adding` con un búfer de texto vacío.
     pub fn start_adding(&mut self) {
-        self.mode = MenuMode::Adding {
+        self.phase = MenuPhase::Adding {
             input: String::new(),
         };
     }
 
     /// Añade una porción de texto al búfer en modo `Adding`.
     pub fn input_append(&mut self, text: &str) {
-        if let MenuMode::Adding { ref mut input } = self.mode {
+        if let MenuPhase::Adding { ref mut input } = self.phase {
             input.push_str(text);
         }
     }
@@ -169,21 +209,21 @@ impl MenuState {
         if cleaned.is_empty() {
             return;
         }
-        if let MenuMode::Adding { ref mut input } = self.mode {
+        if let MenuPhase::Adding { ref mut input } = self.phase {
             input.push_str(cleaned);
         }
     }
 
     /// Añade un carácter al búfer en modo `Adding`.
     pub fn input_append_char(&mut self, c: char) {
-        if let MenuMode::Adding { ref mut input } = self.mode {
+        if let MenuPhase::Adding { ref mut input } = self.phase {
             input.push(c);
         }
     }
 
     /// Elimina el último carácter del búfer en modo `Adding`.
     pub fn input_backspace(&mut self) {
-        if let MenuMode::Adding { ref mut input } = self.mode {
+        if let MenuPhase::Adding { ref mut input } = self.phase {
             input.pop();
         }
     }
@@ -191,11 +231,11 @@ impl MenuState {
     /// Confirma la adición del plugin. Si la URL no está vacía, pasa a `Installing`
     /// y devuelve la URL a instalar.
     pub fn submit_add(&mut self) -> Option<String> {
-        if let MenuMode::Adding { ref input } = self.mode {
+        if let MenuPhase::Adding { ref input } = self.phase {
             let trimmed = input.trim();
             if !trimmed.is_empty() {
                 let url = trimmed.to_string();
-                self.mode = MenuMode::Installing { url: url.clone() };
+                self.phase = MenuPhase::Installing { url: url.clone() };
                 return Some(url);
             }
         }
@@ -204,7 +244,7 @@ impl MenuState {
 
     /// Concluye la instalación y transiciona al estado `Result`.
     pub fn finish_install(&mut self, success: bool, message: impl Into<String>) {
-        self.mode = MenuMode::Result {
+        self.phase = MenuPhase::Result {
             success,
             message: message.into(),
         };
@@ -212,30 +252,39 @@ impl MenuState {
 
     /// Descarta la pantalla de resultado y retorna al listado en `Browsing`.
     pub fn dismiss_result(&mut self) {
-        self.mode = MenuMode::Browsing;
+        self.phase = MenuPhase::Browsing {
+            pending_uninstall: None,
+        };
     }
 
     /// Gestiona la pulsación de Escape según el estado activo del menú.
     pub fn press_escape(&mut self) {
         // Desarmar una desinstalación consume el primer Escape en la lista:
-        // cancelarla no debe cerrar el menú entero.
-        if matches!(self.mode, MenuMode::Browsing) && self.pending_uninstall.take().is_some() {
+        // cancelarla no debe cerrar el menú entero. La confirmación solo
+        // puede estar armada en `Browsing`, así que basta leer el accessor.
+        if self.pending_uninstall().is_some() {
+            self.clear_pending_uninstall();
             return;
         }
-        match &self.mode {
-            MenuMode::Browsing => {
-                self.open = false;
+        match &self.phase {
+            MenuPhase::Closed => {}
+            MenuPhase::Browsing { .. } => {
+                self.phase = MenuPhase::Closed;
             }
-            MenuMode::Adding { .. } => {
-                self.mode = MenuMode::Browsing;
+            MenuPhase::Adding { .. } => {
+                self.phase = MenuPhase::Browsing {
+                    pending_uninstall: None,
+                };
             }
-            MenuMode::Installing { .. } => {
+            MenuPhase::Installing { .. } => {
                 // Al presionar Escape durante la instalación, cerramos la ventana
                 // pero la tarea continuará corriendo en segundo plano.
-                self.open = false;
+                self.phase = MenuPhase::Closed;
             }
-            MenuMode::Result { .. } => {
-                self.mode = MenuMode::Browsing;
+            MenuPhase::Result { .. } => {
+                self.phase = MenuPhase::Browsing {
+                    pending_uninstall: None,
+                };
             }
         }
     }
@@ -256,13 +305,13 @@ impl MenuState {
         total_items: usize,
         compiled_count: usize,
     ) -> MenuAction {
-        match &self.mode {
-            MenuMode::Browsing => {
+        match &self.phase {
+            MenuPhase::Browsing { .. } => {
                 match key.key.as_str() {
                     "Escape" => {
                         // Un Escape armado solo cancela la confirmación; cerrar
                         // el menú requiere un segundo Escape.
-                        let armado = self.pending_uninstall.is_some();
+                        let armado = self.pending_uninstall().is_some();
                         self.press_escape();
                         if armado {
                             MenuAction::Refresh
@@ -273,18 +322,18 @@ impl MenuState {
                     "Up" | "k" if !key.ctrl && !key.alt => {
                         // Moverse de fila desarma: la confirmación pertenece a la
                         // fila armada, no a la posición donde quedó el foco.
-                        self.pending_uninstall = None;
+                        self.clear_pending_uninstall();
                         self.navigate_up();
                         MenuAction::Refresh
                     }
                     "Down" | "j" if !key.ctrl && !key.alt => {
-                        self.pending_uninstall = None;
+                        self.clear_pending_uninstall();
                         self.navigate_down(total_items);
                         MenuAction::Refresh
                     }
                     "Enter" | "Return" | " " => {
                         // Cualquier acción distinta de `x` desarma la confirmación.
-                        self.pending_uninstall = None;
+                        self.clear_pending_uninstall();
                         let idx = self.selected_index;
                         if idx < compiled_count {
                             MenuAction::ToggleCompiled(idx)
@@ -306,11 +355,11 @@ impl MenuState {
                             // El primer `x` arma; el segundo, sobre la misma fila,
                             // confirma. Se comprueba el índice: armar una fila y
                             // confirmar otra no vale.
-                            if self.pending_uninstall == Some(ext_idx) {
-                                self.pending_uninstall = None;
+                            if self.pending_uninstall() == Some(ext_idx) {
+                                self.clear_pending_uninstall();
                                 MenuAction::UninstallExternal(ext_idx)
                             } else {
-                                self.pending_uninstall = Some(ext_idx);
+                                self.arm_pending_uninstall(ext_idx);
                                 MenuAction::Refresh
                             }
                         } else {
@@ -320,14 +369,14 @@ impl MenuState {
                         }
                     }
                     "a" | "A" | "+" if !key.ctrl && !key.alt => {
-                        self.pending_uninstall = None;
+                        self.clear_pending_uninstall();
                         self.start_adding();
                         MenuAction::Refresh
                     }
                     _ => MenuAction::None,
                 }
             }
-            MenuMode::Adding { .. } => match key.key.as_str() {
+            MenuPhase::Adding { .. } => match key.key.as_str() {
                 "Escape" => {
                     self.press_escape();
                     MenuAction::Refresh
@@ -359,7 +408,7 @@ impl MenuState {
                     }
                 }
             },
-            MenuMode::Installing { .. } => {
+            MenuPhase::Installing { .. } => {
                 // Durante la instalación, la UI no se bloquea y la lista sigue siendo navegable
                 match key.key.as_str() {
                     "Escape" => {
@@ -377,11 +426,12 @@ impl MenuState {
                     _ => MenuAction::None,
                 }
             }
-            MenuMode::Result { .. } => {
+            MenuPhase::Result { .. } => {
                 // Cualquier tecla en la pantalla de resultado retorna al listado
                 self.dismiss_result();
                 MenuAction::Refresh
             }
+            MenuPhase::Closed => MenuAction::None,
         }
     }
 }
@@ -409,13 +459,16 @@ pub fn render_menu(
         .flex_col()
         .gap(px(12.0));
 
-    let content: AnyElement = match &state.mode {
-        MenuMode::Browsing => render_browsing(state, compiled_plugins, title).into_any_element(),
-        MenuMode::Adding { input } => render_adding(input).into_any_element(),
-        MenuMode::Installing { url } => {
+    let content: AnyElement = match state.phase() {
+        MenuPhase::Closed => div().into_any_element(),
+        MenuPhase::Browsing { .. } => {
+            render_browsing(state, compiled_plugins, title).into_any_element()
+        }
+        MenuPhase::Adding { input } => render_adding(input).into_any_element(),
+        MenuPhase::Installing { url } => {
             render_installing(state, compiled_plugins, url).into_any_element()
         }
-        MenuMode::Result { message, success } => {
+        MenuPhase::Result { message, success } => {
             render_result(*success, message).into_any_element()
         }
     };
@@ -435,26 +488,25 @@ mod tests {
     /// Un compilado de relleno (índice 0, no desinstalable), dos externos
     /// (índices 1 y 2) y la acción fija de instalar (índice 3).
     fn estado_con_dos_externos() -> MenuState {
-        MenuState {
-            open: true,
-            external_plugins: vec![
-                ExternalPluginInfo {
-                    id: "uno".to_string(),
-                    name: "Uno".to_string(),
-                    version: "0.1.0".to_string(),
-                    enabled: true,
-                    running: true,
-                },
-                ExternalPluginInfo {
-                    id: "dos".to_string(),
-                    name: "Dos".to_string(),
-                    version: "0.2.0".to_string(),
-                    enabled: false,
-                    running: false,
-                },
-            ],
-            ..Default::default()
-        }
+        let mut state = MenuState::new();
+        state.open_menu();
+        state.external_plugins = vec![
+            ExternalPluginInfo {
+                id: "uno".to_string(),
+                name: "Uno".to_string(),
+                version: "0.1.0".to_string(),
+                enabled: true,
+                running: true,
+            },
+            ExternalPluginInfo {
+                id: "dos".to_string(),
+                name: "Dos".to_string(),
+                version: "0.2.0".to_string(),
+                enabled: false,
+                running: false,
+            },
+        ];
+        state
     }
 
     /// Número de plugins compilados en las pruebas.
@@ -468,7 +520,7 @@ mod tests {
 
         let action = state.apply_key(&Key::new("x"), total, COMPILADOS);
         assert_eq!(action, MenuAction::Refresh, "el primer x solo arma");
-        assert_eq!(state.pending_uninstall, Some(0));
+        assert_eq!(state.pending_uninstall(), Some(0));
         assert_eq!(
             state.external_plugins.len(),
             2,
@@ -492,7 +544,7 @@ mod tests {
             state.apply_key(&Key::new("X"), total, COMPILADOS),
             MenuAction::UninstallExternal(1)
         );
-        assert_eq!(state.pending_uninstall, None, "tras confirmar se desarma");
+        assert_eq!(state.pending_uninstall(), None, "tras confirmar se desarma");
     }
 
     #[test]
@@ -513,7 +565,7 @@ mod tests {
             MenuAction::UninstallExternal(0),
             "no se puede confirmar una fila distinta de la armada"
         );
-        assert_eq!(state.pending_uninstall, Some(1), "arma la fila nueva");
+        assert_eq!(state.pending_uninstall(), Some(1), "arma la fila nueva");
     }
 
     #[test]
@@ -530,7 +582,7 @@ mod tests {
             state.apply_key(&Key::new("Down"), total, COMPILADOS),
             MenuAction::Refresh
         );
-        assert_eq!(state.pending_uninstall, None, "moverse desarma");
+        assert_eq!(state.pending_uninstall(), None, "moverse desarma");
     }
 
     #[test]
@@ -545,8 +597,8 @@ mod tests {
 
         let action = state.apply_key(&Key::new("Escape"), total, COMPILADOS);
         assert_ne!(action, MenuAction::Close, "cancela sin cerrar el menú");
-        assert!(state.open, "el menú sigue abierto");
-        assert_eq!(state.pending_uninstall, None);
+        assert!(state.is_open(), "el menú sigue abierto");
+        assert_eq!(state.pending_uninstall(), None);
     }
 
     #[test]
@@ -557,7 +609,11 @@ mod tests {
 
         let action = state.apply_key(&Key::new("x"), total, COMPILADOS);
         assert_eq!(action, MenuAction::None);
-        assert_eq!(state.pending_uninstall, None, "no se arma sobre compilados");
+        assert_eq!(
+            state.pending_uninstall(),
+            None,
+            "no se arma sobre compilados"
+        );
     }
 
     #[test]
@@ -568,6 +624,6 @@ mod tests {
 
         let action = state.apply_key(&Key::new("x"), total, COMPILADOS);
         assert_eq!(action, MenuAction::None);
-        assert_eq!(state.pending_uninstall, None);
+        assert_eq!(state.pending_uninstall(), None);
     }
 }

@@ -119,7 +119,7 @@ impl Render for TerminalView {
         let menu_title = crate::menu::MENU_TITLE.to_string();
 
         let menu_state = self.menu_state.borrow();
-        let menu_open = menu_state.open;
+        let menu_open = menu_state.is_open();
         drop(menu_state);
 
         let usable_w = (width - left_inset).max(100.0);

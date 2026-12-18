@@ -36,7 +36,7 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
     } = handles;
     match action {
         MenuAction::Close => {
-            menu_state.borrow_mut().open = false;
+            menu_state.borrow_mut().close_menu();
         }
         MenuAction::ToggleCompiled(idx) => {
             {
@@ -134,6 +134,9 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                 window_bg
                     .update(cx, move |_, window, _cx| {
                         let mut s = menu_state_bg.borrow_mut();
+                        // Si el menú se cerró durante `Installing` (Escape), la
+                        // tarea terminó igual pero no debe reabrir la ventana:
+                        // el resultado solo se aplica con el menú abierto.
                         match install_res {
                             Ok((manifest, start_res)) => match start_res {
                                 Ok(plugin) => {
@@ -169,13 +172,15 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                                         enabled: true,
                                         running: true,
                                     });
-                                    s.finish_install(
-                                        true,
-                                        format!(
-                                            "Plugin '{}' v{} installed and started successfully.",
-                                            manifest.name, manifest.version
-                                        ),
-                                    );
+                                    if s.is_open() {
+                                        s.finish_install(
+                                            true,
+                                            format!(
+                                                "Plugin '{}' v{} installed and started successfully.",
+                                                manifest.name, manifest.version
+                                            ),
+                                        );
+                                    }
                                 }
                                 Err(err) => {
                                     s.add_or_update_external(ExternalPluginInfo {
@@ -185,20 +190,24 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                                         enabled: false,
                                         running: false,
                                     });
-                                    s.finish_install(
-                                        false,
-                                        format!(
-                                            "Plugin '{}' v{} installed, but failed to start: {}",
-                                            manifest.name, manifest.version, err
-                                        ),
-                                    );
+                                    if s.is_open() {
+                                        s.finish_install(
+                                            false,
+                                            format!(
+                                                "Plugin '{}' v{} installed, but failed to start: {}",
+                                                manifest.name, manifest.version, err
+                                            ),
+                                        );
+                                    }
                                 }
                             },
                             Err(err) => {
-                                s.finish_install(
-                                    false,
-                                    format!("Failed to install plugin: {}", err),
-                                );
+                                if s.is_open() {
+                                    s.finish_install(
+                                        false,
+                                        format!("Failed to install plugin: {}", err),
+                                    );
+                                }
                             }
                         }
                         window.refresh();
@@ -253,7 +262,7 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                                 if idx < s.external_plugins.len() {
                                     s.external_plugins.remove(idx);
                                 }
-                                s.pending_uninstall = None;
+                                s.clear_pending_uninstall();
                                 let total = s.total_items_count(plugins.borrow().len());
                                 s.clamp_selection(total);
                             }
@@ -261,11 +270,11 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                         }
                         Ok(false) => {
                             eprintln!("no se pudo desinstalar plugin {id}: no está instalado");
-                            menu_state.borrow_mut().pending_uninstall = None;
+                            menu_state.borrow_mut().clear_pending_uninstall();
                         }
                         Err(e) => {
                             eprintln!("no se pudo desinstalar plugin {id}: {e}");
-                            menu_state.borrow_mut().pending_uninstall = None;
+                            menu_state.borrow_mut().clear_pending_uninstall();
                         }
                     }
                 }
