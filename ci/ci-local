@@ -6,7 +6,7 @@
 # CI never re-runs the checks: it only verifies the signed attestation
 # (ci/verify-attestation). Files in ci/:
 #   checks           one shell command per line, run from the repo root (# = comment)
-#   env              optional command prefix for every check, e.g. `nix develop -c`
+#   env              unused: devShell env is captured via nix print-dev-env (never runs the flake shellHook)
 #   keep             optional; cache paths kept between runs (default: target node_modules .venv)
 #   allowed_signers  ssh-keygen allowed-signers file with the keys trusted to attest
 #
@@ -34,7 +34,7 @@ say() { echo "ci-local: $*" >&2; }
 
 root=$(git rev-parse --show-toplevel) || die "not inside a git repository"
 cd "$root"
-gitdir=$(git rev-parse --git-common-dir)
+gitdir=$(git rev-parse --path-format=absolute --git-common-dir)
 repo=$(basename "$(git rev-parse --path-format=absolute --git-common-dir | sed 's|/\.git$||')")
 signer=$(git config ci-local.signer || echo "${USER:-$(whoami)}")
 key=$(git config ci-local.signingkey || echo "$HOME/.ssh/id_ed25519")
@@ -87,7 +87,8 @@ fi
 checks_sha=$(git show "$tree:ci/checks" | sha256sum | cut -d' ' -f1)
 prefix=$(git show "$tree:ci/env" 2>/dev/null | grep -v '^\s*#' | tr '\n' ' ' || true)
 keep=$(git show "$tree:ci/keep" 2>/dev/null | grep -v '^\s*#' || printf 'target\nnode_modules\n.venv\n')
-clean_excludes=$(printf '%s\n' $keep .ci-local.lock | sed 's/.*/-e &/' | tr '\n' ' ')
+clean_excludes=$(printf '%s\n' $keep | sed 's/.*/-e &/' | tr '\n' ' ')
+keep_excl=$(printf '%s\n' $keep | sed 's/.*/:!&/' | tr '\n' ' ')
 
 # The runner executes on the check host (or here) inside a clean copy of the tree.
 make_runner() {
@@ -96,28 +97,26 @@ make_runner() {
 set -u
 cd "\$1" || exit 3
 # Serialize runs sharing this work copy (R4-001): held until the runner exits.
-exec 9>"\$1/.ci-local.lock" || exit 3
+# The copy is read-only from here (only target/ is rw): checks cannot rewrite
+# sources mid-run; identity is re-verified at the end against the frozen tree.
+exec 9>"\$1/target/.ci-local.lock" || exit 3
 flock 9 || exit 3
-git checkout -q -f --detach $commit || exit 3
-git clean -q -ffdx $clean_excludes || exit 3
-[ "\$(git rev-parse HEAD^{tree})" = "$tree" ] || exit 3
 echo "@@READY $tree"
+mkdir -p target/ci-check-outputs
 i=0
 while IFS= read -r line || [ -n "\$line" ]; do
   case "\$line" in ''|\#*) continue ;; esac
-  i=\$((i+1))
+  i=\$((\$i+1))
   echo "@@BEGIN \$i \$line"
   start=\$(date +%s)
-  out=\$(mktemp)
+  out="target/ci-check-outputs/check-\$i.log"
   $p bash -c "\$line" </dev/null >"\$out" 2>&1
   rc=\$?
   echo "@@END \$i \$rc \$((\$(date +%s)-start))"
-  cat "\$out"
-  rm -f "\$out"
 done < <(git show $commit:ci/checks)
-# Final identity check (R1-001/R4-001): tree and checks file untouched by the run.
 [ "\$(git rev-parse HEAD^{tree})" = "$tree" ] || exit 4
 [ "\$(sha256sum ci/checks | cut -d' ' -f1)" = "$checks_sha" ] || exit 4
+[ -z "\$(git status --porcelain --untracked-files=all -- . $keep_excl)" ] || exit 4
 printf '\n@@TREEMATCH $tree\n'
 RUN
 }
@@ -128,77 +127,90 @@ logdir="$gitdir/ci-local/logs"; mkdir -p "$logdir"
 log="$logdir/$tree.log"
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
+build_bwrap_args() {
+  local workpath="$1"
+  BWRAP_ARGS=(
+    --unshare-user --unshare-pid --unshare-ipc --die-with-parent
+    --ro-bind /run/current-system/sw /run/current-system/sw
+    --ro-bind /nix/store /nix/store
+    --symlink /run/current-system/sw/bin /bin
+    --tmpfs "$HOME"
+    --ro-bind "$workpath" "$workpath"
+    --bind "$workpath/target" "$workpath/target"
+    --bind "$HOME/.cargo/registry" "$HOME/.cargo/registry"
+    --bind "$HOME/.cargo/git" "$HOME/.cargo/git"
+    --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group
+    --ro-bind /etc/hosts /etc/hosts --ro-bind /etc/resolv.conf /etc/resolv.conf
+    --ro-bind /etc/ssl /etc/ssl --ro-bind /etc/localtime /etc/localtime
+    --ro-bind /etc/os-release /etc/os-release
+    --tmpfs /tmp
+    --dev /dev --proc /proc
+    "${envargs[@]}"
+    --setenv TMPDIR /tmp
+    --setenv SHELL /bin/sh
+    --setenv PATH "$sandbox_path"
+  )
+}
 run_remote() {
   ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" true 2>/dev/null || return 255
-  ssh -o BatchMode=yes "$HOST" "mkdir -p ~/ci-local && cd ~/ci-local && { [ -d '$repo/.git' ] || git init -q '$repo'; }" || return 255
+  # Fresh .git on the check host too: a repository prepared by a previous run
+  # must never lend hooks/config to this host-side push (R1-003).
+  ssh -o BatchMode=yes "$HOST" "mkdir -p ~/ci-local && rm -rf ~/ci-local/'$repo/.git' && git init -q ~/ci-local/'$repo'" || return 255
   git push -q -f --no-verify "ssh://$HOST/~/ci-local/$repo" "$commit:refs/ci-local/head" || return 255
-  ssh -o BatchMode=yes "$HOST" "bash -s -- ~/ci-local/'$repo'" <<<"$runner"
+  ssh -o BatchMode=yes "$HOST" "git -C ~/ci-local/'$repo' checkout -q -f --detach $commit && git -C ~/ci-local/'$repo' clean -q -ffdx $clean_excludes && mkdir -p ~/ci-local/'$repo/target' ~/.cargo/registry ~/.cargo/git && [ \"\$(git -C ~/ci-local/'$repo' rev-parse HEAD^{tree})\" = \"$tree\" ]" || return 255
+  build_bwrap_args "$HOME/ci-local/$repo"
+  local wrapped="" a
+  for a in "${BWRAP_ARGS[@]}"; do wrapped+=" $(printf '%q' "$a")"; done
+  ssh -o BatchMode=yes "$HOST" "bwrap$wrapped /run/current-system/sw/bin/bash -s -- ~/ci-local/'$repo'" <<<"$runner_isolated"
 }
 
 run_here() {
   local work="$gitdir/ci-local/work"
-  [ -d "$work/.git" ] || git init -q "$work"
-  git push -q -f --no-verify "$work" "$commit:refs/ci-local/head"
-  # Signing isolation (R1-003): local checks never run unsandboxed. bubblewrap
-  # hides the real HOME behind a tmpfs, so the signing key does not exist inside;
-  # only punctured binds are visible: work copy rw, Nix store and system profile
-  # read-only, cargo registry/git caches rw. The devShell environment is captured
-  # on the host (trusted generation) and injected with --setenv; nix develop
-  # itself never runs inside. Own PID namespace + --die-with-parent: candidate
-  # code cannot outlive the run. No bwrap -> no local attestation.
+  # Fresh .git every run (see run_remote): host-side git must never inherit
+  # hooks/config a previous sandboxed run could plant in the persistent copy.
+  # The copy is read-only inside the sandbox (only target/ rw), so checks
+  # cannot rewrite sources mid-run nor reach the signing key (no HOME inside).
   command -v bwrap >/dev/null || die "bwrap not found; refusing unsandboxed local checks (signing isolation)"
-  local -a envargs=()
-  local kv
-  while IFS= read -r kv; do
-    [ -n "$kv" ] && envargs+=(--setenv "${kv%%=*}" "${kv#*=}")
-  done < <(nix develop --command env 2>/dev/null | grep -E '^(PATH|LIBRARY_PATH|RUSTFLAGS|PKG_CONFIG_PATH|SSL_CERT_FILE|CC|CXX|AR|LD|RANLIB|HOST_CC|HOST_CXX|TARGET_CC|TARGET_CXX)=' || true)
-  [ ${#envargs[@]} -gt 0 ] || die "could not capture the devShell environment for the sandbox"
-  # The term-core fish test spawns a login fish and expects the operator prompt
-  # theme: bind only the fish startup config (ro) — never fish_variables.
-  local -a fishbind=()
-  [ -f "$HOME/.config/fish/config.fish" ] && fishbind+=(--ro-bind "$HOME/.config/fish/config.fish" "$HOME/.config/fish/config.fish")
-  [ -d "$HOME/.config/fish/conf.d" ] && fishbind+=(--ro-bind "$HOME/.config/fish/conf.d" "$HOME/.config/fish/conf.d")
-  [ -d /etc/fish ] && fishbind+=(--ro-bind /etc/fish /etc/fish)
-  [ -d /etc/oh-my-posh ] && fishbind+=(--ro-bind /etc/oh-my-posh /etc/oh-my-posh)
-  # The fish prompt test is coupled to the operator interactive theme (oh-my-posh
-  # via /etc/fish), which cannot be reproduced faithfully inside the sandbox
-  # without exposing home secrets. So the sandbox PATH drops every entry that
-  # contains a fish executable and SHELL=/bin/sh: that one test takes its own
-  # designed skip path (same as on GitHub runners), other tests run normally,
-  # and the laptop path runs it for real against the operator theme.
-  local dev_path="" sandbox_path="" entry tool toolbin
-  dev_path=$(nix develop --command env 2>/dev/null | grep "^PATH=" | cut -d= -f2- || true)
-  [ -n "$dev_path" ] || die "could not capture the devShell PATH for the sandbox"
-  while IFS= read -r entry; do
-    [ -n "$entry" ] && [ ! -e "$entry/fish" ] && sandbox_path="${sandbox_path:+$sandbox_path:}$entry"
-  done < <(printf "%s" "$dev_path" | tr ":" "\n")
-  for tool in git flock sha256sum mktemp grep sed cat cut tr date readlink dirname basename cargo-fmt cargo-clippy rustfmt clippy-driver env; do
-    toolbin=$(command -v "$tool" || true)
-    [ -n "$toolbin" ] && toolbin=$(readlink -f "$toolbin" || true)
-    [ -n "$toolbin" ] && sandbox_path="${sandbox_path:+$sandbox_path:}$(dirname "$toolbin")"
-  done
-  bwrap \
-    --unshare-user --unshare-pid --unshare-ipc --die-with-parent \
-    --ro-bind /run/current-system/sw /run/current-system/sw \
-    --ro-bind /nix/store /nix/store \
-    --symlink /run/current-system/sw/bin /bin \
-    --tmpfs "$HOME" \
-    --bind "$work" "$work" \
-    --bind "$HOME/.cargo/registry" "$HOME/.cargo/registry" \
-    --bind "$HOME/.cargo/git" "$HOME/.cargo/git" \
-    --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
-    --ro-bind /etc/hosts /etc/hosts --ro-bind /etc/resolv.conf /etc/resolv.conf \
-    --ro-bind /etc/ssl /etc/ssl --ro-bind /etc/localtime /etc/localtime \
-    --tmpfs /tmp \
-    --dev /dev --proc /proc \
-    "${fishbind[@]}" \
-    "${envargs[@]}" \
-    --setenv TMPDIR /tmp \
-    --setenv SHELL /bin/sh \
-    --setenv PATH "$sandbox_path" \
-    /run/current-system/sw/bin/bash -s -- "$work" <<<"$runner_isolated"
+  [ -d "$work" ] || mkdir -p "$work"
+  rm -rf "$work/.git"
+  git init -q "$work"
+  git push -q -f --no-verify "$work" "$commit:refs/ci-local/head"
+  git -C "$work" checkout -q -f --detach "$commit"
+  git -C "$work" clean -q -ffdx $clean_excludes
+  mkdir -p "$work/target" "$HOME/.cargo/registry" "$HOME/.cargo/git"
+  [ "$(git -C "$work" rev-parse HEAD^{tree})" = "$tree" ] || die "prepare failed: work copy tree mismatch"
+  build_bwrap_args "$work"
+  bwrap "${BWRAP_ARGS[@]}" /run/current-system/sw/bin/bash -s -- "$work" <<<"$runner_isolated"
 }
 
+# Capture the devShell environment without executing candidate code:
+# nix print-dev-env evaluates the flake purely and never runs its shellHook
+# (verified empirically), unlike nix develop which would run it on this host.
+envargs=(); sandbox_path=""
+dev_env=$(nix print-dev-env --json "$root" 2>/dev/null | python3 -c 'import sys, json
+want = {"PATH","LIBRARY_PATH","RUSTFLAGS","PKG_CONFIG_PATH","SSL_CERT_FILE","CC","CXX","AR","LD","RANLIB","HOST_CC","HOST_CXX","TARGET_CC","TARGET_CXX"}
+v = json.load(sys.stdin).get("variables", {})
+for k in sorted(want & v.keys()):
+    e = v[k]
+    if isinstance(e, dict) and e.get("type") == "exported" and isinstance(e.get("value"), str):
+        print(k + "=" + e["value"])
+') || true
+dev_path=$(printf '%s\n' "$dev_env" | grep '^PATH=' | cut -d= -f2- || true)
+[ -n "$dev_path" ] || die "could not capture the devShell environment (nix print-dev-env)"
+while IFS= read -r kv; do
+  [ -n "$kv" ] && envargs+=(--setenv "${kv%%=*}" "${kv#*=}")
+done <<<"$dev_env"
+# Sandbox PATH: captured devShell PATH minus entries containing fish (the
+# fish prompt test is coupled to the operator interactive theme and takes
+# its designed skip path there), plus store dirs of runner tools.
+while IFS= read -r entry; do
+  [ -n "$entry" ] && [ ! -e "$entry/fish" ] && sandbox_path="${sandbox_path:+$sandbox_path:}$entry"
+done < <(printf "%s" "$dev_path" | tr ":" "\n")
+for tool in git flock sha256sum mktemp grep sed cat cut tr date readlink dirname basename cargo-fmt cargo-clippy rustfmt clippy-driver env; do
+  toolbin=$(command -v "$tool" || true)
+  [ -n "$toolbin" ] && toolbin=$(readlink -f "$toolbin" || true)
+  [ -n "$toolbin" ] && sandbox_path="${sandbox_path:+$sandbox_path:}$(dirname "$toolbin")"
+done
 where=""
 if [ "$local_only" = 0 ]; then
   say "checking tree $tree on $HOST"
@@ -228,6 +240,14 @@ failed=$(printf '%s\n' "$results" | awk '$3 != 0' | grep -c . || true)
 if [ "$ran" != "$expected" ] || [ "$failed" != 0 ]; then
   say "FAILED: $failed failing, $ran of $expected checks ran. Log: $log"
   printf '%s\n' "$results" | awk '$3 != 0 {print "  check " $2 " exited " $3}' >&2
+  for n in $(printf '%s\n' "$results" | awk '$3 != 0 {print $2}'); do
+    say "--- check $n output ($where) ---"
+    if [ "$where" = "$HOST" ]; then
+      ssh -o BatchMode=yes "$HOST" "tail -30 ~/ci-local/'$repo/target/ci-check-outputs/check-$n.log'" 2>/dev/null || true
+    else
+      tail -30 "$gitdir/ci-local/work/target/ci-check-outputs/check-$n.log" 2>/dev/null || true
+    fi
+  done
   exit 1
 fi
 
