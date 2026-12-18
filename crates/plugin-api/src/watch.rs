@@ -125,7 +125,7 @@ impl Default for Watcher {
 }
 
 #[cfg(test)]
-// Igual que en `host::process`: el vigilado recompila un shell script POSIX, y
+// Igual que en `host::external`: el vigilado recompila un shell script POSIX, y
 // sin shebang en Windows no hay nada que vigilar.
 #[cfg(unix)]
 mod tests {

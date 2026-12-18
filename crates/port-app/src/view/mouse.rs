@@ -10,7 +10,7 @@ use std::rc::Rc;
 use gpui::{App, ClipboardItem, Modifiers, MouseButton, Pixels, Point, ScrollDelta};
 use port_term_core::session::{
     CellPos, MouseButton as TerminalMouseButton, MouseModifiers, MousePolicy, SelectionKind,
-    SessionManager,
+    Sessions,
 };
 
 /// Cuántas líneas del scrollback mueve un evento de rueda.
@@ -159,7 +159,7 @@ pub(crate) fn starts_local_selection(button: MouseButton, consumed_by_program: b
 /// escribe en el portapapeles cuando hay texto real, para no pisar lo que el
 /// usuario tuviera copiado con una selección vacía.
 pub(crate) fn finish_drag(
-    session: &Rc<RefCell<SessionManager>>,
+    session: &Rc<RefCell<Sessions>>,
     drag_selecting: &Rc<Cell<bool>>,
     cx: &mut App,
 ) {

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use port_term_core::pty::PtyConfig;
-use port_term_core::session::{GridSize, Session, SessionManager};
+use port_term_core::session::{GridSize, Session, Sessions};
 
 use crate::plain_shell;
 
@@ -154,8 +154,7 @@ fn a_finished_program_stops_being_reported_as_foreground_app() {
 #[cfg(target_os = "linux")]
 #[test]
 fn session_manager_reports_running_apps_across_all_sessions() {
-    let mut manager =
-        SessionManager::new(plain_shell(), GridSize::new(60, 10)).expect("crear manager");
+    let mut manager = Sessions::new(plain_shell(), GridSize::new(60, 10)).expect("crear sesiones");
 
     // Sin nada corriendo, no hay programas en ninguna sesión.
     manager.pump();

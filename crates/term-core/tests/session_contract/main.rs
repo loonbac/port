@@ -8,16 +8,16 @@ mod drop;
 mod foreground;
 mod graphics;
 mod grid;
-mod manager;
 mod mouse;
 mod overlay;
 mod paste;
 mod pty;
+mod sessions;
 
 use std::time::{Duration, Instant};
 
 use port_term_core::pty::PtyConfig;
-use port_term_core::session::{GridSize, Session, SessionManager};
+use port_term_core::session::{GridSize, Session, Sessions};
 
 /// Arranca un shell no interactivo predecible en vez del del usuario.
 fn plain_shell() -> PtyConfig {
@@ -93,7 +93,7 @@ fn el_entorno_del_plugin_se_suma_sin_cambiar_el_shell() {
         "-c".to_string(),
         "printf plugin:%s \"$PORT_ENV_PLUGIN\"".to_string(),
     ];
-    let mut manager = SessionManager::new(config, GridSize::new(80, 24)).expect("gestor");
+    let mut manager = Sessions::new(config, GridSize::new(80, 24)).expect("gestor");
 
     manager
         .spawn_session_with_env(vec![("PORT_ENV_PLUGIN".to_string(), "si".to_string())])

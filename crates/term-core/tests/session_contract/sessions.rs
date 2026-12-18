@@ -2,14 +2,13 @@
 
 use std::time::Duration;
 
-use port_term_core::session::{GridSize, SessionManager};
+use port_term_core::session::{GridSize, Sessions};
 
 use crate::plain_shell;
 
 #[test]
 fn session_manager_manages_multiple_isolated_spaces() {
-    let mut manager =
-        SessionManager::new(plain_shell(), GridSize::new(60, 10)).expect("crear manager");
+    let mut manager = Sessions::new(plain_shell(), GridSize::new(60, 10)).expect("crear sesiones");
     assert_eq!(manager.len(), 1);
     assert_eq!(manager.active_index(), 0);
 
@@ -83,8 +82,7 @@ fn session_manager_manages_multiple_isolated_spaces() {
 
 #[test]
 fn a_shell_that_exits_is_reaped_and_the_manager_empties() {
-    let mut manager =
-        SessionManager::new(plain_shell(), GridSize::new(60, 10)).expect("crear manager");
+    let mut manager = Sessions::new(plain_shell(), GridSize::new(60, 10)).expect("crear sesiones");
     assert_eq!(manager.len(), 1);
 
     // Un shell que ejecuta `exit` termina por su cuenta.
@@ -110,8 +108,7 @@ fn a_shell_that_exits_is_reaped_and_the_manager_empties() {
 
 #[test]
 fn reaping_keeps_the_other_sessions_alive() {
-    let mut manager =
-        SessionManager::new(plain_shell(), GridSize::new(60, 10)).expect("crear manager");
+    let mut manager = Sessions::new(plain_shell(), GridSize::new(60, 10)).expect("crear sesiones");
     let second = manager.spawn_session().expect("crear segunda sesion");
     assert_eq!(manager.len(), 2);
 

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use gpui::AnyWindowHandle;
 use port_plugin_api::PluginRegistry;
-use port_term_core::session::SessionManager;
+use port_term_core::session::Sessions;
 
 use crate::menu::MenuState;
 
@@ -28,7 +28,7 @@ use crate::menu::MenuState;
 /// pasen a ser dueños de las sesiones, del registro o de la ventana.
 pub(crate) struct Handles<'a> {
     /// Gestor de sesiones del PTY.
-    pub sessions: &'a Rc<RefCell<SessionManager>>,
+    pub sessions: &'a Rc<RefCell<Sessions>>,
     /// Registro de plugins compilados.
     pub plugins: &'a Rc<RefCell<PluginRegistry>>,
     /// Estado del menú gestor de plugins.

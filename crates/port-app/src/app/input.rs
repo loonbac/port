@@ -24,7 +24,7 @@ use crate::view::ClosePromptState;
 /// PORT, el despacho a los plugins compilados y externos y, como último
 /// recurso, la escritura de bytes al PTY. Cada rama que atiende la tecla
 /// refresca la ventana y retorna; solo la ruta del PTY cae en el refresco final.
-pub(crate) fn handle_key(
+pub(crate) fn route_key(
     ev: &KeystrokeEvent,
     window: &mut Window,
     cx: &mut App,
@@ -109,7 +109,7 @@ pub(crate) fn handle_key(
             };
             let action = menu_state
                 .borrow_mut()
-                .handle_key(&key, total_items, compiled_count);
+                .apply_key(&key, total_items, compiled_count);
             crate::app::menu_actions::execute(action, handles, cx);
             window.refresh();
             return;

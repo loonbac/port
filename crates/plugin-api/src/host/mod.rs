@@ -3,9 +3,9 @@
 //! Aquí vive lo que un plugin instalado es fuera de su proceso: el manifiesto
 //! que lo describe, su ejecutable, el directorio de datos y las operaciones que
 //! lo listan, lo guardan y lo eliminan. El proceso vivo —arranque, protocolo
-//! por stdio y apagado— vive en [`process`].
+//! por stdio y apagado— vive en [`external`].
 
-mod process;
+mod external;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::config::{ConfigFile, PluginConfig};
 use crate::protocol::PluginManifest;
 
-pub use self::process::{
+pub use self::external::{
     configure_externals, event_channel, is_alive, EventReceiver, EventSender, ExternalPlugin,
 };
 

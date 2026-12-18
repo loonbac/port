@@ -200,13 +200,13 @@ impl Pty {
     }
 
     /// Devuelve el PID del proceso de shell hijo, si está disponible.
-    pub fn process_id(&self) -> Option<u32> {
+    pub fn shell_pid(&self) -> Option<u32> {
         self.child.process_id()
     }
 
     /// Obtiene el directorio de trabajo actual (cwd) del shell en tiempo real.
     pub fn current_working_directory(&self) -> Option<std::path::PathBuf> {
-        let pid = self.process_id()?;
+        let pid = self.shell_pid()?;
         sysinfo::cwd_of(pid)
     }
 
@@ -247,7 +247,7 @@ impl Pty {
     /// núcleo lo coloca en otro grupo, así que queda descartado.
     fn detect_foreground_app(&self) -> Option<RunningApp> {
         let foreground = self.foreground_process_group();
-        let mut pid = self.process_id()?;
+        let mut pid = self.shell_pid()?;
 
         // El límite evita un bucle infinito si `/proc` devolviera un ciclo.
         for _ in 0..8 {
@@ -304,7 +304,7 @@ impl Pty {
 fn is_in_group(pid: u32, group: Option<i32>) -> bool {
     match group {
         None => true,
-        Some(group) => sysinfo::process_group_of(pid) == Some(group),
+        Some(group) => sysinfo::group_of(pid) == Some(group),
     }
 }
 
