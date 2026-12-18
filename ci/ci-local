@@ -117,6 +117,12 @@ done < <(git show $commit:ci/checks)
 [ "\$(git rev-parse HEAD^{tree})" = "$tree" ] || exit 4
 [ "\$(sha256sum ci/checks | cut -d' ' -f1)" = "$checks_sha" ] || exit 4
 [ -z "\$(git status --porcelain --untracked-files=all -- . $keep_excl)" ] || exit 4
+# A check can hardlink a tracked source into the rw target bind and mutate it
+# there (same inode), bypassing the read-only work bind. No tracked inode may
+# appear inside target at the end; legitimate cargo artifacts never share one.
+tracked_inodes=\$(git ls-files -z | xargs -0 -r stat -c %i 2>/dev/null | sort -u)
+target_inodes=\$(find target -type f -printf '%i\n' 2>/dev/null | sort -u)
+[ -z "\$(comm -12 <(printf '%s\n' "\$tracked_inodes") <(printf '%s\n' "\$target_inodes"))" ] || exit 4
 printf '\n@@TREEMATCH $tree\n'
 RUN
 }
@@ -155,9 +161,12 @@ run_remote() {
   ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" true 2>/dev/null || return 255
   # Fresh .git on the check host too: a repository prepared by a previous run
   # must never lend hooks/config to this host-side push (R1-003).
+  ssh -o BatchMode=yes "$HOST" "mkdir -p ~/ci-local/'$repo' && { [ -d ~/ci-local/'$repo/target' ] && [ ! -L ~/ci-local/'$repo/target' ]; } || { rm -rf ~/ci-local/'$repo/target'; mkdir -p ~/ci-local/'$repo/target'; }" || return 255
   ssh -o BatchMode=yes "$HOST" "mkdir -p ~/ci-local && rm -rf ~/ci-local/'$repo/.git' && git init -q ~/ci-local/'$repo'" || return 255
   git push -q -f --no-verify "ssh://$HOST/~/ci-local/$repo" "$commit:refs/ci-local/head" || return 255
-  ssh -o BatchMode=yes "$HOST" "git -C ~/ci-local/'$repo' checkout -q -f --detach $commit && git -C ~/ci-local/'$repo' clean -q -ffdx $clean_excludes && mkdir -p ~/ci-local/'$repo/target' ~/.cargo/registry ~/.cargo/git && [ \"\$(git -C ~/ci-local/'$repo' rev-parse HEAD^{tree})\" = \"$tree\" ]" || return 255
+  local clean_cmd="git -C ~/ci-local/'$repo' clean -q -ffdx" w
+  for w in $clean_excludes; do clean_cmd+=" $(printf '%q' "$w")"; done
+  ssh -o BatchMode=yes "$HOST" "git -C ~/ci-local/'$repo' checkout -q -f --detach $commit && $clean_cmd && mkdir -p ~/ci-local/'$repo/target' ~/.cargo/registry ~/.cargo/git && [ \"\$(git -C ~/ci-local/'$repo' rev-parse HEAD^{tree})\" = \"$tree\" ]" || return 255
   build_bwrap_args "$HOME/ci-local/$repo"
   local wrapped="" a
   for a in "${BWRAP_ARGS[@]}"; do wrapped+=" $(printf '%q' "$a")"; done
@@ -177,7 +186,8 @@ run_here() {
   git push -q -f --no-verify "$work" "$commit:refs/ci-local/head"
   git -C "$work" checkout -q -f --detach "$commit"
   git -C "$work" clean -q -ffdx $clean_excludes
-  mkdir -p "$work/target" "$HOME/.cargo/registry" "$HOME/.cargo/git"
+  [ -d "$work/target" ] && [ ! -L "$work/target" ] || { rm -rf "$work/target"; mkdir -p "$work/target"; }
+  mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
   [ "$(git -C "$work" rev-parse HEAD^{tree})" = "$tree" ] || die "prepare failed: work copy tree mismatch"
   build_bwrap_args "$work"
   bwrap "${BWRAP_ARGS[@]}" /run/current-system/sw/bin/bash -s -- "$work" <<<"$runner_isolated"
