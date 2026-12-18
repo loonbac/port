@@ -200,7 +200,7 @@ fn render_plugin_row(
             rgb(0x862323),
         ),
         PluginHealth::Slow if enabled => ("SLOW", rgb(0xd29922), rgb(0x2b1d09), rgb(0x6e4a06)),
-        _ => {
+        PluginHealth::Ok | PluginHealth::Slow => {
             if enabled {
                 ("ACTIVE", rgb(0x3fb950), rgb(0x0e2717), rgb(0x238636))
             } else {

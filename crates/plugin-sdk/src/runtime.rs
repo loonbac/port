@@ -239,22 +239,22 @@ mod tests {
 
     #[test]
     fn ready_describes_the_plugin() {
-        match Demo.ready() {
-            PluginReply::Ready {
-                name,
-                version,
-                capabilities,
-                bindings,
-                ..
-            } => {
-                assert_eq!(name, "demo");
-                assert_eq!(version, "0.1.0");
-                assert_eq!(capabilities, vec![Capability::Input]);
-                assert_eq!(bindings.len(), 1);
-                assert!(bindings[0].matches("t", true, false, true));
-            }
-            other => panic!("mensaje equivocado: {other:?}"),
-        }
+        let reply = Demo.ready();
+        let PluginReply::Ready {
+            name,
+            version,
+            capabilities,
+            bindings,
+            ..
+        } = reply
+        else {
+            panic!("mensaje equivocado: {reply:?}")
+        };
+        assert_eq!(name, "demo");
+        assert_eq!(version, "0.1.0");
+        assert_eq!(capabilities, vec![Capability::Input]);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].matches("t", true, false, true));
     }
 
     #[test]
@@ -284,10 +284,10 @@ mod tests {
         );
         assert_eq!(replies.len(), 2);
         assert!(matches!(replies[0], PluginReply::Ready { .. }));
-        match &replies[1] {
-            PluginReply::Result { seq, .. } => assert_eq!(*seq, 9),
-            other => panic!("la primera accion perdio su turno: {other:?}"),
-        }
+        let PluginReply::Result { seq, .. } = &replies[1] else {
+            panic!("la primera accion perdio su turno: {:?}", replies[1])
+        };
+        assert_eq!(*seq, 9);
     }
 
     #[test]
@@ -297,14 +297,12 @@ mod tests {
             "{\"t\":\"hello\",\"api\":1}\n{\"t\":\"invoke\",\"seq\":7,\"action\":\"nuevo\"}\n",
         );
         assert_eq!(replies.len(), 2);
-        match &replies[1] {
-            PluginReply::Result { seq, ok, value } => {
-                assert_eq!(*seq, 7, "la respuesta debe traer el seq de la peticion");
-                assert!(ok);
-                assert_eq!(value["ok"], true);
-            }
-            other => panic!("mensaje equivocado: {other:?}"),
-        }
+        let PluginReply::Result { seq, ok, value } = &replies[1] else {
+            panic!("mensaje equivocado: {:?}", replies[1])
+        };
+        assert_eq!(*seq, 7, "la respuesta debe traer el seq de la peticion");
+        assert!(ok);
+        assert_eq!(value["ok"], true);
     }
 
     #[test]
@@ -313,10 +311,10 @@ mod tests {
             &mut Demo,
             "{\"t\":\"hello\",\"api\":1}\n{\"t\":\"invoke\",\"seq\":1,\"action\":\"nada\"}\n",
         );
-        match &replies[1] {
-            PluginReply::Result { ok, .. } => assert!(!ok),
-            other => panic!("mensaje equivocado: {other:?}"),
-        }
+        let PluginReply::Result { ok, .. } = &replies[1] else {
+            panic!("mensaje equivocado: {:?}", replies[1])
+        };
+        assert!(!ok);
     }
 
     #[test]
@@ -331,10 +329,10 @@ mod tests {
             2,
             "saludo y respuesta, sin morir por la basura"
         );
-        match &replies[1] {
-            PluginReply::Result { seq, .. } => assert_eq!(*seq, 3),
-            other => panic!("mensaje equivocado: {other:?}"),
-        }
+        let PluginReply::Result { seq, .. } = &replies[1] else {
+            panic!("mensaje equivocado: {:?}", replies[1])
+        };
+        assert_eq!(*seq, 3);
     }
 
     #[test]

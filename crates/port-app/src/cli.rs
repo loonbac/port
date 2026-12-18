@@ -197,12 +197,11 @@ mod tests {
 
     #[test]
     fn plugin_add_takes_the_url() {
-        match parse(args(&["plugin", "add", "https://github.com/u/p"]).into_iter()) {
-            Command::Plugin(PluginCommand::Add { url }) => {
-                assert_eq!(url, "https://github.com/u/p")
-            }
-            other => panic!("no se reconoce plugin add: {other:?}"),
-        }
+        let cmd = parse(args(&["plugin", "add", "https://github.com/u/p"]).into_iter());
+        let Command::Plugin(PluginCommand::Add { url }) = cmd else {
+            panic!("no se reconoce plugin add: {cmd:?}")
+        };
+        assert_eq!(url, "https://github.com/u/p");
     }
 
     #[test]
@@ -219,10 +218,11 @@ mod tests {
             parse(args(&["plugin", "list"]).into_iter()),
             Command::Plugin(PluginCommand::List)
         ));
-        match parse(args(&["plugin", "rm", "demo"]).into_iter()) {
-            Command::Plugin(PluginCommand::Remove { id }) => assert_eq!(id, "demo"),
-            other => panic!("no se reconoce plugin rm: {other:?}"),
-        }
+        let cmd = parse(args(&["plugin", "rm", "demo"]).into_iter());
+        let Command::Plugin(PluginCommand::Remove { id }) = cmd else {
+            panic!("no se reconoce plugin rm: {cmd:?}")
+        };
+        assert_eq!(id, "demo");
     }
 
     #[test]
@@ -237,10 +237,11 @@ mod tests {
 
     #[test]
     fn plugin_update_takes_the_id() {
-        match parse(args(&["plugin", "update", "demo"]).into_iter()) {
-            Command::Plugin(PluginCommand::Update { id }) => assert_eq!(id, "demo"),
-            other => panic!("no se reconoce plugin update: {other:?}"),
-        }
+        let cmd = parse(args(&["plugin", "update", "demo"]).into_iter());
+        let Command::Plugin(PluginCommand::Update { id }) = cmd else {
+            panic!("no se reconoce plugin update: {cmd:?}")
+        };
+        assert_eq!(id, "demo");
     }
 
     #[test]

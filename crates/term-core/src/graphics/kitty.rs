@@ -310,7 +310,10 @@ impl Command {
                 let id = image.unwrap_or(0);
                 Some(format!("\x1b_Gi={id};OK\x1b\\").into_bytes())
             }
-            _ => None,
+            Command::Transmit(_)
+            | Command::Display(_)
+            | Command::Delete(_)
+            | Command::Unsupported => None,
         }
     }
 }
