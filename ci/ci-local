@@ -99,6 +99,7 @@ make_runner() {
   cat <<RUN
 set -u
 cd "\$1" || exit 3
+ip link set lo up 2>/dev/null || true
 # Serialize runs sharing this work copy (R4-001): held until the runner exits.
 # The copy is read-only from here (only target/ is rw): checks cannot rewrite
 # sources mid-run; identity is re-verified at the end against the frozen tree.
@@ -144,7 +145,7 @@ build_bwrap_args() {
   local workpath="$1"
   BWRAP_ARGS=(
     --clearenv
-    --unshare-user --unshare-pid --unshare-ipc --die-with-parent
+    --unshare-user --unshare-pid --unshare-ipc --unshare-net --die-with-parent
     --ro-bind /run/current-system/sw /run/current-system/sw
     --ro-bind /nix/store /nix/store
     --symlink /run/current-system/sw/bin /bin
@@ -229,7 +230,7 @@ done <<<"$dev_env"
 while IFS= read -r entry; do
   [ -n "$entry" ] && [ ! -e "$entry/fish" ] && sandbox_path="${sandbox_path:+$sandbox_path:}$entry"
 done < <(printf "%s" "$dev_path" | tr ":" "\n")
-for tool in git flock sha256sum mktemp grep sed cat cut tr date readlink dirname basename timeout cargo-fmt cargo-clippy rustfmt clippy-driver env; do
+for tool in git flock sha256sum mktemp grep sed cat cut tr date readlink dirname basename ip timeout cargo-fmt cargo-clippy rustfmt clippy-driver env; do
   toolbin=$(command -v "$tool" || true)
   [ -n "$toolbin" ] && toolbin=$(readlink -f "$toolbin" || true)
   [ -n "$toolbin" ] && sandbox_path="${sandbox_path:+$sandbox_path:}$(dirname "$toolbin")"
