@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use port_term_core::frame::Rgb;
-use port_term_core::pty::PtyConfig;
-use port_term_core::session::{CellPos, GridSize, MousePolicy, Session};
+use port_term_core::PtyConfig;
+use port_term_core::Rgb;
+use port_term_core::{CellPos, GridSize, MousePolicy, Session};
 
 use crate::{fill_history, plain_shell, pump_until_quiet, text_of, wait_for_modes};
 

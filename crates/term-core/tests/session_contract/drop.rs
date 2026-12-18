@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use port_term_core::session::{GridSize, Session};
+use port_term_core::{GridSize, Session};
 
 use crate::paste::echo_shell;
 use crate::{pump_until_quiet, wait_for_modes};

@@ -160,7 +160,7 @@ pub(crate) fn route_key(
 
         let mut session = sessions.borrow_mut();
         let mode = session.cursor_key_mode();
-        if let Some(bytes) = port_term_core::input::encode(&key, mode) {
+        if let Some(bytes) = port_term_core::encode(&key, mode) {
             let _ = session.write(&bytes);
         }
     }

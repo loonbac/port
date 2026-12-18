@@ -25,8 +25,8 @@ use gpui::{
 use port_plugin_api::{CloseDecision, PluginRegistry};
 use port_plugin_herdr::HerdrPlugin;
 use port_plugin_smooth_cursor::SmoothCursorPlugin;
-use port_term_core::pty::PtyConfig;
-use port_term_core::session::Sessions;
+use port_term_core::PtyConfig;
+use port_term_core::Sessions;
 
 use crate::app::plugins::apply_mouse_policy;
 use crate::menu::MenuState;

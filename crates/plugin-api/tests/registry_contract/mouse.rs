@@ -1,8 +1,8 @@
 //! Política de ratón y selección: la del plugin más prioritario, o la de PORT.
 
 use port_plugin_api::{MouseHook, Plugin, PluginRegistry};
-use port_term_core::frame::Rgb;
-use port_term_core::session::MousePolicy;
+use port_term_core::MousePolicy;
+use port_term_core::Rgb;
 
 use crate::MockTransparencyPlugin;
 

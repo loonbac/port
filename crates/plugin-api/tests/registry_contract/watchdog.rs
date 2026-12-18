@@ -9,9 +9,9 @@ use port_plugin_api::{
     AppearanceHook, CloseDecision, InputHook, KeyAction, LayoutHook, LifecycleHook, MouseHook,
     Plugin, PluginHealth, PluginRegistry, SpaceHook, DEFAULT_HOOK_BUDGET,
 };
-use port_term_core::frame::Rgb;
-use port_term_core::input::Key;
-use port_term_core::session::MousePolicy;
+use port_term_core::Key;
+use port_term_core::MousePolicy;
+use port_term_core::Rgb;
 
 use crate::{MockTintPlugin, MockTransparencyPlugin};
 

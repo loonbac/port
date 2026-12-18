@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use port_term_core::session::{CellPos, GridSize, Session};
+use port_term_core::{CellPos, GridSize, Session};
 
 use crate::{fill_history, plain_shell, pump_until_quiet, text_of};
 

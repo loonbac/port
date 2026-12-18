@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use port_plugin_api::{KeyAction, Plugin, PluginConfig, PluginRegistry};
-use port_term_core::frame::Rgb;
-use port_term_core::input::Key;
-use port_term_core::session::MousePolicy;
+use port_term_core::Key;
+use port_term_core::MousePolicy;
+use port_term_core::Rgb;
 
 use crate::MockTransparencyPlugin;
 

@@ -11,7 +11,7 @@ use port_plugin_api::native::{self, Font};
 use port_plugin_api::{
     AppearanceHook, ConfigFile, MouseHook, Plugin, PluginConfig, PluginRegistry,
 };
-use port_term_core::session::MousePolicy;
+use port_term_core::MousePolicy;
 
 /// Plugin in-process que fija la tipografía, como haría un `font` instalado.
 struct FontPlugin;
@@ -275,7 +275,7 @@ fn el_color_admite_espacios_alrededor() {
     let sin_almohadilla = native::parse_hex_color(" 58a6ff ");
     assert_eq!(
         con_almohadilla,
-        Some(port_term_core::frame::Rgb::new(0x58, 0xa6, 0xff))
+        Some(port_term_core::Rgb::new(0x58, 0xa6, 0xff))
     );
     assert_eq!(sin_almohadilla, con_almohadilla);
 }

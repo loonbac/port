@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use port_plugin_api::{
     CellRect, CursorState, FrameView, Overlay, OverlayHook, OverlayQuad, Plugin, PluginRegistry,
 };
-use port_term_core::frame::{CursorShape, Rgb};
+use port_term_core::{CursorShape, Rgb};
 
 use crate::MockTransparencyPlugin;
 

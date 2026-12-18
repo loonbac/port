@@ -5,7 +5,7 @@
 //! el nombre de GPUI se disperse por la vista, y deja el núcleo sin GPUI.
 
 use gpui::Keystroke;
-use port_term_core::input::Key;
+use port_term_core::Key;
 
 /// Acción de edición que PORT resuelve antes de mandar bytes al PTY.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +144,7 @@ fn capitalize(key: &str) -> String {
 mod tests {
     use super::*;
     use gpui::Modifiers;
-    use port_term_core::input::{encode, KeyMode};
+    use port_term_core::{encode, KeyMode};
 
     fn keystroke(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> Keystroke {
         Keystroke {

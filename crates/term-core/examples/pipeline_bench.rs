@@ -27,9 +27,9 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
 
-use port_term_core::frame;
-use port_term_core::pty::PtyConfig;
-use port_term_core::session::{GridSize, Session};
+use port_term_core::build;
+use port_term_core::PtyConfig;
+use port_term_core::{GridSize, Session};
 
 /// Tamaño de trozo: el mismo que parsea un cuadro real.
 const CHUNK_BYTES: usize = 1024 * 1024;
@@ -132,19 +132,19 @@ fn bench_in_memory(bytes: &[u8]) -> (Vec<Duration>, Vec<Duration>) {
     let mut processor: Processor = Processor::new();
 
     let mut parse = Vec::new();
-    let mut build = Vec::new();
+    let mut build_times = Vec::new();
     for chunk in bytes.chunks(CHUNK_BYTES) {
         let started = Instant::now();
         processor.advance(&mut term, chunk);
         parse.push(started.elapsed());
 
         let started = Instant::now();
-        let frame = frame::build(&term);
-        build.push(started.elapsed());
+        let frame = build(&term);
+        build_times.push(started.elapsed());
         std::hint::black_box(&frame);
     }
 
-    (parse, build)
+    (parse, build_times)
 }
 
 struct SessionBench {

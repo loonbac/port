@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use gpui::AnyWindowHandle;
 use port_plugin_api::PluginRegistry;
-use port_term_core::session::Sessions;
+use port_term_core::Sessions;
 
 use crate::menu::MenuState;
 

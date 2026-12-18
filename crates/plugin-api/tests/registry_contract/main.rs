@@ -13,8 +13,8 @@ mod services;
 mod watchdog;
 
 use port_plugin_api::{AppearanceHook, InputHook, KeyAction, Plugin};
-use port_term_core::frame::Rgb;
-use port_term_core::input::Key;
+use port_term_core::Key;
+use port_term_core::Rgb;
 
 struct MockTransparencyPlugin {
     opacity: f32,
