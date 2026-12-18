@@ -18,6 +18,10 @@
 #
 # Environment: CI_LOCAL_HOST (default loonbac@100.81.168.104, nixos-laptop on Tailscale).
 # Git config:  ci-local.signingkey (default ~/.ssh/id_ed25519), ci-local.signer (default $USER).
+# Threat model (review R1-003): checks run candidate code; on the local fallback
+# that is the same user that signs. The key holder must trust the tree they attest;
+# the private temp dir and post-sign self-verify below shrink the window but are
+# not a sandbox. A full fix would sign from a clean environment.
 set -euo pipefail
 
 NOTES_REF=ci-local
@@ -51,11 +55,20 @@ push_notes() {
 
 local_only=0
 case "${1:-}" in
-  --status) status "${2:-HEAD}" ;;
-  --push)   [ -n "${2:-}" ] || die "--push needs a remote"; push_notes "$2"; exit 0 ;;
-  --local)  local_only=1 ;;
-  "")       ;;
-  -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+  --status)
+    [ $# -le 2 ] || die "--status takes at most one revision"
+    status "${2:-HEAD}" ;;
+  --push)
+    [ $# -eq 2 ] || die "--push needs exactly one remote"
+    push_notes "$2"; exit 0 ;;
+  --local)
+    [ $# -eq 1 ] || die "--local takes no arguments"
+    local_only=1 ;;
+  "")
+    [ $# -eq 0 ] || die "unexpected argument: $1" ;;
+  -h|--help)
+    [ $# -eq 1 ] || die "$1 takes no arguments"
+    sed -n '2,24p' "$0"; exit 0 ;;
   *)        die "unknown option $1 (see --help)" ;;
 esac
 
@@ -73,12 +86,15 @@ fi
 checks_sha=$(git show "$tree:ci/checks" | sha256sum | cut -d' ' -f1)
 prefix=$(git show "$tree:ci/env" 2>/dev/null | grep -v '^\s*#' | tr '\n' ' ' || true)
 keep=$(git show "$tree:ci/keep" 2>/dev/null | grep -v '^\s*#' || printf 'target\nnode_modules\n.venv\n')
-clean_excludes=$(printf '%s\n' $keep | sed 's/.*/-e &/' | tr '\n' ' ')
+clean_excludes=$(printf '%s\n' $keep .ci-local.lock | sed 's/.*/-e &/' | tr '\n' ' ')
 
 # The runner executes on the check host (or here) inside a clean copy of the tree.
 runner=$(cat <<RUN
 set -u
 cd "\$1" || exit 3
+# Serialize runs sharing this work copy (R4-001): held until the runner exits.
+exec 9>"\$1/.ci-local.lock" || exit 3
+flock 9 || exit 3
 git checkout -q -f --detach $commit || exit 3
 git clean -q -ffdx $clean_excludes || exit 3
 [ "\$(git rev-parse HEAD^{tree})" = "$tree" ] || exit 3
@@ -89,10 +105,17 @@ while IFS= read -r line || [ -n "\$line" ]; do
   i=\$((i+1))
   echo "@@BEGIN \$i \$line"
   start=\$(date +%s)
-  $prefix bash -c "\$line" </dev/null 2>&1
+  out=\$(mktemp)
+  $prefix bash -c "\$line" </dev/null >"\$out" 2>&1
   rc=\$?
   echo "@@END \$i \$rc \$((\$(date +%s)-start))"
-done < ci/checks
+  cat "\$out"
+  rm -f "\$out"
+done < <(git show $commit:ci/checks)
+# Final identity check (R1-001/R4-001): tree and checks file untouched by the run.
+[ "\$(git rev-parse HEAD^{tree})" = "$tree" ] || exit 4
+[ "\$(sha256sum ci/checks | cut -d' ' -f1)" = "$checks_sha" ] || exit 4
+printf '\n@@TREEMATCH $tree\n'
 RUN
 )
 
@@ -133,6 +156,8 @@ finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 grep -qx "@@READY $tree" "$log" \
   || die "could not prepare a clean copy of tree $tree on $where; nothing was checked. Log: $log"
+grep -qx "@@TREEMATCH $tree" "$log" \
+  || die "tree changed during checks on $where; nothing attested. Log: $log"
 expected=$(git show "$tree:ci/checks" | grep -cv '^\s*\(#.*\)\?$' || true)
 results=$(grep '^@@END ' "$log" || true)
 ran=$(printf '%s' "$results" | grep -c . || true)
@@ -144,7 +169,8 @@ if [ "$ran" != "$expected" ] || [ "$failed" != 0 ]; then
   exit 1
 fi
 
-att=$(mktemp); trap 'rm -f "$att" "$att.sig"' EXIT
+attdir=$(mktemp -d); chmod 700 "$attdir"; trap 'rm -rf "$attdir"' EXIT
+att="$attdir/attestation"
 {
   echo "ci-local attestation v1"
   echo "repo $repo"
@@ -166,5 +192,7 @@ note=$(mktemp)
 { echo "signer $signer"; cat "$att" "$att.sig"; } >"$note"
 git notes --ref="$NOTES_REF" add -f -F "$note" "$tree" 2>/dev/null
 rm -f "$note"
+"$root/ci/verify-attestation" --signers "$root/ci/allowed_signers" "$tree" >/dev/null \
+  || die "signed attestation does not verify against ci/allowed_signers (signingkey/signer mismatch?)"
 say "PASS: $expected checks on $where. Attestation stored for tree $tree."
 say "next: commit, then 'ci/ci-local --push <remote>' before pushing the branch."
