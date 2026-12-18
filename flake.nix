@@ -395,6 +395,8 @@
             packages = (with pkgs; [
               cargo
               rustc
+              rustfmt
+              clippy
               pkg-config
               cmake
               nasm

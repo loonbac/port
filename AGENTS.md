@@ -81,28 +81,31 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
   - Prueba de un archivo: `nix develop --command cargo test -p port-term-core <nombre_del_test> --locked`
     (sustituir el crate; las pruebas de integración viven en `crates/<crate>/tests/`)
   - Pruebas completas: `nix develop --command cargo test --workspace --locked`
-  - Lint / tipos: `cargo fmt --all -- --check` y
-    `cargo clippy --workspace --all-targets --locked -- -D warnings`
-    (en CI se instalan vía rustup stable; el devShell de Nix no los declara)
+  - Lint / tipos: `nix develop --command cargo fmt --all -- --check` y
+    `nix develop --command cargo clippy --workspace --all-targets --locked -- -D warnings`
   - Build: `nix develop --command cargo build --release -p port`
     (binario en `target/release/port`); también `nix build .#port`
-- **Checks:** `rustfmt` y `clippy -D warnings`, en `ci/checks` corridos por `ci/ci-local` (el job `lint` se retiró de `ci.yml` al adoptarlo); sin `clippy.toml` ni `rustfmt.toml` propios en
+- **Checks:** `rustfmt` y `clippy -D warnings`, en `ci/checks` corridos por `ci/ci-local` (sin job `lint` en `ci.yml`); sin `clippy.toml` ni `rustfmt.toml` propios en
   la raíz: valen los valores por defecto. Toda acción de CI va fijada a un SHA
   completo y solo se usan `actions/*`: leer la cabecera de ese workflow antes
   de tocarlo.
-- **CI local:** `ci/ci-local` (sección 9): antes del commit corre `ci/checks` en
-  nixos-laptop —fmt, clippy `-D warnings`, tests y build release, dentro de
-  `nix develop`— y firma la atestación del árbol exacto; si el laptop no
+- **CI local:** `ci/ci-local` (sección 9): `ci/checks` corre en nixos-laptop
+  —fmt, clippy `-D warnings`, tests y build release, dentro de
+  `nix develop`— y firma la atestación del árbol exacto; el hook `pre-push`
+  no deja publicar una rama sin atestación válida de su árbol; si el laptop no
   responde, cae solo a esta PC (`host local:<hostname>` en la atestación) y
   ahí los checks corren en un sandbox bubblewrap sin home ni clave
   (aislamiento de firma, R1-003; adentro no hay fish en PATH y su test
-  de prompt de tema interactivo se salta por diseño —en el laptop corre
-  con el tema real—).
+  de prompt de tema interactivo se salta por diseño en ambos caminos —solo
+  corre en corridas manuales sin sandbox, con el tema del operador—).
   Las corridas reusan el `target/` de la copia de checks, así que tras la
   primera salen en minutos. CI remoto no re-corre esos checks: el job
   `attestation` verifica la firma en segundos y es check requerido. La
   única puerta remota que además compila es `linux-nix` (build hermético
-  con Cachix). `macos` y `windows` no corren en PRs (solo `push` a master
+  con Cachix). En `push` (nunca en PRs) `macos`, `windows` y el job de
+  tests del `release` repiten tests/build como señal multiplataforma y de
+  empaquetado: la puerta de un PR sigue siendo la atestación de
+  `ci/checks`. `macos` y `windows` no corren en PRs (solo `push` a master
   y dispatch manual) porque no pueden correr acá; `cache.yml`,
   `packages.yml` y `release.yml` quedan como empaquetado/publicación,
   nunca como puerta de PR.
