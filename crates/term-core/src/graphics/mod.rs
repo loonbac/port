@@ -29,11 +29,24 @@ pub enum GraphicsEvent {
     Kitty(Vec<u8>),
 }
 
-/// Resultado de procesar un bloque de bytes con el [`Scanner`].
+/// Trozo del flujo ya clasificado, en el orden en que llegó.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Segment {
+    /// Bytes ordinarios, para el emulador de terminal.
+    Plain(Vec<u8>),
+    /// Una imagen detectada: sixel ya decodificado o carga kitty cruda.
+    Event(GraphicsEvent),
+}
+
+/// Resultado de procesar un bloque de bytes con el [`Scanner`].
 pub struct Scan {
     pub plain: Vec<u8>,
     pub events: Vec<GraphicsEvent>,
+    /// Trozos en orden de llegada. Quien ubica imágenes en el cursor debe
+    /// procesarlos en secuencia: el origen de una imagen es el cursor en su
+    /// punto exacto del flujo, no el del comienzo del bloque. `plain` y
+    /// `events` se derivan de aquí para quien solo necesita una vista.
+    pub segments: Vec<Segment>,
 }
 
 /// Límite máximo de bytes acumulables en una secuencia incompleta (32 MiB).
@@ -76,11 +89,19 @@ impl Scanner {
             return Scan {
                 plain: bytes.to_vec(),
                 events: Vec::new(),
+                segments: vec![Segment::Plain(bytes.to_vec())],
             };
         }
 
-        let mut plain = Vec::new();
-        let mut events = Vec::new();
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut plain_buf: Vec<u8> = Vec::new();
+        macro_rules! flush_plain {
+            () => {
+                if !plain_buf.is_empty() {
+                    segments.push(Segment::Plain(std::mem::take(&mut plain_buf)));
+                }
+            };
+        }
 
         for &byte in bytes {
             match self.state {
@@ -89,7 +110,7 @@ impl Scanner {
                         self.pending.push(0x1b);
                         self.state = ScannerState::Escape;
                     } else {
-                        plain.push(byte);
+                        plain_buf.push(byte);
                     }
                 }
                 ScannerState::Escape => {
@@ -103,10 +124,10 @@ impl Scanner {
                         self.pending.clear();
                         self.state = ScannerState::Ground;
                     } else if byte == 0x1b {
-                        plain.push(0x1b);
+                        plain_buf.push(0x1b);
                     } else {
-                        plain.push(0x1b);
-                        plain.push(byte);
+                        plain_buf.push(0x1b);
+                        plain_buf.push(byte);
                         self.pending.clear();
                         self.state = ScannerState::Ground;
                     }
@@ -130,10 +151,11 @@ impl Scanner {
                         self.pending.push(b'\\');
                         if let Some(sixel_body) = parse_sixel_dcs(&self.pending) {
                             if let Some(img) = sixel::decode(sixel_body) {
-                                events.push(GraphicsEvent::Sixel(img));
+                                flush_plain!();
+                                segments.push(Segment::Event(GraphicsEvent::Sixel(img)));
                             }
                         } else {
-                            plain.extend_from_slice(&self.pending);
+                            plain_buf.extend_from_slice(&self.pending);
                         }
                         self.pending.clear();
                         self.state = ScannerState::Ground;
@@ -145,10 +167,10 @@ impl Scanner {
                     } else {
                         if parse_sixel_dcs(&self.pending).is_some() {
                             self.pending.clear();
-                            plain.push(byte);
+                            plain_buf.push(byte);
                         } else {
-                            plain.extend_from_slice(&self.pending);
-                            plain.push(byte);
+                            plain_buf.extend_from_slice(&self.pending);
+                            plain_buf.push(byte);
                             self.pending.clear();
                         }
                         self.state = ScannerState::Ground;
@@ -173,9 +195,10 @@ impl Scanner {
                         self.pending.push(b'\\');
                         let payload = &self.pending[2..self.pending.len() - 2];
                         if payload.starts_with(b"G") {
-                            events.push(GraphicsEvent::Kitty(payload.to_vec()));
+                            flush_plain!();
+                            segments.push(Segment::Event(GraphicsEvent::Kitty(payload.to_vec())));
                         } else {
-                            plain.extend_from_slice(&self.pending);
+                            plain_buf.extend_from_slice(&self.pending);
                         }
                         self.pending.clear();
                         self.state = ScannerState::Ground;
@@ -188,10 +211,10 @@ impl Scanner {
                         let payload = &self.pending[2..self.pending.len() - 1];
                         if payload.starts_with(b"G") {
                             self.pending.clear();
-                            plain.push(byte);
+                            plain_buf.push(byte);
                         } else {
-                            plain.extend_from_slice(&self.pending);
-                            plain.push(byte);
+                            plain_buf.extend_from_slice(&self.pending);
+                            plain_buf.push(byte);
                             self.pending.clear();
                         }
                         self.state = ScannerState::Ground;
@@ -200,7 +223,20 @@ impl Scanner {
             }
         }
 
-        Scan { plain, events }
+        flush_plain!();
+        let mut plain = Vec::new();
+        let mut events = Vec::new();
+        for segment in &segments {
+            match segment {
+                Segment::Plain(bytes) => plain.extend_from_slice(bytes),
+                Segment::Event(event) => events.push(event.clone()),
+            }
+        }
+        Scan {
+            plain,
+            events,
+            segments,
+        }
     }
 
     /// Cantidad de bytes actualmente retenidos en el buffer de secuencia pendiente.

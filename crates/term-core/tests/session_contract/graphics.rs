@@ -306,3 +306,32 @@ fn on_the_alternate_screen_the_image_stays_put() {
         "en pantalla alterna la imagen no sigue al texto"
     );
 }
+
+#[test]
+fn an_image_in_the_middle_of_a_chunk_is_placed_after_the_preceding_text() {
+    // Regresión (Pi en PORT): un programa escribe en un solo bloque el texto,
+    // un movimiento de cursor y la imagen. El origen tiene que ser el cursor
+    // en ese punto del flujo, no el del comienzo del bloque: si no, la imagen
+    // queda anclada donde estaba el cursor al llegar el bloque (la prompt bar)
+    // en vez de bajo el texto que la precede en el mismo bloque.
+    let mut session = started("");
+    session
+        .write(b"placeholder\n\x1b[B\x1b_Ga=T,f=24,s=1,v=1,i=7,C=1;/wAA\x1b\\after\n")
+        .expect("escribir el bloque");
+    let _ = pump_until_quiet(
+        &mut session,
+        Duration::from_millis(200),
+        Duration::from_secs(5),
+    );
+
+    let frame = session.frame();
+    assert_eq!(frame.images.len(), 1, "la imagen debía quedar colocada");
+    assert_eq!(
+        frame.images[0].row, 2,
+        "la imagen va tras el texto y el cursor abajo del mismo bloque"
+    );
+    assert!(
+        text_of(&session).contains("after"),
+        "el texto posterior a la imagen llega a la rejilla"
+    );
+}

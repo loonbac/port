@@ -20,7 +20,7 @@ use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 
 use crate::frame::{self, Frame, Style};
-use crate::graphics::{kitty::Command, store::Store, GraphicsEvent, Scanner};
+use crate::graphics::{kitty::Command, store::Store, GraphicsEvent, Scanner, Segment};
 use crate::input::KeyMode;
 use crate::pty::{Pty, PtyConfig, RunningApp};
 
@@ -209,18 +209,26 @@ impl Session {
         // Lo que no es una imagen llega al parser byte por byte, sin cambios.
         let scan = self.graphics_scanner.advance(&bytes);
         let mut reply = Vec::new();
-        if !scan.events.is_empty() {
-            self.handle_graphics(scan.events, &mut reply);
-        }
-
-        if !scan.plain.is_empty() {
-            let queries = self.program_scanner.advance(&scan.plain);
-            for _ in 0..queries {
-                let _ = self
-                    .pty
-                    .write(crate::program_status::PROGRAM_STATUS_RESPONSE);
+        // Texto e imágenes se aplican en el orden del flujo: el origen de una
+        // imagen es el cursor en su punto exacto de la secuencia (tras el texto
+        // y los movimientos que la preceden en este mismo bloque), no el del
+        // comienzo del bloque ni el del final del frame anterior.
+        for segment in scan.segments {
+            match segment {
+                Segment::Plain(bytes) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let queries = self.program_scanner.advance(&bytes);
+                    for _ in 0..queries {
+                        let _ = self
+                            .pty
+                            .write(crate::program_status::PROGRAM_STATUS_RESPONSE);
+                    }
+                    self.processor.advance(&mut self.term, &bytes);
+                }
+                Segment::Event(event) => self.handle_graphics(event, &mut reply),
             }
-            self.processor.advance(&mut self.term, &scan.plain);
         }
 
         // Las respuestas se escriben una sola vez y después de parsear, para no
@@ -424,23 +432,21 @@ impl Session {
     ///
     /// El orden importa: el origen se lee ANTES de mover el cursor, porque el
     /// ancla de la imagen es donde estaba el cursor cuando llegó la secuencia.
-    fn handle_graphics(&mut self, events: Vec<GraphicsEvent>, reply: &mut Vec<u8>) {
-        for event in events {
-            match event {
-                GraphicsEvent::Sixel(image) => {
-                    let origin = self.graphics_origin();
-                    let rows = self.graphics.add_sixel(image, origin);
-                    self.advance_rows(rows);
+    fn handle_graphics(&mut self, event: GraphicsEvent, reply: &mut Vec<u8>) {
+        match event {
+            GraphicsEvent::Sixel(image) => {
+                let origin = self.graphics_origin();
+                let rows = self.graphics.add_sixel(image, origin);
+                self.advance_rows(rows);
+            }
+            GraphicsEvent::Kitty(payload) => {
+                let command = Command::parse(&payload);
+                let origin = self.graphics_origin();
+                let effect = self.graphics.apply(command, origin);
+                if let Some(bytes) = effect.reply {
+                    reply.extend_from_slice(&bytes);
                 }
-                GraphicsEvent::Kitty(payload) => {
-                    let command = Command::parse(&payload);
-                    let origin = self.graphics_origin();
-                    let effect = self.graphics.apply(command, origin);
-                    if let Some(bytes) = effect.reply {
-                        reply.extend_from_slice(&bytes);
-                    }
-                    self.advance_rows(effect.rows);
-                }
+                self.advance_rows(effect.rows);
             }
         }
     }
