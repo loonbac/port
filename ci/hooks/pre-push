@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Refuse to push a branch whose tip has no valid ci-local attestation.
+# Install: git config core.hooksPath ci/hooks   (this file is ci/hooks/pre-push)
+root=$(git rev-parse --show-toplevel)
+zero=0000000000000000000000000000000000000000
+status=0
+while read -r local_ref local_sha _remote_ref _remote_sha; do
+  case "$local_ref" in refs/notes/*|refs/tags/*) continue ;; esac
+  [ "$local_sha" = "$zero" ] && continue
+  if ! "$root/ci/verify-attestation" --signers "$root/ci/allowed_signers" "$local_sha" >/dev/null 2>&1; then
+    echo "pre-push: $local_ref ($local_sha) has no valid ci-local attestation." >&2
+    echo "pre-push: stage the work, run ci/ci-local, commit, ci/ci-local --push <remote>, then push." >&2
+    status=1
+  fi
+done
+exit $status
