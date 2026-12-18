@@ -15,7 +15,7 @@ use crate::app::plugins::{
     apply_mouse_policy, read_external_configs, refresh_externals, stop_external,
 };
 use crate::app::Handles;
-use crate::menu::{ExternalPluginInfo, MenuAction};
+use crate::menu::{ExternalPluginInfo, ExternalPluginState, MenuAction};
 
 /// Ejecuta una acción del menú sobre las piezas vivas de la terminal.
 ///
@@ -56,9 +56,8 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
         MenuAction::ToggleExternal(idx) => {
             let mut s = menu_state.borrow_mut();
             if let Some(p_info) = s.external_plugins.get_mut(idx) {
-                if p_info.running {
-                    p_info.running = false;
-                    p_info.enabled = false;
+                if p_info.is_running() {
+                    p_info.disable();
                     let id = p_info.id.clone();
                     eprintln!("[tienda] plugin {id} desactivado desde el menu");
                     // La apariencia se compone en el registro:
@@ -87,8 +86,7 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                                 );
                                 external_plugins.borrow_mut().push(plugin);
                                 refresh_externals(plugins, external_plugins);
-                                p_info.running = true;
-                                p_info.enabled = true;
+                                p_info.mark_running();
                                 eprintln!("[tienda] plugin {id} activado desde el menu");
                                 if let Err(e) =
                                     port_plugin_api::ConfigFile::set_enabled(config_path, &id, true)
@@ -98,11 +96,10 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                             }
                             Err(e) => {
                                 eprintln!("no se pudo iniciar plugin {id}: {e}");
-                                p_info.running = false;
-                                // La configuración sigue diciendo
-                                // habilitado; solo el proceso
-                                // no está vivo.
-                                p_info.enabled = true;
+                                // El estado queda como estaba: si la configuración
+                                // lo tenía habilitado sigue EnabledStopped; si estaba
+                                // Disabled sigue Disabled (la configuración no se tocó).
+                                p_info.mark_stopped();
                             }
                         }
                     }
@@ -169,8 +166,7 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                                         id: manifest.id.clone(),
                                         name: manifest.name.clone(),
                                         version: manifest.version.clone(),
-                                        enabled: true,
-                                        running: true,
+                                        state: ExternalPluginState::Running,
                                     });
                                     if s.is_open() {
                                         s.finish_install(
@@ -187,8 +183,7 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                                         id: manifest.id.clone(),
                                         name: manifest.name.clone(),
                                         version: manifest.version.clone(),
-                                        enabled: false,
-                                        running: false,
+                                        state: ExternalPluginState::Disabled,
                                     });
                                     if s.is_open() {
                                         s.finish_install(
@@ -224,7 +219,7 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                 .borrow()
                 .external_plugins
                 .get(idx)
-                .map(|p| (p.id.clone(), p.running));
+                .map(|p| (p.id.clone(), p.is_running()));
             match target {
                 None => {
                     eprintln!("no se pudo desinstalar: no hay plugin externo en {idx}");
@@ -235,7 +230,7 @@ pub(crate) fn execute(action: MenuAction, handles: &Handles<'_>, cx: &mut App) {
                     // `Arc` ejecuta el `Drop` que mata el proceso.
                     if was_running {
                         if let Some(p) = menu_state.borrow_mut().external_plugins.get_mut(idx) {
-                            p.running = false;
+                            p.mark_stopped();
                         }
                         stop_external(plugins, external_plugins, &id);
                     }
