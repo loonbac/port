@@ -1,0 +1,19 @@
+signer loonbac
+ci-local attestation v1
+repo port
+tree 2e30dbdc715ba600787398382b0338bfdbb4cae5
+checks-sha256 a0dca8ceb87bd552786ace876cfd01b9b755e6f2763deab55ccd01cff81fbdff
+host loonbac@100.81.168.104
+started 2026-12-18T14:58:28Z
+finished 2026-12-18T14:58:48Z
+check 1 0 2s cargo fmt --all -- --check
+check 2 0 1s cargo clippy --workspace --all-targets --locked -- -D warnings
+check 3 0 15s cargo test --workspace --locked
+check 4 0 2s cargo build --release -p port --locked
+result pass
+-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgNjiTj865mKZ49SO55aMVcwdJrk
+3GdFcEvoN/XsdhNiEAAAAIY2ktbG9jYWwAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVk
+MjU1MTkAAABARJ4iNp3eZ9HjHtm7aWOh8rxC8t1iFJAqkd8+TKAOyYkXCT266rKbbiKAKv
+OzMNoUtRyBgMgTIBvWKOVGfw8ZAw==
+-----END SSH SIGNATURE-----
