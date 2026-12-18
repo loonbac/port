@@ -29,7 +29,8 @@ use port_term_core::frame::Rgb;
 use port_term_core::session::{MouseButton as TerminalMouseButton, Sessions};
 
 use crate::agent::{
-    is_known_agent, manifest_id_for_bin, AgentTracker, ScreenSignals, SessionSignals,
+    is_known_agent, manifest_id_for_bin, AgentTracker, ProgramReportedState, ScreenSignals,
+    SessionSignals,
 };
 use crate::metrics::Metrics;
 use images::ImageCache;
@@ -191,7 +192,10 @@ impl Render for TerminalView {
             .into_iter()
             .filter_map(|(id, known_agent, manifest_id)| {
                 let session = session_mgr.sessions().get(&id)?;
-                let program_state = session.program_status().and_then(|st| st.state.clone());
+                let program_state = session
+                    .program_status()
+                    .and_then(|st| st.state.as_deref())
+                    .and_then(ProgramReportedState::parse);
                 let output_seq = session.output_seq();
                 let screen = if let Some(agent_id) = manifest_id {
                     if tracker.is_manifest_due(id, output_seq, now) {

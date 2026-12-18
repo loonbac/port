@@ -100,11 +100,38 @@ pub struct ScreenSignals {
     pub agent_id: String,
 }
 
+/// Estado que el programa anuncia vía OSC 7501, ya parseado al ingerir.
+///
+/// El string crudo del protocolo se traduce una sola vez en
+/// [`ProgramReportedState::parse`]; lo que no mapea cae al arbitraje por
+/// pantalla/manifest, como antes con el `_` del match por string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramReportedState {
+    Working,
+    Blocked,
+    Idle,
+    Clear,
+}
+
+impl ProgramReportedState {
+    /// Traduce el valor crudo de `state=` del OSC 7501 (sin casos: se
+    /// normaliza recortando y pasando a minúsculas, como hacía `decide`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "working" => Some(Self::Working),
+            "blocked" => Some(Self::Blocked),
+            "idle" => Some(Self::Idle),
+            "clear" => Some(Self::Clear),
+            _ => None,
+        }
+    }
+}
+
 /// Señales observadas en una sesión en un instante de evaluación.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSignals {
     /// Estado anunciado por el programa vía OSC 7501 (`"working"`, `"blocked"`, `"idle"`, `"clear"`).
-    pub program_state: Option<String>,
+    pub program_state: Option<ProgramReportedState>,
     /// Secuencia incremental de lecturas del PTY de esta sesión.
     pub output_seq: u64,
     /// Si el programa en primer plano es un agente reconocido.
@@ -151,29 +178,21 @@ fn decide_with_manifest_detection(
     now: Instant,
 ) -> Decision {
     // 1. Estado OSC anunciado por el programa (fuente autoritativa cuando está presente)
-    if let Some(ref st) = signals.program_state {
-        let st_norm = st.trim().to_ascii_lowercase();
-        match st_norm.as_str() {
-            "blocked" => {
-                return Decision {
-                    state: AgentState::Blocked,
-                    explicit_idle: false,
-                };
-            }
-            "working" => {
-                return Decision {
-                    state: AgentState::Working,
-                    explicit_idle: false,
-                };
-            }
-            "idle" | "clear" => {
-                return Decision {
-                    state: AgentState::Idle,
-                    explicit_idle: true,
-                };
-            }
-            _ => {}
-        }
+    if let Some(reported) = signals.program_state {
+        return match reported {
+            ProgramReportedState::Blocked => Decision {
+                state: AgentState::Blocked,
+                explicit_idle: false,
+            },
+            ProgramReportedState::Working => Decision {
+                state: AgentState::Working,
+                explicit_idle: false,
+            },
+            ProgramReportedState::Idle | ProgramReportedState::Clear => Decision {
+                state: AgentState::Idle,
+                explicit_idle: true,
+            },
+        };
     }
 
     // 2 y 3. Arbitraje por manifiesto sobre la pantalla si está disponible
@@ -222,6 +241,17 @@ fn decide_with_manifest_detection(
     }
 }
 
+/// Puerta de anti-parpadeo para bajar de `Working` a `Idle`: exige
+/// confirmaciones sostenidas o el tope de espera antes de soltar el estado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleGate {
+    Stable,
+    Pending {
+        started_at: Instant,
+        confirmations: u8,
+    },
+}
+
 /// Registro interno de una sesión rastreada por el tracker.
 #[derive(Debug, Clone)]
 struct SessionEntry {
@@ -232,8 +262,7 @@ struct SessionEntry {
     last_manifest_detection: Option<crate::agent_manifest::ManifestDetection>,
     state: AgentState,
     seen: bool,
-    pending_idle_started_at: Option<Instant>,
-    pending_idle_confirmations: u8,
+    idle_gate: IdleGate,
 }
 
 /// Rastreador con estado para arbitrar el estado y la visibilidad de agentes por sesión.
@@ -337,50 +366,53 @@ impl AgentTracker {
                     now,
                 );
 
-                let next_state =
-                    if rec.state == AgentState::Working && decision.state == AgentState::Idle {
-                        if decision.explicit_idle {
-                            rec.pending_idle_started_at = None;
-                            rec.pending_idle_confirmations = 0;
-                            AgentState::Idle
-                        } else {
-                            let hold = match rec.pending_idle_started_at {
-                                None => {
-                                    rec.pending_idle_started_at = Some(now);
-                                    rec.pending_idle_confirmations = 0;
-                                    true
-                                }
-                                Some(started_at) => {
-                                    let elapsed =
-                                        now.checked_duration_since(started_at).unwrap_or_default();
-                                    if elapsed >= IDLE_CAP {
-                                        rec.pending_idle_started_at = None;
-                                        rec.pending_idle_confirmations = 0;
+                let next_state = if rec.state == AgentState::Working
+                    && decision.state == AgentState::Idle
+                {
+                    if decision.explicit_idle {
+                        rec.idle_gate = IdleGate::Stable;
+                        AgentState::Idle
+                    } else {
+                        let hold = match std::mem::replace(&mut rec.idle_gate, IdleGate::Stable) {
+                            IdleGate::Stable => {
+                                rec.idle_gate = IdleGate::Pending {
+                                    started_at: now,
+                                    confirmations: 0,
+                                };
+                                true
+                            }
+                            IdleGate::Pending {
+                                started_at,
+                                confirmations,
+                            } => {
+                                let elapsed =
+                                    now.checked_duration_since(started_at).unwrap_or_default();
+                                if elapsed >= IDLE_CAP {
+                                    false
+                                } else {
+                                    let next = confirmations.saturating_add(1);
+                                    if next >= IDLE_CONFIRMATIONS {
                                         false
                                     } else {
-                                        rec.pending_idle_confirmations =
-                                            rec.pending_idle_confirmations.saturating_add(1);
-                                        if rec.pending_idle_confirmations >= IDLE_CONFIRMATIONS {
-                                            rec.pending_idle_started_at = None;
-                                            rec.pending_idle_confirmations = 0;
-                                            false
-                                        } else {
-                                            true
-                                        }
+                                        rec.idle_gate = IdleGate::Pending {
+                                            started_at,
+                                            confirmations: next,
+                                        };
+                                        true
                                     }
                                 }
-                            };
-                            if hold {
-                                AgentState::Working
-                            } else {
-                                AgentState::Idle
                             }
+                        };
+                        if hold {
+                            AgentState::Working
+                        } else {
+                            AgentState::Idle
                         }
-                    } else {
-                        rec.pending_idle_started_at = None;
-                        rec.pending_idle_confirmations = 0;
-                        decision.state
-                    };
+                    }
+                } else {
+                    rec.idle_gate = IdleGate::Stable;
+                    decision.state
+                };
 
                 let next_seen = if next_state != AgentState::Idle || id == active_id {
                     true
@@ -431,8 +463,7 @@ impl AgentTracker {
                         last_manifest_detection: manifest_detection,
                         state,
                         seen,
-                        pending_idle_started_at: None,
-                        pending_idle_confirmations: 0,
+                        idle_gate: IdleGate::Stable,
                     },
                 );
                 changes.push((id, state, seen));
@@ -476,7 +507,7 @@ mod tests {
 
         // 1. blocked vía OSC
         let sig_blocked = SessionSignals {
-            program_state: Some("blocked".into()),
+            program_state: Some(ProgramReportedState::Blocked),
             output_seq: 10,
             known_agent: true,
             screen: None,
@@ -491,7 +522,7 @@ mod tests {
 
         // 2. working vía OSC
         let sig_working = SessionSignals {
-            program_state: Some("working".into()),
+            program_state: Some(ProgramReportedState::Working),
             output_seq: 0,
             known_agent: false,
             screen: None,
@@ -506,7 +537,7 @@ mod tests {
 
         // 3. clear/idle vía OSC (exención explícita de anti-parpadeo)
         let sig_clear = SessionSignals {
-            program_state: Some("clear".into()),
+            program_state: Some(ProgramReportedState::Clear),
             output_seq: 5,
             known_agent: true,
             screen: None,
@@ -519,7 +550,7 @@ mod tests {
             }
         );
         let sig_idle = SessionSignals {
-            program_state: Some("idle".into()),
+            program_state: Some(ProgramReportedState::Idle),
             output_seq: 5,
             known_agent: true,
             screen: None,
@@ -595,7 +626,7 @@ mod tests {
 
         // Tick 1: Sesión 1 trabajando en segundo plano (activa es 2)
         let sig_work = SessionSignals {
-            program_state: Some("working".into()),
+            program_state: Some(ProgramReportedState::Working),
             output_seq: 1,
             known_agent: true,
             screen: None,
@@ -605,7 +636,7 @@ mod tests {
 
         // Tick 2: Pasa a Idle explícito con clear en sesión no activa -> seen = false
         let sig_idle = SessionSignals {
-            program_state: Some("clear".into()),
+            program_state: Some(ProgramReportedState::Clear),
             output_seq: 1,
             known_agent: true,
             screen: None,
@@ -621,7 +652,7 @@ mod tests {
 
         // Tick 1: Sesión 1 trabajando en primer plano (activa es 1)
         let sig_work = SessionSignals {
-            program_state: Some("working".into()),
+            program_state: Some(ProgramReportedState::Working),
             output_seq: 1,
             known_agent: true,
             screen: None,
@@ -631,7 +662,7 @@ mod tests {
 
         // Tick 2: Pasa a Idle explícito en sesión activa -> seen = true
         let sig_idle = SessionSignals {
-            program_state: Some("clear".into()),
+            program_state: Some(ProgramReportedState::Clear),
             output_seq: 1,
             known_agent: true,
             screen: None,
@@ -724,7 +755,7 @@ mod tests {
         let now = Instant::now();
 
         let sig = SessionSignals {
-            program_state: Some("blocked".into()),
+            program_state: Some(ProgramReportedState::Blocked),
             output_seq: 0,
             known_agent: true,
             screen: None,
@@ -751,13 +782,13 @@ mod tests {
         let now = Instant::now();
 
         let sig1 = SessionSignals {
-            program_state: Some("working".into()),
+            program_state: Some(ProgramReportedState::Working),
             output_seq: 1,
             known_agent: true,
             screen: None,
         };
         let sig2 = SessionSignals {
-            program_state: Some("blocked".into()),
+            program_state: Some(ProgramReportedState::Blocked),
             output_seq: 2,
             known_agent: true,
             screen: None,
@@ -783,7 +814,7 @@ mod tests {
 
         // Sesión 1 en working en segundo plano (activa = 2)
         let sig_work = SessionSignals {
-            program_state: Some("working".into()),
+            program_state: Some(ProgramReportedState::Working),
             output_seq: 1,
             known_agent: true,
             screen: None,
@@ -792,7 +823,7 @@ mod tests {
 
         // Pasa a idle en segundo plano -> seen = false
         let sig_idle = SessionSignals {
-            program_state: Some("clear".into()),
+            program_state: Some(ProgramReportedState::Clear),
             output_seq: 1,
             known_agent: true,
             screen: None,
@@ -944,7 +975,7 @@ mod tests {
 
         // 1. OSC state vence a pantalla
         let sig_osc_and_screen = SessionSignals {
-            program_state: Some("working".into()),
+            program_state: Some(ProgramReportedState::Working),
             output_seq: 10,
             known_agent: true,
             screen: Some(ScreenSignals {
