@@ -1,0 +1,33 @@
+# CI local con atestación firmada en PORT (ci-local)
+
+Rama `chore/ci-local` (worktree `/tmp/port-ci-wt`, desde `origin/master`). Kit: `~/plantilla-ci-local/`.
+Verificación de cierre: corrida real en nixos-laptop + `verify-attestation` + fallback local probado; riesgo de entrega (ítem 5) → verificador independiente y assess RDD.
+
+## Specs
+
+- S1 «dale, si quiero aplicar lo del ci en laptop y preparar local si en algun momento la laptop no esta disponible»
+- S2 «hay que seguir las reglas del nuevo agents md si hay que hacer eso se hace»
+- S3 (AGENTS.md §9): «Las comprobaciones corren antes del commit y antes del PR, en nixos-laptop o en esta PC. CI no las vuelve a ejecutar: solo verifica, en segundos, una atestación firmada de que corrieron y pasaron sobre ese árbol exacto.»
+- S4 (AGENTS.md §9, skill ci-rapido): «Fija la meta (veredicto en menos de 1 min de mediana y menos de 2 en el p95)»
+
+## Tasks
+
+- T1 S1,S3 inline — `ci/` del kit + `ci/checks` + `ci/env` + `ci/allowed_signers` (slice 1)
+- T2 S3 inline — `.github/workflows/attestation.yml` con checkout fijado a SHA completo, como exige la política de `ci.yml` (slice 1)
+- T3 S1 inline — corrida `ci/ci-local` real en nixos-laptop PASS; `verify-attestation` OK sobre el árbol; FAIL esperado sobre el árbol padre (slice 1, evidencia)
+- T4 S1 inline — fallback local probado (host inalcanzable): PASS con `host local:<hostname>` en la atestación (slice 1, evidencia)
+- T5 S3 inline — quitar de `ci.yml` los jobs duplicados por `ci/checks` (`lint`, `linux-native`); `windows`/`macos` fuera de la puerta de PR (solo `push` a master) (slice 2, solo tras T3 verde)
+- T6 S3,S4 inline — §0 de `AGENTS.md` actualizada (CI local existe, fallback, qué queda remoto) + `core.hooksPath` local activado (slice 1)
+- T7 S2 verifier — assess RDD con escalate ítem 5; PR bootstrap (el job `attestation` falla por diseño en el primer PR); merge (cierre)
+- T8 S4 inline — post-merge: required status check `verify` en `master` vía API
+
+## Log
+
+- L1 «dale, si quiero aplicar lo del ci en laptop y preparar local si en algun momento la laptop no esta disponible»
+- L2 Decisión: el `attestation.yml` del kit usa `actions/checkout@v4` por tag; acá se fija al SHA completo que ya usa `ci.yml` (hardening del repo: ninguna acción por tag).
+- L3 Decisión: `linux-nix` se queda en la puerta de PR (build hermético, 35s, no es duplicado exacto de `ci/checks`); `windows`/`macos` pasan a solo-`push` a master (nunca puerta de PR, §9).
+- L4 Allowed signers: el usuario declinó pegar la llave pública por prompt y no se vuelve a pedir. Se reutiliza la línea pública ya commiteada en repos adoptantes si todas coinciden; la corrida real (firma local + verify) prueba el match. Si no matchea, parar: el usuario genera el archivo con un comando propio.
+- L5 T3 PASS en nixos-laptop (26m21s en frío): fmt 4s, clippy 211s, tests 747s, build release 617s. `verify-attestation` OK sobre el árbol `58e5e853…` (host laptop, signer `loonbac`) y FAIL esperado sobre el árbol padre. La llave reutilizada de `ninos`/`akarui-art` matchea la firma local.
+- L6 Slice 2 aplicado y stageado: fuera `lint` y `linux-native` de `ci.yml`; `macos`/`windows` con `if: github.event_name != 'pull_request'`; `linux-nix` intacto con sus scripts `ci/*.sh`. §0 de `AGENTS.md` reescrita (CI local + fallback). YAML de ambos workflows validado con `yq`.
+- L7 T4 PASS fallback automático (host `unreachable.invalid`): 7m14s en esta PC, `host local:nixos-pc`, árbol `10c3362f…` — fmt 6s, clippy 58s, tests 162s, release 207s. El caché local (`target/` 11G en `.git/ci-local/work`) quedó caliente; no se copió el del laptop (esta PC compiló más rápido y las rutas de artefactos son propias). Sobre el árbol final se repite fallback local tibio y corrida en laptop para dejar la nota con host laptop.
+- L8 Slice boundary: 2 commits, 443 líneas. El kit verbatim (~240 líneas) no se parte sin dejar la atestación sin scripts; slice 1 es aditivo (puerta intacta), slice 2 cambia la puerta. Entrega: un solo PR bootstrap (issue #39).

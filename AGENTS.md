@@ -86,17 +86,22 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
     (en CI se instalan vía rustup stable; el devShell de Nix no los declara)
   - Build: `nix develop --command cargo build --release -p port`
     (binario en `target/release/port`); también `nix build .#port`
-- **Checks:** `rustfmt` y `clippy -D warnings`, job `lint` de
-  `.github/workflows/ci.yml`; sin `clippy.toml` ni `rustfmt.toml` propios en
+- **Checks:** `rustfmt` y `clippy -D warnings`, en `ci/checks` corridos por `ci/ci-local` (el job `lint` se retiró de `ci.yml` al adoptarlo); sin `clippy.toml` ni `rustfmt.toml` propios en
   la raíz: valen los valores por defecto. Toda acción de CI va fijada a un SHA
   completo y solo se usan `actions/*`: leer la cabecera de ese workflow antes
   de tocarlo.
-- **CI local:** no hay `ci/ci-local` en este repo todavía. Hoy la puerta es
-  `.github/workflows/ci.yml`: `linux-nix` (solo build: `nix build .#port`; las pruebas corren en `linux-native`),
-  `linux-native` y `lint`. Quedan en remoto `macos` y `windows` (solo el
-  núcleo, ambos `continue-on-error`), más `cache.yml`, `packages.yml` y `release.yml`,
-  porque no corren en Linux. Adoptar el CI local con atestación es un cambio
-  aparte (sección 9).
+- **CI local:** `ci/ci-local` (sección 9): antes del commit corre `ci/checks` en
+  nixos-laptop —fmt, clippy `-D warnings`, tests y build release, dentro de
+  `nix develop`— y firma la atestación del árbol exacto; si el laptop no
+  responde, cae solo a esta PC (`host local:<hostname>` en la atestación).
+  Las corridas reusan el `target/` de la copia de checks, así que tras la
+  primera salen en minutos. CI remoto no re-corre esos checks: el job
+  `attestation` verifica la firma en segundos y es check requerido. La
+  única puerta remota que además compila es `linux-nix` (build hermético
+  con Cachix). `macos` y `windows` no corren en PRs (solo `push` a master
+  y dispatch manual) porque no pueden correr acá; `cache.yml`,
+  `packages.yml` y `release.yml` quedan como empaquetado/publicación,
+  nunca como puerta de PR.
 - **Módulos:**
 
   | Ruta | Responsabilidad | API pública |
