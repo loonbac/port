@@ -123,6 +123,10 @@ pub struct Session {
     graphics_scanner: Scanner,
     /// Resto de una consulta de tamaño CSI cortada entre segmentos.
     size_query_pending: Vec<u8>,
+    /// Si el flujo está dentro de synchronized output (`?2026h` sin su `l`).
+    sync_output: bool,
+    /// Cola para detectar marcadores de sync partidos entre segmentos.
+    sync_tail: Vec<u8>,
     /// Líneas desplazadas desde el arranque: convierte filas de pantalla en
     /// líneas absolutas, que es a lo que se anclan las imágenes.
     line_origin: Cell<i64>,
@@ -155,6 +159,8 @@ impl Session {
             graphics: Store::new(),
             graphics_scanner: Scanner::new(),
             size_query_pending: Vec::new(),
+            sync_output: false,
+            sync_tail: Vec::new(),
             line_origin: Cell::new(0),
             last_history: Cell::new(0),
         })
@@ -234,8 +240,24 @@ impl Session {
                             .write(crate::program_status::PROGRAM_STATUS_RESPONSE);
                     }
                     self.processor.advance(&mut self.term, &bytes);
+                    self.note_sync_markers(&bytes);
                 }
-                Segment::Event(event) => self.handle_graphics(event, &mut reply),
+                Segment::Event(event) => {
+                    // Alacritty bufferiza la salida durante synchronized output:
+                    // el cursor no se mueve hasta el `?2026l`. Leer el origen ahí
+                    // daría el cursor del frame anterior (la prompt bar en Pi).
+                    // Se libera justo antes de la imagen y se re-entra después:
+                    // el resto del frame vuelve a bufferizarse hasta su `l`.
+                    if self.sync_output {
+                        self.processor.advance(&mut self.term, b"\x1b[?2026l");
+                        self.sync_output = false;
+                        self.handle_graphics(event, &mut reply);
+                        self.processor.advance(&mut self.term, b"\x1b[?2026h");
+                        self.sync_output = true;
+                    } else {
+                        self.handle_graphics(event, &mut reply);
+                    }
+                }
             }
         }
 
@@ -497,6 +519,26 @@ impl Session {
         }
         self.size_query_pending = data[i..].to_vec();
         clean
+    }
+    /// Actualiza si el flujo está dentro de synchronized output, según los
+    /// marcadores `?2026h`/`?2026l` vistos en este segmento (con cola para
+    /// marcadores partidos entre segmentos).
+    fn note_sync_markers(&mut self, bytes: &[u8]) {
+        let mut hay = std::mem::take(&mut self.sync_tail);
+        hay.extend_from_slice(bytes);
+        let mut i = 0;
+        while i + 8 <= hay.len() {
+            if &hay[i..i + 8] == b"\x1b[?2026h" {
+                self.sync_output = true;
+                i += 8;
+            } else if &hay[i..i + 8] == b"\x1b[?2026l" {
+                self.sync_output = false;
+                i += 8;
+            } else {
+                i += 1;
+            }
+        }
+        self.sync_tail = hay[i..].to_vec();
     }
     fn handle_graphics(&mut self, event: GraphicsEvent, reply: &mut Vec<u8>) {
         match event {

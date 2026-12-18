@@ -337,6 +337,44 @@ fn an_image_in_the_middle_of_a_chunk_is_placed_after_the_preceding_text() {
 }
 
 #[test]
+fn a_pi_style_differential_frame_anchors_the_image_under_its_placeholder() {
+    // Frame diferencial estilo Pi (main screen): el cursor queda en el prompt
+    // del frame anterior; el frame sube al placeholder, baja por las filas de
+    // la imagen, vuelve, transmite (C=1) y sigue con banner/separador/prompt.
+    // La imagen tiene que quedar en la fila siguiente al placeholder (1), no
+    // en la del prompt (5).
+    let mut session = started("");
+    session
+        .write(b"l1\nl2\nl3\nl4\nl5\n> ")
+        .expect("frame inicial");
+    let _ = pump_until_quiet(
+        &mut session,
+        Duration::from_millis(200),
+        Duration::from_secs(5),
+    );
+
+    session
+        .write(
+            b"\x1b[?2026h\x1b[5A\x1b[2Kplaceholder\x1b[1G\n\x1b[2K\n\x1b[2K\n\x1b[2A\x1b_Ga=T,f=24,s=1,v=1,i=7,C=1,c=2,r=3;/wAA\x1b\\\x1b[2Bbanner\x1b[1G\nsep\x1b[1G\n> prompt\x1b[?2026l",
+        )
+        .expect("frame diferencial");
+    let _ = pump_until_quiet(
+        &mut session,
+        Duration::from_millis(200),
+        Duration::from_secs(5),
+    );
+
+    let frame = session.frame();
+    assert_eq!(frame.images.len(), 1, "la imagen debía quedar colocada");
+    assert_eq!(
+        frame.images[0].row, 1,
+        "la imagen va bajo el placeholder, no en el prompt"
+    );
+    assert!(text_of(&session).contains("placeholder"));
+    assert!(text_of(&session).contains("banner"));
+}
+
+#[test]
 fn size_queries_are_answered() {
     let mut session = started(
         "python3 -c 'import os,select; q=bytes([27])+b\"[16t\"+bytes([27])+b\"[14t\"+bytes([27])+b\"[18t\"; os.write(1,q); r,_,_=select.select([0],[],[],3); print(repr(os.read(0,64)) if r else \"NORESP\")' ",
