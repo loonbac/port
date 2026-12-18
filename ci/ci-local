@@ -18,10 +18,11 @@
 #
 # Environment: CI_LOCAL_HOST (default loonbac@100.81.168.104, nixos-laptop on Tailscale).
 # Git config:  ci-local.signingkey (default ~/.ssh/id_ed25519), ci-local.signer (default $USER).
-# Threat model (review R1-003): checks run candidate code; on the local fallback
-# that is the same user that signs. The key holder must trust the tree they attest;
-# the private temp dir and post-sign self-verify below shrink the window but are
-# not a sandbox. A full fix would sign from a clean environment.
+# Threat model (review R1-003): the signing key lives only on this machine and
+# is invoked here after the checks finish. On the check host it does not exist.
+# Locally, checks run inside bubblewrap (see run_here): no HOME, no key, own PID
+# namespace — candidate code cannot reach the key or outlive the run. The 0700
+# temp dir and post-sign self-verify are defense in depth, not the boundary.
 set -euo pipefail
 
 NOTES_REF=ci-local
@@ -68,7 +69,7 @@ case "${1:-}" in
     [ $# -eq 0 ] || die "unexpected argument: $1" ;;
   -h|--help)
     [ $# -eq 1 ] || die "$1 takes no arguments"
-    sed -n '2,24p' "$0"; exit 0 ;;
+    sed -n '2,25p' "$0"; exit 0 ;;
   *)        die "unknown option $1 (see --help)" ;;
 esac
 
@@ -89,7 +90,9 @@ keep=$(git show "$tree:ci/keep" 2>/dev/null | grep -v '^\s*#' || printf 'target\
 clean_excludes=$(printf '%s\n' $keep .ci-local.lock | sed 's/.*/-e &/' | tr '\n' ' ')
 
 # The runner executes on the check host (or here) inside a clean copy of the tree.
-runner=$(cat <<RUN
+make_runner() {
+  local p="$1"
+  cat <<RUN
 set -u
 cd "\$1" || exit 3
 # Serialize runs sharing this work copy (R4-001): held until the runner exits.
@@ -106,7 +109,7 @@ while IFS= read -r line || [ -n "\$line" ]; do
   echo "@@BEGIN \$i \$line"
   start=\$(date +%s)
   out=\$(mktemp)
-  $prefix bash -c "\$line" </dev/null >"\$out" 2>&1
+  $p bash -c "\$line" </dev/null >"\$out" 2>&1
   rc=\$?
   echo "@@END \$i \$rc \$((\$(date +%s)-start))"
   cat "\$out"
@@ -117,7 +120,9 @@ done < <(git show $commit:ci/checks)
 [ "\$(sha256sum ci/checks | cut -d' ' -f1)" = "$checks_sha" ] || exit 4
 printf '\n@@TREEMATCH $tree\n'
 RUN
-)
+}
+runner=$(make_runner "$prefix")
+runner_isolated=$(make_runner "")
 
 logdir="$gitdir/ci-local/logs"; mkdir -p "$logdir"
 log="$logdir/$tree.log"
@@ -134,7 +139,64 @@ run_here() {
   local work="$gitdir/ci-local/work"
   [ -d "$work/.git" ] || git init -q "$work"
   git push -q -f --no-verify "$work" "$commit:refs/ci-local/head"
-  bash -s -- "$work" <<<"$runner"
+  # Signing isolation (R1-003): local checks never run unsandboxed. bubblewrap
+  # hides the real HOME behind a tmpfs, so the signing key does not exist inside;
+  # only punctured binds are visible: work copy rw, Nix store and system profile
+  # read-only, cargo registry/git caches rw. The devShell environment is captured
+  # on the host (trusted generation) and injected with --setenv; nix develop
+  # itself never runs inside. Own PID namespace + --die-with-parent: candidate
+  # code cannot outlive the run. No bwrap -> no local attestation.
+  command -v bwrap >/dev/null || die "bwrap not found; refusing unsandboxed local checks (signing isolation)"
+  local -a envargs=()
+  local kv
+  while IFS= read -r kv; do
+    [ -n "$kv" ] && envargs+=(--setenv "${kv%%=*}" "${kv#*=}")
+  done < <(nix develop --command env 2>/dev/null | grep -E '^(PATH|LIBRARY_PATH|RUSTFLAGS|PKG_CONFIG_PATH|SSL_CERT_FILE|CC|CXX|AR|LD|RANLIB|HOST_CC|HOST_CXX|TARGET_CC|TARGET_CXX)=' || true)
+  [ ${#envargs[@]} -gt 0 ] || die "could not capture the devShell environment for the sandbox"
+  # The term-core fish test spawns a login fish and expects the operator prompt
+  # theme: bind only the fish startup config (ro) — never fish_variables.
+  local -a fishbind=()
+  [ -f "$HOME/.config/fish/config.fish" ] && fishbind+=(--ro-bind "$HOME/.config/fish/config.fish" "$HOME/.config/fish/config.fish")
+  [ -d "$HOME/.config/fish/conf.d" ] && fishbind+=(--ro-bind "$HOME/.config/fish/conf.d" "$HOME/.config/fish/conf.d")
+  [ -d /etc/fish ] && fishbind+=(--ro-bind /etc/fish /etc/fish)
+  [ -d /etc/oh-my-posh ] && fishbind+=(--ro-bind /etc/oh-my-posh /etc/oh-my-posh)
+  # The fish prompt test is coupled to the operator interactive theme (oh-my-posh
+  # via /etc/fish), which cannot be reproduced faithfully inside the sandbox
+  # without exposing home secrets. So the sandbox PATH drops every entry that
+  # contains a fish executable and SHELL=/bin/sh: that one test takes its own
+  # designed skip path (same as on GitHub runners), other tests run normally,
+  # and the laptop path runs it for real against the operator theme.
+  local dev_path="" sandbox_path="" entry tool toolbin
+  dev_path=$(nix develop --command env 2>/dev/null | grep "^PATH=" | cut -d= -f2- || true)
+  [ -n "$dev_path" ] || die "could not capture the devShell PATH for the sandbox"
+  while IFS= read -r entry; do
+    [ -n "$entry" ] && [ ! -e "$entry/fish" ] && sandbox_path="${sandbox_path:+$sandbox_path:}$entry"
+  done < <(printf "%s" "$dev_path" | tr ":" "\n")
+  for tool in git flock sha256sum mktemp grep sed cat cut tr date readlink dirname basename cargo-fmt cargo-clippy rustfmt clippy-driver env; do
+    toolbin=$(command -v "$tool" || true)
+    [ -n "$toolbin" ] && toolbin=$(readlink -f "$toolbin" || true)
+    [ -n "$toolbin" ] && sandbox_path="${sandbox_path:+$sandbox_path:}$(dirname "$toolbin")"
+  done
+  bwrap \
+    --unshare-user --unshare-pid --unshare-ipc --die-with-parent \
+    --ro-bind /run/current-system/sw /run/current-system/sw \
+    --ro-bind /nix/store /nix/store \
+    --symlink /run/current-system/sw/bin /bin \
+    --tmpfs "$HOME" \
+    --bind "$work" "$work" \
+    --bind "$HOME/.cargo/registry" "$HOME/.cargo/registry" \
+    --bind "$HOME/.cargo/git" "$HOME/.cargo/git" \
+    --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
+    --ro-bind /etc/hosts /etc/hosts --ro-bind /etc/resolv.conf /etc/resolv.conf \
+    --ro-bind /etc/ssl /etc/ssl --ro-bind /etc/localtime /etc/localtime \
+    --tmpfs /tmp \
+    --dev /dev --proc /proc \
+    "${fishbind[@]}" \
+    "${envargs[@]}" \
+    --setenv TMPDIR /tmp \
+    --setenv SHELL /bin/sh \
+    --setenv PATH "$sandbox_path" \
+    /run/current-system/sw/bin/bash -s -- "$work" <<<"$runner_isolated"
 }
 
 where=""

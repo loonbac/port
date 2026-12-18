@@ -93,7 +93,11 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
 - **CI local:** `ci/ci-local` (sección 9): antes del commit corre `ci/checks` en
   nixos-laptop —fmt, clippy `-D warnings`, tests y build release, dentro de
   `nix develop`— y firma la atestación del árbol exacto; si el laptop no
-  responde, cae solo a esta PC (`host local:<hostname>` en la atestación).
+  responde, cae solo a esta PC (`host local:<hostname>` en la atestación) y
+  ahí los checks corren en un sandbox bubblewrap sin home ni clave
+  (aislamiento de firma, R1-003; adentro no hay fish en PATH y su test
+  de prompt de tema interactivo se salta por diseño —en el laptop corre
+  con el tema real—).
   Las corridas reusan el `target/` de la copia de checks, así que tras la
   primera salen en minutos. CI remoto no re-corre esos checks: el job
   `attestation` verifica la firma en segundos y es check requerido. La
