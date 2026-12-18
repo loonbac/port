@@ -335,3 +335,36 @@ fn an_image_in_the_middle_of_a_chunk_is_placed_after_the_preceding_text() {
         "el texto posterior a la imagen llega a la rejilla"
     );
 }
+
+#[test]
+fn size_queries_are_answered() {
+    let mut session = started(
+        "python3 -c 'import os,select; q=bytes([27])+b\"[16t\"+bytes([27])+b\"[14t\"+bytes([27])+b\"[18t\"; os.write(1,q); r,_,_=select.select([0],[],[],3); print(repr(os.read(0,64)) if r else \"NORESP\")' ",
+    );
+    for _ in 0..80 {
+        session.pump();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let text: String = text_of(&session).split_whitespace().collect();
+    assert!(
+        text.contains("[6;18;8t") && text.contains("[4;180;320t") && text.contains("[8;10;40t"),
+        "las consultas de tamaño deben responderse con la celda vigente (8x18): {text:?}"
+    );
+}
+
+#[test]
+fn winsize_reports_pixel_dimensions() {
+    let mut session = started(
+        "python3 -c 'import fcntl,termios,struct; print(struct.unpack(\"HHHH\", fcntl.ioctl(0, termios.TIOCGWINSZ, struct.pack(\"HHHH\",0,0,0,0))))' ",
+    );
+    let _ = pump_until_quiet(
+        &mut session,
+        Duration::from_millis(300),
+        Duration::from_secs(6),
+    );
+    assert!(
+        text_of(&session).contains("(10, 40, 320, 180)"),
+        "el winsize debe llevar píxeles (40x8, 10x18), no ceros: {}",
+        text_of(&session)
+    );
+}

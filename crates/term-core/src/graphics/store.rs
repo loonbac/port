@@ -247,6 +247,11 @@ impl Store {
         true
     }
 
+    /// Tamaño de celda vigente en píxeles (el que fijó la UI).
+    pub fn cell_size(&self) -> (usize, usize) {
+        (self.cell_width, self.cell_height)
+    }
+
     /// Coloca un sixel en el cursor y devuelve las filas que ocupa.
     pub fn add_sixel(&mut self, image: Image, at: Origin) -> usize {
         self.next_sixel = self.next_sixel.wrapping_add(1);

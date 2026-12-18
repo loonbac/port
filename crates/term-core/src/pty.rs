@@ -89,7 +89,7 @@ impl Pty {
     pub fn spawn(config: PtyConfig, size: GridSize) -> std::io::Result<Self> {
         let pty_system = native_pty_system();
         let pair = pty_system
-            .openpty(to_pty_size(size))
+            .openpty(to_pty_size(size, (8, 18)))
             .map_err(|error| std::io::Error::other(error.to_string()))?;
 
         let mut command = CommandBuilder::new(&config.command);
@@ -180,9 +180,9 @@ impl Pty {
         self.writer.flush()
     }
 
-    pub fn resize(&mut self, size: GridSize) -> std::io::Result<()> {
+    pub fn resize(&mut self, size: GridSize, cell_px: (usize, usize)) -> std::io::Result<()> {
         self.master
-            .resize(to_pty_size(size))
+            .resize(to_pty_size(size, cell_px))
             .map_err(|error| std::io::Error::other(error.to_string()))
     }
 
@@ -453,11 +453,11 @@ fn is_prompt_helper(bin: &str) -> bool {
     )
 }
 
-fn to_pty_size(size: GridSize) -> PtySize {
+fn to_pty_size(size: GridSize, cell_px: (usize, usize)) -> PtySize {
     PtySize {
         rows: size.rows as u16,
         cols: size.columns as u16,
-        pixel_width: 0,
-        pixel_height: 0,
+        pixel_width: (size.columns * cell_px.0).min(u16::MAX as usize) as u16,
+        pixel_height: (size.rows * cell_px.1).min(u16::MAX as usize) as u16,
     }
 }
