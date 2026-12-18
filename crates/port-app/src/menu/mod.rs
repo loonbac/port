@@ -69,14 +69,61 @@ pub enum MenuAction {
     Refresh,
 }
 
+/// Estado de un plugin externo en el menú: deshabilitado, habilitado pero
+/// detenido, o en ejecución. Sustituye al par `enabled`/`running`, cuya
+/// combinación inválida (deshabilitado corriendo) era representable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalPluginState {
+    /// La configuración lo tiene apagado.
+    Disabled,
+    /// La configuración lo tiene encendido, pero el proceso no corre.
+    EnabledStopped,
+    /// El proceso está vivo.
+    Running,
+}
+
 /// Metadatos de un plugin externo administrado por el menú.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalPluginInfo {
     pub id: String,
     pub name: String,
     pub version: String,
-    pub enabled: bool,
-    pub running: bool,
+    pub state: ExternalPluginState,
+}
+
+impl ExternalPluginInfo {
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self.state, ExternalPluginState::Disabled)
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, ExternalPluginState::Running)
+    }
+
+    /// Lo deja habilitado sin arrancarlo (si estaba deshabilitado).
+    pub fn enable(&mut self) {
+        if matches!(self.state, ExternalPluginState::Disabled) {
+            self.state = ExternalPluginState::EnabledStopped;
+        }
+    }
+
+    /// Lo marca deshabilitado en el menú (metadato): apagar el proceso es
+    /// responsabilidad del llamador (p. ej. `stop_external`).
+    pub fn disable(&mut self) {
+        self.state = ExternalPluginState::Disabled;
+    }
+
+    /// Marca el proceso como vivo (habilitado y corriendo).
+    pub fn mark_running(&mut self) {
+        self.state = ExternalPluginState::Running;
+    }
+
+    /// El proceso ya no corre; lo habilitado se conserva.
+    pub fn mark_stopped(&mut self) {
+        if matches!(self.state, ExternalPluginState::Running) {
+            self.state = ExternalPluginState::EnabledStopped;
+        }
+    }
 }
 
 /// Estado global del menú gestor de plugins.
@@ -495,15 +542,13 @@ mod tests {
                 id: "uno".to_string(),
                 name: "Uno".to_string(),
                 version: "0.1.0".to_string(),
-                enabled: true,
-                running: true,
+                state: ExternalPluginState::Running,
             },
             ExternalPluginInfo {
                 id: "dos".to_string(),
                 name: "Dos".to_string(),
                 version: "0.2.0".to_string(),
-                enabled: false,
-                running: false,
+                state: ExternalPluginState::Disabled,
             },
         ];
         state

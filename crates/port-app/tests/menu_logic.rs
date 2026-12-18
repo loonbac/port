@@ -1,7 +1,7 @@
 #[path = "../src/menu/mod.rs"]
 mod menu;
 
-use menu::{ExternalPluginInfo, MenuAction, MenuPhase, MenuState};
+use menu::{ExternalPluginInfo, ExternalPluginState, MenuAction, MenuPhase, MenuState};
 use port_term_core::input::Key;
 
 #[test]
@@ -180,8 +180,7 @@ fn test_apply_key_browsing_and_adding() {
         id: "ext1".to_string(),
         name: "External 1".to_string(),
         version: "0.1.0".to_string(),
-        enabled: true,
-        running: true,
+        state: ExternalPluginState::Running,
     }];
 
     let compiled_count = 2; // índices 0 y 1 son compilados
@@ -285,8 +284,7 @@ fn test_add_or_update_external_plugin() {
         id: "my-plugin".to_string(),
         name: "My Plugin".to_string(),
         version: "0.1.0".to_string(),
-        enabled: true,
-        running: true,
+        state: ExternalPluginState::Running,
     });
     assert_eq!(state.external_plugins.len(), 1);
 
@@ -295,8 +293,7 @@ fn test_add_or_update_external_plugin() {
         id: "my-plugin".to_string(),
         name: "My Plugin Updated".to_string(),
         version: "0.2.0".to_string(),
-        enabled: true,
-        running: true,
+        state: ExternalPluginState::Running,
     });
     assert_eq!(state.external_plugins.len(), 1);
     assert_eq!(state.external_plugins[0].name, "My Plugin Updated");

@@ -18,7 +18,7 @@ use port_plugin_api::{PluginConfig, PluginRegistry};
 use port_term_core::session::Sessions;
 
 use crate::app::plugins::{apply_mouse_policy, read_external_configs};
-use crate::menu::ExternalPluginInfo;
+use crate::menu::{ExternalPluginInfo, ExternalPluginState};
 use crate::view::TerminalView;
 
 /// Lee —o crea— la configuración central y devuelve su ruta con los bloques
@@ -67,8 +67,7 @@ pub(crate) fn start_external_plugins(
                     id: manifest.id,
                     name: manifest.name,
                     version: manifest.version,
-                    enabled: true,
-                    running: true,
+                    state: ExternalPluginState::Running,
                 });
             }
             Err(e) => {
@@ -79,8 +78,7 @@ pub(crate) fn start_external_plugins(
                     version: manifest.version,
                     // La configuración lo deja habilitado, pero el
                     // proceso no arrancó: el menú refleja ambas cosas.
-                    enabled: true,
-                    running: false,
+                    state: ExternalPluginState::EnabledStopped,
                 });
             }
         }
@@ -95,8 +93,7 @@ pub(crate) fn start_external_plugins(
             id: manifest.id,
             name: manifest.name,
             version: manifest.version,
-            enabled: false,
-            running: false,
+            state: ExternalPluginState::Disabled,
         });
     }
     if !running_external.is_empty() {
