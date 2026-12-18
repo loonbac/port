@@ -621,3 +621,115 @@ fn png_dimensions(bytes: &[u8]) -> Option<(usize, usize)> {
     }
     Some((width, height))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin(line: i64, row: usize, column: usize, alternate: bool) -> Origin {
+        Origin {
+            line,
+            row,
+            column,
+            alternate,
+        }
+    }
+
+    fn sixel(width: usize, height: usize) -> Image {
+        Image {
+            width,
+            height,
+            rgba: vec![255; width * height * 4],
+        }
+    }
+
+    #[test]
+    fn sixel_anchors_at_the_cursor_line() {
+        let mut store = Store::new();
+        store.add_sixel(sixel(3, 6), origin(10, 2, 3, false));
+        let visible = store.visible(8, 24);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].row, 2, "ancla en su línea absoluta: 10 - 8");
+        assert_eq!(visible[0].column, 3);
+        assert_eq!((visible[0].columns, visible[0].rows), (1, 1));
+    }
+
+    #[test]
+    fn alternate_screen_anchor_stays_fixed_when_scrolling() {
+        let mut store = Store::new();
+        store.add_sixel(sixel(3, 6), origin(0, 3, 0, true));
+        let visible = store.visible(100, 24);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].row, 3);
+    }
+
+    #[test]
+    fn visible_clips_above_and_below_the_screen() {
+        let mut store = Store::new();
+        // 20 px de alto con celda de 18: ocupa 2 filas desde la línea 10.
+        store.add_sixel(sixel(8, 20), origin(10, 0, 0, false));
+        assert_eq!(
+            store.visible(11, 24)[0].row,
+            -1,
+            "parcialmente arriba se incluye recortada"
+        );
+        assert!(
+            store.visible(12, 24).is_empty(),
+            "ya salió por arriba del todo"
+        );
+        assert!(
+            store.visible(0, 5).is_empty(),
+            "fuera de la pantalla por abajo"
+        );
+    }
+
+    #[test]
+    fn eviction_keeps_the_store_under_the_caps() {
+        let mut store = Store::new();
+        store.insert_image(
+            1,
+            Arc::new(Pixels::Encoded {
+                format: EncodedFormat::Png,
+                bytes: vec![0; 40_000_000],
+            }),
+        );
+        store.insert_image(
+            2,
+            Arc::new(Pixels::Encoded {
+                format: EncodedFormat::Png,
+                bytes: vec![0; 40_000_000],
+            }),
+        );
+        assert!(
+            !store.images.contains_key(&1),
+            "la imagen más vieja se desalojó"
+        );
+        assert!(store.images.contains_key(&2));
+        assert!(store.total <= MAX_TOTAL_BYTES);
+
+        let mut store = Store::new();
+        store.insert_image(
+            1,
+            Arc::new(Pixels::Rgba {
+                width: 1,
+                height: 1,
+                data: vec![0; 4],
+            }),
+        );
+        store.place(1, None, origin(999, 0, 0, false), 0, 0, 0, Some(1), Some(1));
+        for _ in 0..MAX_PLACEMENTS - 1 {
+            store.place(1, None, origin(0, 0, 0, false), 0, 0, 0, Some(1), Some(1));
+        }
+        assert_eq!(store.placements.len(), MAX_PLACEMENTS);
+        store.place(1, None, origin(1, 0, 0, false), 0, 0, 0, Some(1), Some(1));
+        assert_eq!(store.placements.len(), MAX_PLACEMENTS);
+        assert!(
+            !store
+                .placements
+                .iter()
+                .any(|p| matches!(p.anchor, Anchor::Line(999))),
+            "la colocación más vieja salió primero"
+        );
+        assert!(matches!(store.placements[0].anchor, Anchor::Line(0)));
+    }
+}
