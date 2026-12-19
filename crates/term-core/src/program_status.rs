@@ -263,11 +263,6 @@ where
     non_empty[start..].join("\n")
 }
 
-/// Extrae las últimas `max_lines` líneas no vacías de una cadena con saltos de línea.
-pub fn screen_tail_from_text(text: &str, max_lines: usize) -> String {
-    screen_tail_from_lines(text.lines(), max_lines)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,23 +395,5 @@ mod tests {
 
         scanner.advance(b"\x1b]0;recuperado\x07");
         assert_eq!(scanner.title(), "recuperado");
-    }
-
-    #[test]
-    fn screen_tail_sobre_texto_dado() {
-        assert_eq!(screen_tail_from_text("", 5), "");
-        assert_eq!(screen_tail_from_text("linea 1\nlinea 2", 0), "");
-
-        let sample = "linea 1\n\n  linea 2  \n   \nlinea 3\n\n";
-        assert_eq!(
-            screen_tail_from_text(sample, 2),
-            "linea 2\nlinea 3",
-            "debe tomar las últimas 2 no vacías recortadas"
-        );
-        assert_eq!(
-            screen_tail_from_text(sample, 5),
-            "linea 1\nlinea 2\nlinea 3",
-            "debe tomar todas las no vacías si max_lines supera la cantidad"
-        );
     }
 }

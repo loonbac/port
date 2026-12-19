@@ -2,7 +2,7 @@
 mod menu;
 
 use menu::{ExternalPluginInfo, ExternalPluginState, MenuAction, MenuPhase, MenuState};
-use port_term_core::input::Key;
+use port_term_core::Key;
 
 #[test]
 fn test_menu_navigation_and_clamping() {
