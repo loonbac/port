@@ -29,6 +29,10 @@ pub(crate) mod pty;
 pub(crate) mod session;
 pub(crate) mod sysinfo;
 
+// La superficie pública es esta raíz: los submódulos son `pub(crate)`, así
+// que todo ítem `pub` nuevo adentro de un submódulo queda inalcanzable
+// fuera del crate hasta que se re-exporta acá. Si un ítem nuevo no
+// aparece en esta lista, no existe para port-app ni para los plugins.
 pub use frame::{build, CursorShape, Frame, PlacedImage, Rgb, Row, Run, SelectionSpan, Style};
 pub use graphics::kitty::{Command, Delete, Format, Payload, Placement, Transmission};
 pub use graphics::store::{EncodedFormat, Origin, Pixels, Store};

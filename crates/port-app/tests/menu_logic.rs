@@ -299,3 +299,31 @@ fn test_add_or_update_external_plugin() {
     assert_eq!(state.external_plugins[0].name, "My Plugin Updated");
     assert_eq!(state.external_plugins[0].version, "0.2.0");
 }
+
+#[test]
+fn finish_install_after_escape_shows_result_at_state_level() {
+    // El guard anti-reapertura vive en el llamador (`menu_actions` chequea
+    // `is_open()` antes de completar), no en esta transición: a nivel estado,
+    // finish_install siempre entra en Result. Este test fija ese contrato
+    // para que nadie lo "arregle" acá sin mirar el guard.
+    let mut state = MenuState::new();
+    state.open_menu();
+    state.start_adding();
+    state.input_append("https://github.com/u/p");
+    assert_eq!(
+        state.submit_add(),
+        Some("https://github.com/u/p".to_string())
+    );
+    state.press_escape();
+    assert!(
+        !state.is_open(),
+        "escapar durante Installing cierra el menú"
+    );
+    state.finish_install(true, "ok");
+    assert!(
+        matches!(state.phase(), MenuPhase::Result { .. }),
+        "a nivel estado, finish_install entra en Result aunque esté cerrado"
+    );
+    state.dismiss_result();
+    assert!(matches!(state.phase(), MenuPhase::Browsing { .. }));
+}
