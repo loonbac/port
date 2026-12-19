@@ -1,4 +1,4 @@
-//! Tests del contrato de `port_term_core::graphics::kitty`.
+//! Tests del contrato de `graphics::kitty` (módulo interno).
 //!
 //! Verifica el parser de comandos del protocolo Kitty Graphics (`ESC _ G ... ST`),
 //! incluyendo transmisión (inline base64, archivo, temporal), visualización,

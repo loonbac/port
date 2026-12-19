@@ -9,25 +9,25 @@
 //!
 //! Capacidades, cada una con su propia razón para cambiar:
 //!
-//! - [`input`]: traducción de una tecla a los bytes que espera el programa del
+//! - `input`: traducción de una tecla a los bytes que espera el programa del
 //!   otro lado del PTY. Es lógica pura y headless, así que se prueba sola.
-//! - [`overlay`]: capas de depuración que el programa enciende por OSC 556
+//! - `overlay`: capas de depuración que el programa enciende por OSC 556
 //!   (rejilla y HUD). Es estado, no pintura: la UI decide cómo se ve.
-//! - [`frame`]: los datos que la UI necesita para pintar (filas, runs y color).
+//! - `frame`: los datos que la UI necesita para pintar (filas, runs y color).
 //!   Aísla a la UI de los tipos de `alacritty_terminal`.
-//! - [`pty`]: el proceso de shell y su tubería. Adaptador del sistema operativo.
-//! - [`session`]: caso de uso que coordina PTY, rejilla y viewport.
-//! - [`sysinfo`]: lectura de datos del proceso shell (cwd, grupo en primer plano,
+//! - `pty`: el proceso de shell y su tubería. Adaptador del sistema operativo.
+//! - `session`: caso de uso que coordina PTY, rejilla y viewport.
+//! - `sysinfo`: lectura de datos del proceso shell (cwd, grupo en primer plano,
 //!   nombre del ejecutable) aislando las diferencias entre sistemas.
 
-pub mod frame;
-pub mod graphics;
-pub mod input;
-pub mod overlay;
-pub mod program_status;
-pub mod pty;
-pub mod session;
-pub mod sysinfo;
+pub(crate) mod frame;
+pub(crate) mod graphics;
+pub(crate) mod input;
+pub(crate) mod overlay;
+pub(crate) mod program_status;
+pub(crate) mod pty;
+pub(crate) mod session;
+pub(crate) mod sysinfo;
 
 pub use frame::{build, CursorShape, Frame, PlacedImage, Rgb, Row, Run, SelectionSpan, Style};
 pub use graphics::kitty::{Command, Delete, Format, Payload, Placement, Transmission};

@@ -11,9 +11,6 @@ pub mod builder;
 
 pub use builder::{build, build_with};
 
-use alacritty_terminal::event::EventListener;
-use alacritty_terminal::term::Term;
-
 pub use crate::graphics::store::PlacedImage;
 
 /// Color en RGB de 8 bits por canal, independiente de cualquier biblioteca.
@@ -138,12 +135,4 @@ pub struct Frame {
     /// HUD. Viaja en el cuadro para que la UI pinte sin volver a consultar la
     /// sesión, igual que el resto de lo que se dibuja.
     pub debug: crate::overlay::State,
-}
-
-/// Construye un cuadro desde una rejilla de alacritty.
-///
-/// Existe como función libre además de [`build`] para que los tests puedan
-/// llamarla con una rejilla montada a mano, sin PTY ni ventana.
-pub fn frame_of<T: EventListener>(term: &Term<T>) -> Frame {
-    build(term)
 }
