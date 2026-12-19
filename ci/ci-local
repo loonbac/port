@@ -177,6 +177,10 @@ run_remote() {
   git push -q -f --no-verify "ssh://$HOST/~/ci-local/$repo" "$commit:refs/ci-local/head" || return 255
   local clean_cmd="git -C ~/ci-local/'$repo' clean -q -ffdx" w
   for w in $clean_excludes; do clean_cmd+=" $(printf '%q' "$w")"; done
+  # Pre-descarga en el host: adentro del bwrap no hay red (--unshare-net),
+  # así que las dependencias deben estar en la caché de cargo ANTES de
+  # entrar; sin esto, una rev nueva sin cachear hace fallar la corrida
+  # en frío. Mantener en sincronía con el fetch del prepare local.
   ssh -o BatchMode=yes "$HOST" "git -C ~/ci-local/'$repo' checkout -q -f --detach $commit && $clean_cmd && mkdir -p ~/ci-local/'$repo/target' ~/.cargo/registry ~/.cargo/git && cargo fetch --manifest-path ~/ci-local/'$repo'/Cargo.toml --locked && [ \"\$(git -C ~/ci-local/'$repo' rev-parse HEAD^{tree})\" = \"$tree\" ]" || return 255
   build_bwrap_args "$HOME/ci-local/$repo"
   local wrapped="" a
@@ -199,6 +203,8 @@ run_here() {
   git -C "$work" clean -q -ffdx $clean_excludes
   [ -d "$work/target" ] && [ ! -L "$work/target" ] || { rm -rf "$work/target"; mkdir -p "$work/target"; }
   mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
+  # Pre-descarga en el host (ver run_remote): sin red adentro del sandbox,
+  # lo no cacheado se fetchea acá antes de entrar a bwrap.
   (cd "$work" && cargo fetch --locked)
   [ "$(git -C "$work" rev-parse HEAD^{tree})" = "$tree" ] || die "prepare failed: work copy tree mismatch"
   build_bwrap_args "$work"

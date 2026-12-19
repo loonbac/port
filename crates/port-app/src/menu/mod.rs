@@ -290,6 +290,10 @@ impl MenuState {
     }
 
     /// Concluye la instalación y transiciona al estado `Result`.
+    ///
+    /// Es incondicional: pasar a `Result` cuenta como menú abierto. Quien
+    /// completa una instalación en segundo plano debe chequear `is_open()`
+    /// antes (ver `menu_actions`), o el menú escapado se reabriría solo.
     pub fn finish_install(&mut self, success: bool, message: impl Into<String>) {
         self.phase = MenuPhase::Result {
             success,
