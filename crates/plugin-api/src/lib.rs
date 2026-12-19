@@ -45,5 +45,6 @@ pub use services::{Arg, Ret, Service, ServiceError, Services};
 // que un plugin in-process dependa solo de este crate (el contrato),
 // nunca de los módulos internos de `port-term-core`.
 pub use port_term_core::{
-    CursorShape, Frame, GridSize, Key, MousePolicy, PtyConfig, Rgb, RunningApp,
+    CursorShape, Frame, GridSize, Key, MousePolicy, PlacedImage, PtyConfig, Rgb, Row, Run,
+    RunningApp, SelectionSpan, Style,
 };
