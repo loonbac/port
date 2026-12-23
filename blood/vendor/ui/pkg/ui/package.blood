@@ -26,10 +26,15 @@ Package {
         // Optional Linux desktop libraries emitted via ELF `.deplibs` (`UI_LINUX_DEP_LIB`) only
         // when their headers exist via `__has_include`. `optional=<lib>` allowlists `.deplibs`
         // entries without forcing `-l<lib>` on headless builds where the headers/libs are absent.
+        // Vendored dev headers (wayland/xcb/xkbcommon/freetype/fontconfig/harfbuzz) live under
+        // linux/third_party/headers/ so Blood's sandbox can see them (nix store paths are outside
+        // the package root). webgpu/wgpu headers are not vendored (no wgpu-native in nix store),
+        // so UI_LINUX_HAS_WGPU stays 0 and wgpu_linux.c compiles its no-WGPU stubs (small patch
+        // recorded in L20).
         linux: Link {
             c_sources: ["linux/shell_linux.c", "linux/wgpu_linux.c", "linux/text_linux.c", "linux/a11y_linux.c", "linux/protocols_linux.c"]
-            include_dirs: ["linux", "linux/third_party", "mac"]
-            c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/local/include"]
+            include_dirs: ["linux", "linux/third_party", "linux/third_party/headers", "linux/third_party/headers/freetype2", "mac"]
+            c_flags: ["-std=c23"]
             libs: [
                 "m",
                 "optional=wayland-client",
@@ -42,7 +47,7 @@ Package {
                 "optional=freetype",
                 "optional=dbus-1",
             ]
-            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+            ld_flags: ["-Llinux/third_party/libs", "-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
         }
         // Zero-external-DLL Windows native desktop shell: owned D3D12 + DirectWrite + Win32/DComp + UIA.
         windows: Link {

@@ -2126,6 +2126,50 @@ float ui_text_measure(
     errno = ENOSYS;
     return 0.0f;
 }
+bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]) {
+    (void)t; (void)size_pt; (void)face; (void)out;
+    return false;
+}
+UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
+    (void)surf; (void)width_pt; (void)height_pt; (void)scale;
+    errno = ENOSYS;
+    return NULL;
+}
+void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
+    (void)g; (void)width_pt; (void)height_pt; (void)scale;
+}
+uint64_t ui_gpu_render_scene(
+    UiGpu *g,
+    const TriInst *tris, uint32_t tri_count,
+    const QuadInst *quads, uint32_t quad_count,
+    const TextRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    const StrokeInst *strokes, uint32_t stroke_count,
+    const ImageInst *images, uint32_t image_count,
+    const ClipRect *clips, uint32_t clip_count,
+    float sidebar_w_pt
+) {
+    (void)g; (void)tris; (void)tri_count; (void)quads; (void)quad_count;
+    (void)runs; (void)run_count; (void)text_bytes; (void)text_len;
+    (void)strokes; (void)stroke_count; (void)images; (void)image_count;
+    (void)clips; (void)clip_count; (void)sidebar_w_pt;
+    errno = ENOSYS;
+    return 0u;
+}
+bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
+    (void)g; (void)face; (void)spec; (void)spec_len; (void)weight;
+    return false;
+}
+uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
+    (void)g; (void)image; (void)rgba; (void)len; (void)w; (void)h;
+    return 0u;
+}
+void ui_gpu_release_image(UiGpu *g, uint32_t image) { (void)g; (void)image; }
+UiText *ui_gpu_text(UiGpu *g) { (void)g; return NULL; }
+bool ui_gpu_save_png(UiGpu *g, const char *path) { (void)g; (void)path; errno = ENOSYS; return false; }
+bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) { (void)g; (void)fn; (void)ctx; return false; }
+uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) { (void)g; (void)dst; (void)dst_cap; errno = ENOSYS; return 0u; }
+void ui_gpu_destroy(UiGpu *g) { (void)g; }
 #endif
 
 uint64_t ui_gpu_render(
