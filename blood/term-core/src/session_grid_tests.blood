@@ -1,0 +1,150 @@
+//! Grid state (scrollback, viewport, alternate screen) and session manager tests.
+
+namespace port.term_core.session_grid_tests
+
+test "scrolling grows the offset and going down returns to the bottom" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        port.term_core.session_test_helpers.fill_history(mut s, 40)
+        assert s.frame().display_offset == 0u64
+        s.scroll(3)
+        assert s.frame().display_offset == 3u64
+        s.scroll(-2)
+        assert s.frame().display_offset == 1u64
+        s.scroll(-100)
+        assert s.frame().display_offset == 0u64
+        let _ = s.kill_and_close()
+    }
+}
+
+test "new output preserves the scrolled view in history" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        port.term_core.session_test_helpers.fill_history(mut s, 40)
+        s.scroll(5)
+        assert s.frame().display_offset == 5u64
+        let vista = port.term_core.session_test_helpers.text_of(mut s)
+        let _ = try { s.write("echo linea-nueva\n")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 1000)
+        assert s.frame().display_offset > 0u64
+        assert port.term_core.session_test_helpers.text_of(mut s) == vista
+        s.scroll(-100)
+        assert s.frame().display_offset == 0u64
+        let text = port.term_core.session_test_helpers.text_of(mut s)
+        assert text.contains("linea-nueva")
+        let _ = s.kill_and_close()
+    }
+}
+
+test "alternate screen without reports has no history to scroll" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        port.term_core.session_test_helpers.fill_history(mut s, 40)
+        assert s.wheel(3, port.term_core.session_selection.CellPos.new(5, 3), false)
+        assert s.frame().display_offset == 3u64
+        s.scroll(-100)
+        let _ = try { s.write("printf '\\033[?1049h'\n")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 1000)
+        assert s.wheel(3, port.term_core.session_selection.CellPos.new(5, 3), false)
+        assert s.frame().display_offset == 0u64
+        let _ = s.kill_and_close()
+    }
+}
+
+test "session manager manages multiple isolated spaces" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let m = port.term_core.session.SessionManager.new(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 10),
+        )?
+        assert m.len() == 1u64
+        assert m.active_index() == 0u64
+        let _ = try { m.write("echo SESION_CERO\n")? } catch { _ => {} }
+        std.time.sleep(std.time.millis(150))
+        let _ = m.pump()
+        assert port.term_core.session_test_helpers.frame_text(m.frame()).contains("SESION_CERO")
+        let new_idx = try { m.spawn_session()? } catch { _ => 999u64 }
+        assert new_idx == 1u64
+        assert m.len() == 2u64
+        assert m.active_index() == 1u64
+        let _ = try { m.write("echo SESION_UNO\n")? } catch { _ => {} }
+        std.time.sleep(std.time.millis(150))
+        let _ = m.pump()
+        let frame1 = port.term_core.session_test_helpers.frame_text(m.frame())
+        assert frame1.contains("SESION_UNO")
+        assert !frame1.contains("SESION_CERO")
+        assert m.select(0)
+        assert m.active_index() == 0u64
+        let back0 = port.term_core.session_test_helpers.frame_text(m.frame())
+        assert back0.contains("SESION_CERO")
+        assert !back0.contains("SESION_UNO")
+        let s2 = try { m.spawn_session()? } catch { _ => 999u64 }
+        assert s2 == 2u64
+        assert m.len() == 3u64
+        assert m.close(1)
+        assert m.len() == 2u64
+        assert m.select(2)
+        assert m.active_id() == 2u64
+        m.close_all()
+    }
+}
+
+test "a shell that exits is reaped and the manager empties" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let m = port.term_core.session.SessionManager.new(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 10),
+        )?
+        assert m.len() == 1u64
+        let _ = try { m.write("exit\n")? } catch { _ => {} }
+        let reaped: Vec<u64> = []
+        for _ in 0..60 {
+            let _ = m.pump()
+            let exited = m.reap_exited()
+            if exited.len() > 0 {
+                reaped = exited
+                break
+            }
+            std.time.sleep(std.time.millis(25))
+        }
+        assert reaped.len() == 1u64 && reaped[0] == 0u64
+        assert m.is_empty()
+        m.close_all()
+    }
+}
+
+test "reaping keeps the other sessions alive" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let m = port.term_core.session.SessionManager.new(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 10),
+        )?
+        let second = try { m.spawn_session()? } catch { _ => 999u64 }
+        assert m.len() == 2u64
+        assert m.select(0)
+        let _ = try { m.write("exit\n")? } catch { _ => {} }
+        let reaped: Vec<u64> = []
+        for _ in 0..60 {
+            let _ = m.pump()
+            let exited = m.reap_exited()
+            if exited.len() > 0 {
+                reaped = exited
+                break
+            }
+            std.time.sleep(std.time.millis(25))
+        }
+        assert reaped.len() == 1u64 && reaped[0] == 0u64
+        assert m.len() == 1u64
+        assert m.active_id() == second
+        m.close_all()
+    }
+}

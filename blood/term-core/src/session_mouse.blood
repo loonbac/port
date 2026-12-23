@@ -1,0 +1,173 @@
+//! Mouse protocol and policy.
+//!
+//! Encodes press, release and motion as SGR reports and decides, from the
+//! modes the program asked for and the `MousePolicy`, whether the gesture
+//! belongs to the program or stays for PORT's local selection. The pure
+//! functions allow verifying exact bytes and mode gating without a PTY.
+
+namespace port.term_core.session_mouse
+
+/// Mouse button forwarded to the program.
+@derive(Eq, Copy)
+pub enum MouseButton {
+    Left
+    Middle
+    Right
+}
+
+/// Base code of the button in the SGR protocol: 0, 1 and 2.
+pub fn MouseButton.code(b: MouseButton) -> u8 {
+    match b {
+        .Left => 0u8
+        .Middle => 1u8
+        .Right => 2u8
+    }
+}
+
+/// Modifiers accompanying a mouse event.
+@derive(Eq, Copy)
+pub struct MouseModifiers {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+}
+
+/// Mouse and selection policy of a session.
+///
+/// Defaults are PORT's behavior as-is: full forwarding of the modes the
+/// program asks for and local selection with Shift as the emergency exit.
+///
+/// The selection fields (`copy_on_select`, `word_on_double_click`,
+/// `line_on_triple_click`, `highlight` and `highlight_opacity`) do not change
+/// core behavior: the core only stores and returns them for the UI.
+@derive(Copy)
+pub struct MousePolicy {
+    /// Forward clicks and releases to the program that asked for reports.
+    pub forward_clicks: bool
+    /// Forward drag (mode 1002) while a button is held.
+    pub forward_drag: bool
+    /// Forward all motion (mode 1003), with or without a held button.
+    pub forward_motion: bool
+    /// Shift returns the gesture to local selection. Disabled, Shift is
+    /// forwarded like any other modifier.
+    pub shift_selects: bool
+    /// Copy the selection on release. Read by the UI.
+    pub copy_on_select: bool
+    /// Double click selects the word under the pointer. Read by the UI.
+    pub word_on_double_click: bool
+    /// Triple click selects the whole line. Read by the UI.
+    pub line_on_triple_click: bool
+    /// Selection highlight color. Read by the UI.
+    pub highlight: port.term_core.frame.Rgb
+    /// Selection highlight opacity, 0.0 to 1.0. Read by the UI.
+    pub highlight_opacity: f32
+}
+
+pub fn MousePolicy.default() -> MousePolicy {
+    MousePolicy {
+        forward_clicks: true,
+        forward_drag: true,
+        forward_motion: true,
+        shift_selects: true,
+        copy_on_select: true,
+        word_on_double_click: true,
+        line_on_triple_click: true,
+        highlight: port.term_core.frame.Rgb.new(0x58, 0xa6, 0xff),
+        highlight_opacity: 0.35,
+    }
+}
+
+/// `true` if the program asked for mouse reports in any of its modes.
+///
+/// Modes 1000 (clicks), 1002 (drag) and 1003 (all motion) are mutually
+/// exclusive in the grid, but all three mean the mouse belongs to the program.
+pub fn buttons_are_reported(modes: vt.Modes) -> bool {
+    match modes.mouse_tracking {
+        .Normal | .Button | .Any => true,
+        _ => false,
+    }
+}
+
+/// Modifier bits added to the button code in the SGR report:
+/// Shift 4, Alt 8, Ctrl 16.
+pub fn modifier_bits(mods: MouseModifiers) -> u8 {
+    let bits = 0u8
+    if mods.shift { bits |= 4u8 }
+    if mods.alt { bits |= 8u8 }
+    if mods.ctrl { bits |= 16u8 }
+    bits
+}
+
+/// Encode an SGR mouse report: `ESC[<code;col;row` plus `M` for press or
+/// motion and `m` for release.
+pub fn sgr_mouse_report(
+    code: u8,
+    cell: port.term_core.session_selection.CellPos,
+    released: bool,
+) -> str {
+    let out = "\x1b[<"
+    out.push_u64(code.to_u64())
+    out.push(";")
+    out.push_u64(cell.column.to_u64())
+    out.push(";")
+    out.push_u64(cell.row.to_u64())
+    if released {
+        out.push("m")
+    } else {
+        out.push("M")
+    }
+    out
+}
+
+/// SGR code of a button press or release, or `None` if the gesture does not
+/// belong to the program.
+pub fn press_code(
+    policy: MousePolicy,
+    modes: vt.Modes,
+    button: MouseButton,
+    mods: MouseModifiers,
+) -> Option<u8> {
+    if (policy.shift_selects && mods.shift)
+        || !policy.forward_clicks
+        || !buttons_are_reported(modes)
+    {
+        return .None
+    }
+    .Some(button.code() | modifier_bits(mods))
+}
+
+/// Base code of a motion, or `None` if the motion is not forwarded.
+pub fn motion_base_code(
+    policy: MousePolicy,
+    modes: vt.Modes,
+    held: Option<MouseButton>,
+) -> Option<u8> {
+    let all_motion = modes.mouse_tracking is .Any
+    if all_motion {
+        if !policy.forward_motion {
+            return .None
+        }
+    } else if !(modes.mouse_tracking is .Button) || held is .None || !policy.forward_drag {
+        return .None
+    }
+    match held {
+        .Some(button) => .Some(button.code() + 32u8)
+        .None => .Some(35u8)
+    }
+}
+
+/// Full SGR code of a motion, or `None` if the gesture belongs to PORT.
+pub fn motion_code(
+    policy: MousePolicy,
+    modes: vt.Modes,
+    held: Option<MouseButton>,
+    mods: MouseModifiers,
+) -> Option<u8> {
+    if policy.shift_selects && mods.shift {
+        return .None
+    }
+    match motion_base_code(policy, modes, held) {
+        .Some(base) => .Some(base | modifier_bits(mods))
+        .None => .None
+    }
+}

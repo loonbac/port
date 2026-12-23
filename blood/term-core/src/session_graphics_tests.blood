@@ -1,0 +1,132 @@
+//! Images in the grid: sixel and kitty graphics end to end (session_contract/graphics.rs).
+
+namespace port.term_core.session_graphics_tests
+
+priv const SIXEL: str = "\x1bPq#0;2;100;0;0#0@A_\x1b\\"
+
+priv fn raw_cat(extra: str) -> port.term_core.pty.PtyConfig {
+    let script = "stty -icanon -echo 2>/dev/null; ${extra}cat"
+    port.term_core.pty.PtyConfig {
+        command: "/bin/sh",
+        args: ["-c", script],
+        cwd: .None,
+        env: [],
+    }
+}
+
+priv fn started(
+    extra: str,
+) -> port.term_core.session.Session needs { pty.PtySys, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let s = port.term_core.session.Session.spawn(
+        raw_cat(extra),
+        port.term_core.session.GridSize.new(40, 10),
+    )?
+    std.time.sleep(std.time.millis(300))
+    let _ = s.pump()
+    s
+}
+
+test "sixel output appears in the frame" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("")?
+        let _ = try { s.write(SIXEL)? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let frame = s.frame()
+        assert frame.images.len() == 1u64
+        let image = frame.images[0]
+        assert image.row == 0i32
+        assert image.column == 0u64
+        assert image.columns == 1u64
+        assert image.rows == 1u64
+        match image.pixels {
+            .Rgba { width, height, data } => {
+                assert width == 3u64 && height == 6u64
+                assert data[0] == 255u8 && data[1] == 0u8 && data[2] == 0u8 && data[3] == 255u8
+            }
+            _ => assert false
+        }
+        let text = port.term_core.session_test_helpers.text_of(mut s)
+        assert text.trim().len() == 0u64
+        let _ = s.kill_and_close()
+    }
+}
+
+test "kitty transmit and display appears in the frame" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("")?
+        let _ = try { s.write("\x1b_Ga=T,f=24,s=1,v=1,i=7;/wAA\x1b\\")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let frame = s.frame()
+        assert frame.images.len() == 1u64
+        let image = frame.images[0]
+        assert image.image == 7u32
+        assert image.row == 0i32
+        match image.pixels {
+            .Rgba { width, height, data } => {
+                assert width == 1u64 && height == 1u64
+                assert data[0] == 255u8 && data[1] == 0u8 && data[2] == 0u8 && data[3] == 255u8
+            }
+            _ => assert false
+        }
+        let _ = s.kill_and_close()
+    }
+}
+
+test "a kitty query is answered on the pty" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("printf '\\033_Ga=q,i=1\\033\\\\'; head -c 11 2>/dev/null | od -An -tx1; ")?
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 30, 500)
+        let text = port.term_core.session_test_helpers.text_of(mut s)
+        let compact = text.replace(" ", "").replace("\n", "").replace("\t", "")
+        assert compact.contains("4f4b")
+        let _ = s.kill_and_close()
+    }
+}
+
+test "deleting an image removes it from the frame" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("")?
+        let _ = try { s.write("\x1b_Ga=T,f=24,s=1,v=1,i=9;/wAA\x1b\\")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        assert s.frame().images.len() == 1u64
+        let _ = try { s.write("\x1b_Ga=d,d=i,i=9\x1b\\")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        assert s.frame().images.len() == 0u64
+        let _ = s.kill_and_close()
+    }
+}
+
+test "an image scrolls up with the text" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("")?
+        let _ = try { s.write("\n\n\n\n\n\n\n\n\n")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let _ = try { s.write(SIXEL)? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let before = s.frame().images[0].row
+        assert before == 8i32
+        let _ = try { s.write("\n")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let after = s.frame().images[0].row
+        assert after == 7i32
+        let _ = s.kill_and_close()
+    }
+}
+
+test "on the alternate screen the image stays put" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("printf '\\033[?1049h'; ")?
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let _ = try { s.write("\n\n\n")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let _ = try { s.write(SIXEL)? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let before = s.frame().images[0].row
+        assert before == 3i32
+        let _ = try { s.write("\n\n\n\n\n\n\n")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let after = s.frame().images[0].row
+        assert after == before
+        let _ = s.kill_and_close()
+    }
+}

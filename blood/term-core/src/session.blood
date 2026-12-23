@@ -32,9 +32,10 @@ pub struct Session {
     line_origin: i64
     last_history: u64
     dirty: bool
+    mouse_policy: port.term_core.session_mouse.MousePolicy
 }
 
-pub const SESSION_PUMP_BUDGET_BYTES: u64 = 262144
+pub const SESSION_PUMP_BUDGET_BYTES: u64 = 1024 * 1024
 
 /// Spawn a new session running `config` at `size`.
 pub fn Session.spawn(
@@ -55,6 +56,7 @@ pub fn Session.spawn(
         line_origin: 0i64,
         last_history: 0u64,
         dirty: true,
+        mouse_policy: port.term_core.session_mouse.MousePolicy.default(),
     }
 }
 
@@ -160,11 +162,15 @@ priv fn build_snapshot(s: Session) -> port.term_core.frame.GridSnapshot {
 }
 
 /// Build a `Frame` snapshot for the UI.
-pub fn Session.frame(s: Session) -> port.term_core.frame.Frame needs { std.sys.Fs } {
+pub fn Session.frame(mut s: Session) -> port.term_core.frame.Frame needs { std.sys.Fs } {
+    let history = s.term.scrollback_len()
+    if history > s.last_history {
+        s.line_origin += (history - s.last_history).to_i64()
+    }
+    s.last_history = history
     let snap = build_snapshot(s)
     let modes = s.term.modes()
     let is_alt = modes.screen is .Alternate
-    let offset = s.term.viewport_offset()
     let rows = s.term.rows()
     let images = s.graphics.visible(s.line_origin, rows)
     let frame = port.term_core.frame.build_with(snap, images)
@@ -326,15 +332,124 @@ pub fn Session.scroll(mut s: Session, delta_lines: i64) {
 }
 
 /// Scroll via mouse wheel at `pos`.
-pub fn Session.wheel(mut s: Session, delta_lines: i64, _pos: port.term_core.session_selection.CellPos, _alt_scroll: bool) -> bool {
-    if s.term.modes().screen is .Alternate {
+pub fn Session.wheel(
+    mut s: Session,
+    lines: i64,
+    cell: port.term_core.session_selection.CellPos,
+    shift_held: bool,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    if lines == 0 {
         return false
     }
-    let before = s.term.viewport_offset()
-    s.term.scroll(.Delta(delta_lines))
-    let after = s.term.viewport_offset()
-    s.dirty = true
-    before != after
+    if !shift_held && s.mouse_reporting() {
+        let code: u8 = if lines > 0 { 64u8 } else { 65u8 }
+        let report = port.term_core.session_mouse.sgr_mouse_report(code, cell, false)
+        let _ = try { s.pty.write(report)? } catch { _ => {} }
+        return true
+    }
+    s.scroll(lines)
+    true
+}
+
+priv fn Session.mouse_reporting(s: Session) -> bool {
+    port.term_core.session_mouse.buttons_are_reported(s.term.modes())
+}
+
+/// Replace this session's mouse and selection policy.
+pub fn Session.set_mouse_policy(mut s: Session, policy: port.term_core.session_mouse.MousePolicy) {
+    s.mouse_policy = policy
+}
+
+/// Current mouse and selection policy.
+pub fn Session.mouse_policy(s: Session) -> port.term_core.session_mouse.MousePolicy {
+    s.mouse_policy
+}
+
+/// Forward a button press to the program. `true` if it was consumed.
+pub fn Session.mouse_press(
+    mut s: Session,
+    button: port.term_core.session_mouse.MouseButton,
+    cell: port.term_core.session_selection.CellPos,
+    mods: port.term_core.session_mouse.MouseModifiers,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let code = port.term_core.session_mouse.press_code(
+        s.mouse_policy,
+        s.term.modes(),
+        button,
+        mods,
+    )
+    let .Some(code) = code else {
+        return false
+    }
+    let report = port.term_core.session_mouse.sgr_mouse_report(code, cell, false)
+    let _ = try { s.pty.write(report)? } catch { _ => {} }
+    true
+}
+
+/// Forward a button release to the program. `true` if it was consumed.
+pub fn Session.mouse_release(
+    mut s: Session,
+    button: port.term_core.session_mouse.MouseButton,
+    cell: port.term_core.session_selection.CellPos,
+    mods: port.term_core.session_mouse.MouseModifiers,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let code = port.term_core.session_mouse.press_code(
+        s.mouse_policy,
+        s.term.modes(),
+        button,
+        mods,
+    )
+    let .Some(code) = code else {
+        return false
+    }
+    let report = port.term_core.session_mouse.sgr_mouse_report(code, cell, true)
+    let _ = try { s.pty.write(report)? } catch { _ => {} }
+    true
+}
+
+/// Forward mouse motion to the program. `true` if it was consumed.
+pub fn Session.mouse_motion(
+    mut s: Session,
+    cell: port.term_core.session_selection.CellPos,
+    held: Option<port.term_core.session_mouse.MouseButton>,
+    mods: port.term_core.session_mouse.MouseModifiers,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let code = port.term_core.session_mouse.motion_code(
+        s.mouse_policy,
+        s.term.modes(),
+        held,
+        mods,
+    )
+    let .Some(code) = code else {
+        return false
+    }
+    let report = port.term_core.session_mouse.sgr_mouse_report(code, cell, false)
+    let _ = try { s.pty.write(report)? } catch { _ => {} }
+    true
+}
+
+/// Grid dimensions of the session.
+pub fn Session.size(s: Session) -> GridSize {
+    s.size
+}
+
+/// Real cell size in pixels, set by the UI.
+pub fn Session.set_cell_size(mut s: Session, width: u64, height: u64) {
+    if s.graphics.set_cell_size(width, height) {
+        s.dirty = true
+    }
+}
+
+/// Debug layers requested by the program via OSC 556.
+pub fn Session.debug_flags(s: Session) -> port.term_core.overlay.Flags {
+    s.program_scanner.overlay()
+}
+
+/// Events accumulated by the grid since the last call.
+pub fn Session.drain_events(mut s: Session) -> Vec<vt.Event> {
+    let out: Vec<vt.Event> = []
+    s.term.drain_events(mut out)
+    out
 }
 
 /// Anchor a selection at viewport cell `pos`.
@@ -430,7 +545,7 @@ pub fn Session.osc_progress(s: Session) -> str {
 }
 
 /// Tail of the last `max_lines` non-empty viewport lines.
-pub fn Session.screen_tail(s: Session, max_lines: u64) -> str needs { std.sys.Fs } {
+pub fn Session.screen_tail(mut s: Session, max_lines: u64) -> str needs { std.sys.Fs } {
     let frame = s.frame()
     let lines: Vec<str> = []
     for r in 0..frame.rows.len() {
@@ -462,6 +577,24 @@ pub fn Session.foreground_app(
     s.pty.foreground_app()
 }
 
+/// Folder name of the shell's current working directory.
+pub fn Session.current_folder_name(
+    s: Session,
+) -> Option<str> needs { port.term_core.sysinfo.PosixSysinfo, std.mem.Arena } {
+    let .Some(path) = s.current_working_directory() else { return .None }
+    let full = path.clone()
+    let end = if full.len() > 1 && full.byte(full.len() - 1) == '/' {
+        full.len() - 1
+    } else {
+        full.len()
+    }
+    let start = try { full.rfind("/")? + 1 } catch { _ => 0u64 }
+    if start >= end {
+        return .None
+    }
+    .Some(full[start..end].clone())
+}
+
 /// Entry in `SessionManager`.
 pub struct SessionEntry {
     pub id: u64
@@ -475,6 +608,7 @@ pub struct SessionManager {
     entries: Vec<SessionEntry>
     active_id: u64
     next_id: u64
+    mouse_policy: port.term_core.session_mouse.MousePolicy
 }
 
 pub fn SessionManager.new(
@@ -489,6 +623,7 @@ pub fn SessionManager.new(
         entries: entries,
         active_id: 0,
         next_id: 1,
+        mouse_policy: port.term_core.session_mouse.MousePolicy.default(),
     }
 }
 
@@ -499,6 +634,7 @@ pub fn SessionManager.spawn_session_with(
     let id = m.next_id
     m.next_id += 1
     let sess = Session.spawn(config, m.size)?
+    sess.set_mouse_policy(m.mouse_policy)
     m.entries.push(SessionEntry { id: id, session: sess })
     m.active_id = id
     id
@@ -513,6 +649,90 @@ pub fn SessionManager.spawn_session_with_env(
         cfg.env.push(extra_env[i].clone())
     }
     m.spawn_session_with(cfg)?
+}
+
+pub fn SessionManager.spawn_session(
+    mut m: SessionManager,
+) -> u64 needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
+    let cfg = m.default_config.clone()
+    m.spawn_session_with(cfg)?
+}
+
+/// Apply a mouse and selection policy to every session and keep it for new ones.
+pub fn SessionManager.set_mouse_policy(
+    mut m: SessionManager,
+    policy: port.term_core.session_mouse.MousePolicy,
+) {
+    m.mouse_policy = policy
+    for i in 0..m.entries.len() {
+        m.entries[i].session.set_mouse_policy(policy)
+    }
+}
+
+/// Remove sessions whose shell already exited. Returns the removed ids.
+pub fn SessionManager.reap_exited(
+    mut m: SessionManager,
+) -> Vec<u64> needs { pty.PtySys, std.os.Libc } {
+    let removed: Vec<u64> = []
+    let i = m.entries.len()
+    while i > 0 {
+        i -= 1
+        if m.entries[i].session.has_exited() {
+            let entry = try { std.Vec.remove(mut m.entries, i)? } catch { _ => continue }
+            let id = entry.id
+            let _ = entry.session.close()
+            removed.push(id)
+        }
+    }
+    removed.reverse()
+    if m.entries.len() > 0 {
+        let active_found = false
+        for j in 0..m.entries.len() {
+            if m.entries[j].id == m.active_id {
+                active_found = true
+            }
+        }
+        if !active_found {
+            m.active_id = m.entries[0].id
+        }
+    }
+    removed
+}
+
+/// Running foreground programs across all sessions.
+pub fn SessionManager.running_apps(
+    mut m: SessionManager,
+) -> Vec<(u64, port.term_core.pty.RunningApp)> needs { std.sys.Fs, port.term_core.sysinfo.PosixSysinfo } {
+    let out: Vec<(u64, port.term_core.pty.RunningApp)> = []
+    for i in 0..m.entries.len() {
+        if m.entries[i].session.foreground_app() is .Some(app) {
+            out.push((m.entries[i].id, app))
+        }
+    }
+    out
+}
+
+pub fn SessionManager.has_running_app(
+    mut m: SessionManager,
+) -> bool needs { std.sys.Fs, port.term_core.sysinfo.PosixSysinfo } {
+    m.running_apps().len() > 0
+}
+
+pub fn SessionManager.size(m: SessionManager) -> GridSize {
+    m.size
+}
+
+pub fn SessionManager.cursor_key_mode(m: SessionManager) -> port.term_core.input.KeyMode {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.cursor_key_mode()
+        }
+    }
+    port.term_core.input.KEY_MODE_NORMAL
+}
+
+pub fn SessionManager.default_style(m: SessionManager) -> port.term_core.frame.Style {
+    port.term_core.frame.Style.plain()
 }
 
 pub fn SessionManager.active_id(m: SessionManager) -> u64 {
@@ -542,6 +762,9 @@ pub fn SessionManager.select(mut m: SessionManager, id: u64) -> bool {
 }
 
 pub fn SessionManager.close(mut m: SessionManager, id: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    if m.entries.len() <= 1 {
+        return false
+    }
     let found_idx: Option<u64> = .None
     for i in 0..m.entries.len() {
         if m.entries[i].id == id {
@@ -603,7 +826,7 @@ pub fn SessionManager.resize_all(
 }
 
 pub fn SessionManager.frame(
-    m: SessionManager,
+    mut m: SessionManager,
 ) -> port.term_core.frame.Frame needs { std.sys.Fs } {
     for i in 0..m.entries.len() {
         if m.entries[i].id == m.active_id {

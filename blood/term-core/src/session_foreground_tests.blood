@@ -1,0 +1,127 @@
+//! Foreground application detection (Linux: /proc and tcgetpgrp).
+
+namespace port.term_core.session_foreground_tests
+
+test "idle terminal reports no foreground app" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 10),
+        )?
+        std.time.sleep(std.time.millis(300))
+        for _ in 0..10 {
+            let _ = s.pump()
+            assert s.foreground_app() is .None
+        }
+        let _ = s.kill_and_close()
+    }
+}
+
+test "a running program becomes the foreground app after two samples" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 10),
+        )?
+        std.time.sleep(std.time.millis(300))
+        let _ = try { s.write("sleep 30\n")? } catch { _ => {} }
+        std.time.sleep(std.time.millis(250))
+        let seen = false
+        for _ in 0..20 {
+            let _ = s.pump()
+            if s.foreground_app() is .Some(app) {
+                assert app.bin == "sleep"
+                seen = true
+                break
+            }
+            std.time.sleep(std.time.millis(30))
+        }
+        assert seen
+        let _ = s.kill_and_close()
+    }
+}
+
+test "a background job is not reported as foreground app" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let cfg = port.term_core.pty.PtyConfig {
+            command: "/bin/sh",
+            args: ["-i"],
+            cwd: .None,
+            env: [],
+        }
+        let s = port.term_core.session.Session.spawn(
+            cfg,
+            port.term_core.session.GridSize.new(60, 10),
+        )?
+        std.time.sleep(std.time.millis(400))
+        let _ = try { s.write("sleep 25 &\n")? } catch { _ => {} }
+        std.time.sleep(std.time.millis(500))
+        for _ in 0..15 {
+            let _ = s.pump()
+            assert s.foreground_app() is .None
+            std.time.sleep(std.time.millis(30))
+        }
+        let _ = s.kill_and_close()
+    }
+}
+
+test "a finished program stops being reported as foreground app" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 10),
+        )?
+        std.time.sleep(std.time.millis(300))
+        let _ = try { s.write("true\n")? } catch { _ => {} }
+        std.time.sleep(std.time.millis(400))
+        let cleared = false
+        for _ in 0..40 {
+            let _ = s.pump()
+            if s.foreground_app() is .None {
+                cleared = true
+                break
+            }
+            std.time.sleep(std.time.millis(30))
+        }
+        assert cleared
+        for _ in 0..20 {
+            let _ = s.pump()
+            assert s.foreground_app() is .None
+        }
+        let _ = s.kill_and_close()
+    }
+}
+
+test "session manager reports running apps across all sessions" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let m = port.term_core.session.SessionManager.new(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 10),
+        )?
+        let _ = m.pump()
+        assert m.running_apps().len() == 0u64
+        assert !m.has_running_app()
+        let _ = try { m.write("sleep 20\n")? } catch { _ => {} }
+        std.time.sleep(std.time.millis(300))
+        let _ = m.pump()
+        let detected = false
+        for _ in 0..20 {
+            if m.has_running_app() {
+                detected = true
+                break
+            }
+            std.time.sleep(std.time.millis(30))
+            let _ = m.pump()
+        }
+        assert detected
+        let running = m.running_apps()
+        let found = false
+        for i in 0..running.len() {
+            if running[i].0 == 0u64 && running[i].1.bin == "sleep" {
+                found = true
+            }
+        }
+        assert found
+        m.close_all()
+    }
+}

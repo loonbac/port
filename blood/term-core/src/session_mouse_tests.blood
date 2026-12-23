@@ -1,0 +1,327 @@
+//! Mouse protocol, policy and SGR report tests.
+
+namespace port.term_core.session_mouse_tests
+
+priv fn modes_with(tracking: vt.MouseTracking) -> vt.Modes {
+    let m = vt.Modes.default()
+    m.mouse_tracking = tracking
+    m
+}
+
+priv fn cell(col: i32, row: i32) -> port.term_core.session_selection.CellPos {
+    port.term_core.session_selection.CellPos.new(col, row)
+}
+
+test "press encodes as sgr report" {
+    assert port.term_core.session_mouse.sgr_mouse_report(0u8, cell(5, 3), false) == "\x1b[<0;5;3M"
+    assert port.term_core.session_mouse.sgr_mouse_report(2u8, cell(1, 1), false) == "\x1b[<2;1;1M"
+}
+
+test "release encodes with lowercase m" {
+    assert port.term_core.session_mouse.sgr_mouse_report(0u8, cell(5, 3), true) == "\x1b[<0;5;3m"
+}
+
+test "each button encodes with its base code" {
+    let modo = modes_with(.Normal)
+    let sin_mods = port.term_core.session_mouse.MouseModifiers {}
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    assert port.term_core.session_mouse.press_code(policy, modo, .Left, sin_mods) is .Some(0u8)
+    assert port.term_core.session_mouse.press_code(policy, modo, .Middle, sin_mods) is .Some(1u8)
+    assert port.term_core.session_mouse.press_code(policy, modo, .Right, sin_mods) is .Some(2u8)
+}
+
+test "modifiers add their bits to the code" {
+    let solo_shift = port.term_core.session_mouse.MouseModifiers { shift: true }
+    let ctrl_alt = port.term_core.session_mouse.MouseModifiers { ctrl: true, alt: true }
+    assert port.term_core.session_mouse.modifier_bits(solo_shift) == 4u8
+    assert port.term_core.session_mouse.modifier_bits(ctrl_alt) == 24u8
+    assert port.term_core.session_mouse.modifier_bits(port.term_core.session_mouse.MouseModifiers {}) == 0u8
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    let code = port.term_core.session_mouse.press_code(policy, modes_with(.Normal), .Right, ctrl_alt)
+    assert code is .Some(26u8)
+    assert port.term_core.session_mouse.sgr_mouse_report(26u8, cell(5, 3), false) == "\x1b[<26;5;3M"
+}
+
+test "shift returns the gesture to local selection" {
+    let modo = modes_with(.Any)
+    let con_shift = port.term_core.session_mouse.MouseModifiers { shift: true }
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    assert port.term_core.session_mouse.press_code(policy, modo, .Left, con_shift) is .None
+    assert port.term_core.session_mouse.motion_code(policy, modo, .Some(.Left), con_shift) is .None
+}
+
+test "motion uses held button plus 32" {
+    let modo = modes_with(.Any)
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .Some(.Left)) is .Some(32u8)
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .Some(.Middle)) is .Some(33u8)
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .Some(.Right)) is .Some(34u8)
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .None) is .Some(35u8)
+    let sin_mods = port.term_core.session_mouse.MouseModifiers {}
+    assert port.term_core.session_mouse.motion_code(policy, modo, .None, sin_mods) is .Some(35u8)
+    assert port.term_core.session_mouse.sgr_mouse_report(35u8, cell(2, 4), false) == "\x1b[<35;2;4M"
+}
+
+test "with clicks only motion is not forwarded" {
+    let modo = modes_with(.Normal)
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    let sin_mods = port.term_core.session_mouse.MouseModifiers {}
+    assert port.term_core.session_mouse.press_code(policy, modo, .Left, sin_mods) is .Some(0u8)
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .Some(.Left)) is .None
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .None) is .None
+}
+
+test "with drag mode motion needs a held button" {
+    let modo = modes_with(.Button)
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .Some(.Left)) is .Some(32u8)
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .None) is .None
+}
+
+test "with all motion bare move is forwarded" {
+    let modo = modes_with(.Any)
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .None) is .Some(35u8)
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .Some(.Right)) is .Some(34u8)
+}
+
+test "without mouse reports the gesture does not leave" {
+    let modo = vt.Modes.default()
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    let sin_mods = port.term_core.session_mouse.MouseModifiers {}
+    assert !port.term_core.session_mouse.buttons_are_reported(modo)
+    assert port.term_core.session_mouse.press_code(policy, modo, .Left, sin_mods) is .None
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .Some(.Left)) is .None
+    assert port.term_core.session_mouse.motion_code(policy, modo, .None, sin_mods) is .None
+}
+
+test "default policy is port behavior" {
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    assert policy.forward_clicks
+    assert policy.forward_drag
+    assert policy.forward_motion
+    assert policy.shift_selects
+    assert policy.copy_on_select
+    assert policy.word_on_double_click
+    assert policy.line_on_triple_click
+    assert policy.highlight == port.term_core.frame.Rgb.new(0x58, 0xa6, 0xff)
+    assert policy.highlight_opacity == 0.35
+}
+
+test "with clicks disabled press does not leave but drag keeps its switch" {
+    let base = port.term_core.session_mouse.MousePolicy.default()
+    let policy = port.term_core.session_mouse.MousePolicy {
+        forward_clicks: false,
+        ..base
+    }
+    let modo = modes_with(.Button)
+    let sin_mods = port.term_core.session_mouse.MouseModifiers {}
+    assert port.term_core.session_mouse.press_code(policy, modo, .Left, sin_mods) is .None
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .Some(.Left)) is .Some(32u8)
+}
+
+test "with drag disabled motion with button is not forwarded" {
+    let base = port.term_core.session_mouse.MousePolicy.default()
+    let policy = port.term_core.session_mouse.MousePolicy {
+        forward_drag: false,
+        ..base
+    }
+    let modo = modes_with(.Button)
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .Some(.Left)) is .None
+}
+
+test "with motion disabled mode 1003 is not forwarded" {
+    let base = port.term_core.session_mouse.MousePolicy.default()
+    let policy = port.term_core.session_mouse.MousePolicy {
+        forward_motion: false,
+        ..base
+    }
+    let modo = modes_with(.Any)
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .Some(.Left)) is .None
+    assert port.term_core.session_mouse.motion_base_code(policy, modo, .None) is .None
+}
+
+test "with shift selects active shift is not forwarded" {
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    let modo = modes_with(.Any)
+    let con_shift = port.term_core.session_mouse.MouseModifiers { shift: true }
+    assert policy.shift_selects
+    assert port.term_core.session_mouse.press_code(policy, modo, .Left, con_shift) is .None
+    assert port.term_core.session_mouse.motion_code(policy, modo, .Some(.Left), con_shift) is .None
+}
+
+test "without shift selects shift is forwarded with its bit" {
+    let base = port.term_core.session_mouse.MousePolicy.default()
+    let policy = port.term_core.session_mouse.MousePolicy {
+        shift_selects: false,
+        ..base
+    }
+    let modo = modes_with(.Button)
+    let con_shift = port.term_core.session_mouse.MouseModifiers { shift: true }
+    assert port.term_core.session_mouse.press_code(policy, modo, .Left, con_shift) is .Some(4u8)
+    assert port.term_core.session_mouse.motion_code(policy, modo, .Some(.Left), con_shift) is .Some(36u8)
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end mouse contract (from session_contract/mouse.rs)
+// ---------------------------------------------------------------------------
+
+priv fn plain_shell() -> port.term_core.pty.PtyConfig {
+    port.term_core.pty.PtyConfig { command: "/bin/sh", args: [], cwd: .None, env: [] }
+}
+
+priv fn frame_text(frame: port.term_core.frame.Frame) -> str {
+    let out = ""
+    for r in 0..frame.rows.len() {
+        if r > 0 {
+            out.push_byte('\n')
+        }
+        for k in 0..frame.rows[r].runs.len() {
+            out.push(frame.rows[r].runs[k].text)
+        }
+    }
+    out
+}
+
+priv fn text_of(mut s: port.term_core.session.Session) -> str needs { std.sys.Fs } {
+    frame_text(s.frame())
+}
+
+priv fn pump_until_quiet(
+    mut s: port.term_core.session.Session,
+    quiet_iters: u64,
+    max_iters: u64,
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Host } {
+    let quiet = 0u64
+    let iters = 0u64
+    while iters < max_iters && quiet < quiet_iters {
+        if s.pump() {
+            quiet = 0u64
+        } else {
+            quiet += 1u64
+            std.time.sleep(std.time.millis(10))
+        }
+        iters += 1u64
+    }
+    text_of(mut s)
+}
+
+priv fn fill_history(
+    mut s: port.term_core.session.Session,
+    lines: u64,
+) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Host } {
+    let bytes: Vec<u8> = []
+    for index in 0..lines {
+        let line = "historial-$index\r\n"
+        for i in 0..line.len() {
+            bytes.push(line.byte(i))
+        }
+    }
+    let _ = try { s.write(bytes)? } catch { _ => {} }
+    let _ = pump_until_quiet(mut s, 20, 1000)
+}
+
+priv fn mouse_reporting_shell(alternate_screen: bool) -> port.term_core.pty.PtyConfig {
+    let modos = if alternate_screen {
+        "\\033[?1000h\\033[?1006h\\033[?1049h"
+    } else {
+        "\\033[?1000h\\033[?1006h"
+    }
+    let script = "stty raw -echo; printf '$modos'; cat -v"
+    port.term_core.pty.PtyConfig {
+        command: "/bin/sh",
+        args: ["-c", script],
+        cwd: .None,
+        env: [],
+    }
+}
+
+test "wheel is forwarded to the program when mouse reports are active" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            mouse_reporting_shell(false),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        let _ = pump_until_quiet(mut s, 20, 1000)
+        let celda = cell(5, 3)
+        assert s.wheel(1, celda, false)
+        let text = pump_until_quiet(mut s, 20, 1000)
+        assert text.contains("^[[<64;5;3M")
+        assert s.frame().display_offset == 0u64
+        assert s.wheel(-1, celda, false)
+        let text2 = pump_until_quiet(mut s, 20, 1000)
+        assert text2.contains("^[[<65;5;3M")
+        let _ = s.kill_and_close()
+    }
+}
+
+test "shift plus wheel scrolls history even with reports" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            mouse_reporting_shell(false),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        let _ = pump_until_quiet(mut s, 20, 1000)
+        fill_history(mut s, 40)
+        assert s.wheel(3, cell(5, 3), true)
+        assert s.frame().display_offset == 3u64
+        assert !text_of(mut s).contains("^[[<")
+        let _ = s.kill_and_close()
+    }
+}
+
+test "without mouse reports wheel scrolls history" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            plain_shell(),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        fill_history(mut s, 40)
+        assert s.wheel(3, cell(5, 3), false)
+        assert s.frame().display_offset == 3u64
+        assert !s.wheel(0, cell(5, 3), false)
+        assert s.frame().display_offset == 3u64
+        let _ = s.kill_and_close()
+    }
+}
+
+test "alternate screen forwards wheel if the program asks for reports" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            mouse_reporting_shell(true),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        let _ = pump_until_quiet(mut s, 20, 1000)
+        assert s.wheel(1, cell(5, 3), false)
+        let text = pump_until_quiet(mut s, 20, 1000)
+        assert text.contains("^[[<64;5;3M")
+        let _ = s.kill_and_close()
+    }
+}
+
+test "mouse policy is stored and returned" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            plain_shell(),
+            port.term_core.session.GridSize.new(40, 8),
+        )?
+        let def = port.term_core.session_mouse.MousePolicy.default()
+        let current = s.mouse_policy()
+        assert current.forward_clicks == def.forward_clicks
+        assert current.highlight == def.highlight
+        let policy = port.term_core.session_mouse.MousePolicy {
+            forward_clicks: false,
+            copy_on_select: false,
+            highlight: port.term_core.frame.Rgb.new(1, 2, 3),
+            highlight_opacity: 0.1,
+            ..def
+        }
+        s.set_mouse_policy(policy)
+        let after = s.mouse_policy()
+        assert !after.forward_clicks
+        assert !after.copy_on_select
+        assert after.highlight == port.term_core.frame.Rgb.new(1, 2, 3)
+        assert after.highlight_opacity == 0.1
+        let _ = s.kill_and_close()
+    }
+}

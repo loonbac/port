@@ -1,0 +1,89 @@
+//! Debug layers via OSC 556, end to end (from session_contract/overlay.rs).
+
+namespace port.term_core.session_overlay_contract_tests
+
+priv fn raw_cat() -> port.term_core.pty.PtyConfig {
+    port.term_core.pty.PtyConfig {
+        command: "/bin/sh",
+        args: ["-c", "stty -icanon -echo 2>/dev/null; cat"],
+        cwd: .None,
+        env: [],
+    }
+}
+
+priv fn started() -> port.term_core.session.Session needs { pty.PtySys, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let s = port.term_core.session.Session.spawn(
+        raw_cat(),
+        port.term_core.session.GridSize.new(40, 10),
+    )?
+    std.time.sleep(std.time.millis(300))
+    let _ = s.pump()
+    s
+}
+
+priv fn send(mut s: port.term_core.session.Session, payload: str) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Host } {
+    let sequence = "\x1b]556;$payload\x1b\\"
+    let _ = try { s.write(sequence)? } catch { _ => {} }
+    let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+}
+
+test "the sequence turns on a layer and never reaches the grid" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started()?
+        send(mut s, "hud")
+        let frame = s.frame()
+        assert frame.debug.flags.hud
+        assert !frame.debug.flags.grid
+        let text = port.term_core.session_test_helpers.text_of(mut s)
+        assert !text.contains("556")
+        let _ = s.kill_and_close()
+    }
+}
+
+test "off turns every layer off again" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started()?
+        send(mut s, "all")
+        let f1 = s.frame()
+        assert f1.debug.flags.hud && f1.debug.flags.grid
+        send(mut s, "off")
+        let f2 = s.frame()
+        assert !f2.debug.flags.hud && !f2.debug.flags.grid
+        let _ = s.kill_and_close()
+    }
+}
+
+test "the hud reports measured counters" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started()?
+        let _ = try { s.write("\x1bPq#0;2;100;0;0#0@A_\x1b\\")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        send(mut s, "hud")
+        let frame = s.frame()
+        let stats = frame.debug.stats
+        assert stats.columns == 40u64
+        assert stats.rows == 10u64
+        assert stats.images == 1u64
+        assert stats.dropped_bytes == s.dropped_output_bytes()
+        assert !stats.alternate
+        let _ = s.kill_and_close()
+    }
+}
+
+test "without a sequence the frame carries no debug state" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started()?
+        let _ = try { s.write("hola\n")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let frame = s.frame()
+        assert !frame.debug.flags.hud && !frame.debug.flags.grid
+        assert frame.debug.stats.columns == 0u64
+        assert frame.debug.stats.rows == 0u64
+        assert frame.debug.stats.images == 0u64
+        assert frame.debug.stats.pending_bytes == 0u64
+        assert frame.debug.stats.dropped_bytes == 0u64
+        assert frame.debug.stats.scrollback == 0u64
+        assert !frame.debug.stats.alternate
+        let _ = s.kill_and_close()
+    }
+}
