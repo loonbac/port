@@ -167,6 +167,131 @@ test "pack_text_into_keeps_every_scalar" (seed: u64, mut t: std.Tape) {
     assert b is .Some(kb) && kb.text is .Some("b")
 }
 
+priv fn plain_style() -> port.term_core.frame.Style {
+    port.term_core.frame.Style.plain()
+}
+
+priv fn colored(fg: port.term_core.frame.Rgb, bg: port.term_core.frame.Rgb) -> port.term_core.frame.Style {
+    port.term_core.frame.Style {
+        fg: fg,
+        bg: bg,
+        bold: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+    }
+}
+
+test "row_segments_keeps_each_run_style" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let red = colored(port.term_core.frame.Rgb.new(255u8, 0u8, 0u8), port.term_core.frame.RGB_DEFAULT_BG)
+    let row = port.term_core.frame.Row {
+        runs: [run("ab", plain), run("cd", red)],
+    }
+    let segs = port.ui.term_view.row_segments(row, 4u64, .None, 0u64)
+    assert segs.len() == 2u64
+    assert segs[0].text == "ab" && segs[0].style == plain
+    assert segs[1].text == "cd" && segs[1].style == red
+}
+
+test "row_segments_pads_to_columns_with_plain_style" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let red = colored(port.term_core.frame.Rgb.new(255u8, 0u8, 0u8), port.term_core.frame.RGB_DEFAULT_BG)
+    let row = port.term_core.frame.Row { runs: [run("ab", red)] }
+    let segs = port.ui.term_view.row_segments(row, 5u64, .None, 0u64)
+    assert segs.len() == 2u64
+    assert segs[0].text == "ab" && segs[0].style == red
+    assert segs[1].text == "   " && segs[1].style == plain
+    let empty = port.term_core.frame.Row { runs: [] }
+    let segs2 = port.ui.term_view.row_segments(empty, 3u64, .None, 0u64)
+    assert segs2.len() == 1u64
+    assert segs2[0].text == "   " && segs2[0].style == plain
+}
+
+test "row_segments_splits_cursor_cell_with_swapped_colors" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let row = port.term_core.frame.Row { runs: [run("abcd", plain)] }
+    let cur = port.term_core.frame.Cursor {
+        row: 0u64,
+        column: 2u64,
+        shape: port.term_core.frame.CursorShape.Block,
+        visible: true,
+    }
+    let segs = port.ui.term_view.row_segments(row, 4u64, .Some(cur), 0u64)
+    assert segs.len() == 3u64
+    assert segs[0].text == "ab" && segs[0].style == plain
+    assert segs[1].text == "c"
+    assert segs[1].style.fg == plain.bg && segs[1].style.bg == plain.fg
+    assert segs[2].text == "d" && segs[2].style == plain
+}
+
+test "row_segments_ignores_hidden_or_other_row_cursor" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let row = port.term_core.frame.Row { runs: [run("abcd", plain)] }
+    let hidden = port.term_core.frame.Cursor {
+        row: 0u64,
+        column: 2u64,
+        shape: port.term_core.frame.CursorShape.Hidden,
+        visible: false,
+    }
+    let segs = port.ui.term_view.row_segments(row, 4u64, .Some(hidden), 0u64)
+    assert segs.len() == 1u64
+    assert segs[0].text == "abcd" && segs[0].style == plain
+    let other = port.term_core.frame.Cursor {
+        row: 3u64,
+        column: 2u64,
+        shape: port.term_core.frame.CursorShape.Block,
+        visible: true,
+    }
+    let segs2 = port.ui.term_view.row_segments(row, 4u64, .Some(other), 0u64)
+    assert segs2.len() == 1u64
+}
+
+test "row_segments_beam_marks_cursor_with_plain_colors" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let row = port.term_core.frame.Row { runs: [run("ab", plain)] }
+    let cur = port.term_core.frame.Cursor {
+        row: 0u64,
+        column: 1u64,
+        shape: port.term_core.frame.CursorShape.Beam,
+        visible: true,
+    }
+    let segs = port.ui.term_view.row_segments(row, 2u64, .Some(cur), 0u64)
+    assert segs.len() == 2u64
+    assert segs[0].text == "a" && segs[0].style == plain
+    assert segs[1].text == "b"
+    assert segs[1].style.bg == plain.fg
+    assert segs[1].style.fg == plain.bg
+}
+
+test "wheel_lines_sign_follows_terminal_scroll" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.term_view.wheel_lines(-1.0) == 1i64
+    assert port.ui.term_view.wheel_lines(1.0) == -1i64
+    assert port.ui.term_view.wheel_lines(-3.0) == 3i64
+    assert port.ui.term_view.wheel_lines(0.0) == 0i64
+}
+
+test "pointer_cell_maps_points_to_one_based_cell" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let c = port.ui.term_view.pointer_cell(10.0, 10.0, 10.0, 7.8, 17.55)
+    assert c.column == 1u16 && c.row == 1u16
+    let c2 = port.ui.term_view.pointer_cell(10.0 + 7.8 + 1.0, 10.0 + 17.55 + 1.0, 10.0, 7.8, 17.55)
+    assert c2.column == 2u16 && c2.row == 2u16
+}
+
 test "pack_keyin_rejects_function_keys_out_of_range" (seed: u64, mut t: std.Tape) {
     assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 1u8 }, ui.Mods {}, false) != 0u32
     assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 12u8 }, ui.Mods {}, false) != 0u32

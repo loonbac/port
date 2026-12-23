@@ -29,3 +29,25 @@ test "cell_to_abs_point_maps_viewport_and_scrollback" {
     )
     assert p1.abs_row == 95 && p1.col == 3
 }
+
+test "session_manager_forwards_scroll_and_selection" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let m = port.term_core.session.SessionManager.new(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        let pos = port.term_core.session_selection.CellPos.new(1, 1)
+        assert m.scroll(2)
+        assert m.frame().display_offset == 0u64
+        assert m.wheel(0, pos, false) == false
+        assert m.wheel(3, pos, false)
+        assert m.frame().display_offset == 0u64
+        m.select_start(pos)
+        let moved = port.term_core.session_selection.CellPos.new(4, 1)
+        m.select_update(moved)
+        let _ = m.selected_text()
+        m.clear_selection()
+        assert m.selected_text().len() == 0u64
+        m.close_all()
+    }
+}

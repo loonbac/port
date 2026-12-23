@@ -11,32 +11,33 @@
 //!   The handle is a plain `u64`; the box is consumed with `box_into_inner`
 //!   and `SessionManager.close_all()` on every exit path.
 //! - Draw: `draw(state, mut v)` is pure and renders the cached active-session
-//!   `Frame`, one `v.text` per row (runs joined) inside a gap-0 `v.col`, with
-//!   per-row foreground/background colors mapped to `ui.Color.srgb` and the
-//!   mono face.
-//! - Loop: `run_window` drives `ui.app.Runner.open<ui.app.Main, Msg>()` with
-//!   `r.next(...)`; its shell declares the window and a 16 ms timer
-//!   (`sh.every("tick", 16ms, Msg.Tick)`), so `Msg.Tick` pumps the PTY and
-//!   refreshes the cached frame.
-//! - Input: a root `View.on_input` handler (focus with a click) packs keys as
-//!   `Msg.Key(u32)` and text events as `Msg.Text(str)`; `on` decodes them and
-//!   `send_key` encodes the bytes with `port.term_core.input.encode` and
-//!   writes them to the active session.
-//!   Gap vs bterm: `pkg/ui/terminal` is not used, so there is no IME/IME
-//!   commit, mouse reporting, selection/clipboard, or cursor cell painting yet.
-//!   pkg/ui's own `ui.app.run` polls the window, routes host events into the
-//!   scene, and runs `draw`/`on`; bterm additionally translates raw
-//!   `HostEvent`s through `ui.terminal.translate_host_event` into `PaneInput`
-//!   (mouse, wheel, shortcuts, IME) and paints cells with `ui.terminal.view_pane`.
+//!   `Frame` as one `v.row` per terminal row, one `v.text` per styled segment
+//!   (per-run styles from `term_view.row_segments`, cursor cell swapped/marked,
+//!   plain-styled spacer padded to `frame.columns`).
+//! - Input: a root `View.on_input` handler packs keys as `Msg.Key(u32)`, text
+//!   as `Msg.Text(str)`, wheel as `Msg.Wheel(i64)` (sign flipped to terminal
+//!   scroll: positive = up into history), and pointer press/move/release as
+//!   `Msg.SelectStart/SelectUpdate/SelectEnd` (1-based cell from
+//!   `term_view.pointer_cell`). `on` decodes keys with `port.term_core.input.encode`
+//!   and writes them to the active session, scrolls via `SessionManager.wheel`,
+//!   and drives `SessionManager.select_start/select_update/selected_text`.
+//!   Gap vs bterm: `pkg/ui/terminal` is not used, so there is no IME preedit/commit,
+//!   mouse reporting, or clipboard copy (selection text is read but not copied:
+//!   `Window.clipboard_write` needs a `ui.Window` handle `update` does not receive).
 
 namespace port.ui.main
 
-/// UI messages: timer tick, packed key input, committed text, clean quit.
+/// UI messages: timer tick, packed key input, committed text, wheel scroll
+/// (terminal lines: positive = up into history), pointer selection, clean quit.
 @derive(Eq)
 pub enum Msg {
     Tick
     Key(u32)
     Text(str)
+    Wheel(i64)
+    SelectStart(u16, u16)
+    SelectUpdate(u16, u16)
+    SelectEnd
     Quit
 }
 
@@ -45,13 +46,21 @@ pub enum Msg {
 pub struct AppState {
     session: u64
     frame: port.term_core.frame.Frame
+    dragging: bool
 }
 
 priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
     port.term_core.pty.PtyConfig.default()
 }
 
-/// Root `View.on_input` handler: turns focused key/text events into `Msg.Key`.
+/// Terminal cell under a pointer event, using the shared metrics and padding.
+priv fn cell_at(e: ui.InputEvent) -> port.term_core.session_selection.CellPos {
+    let m = port.app.metrics.Metrics.new(port.ui.term_view.FONT_SIZE_PT, port.ui.term_view.PAD_PT)
+    port.ui.term_view.pointer_cell(e.x, e.y, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+}
+
+/// Root `View.on_input` handler: turns focused key/text events into `Msg.Key`,
+/// wheel into `Msg.Wheel`, and pointer press/move/release into selection messages.
 priv fn on_term_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
     if e.kind is .Key { key, repeat: _ } {
         let packed = port.ui.term_view.pack_keyin(key, e.mods, false)
@@ -66,9 +75,31 @@ priv fn on_term_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
         }
         return .Send(Msg.Text(text.clone()))
     }
-    if e.kind is .Down { .. } {
-        // Clicking the terminal focuses it so key/text events route here.
+    if e.kind is .Wheel { dx: _, dy, precise: _ } {
+        let lines = port.ui.term_view.wheel_lines(dy)
+        if lines == 0i64 {
+            return .Pass
+        }
+        return .Send(Msg.Wheel(lines))
+    }
+    if e.kind is .Down { button, clicks: _ } {
+        // Left press captures the pointer (focus + drag selection); other
+        // buttons are ignored so key/text events keep routing here.
+        if button is .Left {
+            let cell = cell_at(e)
+            return .Send(Msg.SelectStart(cell.column, cell.row))
+        }
         return .Take
+    }
+    if e.kind is .Move {
+        let cell = cell_at(e)
+        return .Send(Msg.SelectUpdate(cell.column, cell.row))
+    }
+    if e.kind is .Up { button } {
+        if button is .Left {
+            return .Send(Msg.SelectEnd)
+        }
+        return .Pass
     }
     .Pass
 }
@@ -92,13 +123,21 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         let r: u64 = 0
         while r < s.frame.rows.len() {
             let row = s.frame.rows[r]
-            let text = port.ui.term_view.row_line(row, s.frame.columns)
-            let row_style = port.ui.term_view.row_style_ui(row)
-            let row_sid = v.style(row_style)
-            let key = "row"
-            std.text.push_u64(mut key, r)
-            v.text(key, text, row_sid)
-            r += 1
+            let segs = port.ui.term_view.row_segments(row, s.frame.columns, s.frame.cursor, r)
+            let row_key = "row"
+            std.text.push_u64(mut row_key, r)
+            v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                let i = 0u64
+                while i < segs.len() {
+                    let seg = segs[i]
+                    let seg_style = v.style(port.ui.term_view.style_to_ui(seg.style))
+                    let seg_key = "seg"
+                    std.text.push_u64(mut seg_key, i)
+                    v.text(seg_key, seg.text, seg_style)
+                    i += 1u64
+                }
+            }
+            r += 1u64
         }
     }
     v.on_input(|move e| on_term_input(move e))
@@ -122,6 +161,32 @@ priv fn send_key(session: u64, packed: u32) needs { pty.PtySys, std.os.Libc } {
     std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
 }
 
+priv fn send_wheel(session: u64, lines: i64) needs { pty.PtySys, std.os.Libc } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let cell = port.term_core.session_selection.CellPos.new(1, 1)
+    let _ = mgr.wheel(lines, cell, false)
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+}
+
+priv fn select_start(session: u64, column: u16, row: u16) {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    mgr.select_start(port.term_core.session_selection.CellPos { column: column, row: row })
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+}
+
+priv fn select_update(session: u64, column: u16, row: u16) {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    mgr.select_update(port.term_core.session_selection.CellPos { column: column, row: row })
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+}
+
+priv fn select_end(session: u64) -> str {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let text = mgr.selected_text()
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    text
+}
+
 priv fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     match move msg {
         .Tick => {
@@ -139,6 +204,31 @@ priv fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { pty.P
                 send_key(s.session, packed_keys[i])
             }
             s.frame = refresh_frame(s.session)
+        }
+        .Wheel(lines) => {
+            send_wheel(s.session, lines)
+            s.frame = refresh_frame(s.session)
+        }
+        .SelectStart(column, row) => {
+            s.dragging = true
+            select_start(s.session, column, row)
+            s.frame = refresh_frame(s.session)
+        }
+        .SelectUpdate(column, row) => {
+            if s.dragging {
+                select_update(s.session, column, row)
+                s.frame = refresh_frame(s.session)
+            }
+        }
+        .SelectEnd => {
+            if s.dragging {
+                s.dragging = false
+                // Clipboard write needs `ui.WindowHost` and a window handle,
+                // which `update` does not receive; the selected text is read
+                // here and the copy is deferred until the runner exposes one.
+                let _ = select_end(s.session)
+                s.frame = refresh_frame(s.session)
+            }
         }
         .Quit => cmds.quit()
     }
@@ -166,7 +256,7 @@ priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
             return 1u8
         },
     }
-    let state = AppState { session, frame }
+    let state = AppState { session, frame, dragging: false }
     let code = run_window(mut state)
     let closed = std.hot.box_into_inner<port.term_core.session.SessionManager>(session)
     closed.close_all()

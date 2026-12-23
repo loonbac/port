@@ -54,6 +54,157 @@ pub fn row_style_ui(row: port.term_core.frame.Row) -> ui.Style {
 }
 
 // ---------------------------------------------------------------------------
+// Styled row segments (per-run styles + cursor cell + padding)
+// ---------------------------------------------------------------------------
+
+/// One styled piece of a rendered row: `text` drawn with `style`.
+@derive(Eq)
+pub struct Segment {
+    pub text: str
+    pub style: port.term_core.frame.Style
+}
+
+/// Style of the cursor cell: Block swaps fg/bg (classic inverted cursor);
+/// Beam and Underline paint the cell with the cursor color as background.
+pub fn cursor_cell_style(style: port.term_core.frame.Style, shape: port.term_core.frame.CursorShape) -> port.term_core.frame.Style {
+    if shape is .Block {
+        return port.term_core.frame.Style {
+            fg: style.bg,
+            bg: style.fg,
+            bold: style.bold,
+            italic: style.italic,
+            underline: style.underline,
+            reverse: style.reverse,
+        }
+    }
+    port.term_core.frame.Style {
+        fg: style.bg,
+        bg: style.fg,
+        bold: style.bold,
+        italic: style.italic,
+        underline: style.underline,
+        reverse: style.reverse,
+    }
+}
+
+/// Split a row's runs into styled segments for pkg/ui, applying the cursor
+/// cell (when the cursor is visible, on this row, and not `Hidden`) and
+/// padding the row to `columns` cells with a plain-styled spacer segment.
+/// `pad_pt` is the terminal node's padding: pointer coordinates include it.
+pub fn row_segments(
+    row: port.term_core.frame.Row,
+    columns: u64,
+    cursor: Option<port.term_core.frame.Cursor>,
+    row_index: u64,
+) -> Vec<port.ui.term_view.Segment> {
+    let out: Vec<port.ui.term_view.Segment> = []
+    let cur_col: Option<u64> = .None
+    let cur_shape = port.term_core.frame.CursorShape.Block
+    if cursor is .Some(c) {
+        if c.visible && row_index == c.row && !(c.shape is .Hidden) {
+            cur_col = .Some(c.column)
+            cur_shape = c.shape
+        }
+    }
+    let col = 0u64
+    for i in 0..row.runs.len() {
+        let r = row.runs[i]
+        let run_start = col
+        let run_end = col + r.columns
+        if cur_col is .Some(cc) {
+            if cc >= run_start && cc < run_end {
+                let before = cc - run_start
+                let byte_start = byte_offset_for_column(r.text, before)
+                let byte_end = byte_offset_for_column(r.text, before + 1u64)
+                if byte_start > 0u64 {
+                    out.push(port.ui.term_view.Segment {
+                        text: r.text[0..byte_start].clone(),
+                        style: r.style,
+                    })
+                }
+                let cell_text = if byte_end > byte_start { r.text[byte_start..byte_end].clone() } else { " ".clone() }
+                out.push(port.ui.term_view.Segment {
+                    text: cell_text,
+                    style: cursor_cell_style(r.style, cur_shape),
+                })
+                if byte_end < r.text.len() {
+                    out.push(port.ui.term_view.Segment {
+                        text: r.text[byte_end..r.text.len()].clone(),
+                        style: r.style,
+                    })
+                }
+            } else if r.text.len() > 0u64 {
+                out.push(port.ui.term_view.Segment { text: r.text.clone(), style: r.style })
+            }
+        } else if r.text.len() > 0u64 {
+            out.push(port.ui.term_view.Segment { text: r.text.clone(), style: r.style })
+        }
+        col = run_end
+    }
+    if col < columns {
+        let pad = columns - col
+        let spacer = ""
+        for _ in 0..pad {
+            spacer.push(" ")
+        }
+        out.push(port.ui.term_view.Segment {
+            text: spacer,
+            style: port.term_core.frame.Style.plain(),
+        })
+    }
+    out
+}
+
+/// Byte offset in `text` of the `column`-th cell (ASCII: one byte per cell;
+/// multi-byte scalars advance one cell per UTF-8 sequence).
+pub fn byte_offset_for_column(text: str, column: u64) -> u64 {
+    if column == 0u64 || text.len() == 0u64 {
+        return 0u64
+    }
+    let byte = 0u64
+    let cell = 0u64
+    while byte < text.len() && cell < column {
+        let b0 = text.byte(byte)
+        let width: u64 = if (b0 & 0x80u8) == 0u8 { 1u64 }
+            else if (b0 & 0xE0u8) == 0xC0u8 { 2u64 }
+            else if (b0 & 0xF0u8) == 0xE0u8 { 3u64 }
+            else if (b0 & 0xF8u8) == 0xF0u8 { 4u64 }
+            else { 1u64 }
+        byte += width
+        cell += 1u64
+    }
+    if byte > text.len() { text.len() } else { byte }
+}
+
+/// Wheel delta in lines for the terminal viewport: pkg/ui `+dy` is content
+/// down (toward the bottom), while terminal scroll is positive into history,
+/// so the sign flips; a non-zero delta never rounds to zero.
+pub fn wheel_lines(dy: f32) -> i64 {
+    let lines = 0.0f32 - dy
+    let rounded = lines.round()
+    if rounded != 0.0 {
+        return rounded.to_i64()
+    }
+    if lines > 0.0 {
+        return 1
+    }
+    if lines < 0.0 {
+        return -1
+    }
+    0
+}
+
+/// One-based terminal cell under a pointer at logical point `(x, y)` relative
+/// to the terminal node's origin (padding included at `pad_pt`).
+pub fn pointer_cell(x: f32, y: f32, pad_pt: f32, cell_width: f32, cell_height: f32) -> port.term_core.session_selection.CellPos {
+    let cw = if cell_width > 0.0 { cell_width } else { 1.0 }
+    let ch = if cell_height > 0.0 { cell_height } else { 1.0 }
+    let col = ((x - pad_pt) / cw).floor().to_i32() + 1
+    let row = ((y - pad_pt) / ch).floor().to_i32() + 1
+    port.term_core.session_selection.CellPos.new(col, row)
+}
+
+// ---------------------------------------------------------------------------
 // Packed key encoding for the Key message payload
 // ---------------------------------------------------------------------------
 

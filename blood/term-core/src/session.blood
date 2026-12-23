@@ -847,3 +847,75 @@ pub fn SessionManager.write(
         }
     }
 }
+
+/// Scroll the active session's viewport by `delta_lines` (positive = up into history).
+pub fn SessionManager.scroll(mut m: SessionManager, delta_lines: i64) -> bool {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.scroll(delta_lines)
+            return true
+        }
+    }
+    false
+}
+
+/// Forward a mouse wheel to the active session (wheel report or local scroll).
+pub fn SessionManager.wheel(
+    mut m: SessionManager,
+    lines: i64,
+    cell: port.term_core.session_selection.CellPos,
+    shift_held: bool,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.wheel(lines, cell, shift_held)
+        }
+    }
+    false
+}
+
+/// Anchor a selection in the active session at viewport cell `pos`.
+pub fn SessionManager.select_start(
+    mut m: SessionManager,
+    pos: port.term_core.session_selection.CellPos,
+) {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.select_start(pos)
+            return
+        }
+    }
+}
+
+/// Extend the active session's selection to viewport cell `pos`.
+pub fn SessionManager.select_update(
+    mut m: SessionManager,
+    pos: port.term_core.session_selection.CellPos,
+) {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.select_update(pos)
+            return
+        }
+    }
+}
+
+/// Clear the active session's selection.
+pub fn SessionManager.clear_selection(mut m: SessionManager) {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.clear_selection()
+            return
+        }
+    }
+}
+
+/// Selected text of the active session.
+pub fn SessionManager.selected_text(m: SessionManager) -> str {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.selected_text()
+        }
+    }
+    ""
+}
