@@ -1,0 +1,298 @@
+namespace port.app.menu_tests
+
+priv fn key(name: str) -> port.term_core.input.Key {
+    port.term_core.input.Key.new(name)
+}
+
+priv fn key_text(name: str, text: str) -> port.term_core.input.Key {
+    port.term_core.input.Key.new(name).with_text(text)
+}
+
+priv fn ext(id: str, name: str, enabled: bool, running: bool) -> port.app.menu.ExternalPluginInfo {
+    port.app.menu.ExternalPluginInfo {
+        id: id.clone(),
+        name: name.clone(),
+        version: "0.1.0",
+        enabled: enabled,
+        running: running,
+    }
+}
+
+test "menu navigation and clamping" {
+    let state = port.app.menu.MenuState.new()
+    state.open = true
+    let total_items: u64 = 3
+
+    assert state.selected_index == 0
+    state.navigate_up()
+    assert state.selected_index == 0
+
+    state.navigate_down(total_items)
+    assert state.selected_index == 1
+    state.navigate_down(total_items)
+    assert state.selected_index == 2
+
+    state.navigate_down(total_items)
+    assert state.selected_index == 2
+
+    state.navigate_up()
+    assert state.selected_index == 1
+
+    state.selected_index = 99
+    state.clamp_selection(total_items)
+    assert state.selected_index == 2
+
+    state.clamp_selection(0)
+    assert state.selected_index == 0
+}
+
+test "transition add install result" {
+    let state = port.app.menu.MenuState.new()
+    state.open = true
+    assert state.mode is .Browsing
+
+    state.start_adding()
+    if state.mode is .Adding { input: input } {
+        assert input == ""
+    } else {
+        assert false
+    }
+
+    let none = state.submit_add()
+    assert none is .None
+
+    state.input_append("https://github.com/test/plugin.gi")
+    // Append 't' as ASCII byte.
+    state.input_append_char('t')
+    if state.mode is .Adding { input: input } {
+        assert input == "https://github.com/test/plugin.git"
+    } else {
+        assert false
+    }
+
+    let b: u64 = 0
+    while b < 4 {
+        state.input_backspace()
+        b += 1
+    }
+    if state.mode is .Adding { input: input } {
+        assert input == "https://github.com/test/plugin"
+    } else {
+        assert false
+    }
+
+    let url = state.submit_add()
+    if url is .Some(_u) { assert true } else { assert false }
+    if url is .Some(u) {
+        assert u == "https://github.com/test/plugin"
+    }
+    if state.mode is .Installing { url: u } {
+        assert u == "https://github.com/test/plugin"
+    } else {
+        assert false
+    }
+
+    state.finish_install(true, "Installed successfully")
+    if state.mode is .Result { message: message, success: success } {
+        assert success
+        assert message == "Installed successfully"
+    } else {
+        assert false
+    }
+
+    state.dismiss_result()
+    assert state.mode is .Browsing
+}
+
+test "escape behavior" {
+    let state = port.app.menu.MenuState.new()
+    state.open = true
+
+    state.start_adding()
+    state.handle_escape()
+    assert state.mode is .Browsing
+    assert state.open
+
+    state.finish_install(false, "Fallo")
+    state.handle_escape()
+    assert state.mode is .Browsing
+    assert state.open
+
+    state.handle_escape()
+    assert !state.open
+
+    state.open = true
+    state.mode = port.app.menu.MenuMode.Installing { url: "https://example.com" }
+    state.handle_escape()
+    assert !state.open
+}
+
+test "handle key browsing and adding" {
+    let state = port.app.menu.MenuState.new()
+    state.open = true
+    state.external_plugins = [ext("ext1", "External 1", true, true)]
+
+    let compiled_count: u64 = 2
+    let total_items = state.total_items_count(compiled_count)
+    assert total_items == 4
+
+    state.selected_index = 0
+    let action = state.handle_key(key("Enter"), total_items, compiled_count)
+    if action is .ToggleCompiled { index: idx } { assert idx == 0 } else { assert false }
+
+    state.selected_index = 2
+    let action2 = state.handle_key(key("Enter"), total_items, compiled_count)
+    if action2 is .ToggleExternal { index: idx2 } { assert idx2 == 0 } else { assert false }
+
+    state.selected_index = 3
+    let action3 = state.handle_key(key("Enter"), total_items, compiled_count)
+    assert action3 is .Refresh
+    assert state.mode is .Adding { .. }
+
+    let a4 = state.handle_key(key_text("h", "h"), total_items, compiled_count)
+    assert a4 is .Refresh
+    let a5 = state.handle_key(key_text("i", "i"), total_items, compiled_count)
+    assert a5 is .Refresh
+    if state.mode is .Adding { input: input } { assert input == "hi" } else { assert false }
+
+    let a6 = state.handle_key(key("Backspace"), total_items, compiled_count)
+    assert a6 is .Refresh
+    if state.mode is .Adding { input: input } { assert input == "h" } else { assert false }
+
+    let a7 = state.handle_key(key("Enter"), total_items, compiled_count)
+    if a7 is .StartInstall { url: url } { assert url == "h" } else { assert false }
+    assert state.mode is .Installing { .. }
+
+    state.selected_index = 1
+    let a8 = state.handle_key(key("Down"), total_items, compiled_count)
+    assert a8 is .Refresh
+    assert state.selected_index == 2
+
+    let a9 = state.handle_key(key("Up"), total_items, compiled_count)
+    assert a9 is .Refresh
+    assert state.selected_index == 1
+}
+
+test "open close menu helpers" {
+    let state = port.app.menu.MenuState.new()
+    assert !state.open
+
+    state.open_menu()
+    assert state.open
+    assert state.selected_index == 0
+    assert state.mode is .Browsing
+
+    state.selected_index = 5
+    state.close_menu()
+    assert !state.open
+}
+
+test "add or update external plugin" {
+    let state = port.app.menu.MenuState.new()
+    assert state.external_plugins.len() == 0
+
+    state.add_or_update_external(ext("my-plugin", "My Plugin", true, true))
+    assert state.external_plugins.len() == 1
+    let first: Option<port.app.menu.ExternalPluginInfo> = try { .Some(state.external_plugins.get(0)?) } catch { _ => .None }
+    if first is .Some(v) {
+        assert v.name == "My Plugin"
+        assert v.enabled
+    } else {
+        assert false
+    }
+
+    state.add_or_update_external(ext("my-plugin", "My Plugin Updated", false, false))
+    assert state.external_plugins.len() == 1
+    let first2: Option<port.app.menu.ExternalPluginInfo> = try { .Some(state.external_plugins.get(0)?) } catch { _ => .None }
+    if first2 is .Some(v2) {
+        assert v2.name == "My Plugin Updated"
+        assert !v2.enabled
+    } else {
+        assert false
+    }
+}
+
+test "x arms without uninstalling" {
+    let state = estado_con_dos_externos()
+    let total = state.total_items_count(1)
+    state.selected_index = 1
+    let action = state.handle_key(key("x"), total, 1)
+    assert action is .Refresh
+    if state.pending_uninstall is .Some(v) { assert v == 0 } else { assert false }
+    assert state.external_plugins.len() == 2
+}
+
+test "second x confirms uninstall" {
+    let state = estado_con_dos_externos()
+    let total = state.total_items_count(1)
+    state.selected_index = 2
+    let a1 = state.handle_key(key("x"), total, 1)
+    assert a1 is .Refresh
+    let a2 = state.handle_key(key("X"), total, 1)
+    if a2 is .UninstallExternal { index: idx } { assert idx == 1 } else { assert false }
+    assert state.pending_uninstall is .None
+}
+
+test "x on other row does not confirm previous" {
+    let state = estado_con_dos_externos()
+    let total = state.total_items_count(1)
+    state.selected_index = 1
+    let _ = state.handle_key(key("x"), total, 1)
+    state.selected_index = 2
+    let action = state.handle_key(key("x"), total, 1)
+    let is_uninstall_0 = match action {
+        .UninstallExternal { index: idx } => idx == 0,
+        _ => false,
+    }
+    assert !is_uninstall_0
+    if state.pending_uninstall is .Some(v) { assert v == 1 } else { assert false }
+}
+
+test "arrows cancel confirmation" {
+    let state = estado_con_dos_externos()
+    let total = state.total_items_count(1)
+    state.selected_index = 1
+    let _ = state.handle_key(key("x"), total, 1)
+    let a = state.handle_key(key("Down"), total, 1)
+    assert a is .Refresh
+    assert state.pending_uninstall is .None
+}
+
+test "escape cancels confirmation without closing menu" {
+    let state = estado_con_dos_externos()
+    let total = state.total_items_count(1)
+    state.selected_index = 1
+    let _ = state.handle_key(key("x"), total, 1)
+    let action = state.handle_key(key("Escape"), total, 1)
+    assert action is .Refresh
+    assert state.open
+    assert state.pending_uninstall is .None
+}
+
+test "x on compiled row does nothing" {
+    let state = estado_con_dos_externos()
+    let total = state.total_items_count(1)
+    state.selected_index = 0
+    let action = state.handle_key(key("x"), total, 1)
+    assert action is .None
+    assert state.pending_uninstall is .None
+}
+
+test "x on install action does nothing" {
+    let state = estado_con_dos_externos()
+    let total = state.total_items_count(1)
+    state.selected_index = total - 1
+    let action = state.handle_key(key("x"), total, 1)
+    assert action is .None
+    assert state.pending_uninstall is .None
+}
+
+priv fn estado_con_dos_externos() -> port.app.menu.MenuState {
+    let state = port.app.menu.MenuState.new()
+    state.open = true
+    state.external_plugins = [
+        ext("uno", "Uno", true, true),
+        ext("dos", "Dos", false, false),
+    ]
+    state
+}

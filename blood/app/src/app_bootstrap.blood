@@ -1,0 +1,10 @@
+//! App bootstrap/services (deferred).
+//!
+//! Rust reference: `crates/port-app/src/app/bootstrap.rs` (223 lines).
+//! Wires config loading, external plugin start, the PTY poller, and config
+//! watcher into the GPUI event loop. Deferred to the T6 UI slice: it depends
+//! on GPUI (`App`, `WindowHandle`, timers/spawn) and the GPUI TerminalView.
+//! The underlying config/plugin/session operations it calls are already
+//! ported in `port.plugin_api.*` and `port.term_core.session`.
+
+namespace port.app.bootstrap
