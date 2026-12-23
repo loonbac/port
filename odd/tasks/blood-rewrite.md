@@ -5,6 +5,7 @@ Rewrite the whole PORT project (Rust workspace: term-core, plugin-api, plugin-sd
 ## Specs
 
 S1: "siguiendo las reglas de agents md, vamos a reescribir todo este proyecto a blood el nuevo lenguaje de programación"
+S2: "lo que antes habia pedido era que los plugins sean como parches para el codigo para que puedan ejecutarse e inyectar codigo a la terminal asi se puede activar o desactivar en tiempo real ademas de poder hacer quiza parches de compatibilidad entre plugins entre otras cosas para port"
 
 ## Tasks
 
@@ -16,6 +17,7 @@ T5 Port plugin-api (hooks, registry, config, host, install, services, watch, hea
 T6 Port port-app (UI on pkg/ui, menu, view, agent detection, keys, metrics, cli, images) to Blood
 T7 Packaging: flake.nix, scripts, CI, README for Blood build; remove Rust crates when parity is verified
 T8 Delivery: RDD review, PR, merge, release
+T9 Hot plugin loader: host built with --export-rt, dylib plugin images via std.hot, runtime enable/disable/reload with state transfer, compatibility service layers, PORT first-party plugins as hot dylibs
 
 ## Log
 
