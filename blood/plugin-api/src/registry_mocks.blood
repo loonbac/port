@@ -1,0 +1,643 @@
+//! Test mocks shared by the registry contract tests.
+//!
+//! Ported from the mock plugins of
+//! `crates/plugin-api/tests/registry_contract/{main,hooks,mouse,overlay,
+//! registration,watchdog}.rs`. Blood has no trait objects, so the
+//! composition point closes the set: `AnyTestPlugin` is the closed enum of
+//! the test plugins, and it is the only implementor of `Plugin`.
+//!
+//! Adaptations from the Rust mocks:
+//! - Rust's mocks read/wrote per-call state through `Arc<Atomic*>`/`Cell`
+//!   shared with the test; the registry owns the plugin value here, so the
+//!   observable state travels through the plugin's own hooks
+//!   (`MockConfigurable`/`MockCounting` echo their state in `save_config`,
+//!   and the delivery counters are read back from the saved file).
+//! - `MockSlow*` cannot sleep (Blood traits are strictly pure); a slow hook
+//!   is a calibrated pure busy-spin (`spin`), ~35 ms for `SPIN_SLOW`
+//!   iterations against a 2 ms budget in the tests.
+//! - `MockDynamicDelay`'s per-call delay (Rust flipped an `AtomicU64`)
+//!   becomes a fixed call-sequence plan (`plan[i]` = slow? for call `i`).
+
+namespace port.plugin_api.registry_mocks
+
+/// The service type of the test registry: the counter of the Rust services
+/// contract (`CountingService`: `add`/`read`).
+pub struct TestService {
+    pub base: f32 = 100.0
+}
+
+impl port.plugin_api.services.Service for TestService {
+    fn id(p: TestService) -> str {
+        "counter"
+    }
+    fn name(p: TestService) -> str {
+        "Counter"
+    }
+    fn actions(p: TestService) -> Vec<str> {
+        ["add", "read"]
+    }
+    fn invoke(p: TestService, action: str, args: Vec<port.plugin_api.services.Arg>) -> Option<Result<port.plugin_api.services.Ret, port.plugin_api.services.ServiceError>> {
+        match action {
+            "add" => {
+                if args.len() == 0 {
+                    return .Some(.Err(port.plugin_api.services.ServiceError.Failed { msg: "add requiere un número" }))
+                }
+                match args[0] {
+                    .Num(n) => .Some(.Ok(port.plugin_api.services.Ret.Num(p.base + n))),
+                    _ => .Some(.Err(port.plugin_api.services.ServiceError.Failed { msg: "add requiere un número" })),
+                }
+            }
+            "read" => .Some(.Ok(port.plugin_api.services.Ret.Num(p.base))),
+            _ => .None,
+        }
+    }
+}
+
+/// Pure busy-spin: the Blood stand-in for a slow hook call.
+pub fn spin(iterations: u64) -> u64 {
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i >= iterations {
+            break acc
+        }
+        continue(i + 1, acc + i * 3)
+    }
+}
+
+/// Iterations of a slow call: ~35 ms native, far above the 2 ms budget.
+pub const SPIN_SLOW: u64 = 20000000
+
+pub struct MockTransparency {
+    pub opacity_value: f32
+}
+
+pub struct MockFont {
+    pub family: str
+    pub size: f32
+}
+
+pub struct MockTint {}
+
+pub struct MockShortcut {}
+
+pub struct MockLayout {
+    pub top_h: f32 = 100.0
+    pub left_w: f32 = 200.0
+    pub bottom_h: f32 = 0.0
+}
+
+pub struct MockSpawn {
+    pub pending: Option<port.term_core.pty.PtyConfig> = .None
+}
+
+pub struct MockSpace {
+    pub session_id: u64
+}
+
+pub struct MockSession {
+    pub watched: Vec<u64> = []
+    pub seen: Vec<(u64, u64)> = []
+    pub entrada: Vec<(u64, Vec<u8>)> = []
+    pub redimension: Vec<(u64, port.term_core.session.GridSize)> = []
+}
+
+pub struct MockMouse {
+    pub policy: port.term_core.session_mouse.MousePolicy
+}
+
+pub struct MockOverlay {
+    pub overlay_value: Option<port.plugin_api.hooks.Overlay> = .None
+    pub animation: bool = false
+}
+
+pub struct MockIntermittent {
+    pub calls: u64 = 0
+}
+
+pub struct MockCloseGuard {}
+
+pub struct MockSlow {
+    pub counter: u64 = 0
+}
+
+pub struct MockSlowLayout {
+    pub counter: u64 = 0
+}
+
+pub struct MockDynamic {
+    pub calls: u64 = 0
+    pub plan: Vec<bool> = []
+    pub counter: u64 = 0
+}
+
+pub struct MockConfigurable {
+    pub font_size: u32 = 0
+}
+
+pub struct MockCounting {
+    pub id_tag: str
+    pub value: u32
+    pub loads: u64 = 0
+}
+
+/// The closed set of the test plugins.
+pub enum AnyTestPlugin {
+    Transparency(MockTransparency)
+    Font(MockFont)
+    Tint(MockTint)
+    Shortcut(MockShortcut)
+    Layout(MockLayout)
+    Spawn(MockSpawn)
+    Space(MockSpace)
+    Session(MockSession)
+    Mouse(MockMouse)
+    OverlayFixed(MockOverlay)
+    OverlayIntermittent(MockIntermittent)
+    CloseGuard(MockCloseGuard)
+    Slow(MockSlow)
+    SlowLayout(MockSlowLayout)
+    Dynamic(MockDynamic)
+    Configurable(MockConfigurable)
+    Counting(MockCounting)
+    /// A plugin with no hooks at all (the Rust `PanickingPlugin` adaptation:
+    /// Blood has no panic isolation, so the fallback composition is pinned
+    /// with an absent-hook plugin instead).
+    Absent
+}
+
+impl port.plugin_api.hooks.Plugin<TestService> for AnyTestPlugin {
+    fn id(p: AnyTestPlugin) -> str {
+        let out: str = match p {
+            .Transparency(m) => "transparency",
+            .Font(m) => "font",
+            .Tint(m) => "tint",
+            .Shortcut(m) => "shortcut",
+            .Layout(m) => "layout",
+            .Spawn(m) => "spawn",
+            .Space(m) => "space",
+            .Session(m) => "sessions",
+            .Mouse(m) => "mouse",
+            .OverlayFixed(m) => "overlay",
+            .OverlayIntermittent(m) => "intermitente",
+            .CloseGuard(m) => "close-guard",
+            .Slow(m) => "slow",
+            .SlowLayout(m) => "slow-layout",
+            .Dynamic(m) => "dynamic-delay",
+            .Configurable(m) => "font-zoom",
+            .Counting(m) => m.id_tag.clone(),
+            .Absent => "absent",
+        }
+        out
+    }
+
+    fn name(p: AnyTestPlugin) -> str {
+        let out: str = match p {
+            .Transparency(m) => "Mock Transparency",
+            .Font(m) => "Mock Font",
+            .Tint(m) => "Mock Tint",
+            .Shortcut(m) => "Mock Shortcut",
+            .Layout(m) => "Mock Layout",
+            .Spawn(m) => "Mock Spawn",
+            .Space(m) => "Mock Space",
+            .Session(m) => "Mock Sessions",
+            .Mouse(m) => "Mock Mouse",
+            .OverlayFixed(m) => "Mock Overlay",
+            .OverlayIntermittent(m) => "Mock Flaky Overlay",
+            .CloseGuard(m) => "Close Guard",
+            .Slow(m) => "Mock Slow",
+            .SlowLayout(m) => "Mock Slow Layout",
+            .Dynamic(m) => "Mock Dynamic Delay",
+            .Configurable(m) => "Mock Configurable Font Zoom",
+            // Rust read the delivery counter from a shared AtomicUsize; the
+            // count rides in the display name so the test reads it back
+            // through list_plugins (the registry owns the plugin value).
+            .Counting(m) => {
+                let out = "Counting Plugin (id="
+                out.push(m.id_tag.clone())
+                out.push(", loads=")
+                out.push(std.text.show(m.loads))
+                out.push(")")
+                out
+            }
+            .Absent => "Absent",
+        }
+        out
+    }
+
+    fn has_appearance(p: AnyTestPlugin) -> bool {
+        match p {
+            .Transparency(m) => true,
+            .Font(m) => true,
+            .Tint(m) => true,
+            .Slow(m) => true,
+            .Dynamic(m) => true,
+            _ => false,
+        }
+    }
+
+    fn opacity(mut p: AnyTestPlugin) -> Option<f32> {
+        let out: Option<f32> = match move p {
+            .Transparency(m) => {
+                let read = m.opacity_value
+                p = AnyTestPlugin.Transparency(m)
+                let out: Option<f32> = .Some(read)
+                out
+            }
+            .Slow(m) => {
+                m.counter += 1
+                let _ = spin(SPIN_SLOW)
+                p = AnyTestPlugin.Slow(m)
+                let out: Option<f32> = .Some(0.42)
+                out
+            }
+            .Dynamic(m) => {
+                m.counter += 1
+                let n: u64 = m.calls
+                m.calls += 1
+                if n < m.plan.len() {
+                    if m.plan[n] {
+                        let _ = spin(SPIN_SLOW)
+                    }
+                }
+                p = AnyTestPlugin.Dynamic(m)
+                let out: Option<f32> = .Some(0.42)
+                out
+            }
+            other => {
+                p = other
+                let out: Option<f32> = .None
+                out
+            }
+        }
+        out
+    }
+
+    fn background_tint(p: AnyTestPlugin, base: port.term_core.frame.Rgb) -> port.term_core.frame.Rgb {
+        match p {
+            .Tint(m) => port.term_core.frame.Rgb.new(20u8, 30u8, 40u8),
+            other => base,
+        }
+    }
+
+    fn font_family(p: AnyTestPlugin) -> Option<str> {
+        match p {
+            .Font(m) => .Some(m.family.clone()),
+            _ => .None,
+        }
+    }
+
+    fn font_size(p: AnyTestPlugin) -> Option<f32> {
+        match p {
+            .Font(m) => .Some(m.size),
+            _ => .None,
+        }
+    }
+
+    fn font_fallbacks(p: AnyTestPlugin) -> Option<Vec<str>> {
+        match p {
+            .Font(m) => {
+                let fbs: Vec<str> = ["Custom Fallback"]
+                .Some(fbs)
+            }
+            _ => .None,
+        }
+    }
+
+    fn has_input(p: AnyTestPlugin) -> bool {
+        match p {
+            .Shortcut(m) => true,
+            _ => false,
+        }
+    }
+
+    fn on_key(p: AnyTestPlugin, key: port.term_core.input.Key) -> port.plugin_api.hooks.KeyAction {
+        match p {
+            .Shortcut(m) => {
+                if key.ctrl && key.key == "t" {
+                    return port.plugin_api.hooks.KeyAction.Consume
+                }
+                port.plugin_api.hooks.KeyAction.Pass
+            }
+            _ => port.plugin_api.hooks.KeyAction.Pass,
+        }
+    }
+
+    fn has_mouse(p: AnyTestPlugin) -> bool {
+        match p {
+            .Mouse(m) => true,
+            _ => false,
+        }
+    }
+
+    fn mouse_policy(p: AnyTestPlugin) -> port.term_core.session_mouse.MousePolicy {
+        match p {
+            .Mouse(m) => m.policy,
+            _ => port.term_core.session_mouse.MousePolicy.default(),
+        }
+    }
+
+    fn has_layout(p: AnyTestPlugin) -> bool {
+        match p {
+            .Layout(m) => true,
+            .SlowLayout(m) => true,
+            _ => false,
+        }
+    }
+
+    fn top_bar_height(mut p: AnyTestPlugin) -> f32 {
+        let out: f32 = match move p {
+            .Layout(m) => {
+                let read = m.top_h
+                p = AnyTestPlugin.Layout(m)
+                read
+            }
+            .SlowLayout(m) => {
+                m.counter += 1
+                let _ = spin(SPIN_SLOW)
+                p = AnyTestPlugin.SlowLayout(m)
+                100.0
+            }
+            other => {
+                p = other
+                0.0
+            }
+        }
+        out
+    }
+
+    fn left_sidebar_width(p: AnyTestPlugin) -> f32 {
+        match p {
+            .Layout(m) => m.left_w,
+            _ => 0.0,
+        }
+    }
+
+    fn bottom_bar_height(p: AnyTestPlugin) -> f32 {
+        match p {
+            .Layout(m) => m.bottom_h,
+            _ => 0.0,
+        }
+    }
+
+    fn layout_needs_animation(p: AnyTestPlugin) -> bool {
+        match p {
+            .Layout(m) => false,
+            _ => false,
+        }
+    }
+
+    fn has_space(p: AnyTestPlugin) -> bool {
+        match p {
+            .Spawn(m) => true,
+            .Space(m) => true,
+            .Session(m) => true,
+            _ => false,
+        }
+    }
+
+    fn active_session(p: AnyTestPlugin) -> u64 {
+        match p {
+            .Space(m) => m.session_id,
+            _ => port.plugin_api.hooks.Plugin.active_space(p),
+        }
+    }
+
+    fn active_space(p: AnyTestPlugin) -> u64 {
+        0
+    }
+
+    fn take_spawn_session_request(mut p: AnyTestPlugin) -> Option<port.term_core.pty.PtyConfig> {
+        match move p {
+            .Spawn(m) => {
+                let out = m.pending
+                m.pending = .None
+                p = AnyTestPlugin.Spawn(m)
+                out
+            }
+            other => {
+                p = other
+                .None
+            }
+        }
+    }
+
+    fn watched_sessions(p: AnyTestPlugin) -> Vec<u64> {
+        match p {
+            .Session(m) => m.watched.clone(),
+            _ => [],
+        }
+    }
+
+    fn update_session_frame(mut p: AnyTestPlugin, session_id: u64, frame: port.term_core.frame.Frame) {
+        match move p {
+            .Session(m) => {
+                m.seen.push((session_id, frame.columns))
+                p = AnyTestPlugin.Session(m)
+            }
+            other => {
+                p = other
+            }
+        }
+    }
+
+    fn take_session_input(mut p: AnyTestPlugin) -> Vec<(u64, Vec<u8>)> {
+        match move p {
+            .Session(m) => {
+                let out = m.entrada
+                m.entrada = []
+                p = AnyTestPlugin.Session(m)
+                out
+            }
+            other => {
+                p = other
+                []
+            }
+        }
+    }
+
+    fn session_env(p: AnyTestPlugin) -> Vec<(str, str)> {
+        // Rust read the mock's `seen` receipts from a shared Arc; here the
+        // receipts travel as the session_env pairs (id, columns) so the test
+        // can read them back through the registry.
+        match p {
+            .Session(m) => {
+                let out: Vec<(str, str)> = []
+                for seen in m.seen {
+                    let id = std.text.show(seen.0)
+                    let cols = std.text.show(seen.1)
+                    out.push((id, cols))
+                }
+                out
+            }
+            _ => [],
+        }
+    }
+
+    fn take_session_resize(mut p: AnyTestPlugin) -> Vec<(u64, port.term_core.session.GridSize)> {
+        match move p {
+            .Session(m) => {
+                let out = m.redimension
+                m.redimension = []
+                p = AnyTestPlugin.Session(m)
+                out
+            }
+            other => {
+                p = other
+                []
+            }
+        }
+    }
+
+    fn has_overlay(p: AnyTestPlugin) -> bool {
+        match p {
+            .OverlayFixed(m) => true,
+            .OverlayIntermittent(m) => true,
+            _ => false,
+        }
+    }
+
+    fn overlay(mut p: AnyTestPlugin, view: port.plugin_api.hooks.FrameView) -> Option<port.plugin_api.hooks.Overlay> {
+        match move p {
+            .OverlayFixed(m) => {
+                let read = m.overlay_value.clone()
+                p = AnyTestPlugin.OverlayFixed(m)
+                read
+            }
+            .OverlayIntermittent(m) => {
+                // Rust's `Intermitente`: Some on the first call, None after.
+                m.calls += 1
+                let calls = m.calls
+                p = AnyTestPlugin.OverlayIntermittent(m)
+                if calls == 1 {
+                    overlay_con_color(1u8, 2u8, 3u8)
+                } else {
+                    let out: Option<port.plugin_api.hooks.Overlay> = .None
+                    out
+                }
+            }
+            other => {
+                p = other
+                .None
+            }
+        }
+    }
+
+    fn overlay_needs_animation(p: AnyTestPlugin) -> bool {
+        match p {
+            .OverlayFixed(m) => m.animation,
+            _ => false,
+        }
+    }
+
+    fn has_lifecycle(p: AnyTestPlugin) -> bool {
+        match p {
+            .CloseGuard(m) => true,
+            _ => false,
+        }
+    }
+
+    fn on_close_request(p: AnyTestPlugin) -> port.plugin_api.hooks.CloseDecision {
+        match p {
+            .CloseGuard(m) => port.plugin_api.hooks.CloseDecision.Confirm,
+            _ => port.plugin_api.hooks.CloseDecision.Allow,
+        }
+    }
+
+    fn default_config(p: AnyTestPlugin) -> Option<port.plugin_api.config.PluginConfig> {
+        match p {
+            .Configurable(m) => {
+                let cfg = port.plugin_api.config.PluginConfig.new()
+                cfg.set("default_size", "14")
+                .Some(cfg)
+            }
+            .Counting(m) => {
+                let cfg = port.plugin_api.config.PluginConfig.new()
+                cfg.set("value", std.text.show(m.value.to_u64()))
+                .Some(cfg)
+            }
+            _ => .None,
+        }
+    }
+
+    fn load_config(mut p: AnyTestPlugin, config: port.plugin_api.config.PluginConfig) {
+        match move p {
+            .Configurable(m) => {
+                match config.get_u32("default_size") {
+                    .Some(size) => m.font_size = size,
+                    .None => {},
+                }
+                p = AnyTestPlugin.Configurable(m)
+            }
+            .Counting(m) => {
+                m.loads += 1
+                p = AnyTestPlugin.Counting(m)
+            }
+            other => {
+                p = other
+            }
+        }
+    }
+
+    fn save_config(p: AnyTestPlugin) -> Option<port.plugin_api.config.PluginConfig> {
+        match p {
+            .Configurable(m) => {
+                let cfg = port.plugin_api.config.PluginConfig.new()
+                cfg.set("default_size", std.text.show(m.font_size.to_u64()))
+                .Some(cfg)
+            }
+            _ => .None,
+        }
+    }
+
+    fn services(p: AnyTestPlugin) -> Vec<TestService> {
+        match p {
+            .Counting(m) => {
+                let svcs: Vec<TestService> = [TestService { base: 100.0 }]
+                svcs
+            }
+            _ => [],
+        }
+    }
+}
+
+/// Fixed overlay with colour (r, g, b) and suppression, like the Rust
+/// overlay harness.
+pub fn overlay_con_color(r: u8, g: u8, b: u8) -> Option<port.plugin_api.hooks.Overlay> {
+    let quad = port.plugin_api.hooks.OverlayQuad {
+        rect: port.plugin_api.hooks.CellRect {
+            column: 3.5,
+            row: 1.0,
+            width: 1.0,
+            height: 1.0,
+        },
+        color: port.term_core.frame.Rgb.new(r, g, b),
+        opacity: 0.8,
+        corner_radius_px: 2.0,
+    }
+    .Some(port.plugin_api.hooks.Overlay {
+        quads: [quad],
+        suppress_native_cursor: true,
+    })
+}
+
+/// The `FrameView` of the Rust overlay harness.
+pub fn vista() -> port.plugin_api.hooks.FrameView {
+    port.plugin_api.hooks.FrameView {
+        cursor: .Some(port.plugin_api.hooks.CursorState {
+            rect: port.plugin_api.hooks.CellRect {
+                column: 3.0,
+                row: 1.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            shape: port.term_core.frame.CursorShape.Block,
+            color: port.term_core.frame.RGB_DEFAULT_FG,
+        }),
+        now_ms: 100,
+        focused: true,
+    }
+}
+
+/// New empty test registry.
+pub fn new_registry() -> port.plugin_api.registry.PluginRegistry<AnyTestPlugin, TestService> {
+    port.plugin_api.registry.PluginRegistry.new()
+}

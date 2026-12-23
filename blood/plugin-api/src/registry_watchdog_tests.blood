@@ -1,0 +1,383 @@
+//! Contract: hook surveillance — the watchdog state machine through the
+//! registry.
+//!
+//! Ported from `crates/plugin-api/tests/registry_contract/watchdog.rs`
+//! (14 tests). Adaptations, all forced by Blood 0.0.19:
+//! - Traits are strictly pure and there is no panic isolation: a Rust hook
+//!   that panics cannot exist here (the call runs unguarded, noted in
+//!   `health.blood`). The three `a_panicking_plugin_*` tests pin the
+//!   composition rules their panics protected — absent hooks and a
+//!   watchdog-disabled plugin degrade to the fallbacks and never stop the
+//!   healthy plugins — with an absent-hook plugin (`Absent`).
+//! - A slow hook cannot sleep (no clock in pure traits); it busy-spins
+//!   ~35 ms against a 2 ms budget. The `configurable_budget_is_respected`
+//!   sub-case that compared a 6 ms call against a 100 ms budget is dropped:
+//!   no pure spin is safely below a large budget in every test lane.
+//! - The dynamic-delay mock became a fixed call-sequence plan; the
+//!   delivery counters Rust read from shared atomics are pinned through the
+//!   health states and the returned values (a Disabled plugin's fallback
+//!   value proves the body no longer runs).
+
+namespace port.plugin_api.registry_watchdog_tests
+
+const BUDGET_2MS: u64 = 2000000
+
+const COOLDOWN_50MS: u64 = 50000000
+
+/// Un plugin sin hooks devuelve los fallbacks (adaptación de
+/// `a_panicking_plugin_cannot_take_down_the_terminal`: Blood no tiene
+/// aislamiento de pánicos, el hook corre sin guardia; la regla de
+/// composición que el pánico protegía se fija con un plugin que no aporta).
+test "un_plugin_sin_hooks_devuelve_los_fallbacks" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Absent)
+
+        // Cada consulta debe caer en su valor de respaldo.
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 1.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut registry, "Fira Code") == "Fira Code"
+        assert port.plugin_api.registry_hooks.PluginRegistry.left_sidebar_width(mut registry) == 0.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.top_bar_height(mut registry) == 0.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.dispatch_key(
+            mut registry,
+            port.term_core.input.Key.new("a"),
+        ) == port.plugin_api.hooks.KeyAction.Pass
+        assert port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut registry) == port.term_core.session_mouse.MousePolicy.default()
+        port.plugin_api.registry_hooks.PluginRegistry.on_session_created(mut registry, 1)
+        port.plugin_api.registry_hooks.PluginRegistry.on_session_closed(mut registry, 1)
+        assert !port.plugin_api.registry_hooks.PluginRegistry.take_new_session_request(mut registry)
+    }
+}
+
+/// Un plugin que no aporta no impide que los demás funcionen.
+test "un_plugin_que_no_aporta_no_detiene_a_los_demas" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        // El que no aporta va primero: si contaminara el estado, el segundo
+        // no llegaría a ejecutarse.
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Absent)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Tint(
+            port.plugin_api.registry_mocks.MockTint {},
+        ))
+
+        // El plugin sano debe seguir aportando lo suyo.
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_background(
+            mut registry,
+            port.term_core.frame.Rgb.new(0u8, 0u8, 0u8),
+        ) == port.term_core.frame.Rgb.new(20u8, 30u8, 40u8)
+    }
+}
+
+/// Un plugin ausente no bloquea al guardián del cierre.
+test "un_plugin_ausente_no_bloquea_al_guardian_de_cierre" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Absent)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.CloseGuard(
+            port.plugin_api.registry_mocks.MockCloseGuard {},
+        ))
+
+        // El guard veta el cierre.
+        assert port.plugin_api.registry_hooks.PluginRegistry.close_decision(mut registry) == port.plugin_api.hooks.CloseDecision.Confirm
+    }
+}
+
+test "healthy_plugin_never_changes_state" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, 50000000)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.85 },
+        ))
+
+        let n = 0u64
+        loop (n: u64 = 0) {
+            if n >= 10 {
+                break
+            }
+            assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 0.85
+            continue(n + 1)
+        }
+
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "transparency") == .Some(port.plugin_api.health.PluginHealth.Ok)
+        let plugins = port.plugin_api.registry.PluginRegistry.list_plugins(registry)
+        assert plugins[0].health == port.plugin_api.health.PluginHealth.Ok
+    }
+}
+
+test "slow_plugin_transitions_to_slow_then_disabled_and_stops_executing" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, BUDGET_2MS)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Slow(
+            port.plugin_api.registry_mocks.MockSlow {},
+        ))
+
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow") == .Some(port.plugin_api.health.PluginHealth.Ok)
+
+        // Primer disparo lento: pasa a Slow y su resultado sí se usa.
+        let op1 = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert op1 == 0.42
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow") == .Some(port.plugin_api.health.PluginHealth.Slow)
+
+        // Segundo disparo lento: pasa a Disabled y su resultado se usa.
+        let op2 = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert op2 == 0.42
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // Tercer disparo: ya NO se ejecuta su código, se devuelve el valor
+        // neutro (1.0).
+        let op3 = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert op3 == 1.0
+
+        // Cuarto disparo: sigue sin ejecutarse.
+        let op4 = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert op4 == 1.0
+    }
+}
+
+test "configurable_budget_is_respected" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        assert port.plugin_api.registry.PluginRegistry.hook_budget_of(registry) == port.plugin_api.health.DEFAULT_HOOK_BUDGET_NS
+
+        // The budget is configurable and observable.
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, 100000000)
+        assert port.plugin_api.registry.PluginRegistry.hook_budget_of(registry) == 100000000
+
+        // With the budget back at 2 ms, the slow call is detected.
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, BUDGET_2MS)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Slow(
+            port.plugin_api.registry_mocks.MockSlow {},
+        ))
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow") == .Some(port.plugin_api.health.PluginHealth.Slow)
+    }
+}
+
+test "slow_plugin_does_not_prevent_other_plugins_from_contributing" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, BUDGET_2MS)
+
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Slow(
+            port.plugin_api.registry_mocks.MockSlow {},
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Tint(
+            port.plugin_api.registry_mocks.MockTint {},
+        ))
+
+        // La llamada ejecuta ambos; MockTintPlugin debe seguir aplicando su
+        // tinte.
+        let bg = port.plugin_api.registry_hooks.PluginRegistry.effective_background(
+            mut registry,
+            port.term_core.frame.Rgb.new(0u8, 0u8, 0u8),
+        )
+        assert bg == port.term_core.frame.Rgb.new(20u8, 30u8, 40u8)
+
+        // Desactivamos slow forzando el segundo rebase.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // MockTintPlugin sigue aportando normalmente.
+        let bg2 = port.plugin_api.registry_hooks.PluginRegistry.effective_background(
+            mut registry,
+            port.term_core.frame.Rgb.new(0u8, 0u8, 0u8),
+        )
+        assert bg2 == port.term_core.frame.Rgb.new(20u8, 30u8, 40u8)
+    }
+}
+
+test "disabled_plugin_cannot_revert_to_ok" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, BUDGET_2MS)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Slow(
+            port.plugin_api.registry_mocks.MockSlow {},
+        ))
+
+        // Llevar a Disabled.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // Intento de habilitar manualmente con set_enabled.
+        assert !port.plugin_api.registry.PluginRegistry.set_enabled(mut registry, "slow", true)
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // Intento de alternar con toggle_enabled.
+        assert port.plugin_api.registry.PluginRegistry.toggle_enabled(mut registry, "slow") == .None
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // Intento con toggle_enabled_at.
+        assert port.plugin_api.registry.PluginRegistry.toggle_enabled_at(mut registry, 0) == .None
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // Comprobamos que sigue deshabilitado en consultas.
+        assert !port.plugin_api.registry.PluginRegistry.is_enabled(registry, "slow")
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+    }
+}
+
+test "plugin_health_is_reflected_in_plugin_info" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, BUDGET_2MS)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Slow(
+            port.plugin_api.registry_mocks.MockSlow {},
+        ))
+
+        let info_initial = port.plugin_api.registry.PluginRegistry.list_plugins(registry)
+        assert info_initial[0].health == port.plugin_api.health.PluginHealth.Ok
+
+        // 1 strike.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        let info_slow = port.plugin_api.registry.PluginRegistry.list_plugins(registry)
+        assert info_slow[0].health == port.plugin_api.health.PluginHealth.Slow
+
+        // 2 strikes.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        let info_disabled = port.plugin_api.registry.PluginRegistry.list_plugins(registry)
+        assert info_disabled[0].health == port.plugin_api.health.PluginHealth.Disabled
+    }
+}
+
+test "slow_layout_hook_is_disabled_by_watchdog" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, BUDGET_2MS)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.SlowLayout(
+            port.plugin_api.registry_mocks.MockSlowLayout {},
+        ))
+
+        // Strike 1: the data hook runs and reports.
+        let h1 = port.plugin_api.registry_hooks.PluginRegistry.top_bar_height(mut registry)
+        assert h1 == 100.0
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow-layout") == .Some(port.plugin_api.health.PluginHealth.Slow)
+
+        // Strike 2.
+        let h2 = port.plugin_api.registry_hooks.PluginRegistry.top_bar_height(mut registry)
+        assert h2 == 100.0
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "slow-layout") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // En Disabled no se ejecuta y devuelve el valor neutro (0.0).
+        let h3 = port.plugin_api.registry_hooks.PluginRegistry.top_bar_height(mut registry)
+        assert h3 == 0.0
+    }
+}
+
+test "strike_decays_when_call_is_within_budget" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, 5000000)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Dynamic(
+            port.plugin_api.registry_mocks.MockDynamic { plan: [true, false, true] },
+        ))
+
+        // Llamada 1 lenta: supera presupuesto -> pasa a Slow.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        // Debe pasar a Slow tras la primera llamada lenta.
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Slow)
+
+        // Llamada 2 rápida: dentro del presupuesto -> debe decaer a Ok.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        // Una llamada dentro de presupuesto debe decaer el strike y volver
+        // a Ok.
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Ok)
+
+        // Llamada 3 lenta: al no ser consecutiva, debe volver a Slow, NO a
+        // Disabled.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        // Un strike aislado tras decaimiento no debe deshabilitar el plugin.
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Slow)
+    }
+}
+
+test "two_consecutive_slow_calls_disable_the_plugin_and_stops_invocation" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, 5000000)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Dynamic(
+            port.plugin_api.registry_mocks.MockDynamic { plan: [true, true] },
+        ))
+
+        // Strike 1.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Slow)
+
+        // Strike 2 consecutivo.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        // Dos llamadas lentas consecutivas deben deshabilitar el plugin.
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // Mientras está deshabilitado y antes del enfriamiento, el cuerpo no
+        // se invoca: se devuelve el valor neutro/fallback.
+        let op = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert op == 1.0
+    }
+}
+
+test "after_cooldown_probe_runs_and_fast_call_restores_ok" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, 5000000)
+        port.plugin_api.registry.PluginRegistry.set_probe_cooldown(mut registry, COOLDOWN_50MS)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Dynamic(
+            port.plugin_api.registry_mocks.MockDynamic { plan: [true, true, false] },
+        ))
+
+        // Deshabilitar con 2 strikes consecutivos.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // Antes de enfriamiento: no se invoca.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // Esperar a que pase el enfriamiento.
+        std.time.sleep(std.time.millis(80i64))
+
+        // La llamada de prueba se configura como rápida (plan[2] = false).
+        let op = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        // La llamada de prueba debe ejecutarse y aportar.
+        assert op == 0.42
+        // La prueba exitosa debe restaurar el estado a Ok.
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Ok)
+
+        // Siguientes llamadas operan con normalidad en Ok.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Ok)
+    }
+}
+
+test "after_cooldown_probe_runs_and_slow_call_stays_disabled" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_hook_budget(mut registry, 5000000)
+        port.plugin_api.registry.PluginRegistry.set_probe_cooldown(mut registry, COOLDOWN_50MS)
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Dynamic(
+            port.plugin_api.registry_mocks.MockDynamic { plan: [true, true, true] },
+        ))
+
+        // Deshabilitar con 2 strikes consecutivos.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // Esperar a que pase el enfriamiento.
+        std.time.sleep(std.time.millis(80i64))
+
+        // La prueba sigue siendo lenta.
+        let _ = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        // Si la prueba es lenta, el plugin debe permanecer en Disabled.
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+
+        // Llamada inmediata posterior (nuevo enfriamiento no cumplido): no
+        // debe invocar el hook — the probe's 0.42 is not seen again.
+        let op = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        assert op == 1.0
+        assert port.plugin_api.registry.PluginRegistry.plugin_health(registry, "dynamic-delay") == .Some(port.plugin_api.health.PluginHealth.Disabled)
+    }
+}

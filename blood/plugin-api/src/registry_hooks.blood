@@ -1,0 +1,991 @@
+//! Invocation of the hooks of the registered plugins.
+//!
+//! This is the half of the registry that runs plugin code: appearance,
+//! input, mouse, layout data, spaces and lifecycle. Each method walks the
+//! registered plugins and delegates through `RegisteredPlugin::invoke_hook`,
+//! with the registry's hook budget and the fallback that belongs to that
+//! hook, so the view keeps consulting a single object.
+//!
+//! The registry's accounting half — which plugins exist, which are enabled,
+//! their configuration, their services and the composition with the live
+//! externals — lives in the parent module.
+//!
+//! # Adaptations from Rust
+//!
+//! - The plugin walk swaps each element out (`std.Vec.swap` + pop), runs the
+//!   hook on the owned value inside the watchdog, and puts it back in place:
+//!   Blood refuses a closure that captures a value while the same value is
+//!   the receiver of the watchdog call.
+//! - Hooks that the Rust mocks fed with per-call state run through `mut`
+//!   trait methods; the mutated value is stored back.
+//! - The `AnyElement` slot collectors (`top_bars`, `left_sidebars`,
+//!   `bottom_bars`) are deferred to the T6 UI slice; the numeric and
+//!   animation layout parts are here.
+//! - `update_session_frame` checks `watched_sessions` outside the measured
+//!   call (it is pure data for in-process plugins); Rust measured it inside
+//!   the same watchdog wrap.
+//! - Every invoking method needs the clock (the watchdog) and stdio (its
+//!   warnings), which Rust got implicitly from `Instant::now` and `eprintln`.
+
+namespace port.plugin_api.registry_hooks
+
+/// Effective shortcut to open/close the plugins menu (default "ctrl+shift+l").
+///
+/// Calculates the effective opacity combining the active appearance plugins.
+/// If no plugin specifies opacity, the default is 1.0 (opaque).
+///
+/// Sources: the in-process registry and the live externals (a list kept up to
+/// date by whoever starts and stops the processes). Rule: the **minimum**
+/// opacity of all wins, which is what already applied between in-process
+/// plugins; an external can only make the window more translucent, never
+/// cover another's setting. A value out of range is clipped to 0.0..=1.0,
+/// same as the in-process one.
+pub fn PluginRegistry.effective_opacity<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> f32 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, min_opacity: f32 = 1.0) {
+        if i >= r.plugins.len() {
+            break min_opacity
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, min_opacity) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, min_opacity) } }
+        let no: Option<f32> = .None
+        let op = state.invoke_hook(r.hook_budget, no.clone(), { => port.plugin_api.hooks.Plugin.opacity(mut plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let min_opacity = match op {
+            .Some(v) => {
+                let clamped = if v < 0.0 {
+                    0.0
+                } else if v > 1.0 {
+                    1.0
+                } else {
+                    v
+                }
+                if clamped < min_opacity {
+                    clamped
+                } else {
+                    min_opacity
+                }
+            }
+            .None => min_opacity,
+        }
+        continue(i + 1, min_opacity)
+    }
+    let after_externals = loop (n: u64 = 0, min_opacity: f32 = out) {
+        if n >= r.externals.len() {
+            break min_opacity
+        }
+        let min_opacity = match r.externals[n].appearance.opacity {
+            .Some(op) => {
+                let clamped = if op < 0.0 {
+                    0.0
+                } else if op > 1.0 {
+                    1.0
+                } else {
+                    op
+                }
+                if clamped < min_opacity {
+                    clamped
+                } else {
+                    min_opacity
+                }
+            }
+            .None => min_opacity,
+        }
+        continue(n + 1, min_opacity)
+    }
+    after_externals
+}
+
+/// Calculates the effective background colour applying the tints of the
+/// active plugins in order.
+pub fn PluginRegistry.effective_background<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, base: port.term_core.frame.Rgb) -> port.term_core.frame.Rgb needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, acc: port.term_core.frame.Rgb = base) {
+        if i >= r.plugins.len() {
+            break acc
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, acc) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, acc) } }
+        let current = acc
+        let acc = state.invoke_hook(r.hook_budget, current, { => port.plugin_api.hooks.Plugin.background_tint(plugin, current) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        continue(i + 1, acc)
+    }
+    out
+}
+
+/// Gets the font family configured by the active plugins, or the default.
+///
+/// Precedence order: first the **in-process** registry and then the live
+/// externals, in installation order. The in-process one is the core's own
+/// configuration (what PORT ships and controls); externals are installed
+/// add-ons, so they cannot step over it. The first non-empty value wins; an
+/// external with no family yields to the next.
+pub fn PluginRegistry.effective_font_family<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, default: str) -> str needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, found: Option<str> = .None) {
+        if i >= r.plugins.len() {
+            break found
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, found) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, found) } }
+        let no: Option<str> = .None
+        let op = state.invoke_hook(r.hook_budget, no.clone(), { => port.plugin_api.hooks.Plugin.font_family(plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let found = match op {
+            .Some(family) => {
+                if family.trim().len() > 0 {
+                    let named: Option<str> = .Some(family)
+                    named
+                } else {
+                    found
+                }
+            }
+            .None => found,
+        }
+        if found is .Some(_) {
+            break found
+        }
+        continue(i + 1, found)
+    }
+    let ext = loop (i: u64 = 0, found: Option<str> = out) {
+        if i >= r.externals.len() {
+            break found
+        }
+        let found = match found {
+            .Some(_) => found,
+            .None => match r.externals[i].appearance.font_family.clone() {
+                .Some(family) => {
+                    if family.trim().len() > 0 {
+                        let named: Option<str> = .Some(family)
+                        named
+                    } else {
+                        found
+                    }
+                }
+                .None => found,
+            },
+        }
+        if found is .Some(_) {
+            break found
+        }
+        continue(i + 1, found)
+    }
+    match ext {
+        .Some(family) => family,
+        .None => {
+            // The native section only rules if the file set it; unset, the
+            // caller decides and the terminal behaves as always.
+            match r.native_font.family.clone() {
+                .Some(family) => {
+                    if family.trim().len() > 0 {
+                        family
+                    } else {
+                        default.clone()
+                    }
+                }
+                .None => default.clone(),
+            }
+        }
+    }
+}
+
+/// Gets the font size configured by the active plugins, or the default.
+///
+/// Same precedence as `effective_font_family`: first the in-process registry
+/// and then the live externals, by installation order. The first present
+/// value wins.
+pub fn PluginRegistry.effective_font_size<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, default: f32) -> f32 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, found: Option<f32> = .None) {
+        if i >= r.plugins.len() {
+            break found
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, found) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, found) } }
+        let no: Option<f32> = .None
+        let op = state.invoke_hook(r.hook_budget, no.clone(), { => port.plugin_api.hooks.Plugin.font_size(plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let found = match op {
+            .Some(size) => {
+                let named: Option<f32> = .Some(size)
+                named
+            }
+            .None => found,
+        }
+        if found is .Some(_) {
+            break found
+        }
+        continue(i + 1, found)
+    }
+    let ext = loop (i: u64 = 0, found: Option<f32> = out) {
+        if i >= r.externals.len() {
+            break found
+        }
+        let found = match found {
+            .Some(_) => found,
+            .None => match r.externals[i].appearance.font_size {
+                .Some(size) => {
+                    let named: Option<f32> = .Some(size)
+                    named
+                }
+                .None => found,
+            },
+        }
+        if found is .Some(_) {
+            break found
+        }
+        continue(i + 1, found)
+    }
+    match ext {
+        .Some(size) => size,
+        .None => {
+            // An absent native size lets the caller rule (`metrics`), the
+            // one that already includes the current zoom.
+            match r.native_font.size {
+                .Some(size) => size,
+                .None => default,
+            }
+        }
+    }
+}
+
+/// Fallback fonts accumulated from the active plugins.
+///
+/// Only the in-process registry is looked at: the `Appearance` the externals
+/// declare carries no fallbacks (only opacity, family, size and background
+/// colour), so there is nothing to compose without extending the protocol.
+/// An external cannot contribute fallbacks today.
+pub fn PluginRegistry.effective_font_fallbacks<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> Vec<str> needs { std.sys.Clock, std.sys.Stdio } {
+    let acc: Vec<str> = []
+    let out = loop (i: u64 = 0, acc: Vec<str> = acc) {
+        if i >= r.plugins.len() {
+            break acc
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, acc) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, acc) } }
+        let no: Option<Vec<str>> = .None
+        let op = state.invoke_hook(r.hook_budget, no.clone(), { => port.plugin_api.hooks.Plugin.font_fallbacks(plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let acc = match op {
+            .Some(fbs) => {
+                for fb in move fbs {
+                    acc.push(fb)
+                }
+                acc
+            }
+            .None => acc,
+        }
+        continue(i + 1, acc)
+    }
+    if out.is_empty() {
+        // The native section takes the erased plugin's place; if it said
+        // nothing either, the three families PORT starts with remain.
+        match r.native_font.fallbacks {
+            .Some(native) => return native.clone(),
+            .None => {},
+        }
+        let defaults: Vec<str> = ["Symbols Nerd Font Mono", "DejaVu Sans Mono", "FreeMono"]
+        return defaults
+    }
+    out
+}
+
+/// Dispatches a key through the input hooks of the active plugins.
+pub fn PluginRegistry.dispatch_key<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, key: port.term_core.input.Key) -> port.plugin_api.hooks.KeyAction needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, done: bool = false) {
+        if i >= r.plugins.len() {
+            break false
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, done) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, done) } }
+        let op = state.invoke_hook(r.hook_budget, port.plugin_api.hooks.KeyAction.Pass, { => port.plugin_api.hooks.Plugin.on_key(plugin, key.clone()) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        if op == port.plugin_api.hooks.KeyAction.Consume {
+            break true
+        }
+        continue(i + 1, done)
+    }
+    if out {
+        return port.plugin_api.hooks.KeyAction.Consume
+    }
+    port.plugin_api.hooks.KeyAction.Pass
+}
+
+/// Mouse and selection policy in force, composed with the active plugins.
+///
+/// Rule: the **first** registered plugin implementing the mouse hook owns
+/// the policy; it is the same first-wins precedence as the font family. A
+/// disabled plugin or one with the watchdog tripped does not contribute and
+/// yields to the next; if none contributes, the file's native section rules,
+/// not the type's default: that way the user configures without installing
+/// anything.
+pub fn PluginRegistry.mouse_policy<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> port.term_core.session_mouse.MousePolicy needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let out = loop (i: u64 = 0, found: Option<port.term_core.session_mouse.MousePolicy> = .None) {
+        if i >= r.plugins.len() {
+            break found
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, found) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, found) } }
+        let next = found
+        if state.can_invoke(now) {
+            if port.plugin_api.hooks.Plugin.has_mouse(plugin) {
+                let def = port.term_core.session_mouse.MousePolicy.default()
+                next = .Some(state.invoke_hook(r.hook_budget, def, { => port.plugin_api.hooks.Plugin.mouse_policy(plugin) }))
+            }
+        }
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        if next is .Some(_) {
+            break next
+        }
+        continue(i + 1, next)
+    }
+    match out {
+        .Some(policy) => policy,
+        .None => r.native_mouse_policy,
+    }
+}
+
+/// Frame overlay: the first registered plugin returning Some rules.
+///
+/// First-wins rule, same as the mouse policy: a disabled plugin or one with
+/// the watchdog tripped does not contribute and yields to the next. Each
+/// call returns exactly what the plugins return in THAT call, the registry
+/// keeps nothing between frames: a None after a Some removes the suppression
+/// in that same frame, and if nobody contributes the passthrough rules (the
+/// native cursor is painted).
+pub fn PluginRegistry.overlay<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, view: port.plugin_api.hooks.FrameView) -> Option<port.plugin_api.hooks.Overlay> needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let out = loop (i: u64 = 0, found: Option<port.plugin_api.hooks.Overlay> = .None) {
+        if i >= r.plugins.len() {
+            break found
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, found) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, found) } }
+        let next = found
+        if state.can_invoke(now) {
+            if port.plugin_api.hooks.Plugin.has_overlay(plugin) {
+                let no: Option<port.plugin_api.hooks.Overlay> = .None
+                let v = view.clone()
+                next = state.invoke_hook(r.hook_budget, no.clone(), { => port.plugin_api.hooks.Plugin.overlay(mut plugin, v) })
+            }
+        }
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        if next is .Some(_) {
+            break next
+        }
+        continue(i + 1, next)
+    }
+    out
+}
+
+/// Accumulated height of the active top bars.
+pub fn PluginRegistry.top_bar_height<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> f32 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, max_h: f32 = 0.0) {
+        if i >= r.plugins.len() {
+            break max_h
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, max_h) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, max_h) } }
+        let op = state.invoke_hook(r.hook_budget, 0.0, { => port.plugin_api.hooks.Plugin.top_bar_height(mut plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let max_h = if op > max_h {
+            op
+        } else {
+            max_h
+        }
+        continue(i + 1, max_h)
+    }
+    out
+}
+
+/// Accumulated width of the active left sidebars.
+pub fn PluginRegistry.left_sidebar_width<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> f32 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, max_w: f32 = 0.0) {
+        if i >= r.plugins.len() {
+            break max_w
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, max_w) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, max_w) } }
+        let op = state.invoke_hook(r.hook_budget, 0.0, { => port.plugin_api.hooks.Plugin.left_sidebar_width(plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let max_w = if op > max_w {
+            op
+        } else {
+            max_w
+        }
+        continue(i + 1, max_w)
+    }
+    out
+}
+
+/// Accumulated height of the active bottom bars.
+pub fn PluginRegistry.bottom_bar_height<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> f32 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, max_h: f32 = 0.0) {
+        if i >= r.plugins.len() {
+            break max_h
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, max_h) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, max_h) } }
+        let op = state.invoke_hook(r.hook_budget, 0.0, { => port.plugin_api.hooks.Plugin.bottom_bar_height(plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let max_h = if op > max_h {
+            op
+        } else {
+            max_h
+        }
+        continue(i + 1, max_h)
+    }
+    out
+}
+
+/// Id of the active session that should be shown and receive keyboard input,
+/// or None when no active plugin answers or manages spaces.
+///
+/// The view uses this value to synchronize `session_mgr.select(...)` only
+/// when there is a Some(id), avoiding forcing session 0 and showing a
+/// session nobody manages.
+pub fn PluginRegistry.active_session_id<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> Option<u64> needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let out = loop (i: u64 = 0, found: Option<u64> = .None) {
+        if i >= r.plugins.len() {
+            break found
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, found) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, found) } }
+        let next = found
+        if state.can_invoke(now) {
+            if port.plugin_api.hooks.Plugin.has_space(plugin) {
+                let no: Option<u64> = .None
+                next = state.invoke_hook(r.hook_budget, no.clone(), { => .Some(port.plugin_api.hooks.Plugin.active_session(plugin)) })
+            }
+        }
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        if next is .Some(_) {
+            break next
+        }
+        continue(i + 1, next)
+    }
+    out
+}
+
+/// Index of the active space according to the registered plugins.
+pub fn PluginRegistry.active_space_index<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> u64 needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let out = loop (i: u64 = 0, found: Option<u64> = .None) {
+        if i >= r.plugins.len() {
+            break 0u64
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, found) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, found) } }
+        let next = found
+        if state.can_invoke(now) {
+            if port.plugin_api.hooks.Plugin.has_space(plugin) {
+                let no: Option<u64> = .None
+                let got = state.invoke_hook(r.hook_budget, no.clone(), { => .Some(port.plugin_api.hooks.Plugin.active_space(plugin)) })
+                next = .Some(got ?? 0)
+            }
+        }
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        if next is .Some(_) {
+            break next ?? 0
+        }
+        continue(i + 1, next)
+    }
+    out
+}
+
+/// Whether some active plugin asks for a new shell session/space/tab.
+pub fn PluginRegistry.take_new_session_request<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, done: bool = false) {
+        if i >= r.plugins.len() {
+            break false
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, done) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, done) } }
+        let op = state.invoke_hook(r.hook_budget, false, { => port.plugin_api.hooks.Plugin.take_new_session_request(mut plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        if op {
+            break true
+        }
+        continue(i + 1, done)
+    }
+    out
+}
+
+/// New session asked by a plugin with a concrete program, if any.
+pub fn PluginRegistry.take_spawn_session_request<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> Option<port.term_core.pty.PtyConfig> needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, found: Option<port.term_core.pty.PtyConfig> = .None) {
+        if i >= r.plugins.len() {
+            break found
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, found) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, found) } }
+        let no: Option<port.term_core.pty.PtyConfig> = .None
+        let op = state.invoke_hook(r.hook_budget, no.clone(), { => port.plugin_api.hooks.Plugin.take_spawn_session_request(mut plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        if op is .Some(_) {
+            break op
+        }
+        continue(i + 1, found)
+    }
+    out
+}
+
+/// Tells the plugins the id of the session just created.
+pub fn PluginRegistry.on_session_created<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, session_id: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0) {
+        if i >= r.plugins.len() {
+            break
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1) } }
+        let _ = state.invoke_hook(r.hook_budget, (), { => port.plugin_api.hooks.Plugin.on_session_created(mut plugin, session_id) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        continue(i + 1)
+    }
+    out
+}
+
+/// Tells the plugins the current working directory and folder name of a
+/// session.
+pub fn PluginRegistry.update_session_cwd<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, session_id: u64, cwd: str, folder_name: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0) {
+        if i >= r.plugins.len() {
+            break
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1) } }
+        let _ = state.invoke_hook(r.hook_budget, (), { => port.plugin_api.hooks.Plugin.update_session_cwd(mut plugin, session_id, cwd.clone(), folder_name.clone()) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        continue(i + 1)
+    }
+    out
+}
+
+/// Tells the plugins the foreground program of a session.
+pub fn PluginRegistry.update_session_app<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, session_id: u64, app: Option<port.term_core.pty.RunningApp>) needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0) {
+        if i >= r.plugins.len() {
+            break
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1) } }
+        let _ = state.invoke_hook(r.hook_budget, (), { => port.plugin_api.hooks.Plugin.update_session_app(mut plugin, session_id, app.clone()) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        continue(i + 1)
+    }
+    out
+}
+
+/// Tells the plugins the agent state of a session.
+pub fn PluginRegistry.update_session_agent<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, session_id: u64, state_of_agent: port.plugin_api.hooks.AgentState, seen: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0) {
+        if i >= r.plugins.len() {
+            break
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1) } }
+        let _ = state.invoke_hook(r.hook_budget, (), { => port.plugin_api.hooks.Plugin.update_session_agent(mut plugin, session_id, state_of_agent, seen) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        continue(i + 1)
+    }
+    out
+}
+
+/// Sessions that some active plugin wants to see, without repetition.
+pub fn PluginRegistry.watched_sessions<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> Vec<u64> needs { std.sys.Clock, std.sys.Stdio } {
+    let empty: Vec<u64> = []
+    let out = loop (i: u64 = 0, watched: Vec<u64> = empty.clone()) {
+        if i >= r.plugins.len() {
+            break watched
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, watched) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, watched) } }
+        let no: Option<Vec<u64>> = .None
+        let op = state.invoke_hook(r.hook_budget, no.clone(), { => .Some(port.plugin_api.hooks.Plugin.watched_sessions(plugin)) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let watched = match op {
+            .Some(ids) => {
+                for id in move ids {
+                    if !watched.contains(id) {
+                        watched.push(id)
+                    }
+                }
+                watched
+            }
+            .None => watched,
+        }
+        continue(i + 1, watched)
+    }
+    out
+}
+
+/// Hands the grid to each plugin that declared it wants to see that session.
+pub fn PluginRegistry.update_session_frame<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, session_id: u64, frame: port.term_core.frame.Frame) needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0) {
+        if i >= r.plugins.len() {
+            break
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1) } }
+        let watched = port.plugin_api.hooks.Plugin.watched_sessions(plugin)
+        if watched.contains(session_id) {
+            let _ = state.invoke_hook(r.hook_budget, (), { => port.plugin_api.hooks.Plugin.update_session_frame(mut plugin, session_id, frame.clone()) })
+        }
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        continue(i + 1)
+    }
+    out
+}
+
+/// Input the plugins want to inject, in registration order.
+pub fn PluginRegistry.take_session_input<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> Vec<(u64, Vec<u8>)> needs { std.sys.Clock, std.sys.Stdio } {
+    let pending: Vec<(u64, Vec<u8>)> = []
+    let out = loop (i: u64 = 0, acc: Vec<(u64, Vec<u8>)> = pending) {
+        if i >= r.plugins.len() {
+            break acc
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, acc) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, acc) } }
+        let no: Option<Vec<(u64, Vec<u8>)>> = .None
+        let op = state.invoke_hook(r.hook_budget, no.clone(), { => .Some(port.plugin_api.hooks.Plugin.take_session_input(mut plugin)) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let acc = match op {
+            .Some(chunks) => {
+                for chunk in move chunks {
+                    acc.push(chunk)
+                }
+                acc
+            }
+            .None => acc,
+        }
+        continue(i + 1, acc)
+    }
+    out
+}
+
+/// Resizes the plugins ask for, in registration order.
+pub fn PluginRegistry.take_session_resize<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> Vec<(u64, port.term_core.session.GridSize)> needs { std.sys.Clock, std.sys.Stdio } {
+    let pending: Vec<(u64, port.term_core.session.GridSize)> = []
+    let out = loop (i: u64 = 0, acc: Vec<(u64, port.term_core.session.GridSize)> = pending) {
+        if i >= r.plugins.len() {
+            break acc
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, acc) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, acc) } }
+        let no: Option<Vec<(u64, port.term_core.session.GridSize)>> = .None
+        let op = state.invoke_hook(r.hook_budget, no.clone(), { => .Some(port.plugin_api.hooks.Plugin.take_session_resize(mut plugin)) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let acc = match op {
+            .Some(sizes) => {
+                for size in move sizes {
+                    acc.push(size)
+                }
+                acc
+            }
+            .None => acc,
+        }
+        continue(i + 1, acc)
+    }
+    out
+}
+
+/// Environment the plugins add to each new session, in registration order.
+///
+/// If two plugins declare the same variable the last one wins, the same
+/// criterion PORT uses to apply a panel's environment.
+pub fn PluginRegistry.session_env<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> Vec<(str, str)> needs { std.sys.Clock, std.sys.Stdio } {
+    let merged: Vec<(str, str)> = []
+    let out = loop (i: u64 = 0, acc: Vec<(str, str)> = merged) {
+        if i >= r.plugins.len() {
+            break acc
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, acc) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, acc) } }
+        let no: Option<Vec<(str, str)>> = .None
+        let op = state.invoke_hook(r.hook_budget, no.clone(), { => .Some(port.plugin_api.hooks.Plugin.session_env(plugin)) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let acc = match op {
+            .Some(extra) => {
+                for pair in move extra {
+                    acc.push(pair)
+                }
+                acc
+            }
+            .None => acc,
+        }
+        continue(i + 1, acc)
+    }
+    out
+}
+
+/// Whether some active plugin asks to close one specific session.
+pub fn PluginRegistry.take_close_session_request<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> Option<u64> needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, found: Option<u64> = .None) {
+        if i >= r.plugins.len() {
+            break found
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, found) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, found) } }
+        let no: Option<u64> = .None
+        let op = state.invoke_hook(r.hook_budget, no.clone(), { => port.plugin_api.hooks.Plugin.take_close_session_request(mut plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        if op is .Some(_) {
+            break op
+        }
+        continue(i + 1, found)
+    }
+    out
+}
+
+/// Asks the plugins whether closing the window needs confirmation. One
+/// plugin asking to confirm is enough to block it.
+pub fn PluginRegistry.close_decision<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> port.plugin_api.hooks.CloseDecision needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, done: bool = false) {
+        if i >= r.plugins.len() {
+            break false
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, done) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, done) } }
+        let op = state.invoke_hook(r.hook_budget, port.plugin_api.hooks.CloseDecision.Allow, { => port.plugin_api.hooks.Plugin.on_close_request(plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        if op == port.plugin_api.hooks.CloseDecision.Confirm {
+            break true
+        }
+        continue(i + 1, done)
+    }
+    if out {
+        return port.plugin_api.hooks.CloseDecision.Confirm
+    }
+    port.plugin_api.hooks.CloseDecision.Allow
+}
+
+/// Tells the plugins a session no longer exists.
+pub fn PluginRegistry.on_session_closed<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>, session_id: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0) {
+        if i >= r.plugins.len() {
+            break
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1) } }
+        let _ = state.invoke_hook(r.hook_budget, (), { => port.plugin_api.hooks.Plugin.on_session_closed(mut plugin, session_id) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        continue(i + 1)
+    }
+    out
+}
+
+/// Tells the plugins the close was accepted.
+pub fn PluginRegistry.on_close_confirmed<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0) {
+        if i >= r.plugins.len() {
+            break
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1) } }
+        let _ = state.invoke_hook(r.hook_budget, (), { => port.plugin_api.hooks.Plugin.on_close_confirmed(mut plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        continue(i + 1)
+    }
+    out
+}
+
+/// Previous-compatibility alias.
+pub fn PluginRegistry.take_new_space_request<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    PluginRegistry.take_new_session_request(mut r)
+}
+
+/// Previous-compatibility alias.
+pub fn PluginRegistry.take_close_space_request<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> Option<u64> needs { std.sys.Clock, std.sys.Stdio } {
+    PluginRegistry.take_close_session_request(mut r)
+}
+
+/// True if some active plugin needs continuous repainting (animation).
+pub fn PluginRegistry.needs_animation<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: port.plugin_api.registry.PluginRegistry<P, S>) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let out = loop (i: u64 = 0, done: bool = false) {
+        if i >= r.plugins.len() {
+            break false
+        }
+        let last = r.plugins.len() - 1
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        let state = try { std.Vec.pop(mut r.plugins)? } catch { _ => { continue(i + 1, done) } }
+        let plugin = try { std.Vec.pop(mut r.values)? } catch { _ => { continue(i + 1, done) } }
+        let op = state.invoke_hook(r.hook_budget, false, { => port.plugin_api.hooks.Plugin.layout_needs_animation(plugin) || port.plugin_api.hooks.Plugin.overlay_needs_animation(plugin) })
+        std.Vec.push(mut r.plugins, state)
+        std.Vec.push(mut r.values, plugin)
+        std.Vec.swap(mut r.plugins, i, last)
+        std.Vec.swap(mut r.values, i, last)
+        if op {
+            break true
+        }
+        continue(i + 1, done)
+    }
+    out
+}

@@ -1,0 +1,502 @@
+//! Central registry of active plugins.
+//!
+//! The only place where in-process plugins and live externals are combined,
+//! where their hooks are invoked and where their configuration is persisted.
+//! The hooks it invokes are defined in `hooks.blood`, the services it
+//! publishes live in `services.blood`, and the health/watchdog policy they
+//! run under lives in `health.blood`.
+//!
+//! # Adaptations from Rust
+//!
+//! - The registry is generic over the plugin type `P: port.plugin_api.hooks.Plugin<S>` and the
+//!   published-service type `S: Service`; Blood has no trait objects, so the
+//!   composition point (the tests, later `port-app`) closes the set with its
+//!   own enum implementing `Plugin<S>`.
+//! - Rust stored `Vec<RegisteredPlugin>` with `Box<dyn Plugin>` inside; here
+//!   the watchdog states (`health.RegisteredPlugin`) and the plugin values
+//!   live in two parallel vectors kept in sync by construction (the registry
+//!   never removes plugins, it only flips their `enabled` flag).
+//! - Externals are stored as plain-data declaration snapshots
+//!   (`host_process.ExternalDeclaration`); Rust stored `Arc<ExternalPlugin>`
+//!   handles, and the registry only ever read the greeting-cached fields.
+//! - `attach_services` is not called at register time: the live
+//!   `Services<S>` directory cannot be handed to a plugin without giving it
+//!   away (no shared handles). See `hooks.blood`.
+//! - `reload_if_modified` reports "no change" on any metadata error instead
+//!   of only `NotFound` (the tested path); other metadata errors are not
+//!   distinguished.
+//! - `std::fs::metadata().modified()` becomes `std.sys.Fs.lstat().modified`
+//!   nanoseconds.
+
+namespace port.plugin_api.registry
+
+/// Basic information and state of a registered plugin.
+@derive(Eq)
+pub struct PluginInfo {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub enabled: bool
+    pub health: port.plugin_api.health.PluginHealth
+}
+
+/// Central registry of active plugins of the terminal.
+pub struct PluginRegistry<P: port.plugin_api.hooks.Plugin<S> + std.Discard, S: port.plugin_api.services.Service + std.Discard> {
+    /// Watchdog state per registered plugin, parallel to `values`.
+    pub plugins: Vec<port.plugin_api.health.RegisteredPlugin> = []
+    /// The plugin values, parallel to `plugins`.
+    pub values: Vec<P> = []
+    /// Externals alive right now: declaration snapshots of processes that
+    /// spoke the protocol.
+    ///
+    /// The registry is the only place where both appearance sources (in
+    /// -process and externals) are combined, so the view keeps consulting a
+    /// single object. The list is refreshed by whoever starts and stops the
+    /// processes (`port-app`): only what is running today is stored here, and
+    /// a plugin switched off in the menu leaves the list and stops
+    /// contributing.
+    pub externals: Vec<port.plugin_api.host_process.ExternalDeclaration> = []
+    pub hook_budget: u64 = port.plugin_api.health.DEFAULT_HOOK_BUDGET_NS
+    pub probe_cooldown: u64 = port.plugin_api.health.DEFAULT_PROBE_COOLDOWN_NS
+    pub config_path: Option<str> = .None
+    pub last_modified: Option<u64> = .None
+    pub services: port.plugin_api.services.Services<S>
+    /// Typography PORT ships with, already resolved from the file.
+    ///
+    /// Not a plugin: the terminal always needs a font. An appearance hook or
+    /// an installed external replaces it, and with nobody speaking this is
+    /// what rules.
+    pub native_font: port.plugin_api.native.Font
+    /// Factory mouse policy, with the same precedence as the font.
+    pub native_mouse_policy: port.term_core.session_mouse.MousePolicy
+    /// The last thing handed to each plugin, by id.
+    ///
+    /// The file is shared: it changes for reasons unrelated to one plugin.
+    /// Keeping what was already delivered avoids warning a plugin again when
+    /// its block is intact, because re-sending it authorizes a plugin that
+    /// rebuilds state from its configuration to destroy it unasked.
+    pub last_configs: Map<str, port.plugin_api.config.PluginConfig> = Map.new()
+}
+
+/// Creates an empty plugin registry with the default hook budget.
+pub fn PluginRegistry.new<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>() -> PluginRegistry<P, S> {
+    PluginRegistry {
+        services: port.plugin_api.services.Services.new(),
+        native_font: port.plugin_api.native.Font.default(),
+        native_mouse_policy: port.term_core.session_mouse.MousePolicy.default(),
+    }
+}
+
+/// Equality of two `PluginConfig` value maps (Map<str, str> has no Eq).
+priv fn configs_equal(a: port.plugin_api.config.PluginConfig, b: port.plugin_api.config.PluginConfig) -> bool {
+    if a.values.len() != b.values.len() {
+        return false
+    }
+    let out = loop (i: u64 = 0, ok: bool = true) {
+        if i >= a.values.len() {
+            break ok
+        }
+        let ks: [str] = a.values.keys_view()
+        let key = ks[i]
+        let eq = match a.values.get_view_str(key) {
+            .Some(av) => match b.values.get_view_str(key) {
+                .Some(bv) => av == bv,
+                .None => false,
+            },
+            .None => false,
+        }
+        if eq {
+            continue(i + 1, ok)
+        }
+        continue(i + 1, false)
+    }
+    out
+}
+
+/// Resolves the sections that belong to no plugin.
+///
+/// `font` and `selection` exist even with nothing registered, so they are
+/// read apart, once per load or reload: the per-frame getters only consult
+/// the already-decided value. A plugin with the same `id` does not take part
+/// of these keys; its section is applied by the plugin loop.
+priv fn apply_native_sections<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, configs: Map<str, port.plugin_api.config.PluginConfig>) needs { std.sys.Stdio } {
+    match configs.lookup_str(port.plugin_api.native.FONT_SECTION) {
+        .Some(cfg) => {
+            r.native_font = port.plugin_api.native.font_from_config(cfg)
+        }
+        .None => {},
+    }
+    match configs.lookup_str(port.plugin_api.native.SELECTION_SECTION) {
+        .Some(cfg) => {
+            r.native_mouse_policy = port.plugin_api.native.mouse_policy_from_config(cfg)
+        }
+        .None => {},
+    }
+}
+
+/// Factory typography, used when no plugin contributes one.
+pub fn PluginRegistry.native_font_of<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(r: PluginRegistry<P, S>) -> port.plugin_api.native.Font {
+    r.native_font.clone()
+}
+
+/// Sets the factory typography (read at file load).
+pub fn PluginRegistry.set_native_font<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, move font: port.plugin_api.native.Font) {
+    r.native_font = font
+}
+
+/// Factory mouse policy, used when no plugin contributes one.
+pub fn PluginRegistry.native_mouse_policy_of<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(r: PluginRegistry<P, S>) -> port.term_core.session_mouse.MousePolicy {
+    r.native_mouse_policy
+}
+
+/// Sets the factory mouse policy (read at file load).
+pub fn PluginRegistry.set_native_mouse_policy<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, policy: port.term_core.session_mouse.MousePolicy) {
+    r.native_mouse_policy = policy
+}
+
+/// Time budget assigned to each hook invocation.
+pub fn PluginRegistry.hook_budget_of<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(r: PluginRegistry<P, S>) -> u64 {
+    r.hook_budget
+}
+
+/// Configures the time budget assigned to each hook invocation.
+pub fn PluginRegistry.set_hook_budget<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, budget: u64) {
+    r.hook_budget = budget
+}
+
+/// Cooldown period after which a disabled plugin receives a probe.
+pub fn PluginRegistry.probe_cooldown_of<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(r: PluginRegistry<P, S>) -> u64 {
+    r.probe_cooldown
+}
+
+/// Configures the cooldown period for probe calls.
+pub fn PluginRegistry.set_probe_cooldown<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, cooldown: u64) {
+    r.probe_cooldown = cooldown
+    let n = r.plugins.len()
+    let i = 0u64
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        r.plugins[i].cooldown_ns = cooldown
+        continue(i + 1)
+    }
+}
+
+/// Replaces the list of externals currently running.
+///
+/// `port-app` calls it on every change of the live list: at start-up, when
+/// an external is switched on or off from the menu and when a new one is
+/// installed. Each external's appearance is already cached from its
+/// greeting, so this only copies the snapshots: no process is spawned and no
+/// pipe is spoken to.
+pub fn PluginRegistry.set_externals<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, move externals: Vec<port.plugin_api.host_process.ExternalDeclaration>) {
+    r.externals = externals
+}
+
+/// Health state of a plugin by its identifier.
+pub fn PluginRegistry.plugin_health<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(r: PluginRegistry<P, S>, id: str) -> Option<port.plugin_api.health.PluginHealth> {
+    let out = loop (i: u64 = 0, found: Option<port.plugin_api.health.PluginHealth> = .None) {
+        if i >= r.plugins.len() {
+            break .None
+        }
+        if r.plugins[i].id == id {
+            break .Some(r.plugins[i].health)
+        }
+        continue(i + 1, found)
+    }
+    out
+}
+
+/// Registers a new plugin in the terminal, active by default.
+pub fn PluginRegistry.register<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, move plugin: P) {
+    let svcs = port.plugin_api.hooks.Plugin.services(plugin)
+    for svc in move svcs {
+        port.plugin_api.services.Services.publish(mut r.services, svc)
+    }
+    // The map remembers file blocks, not registered plugins: an id already in
+    // the file was assumed delivered before this plugin existed. It is
+    // forgotten so the next load hands it over.
+    let pid = port.plugin_api.hooks.Plugin.id(plugin)
+    let _ = r.last_configs.remove(pid.clone())
+    r.plugins.push(port.plugin_api.health.RegisteredPlugin.new(pid, r.probe_cooldown))
+    r.values.push(plugin)
+}
+
+/// Total number of registered plugins.
+pub fn PluginRegistry.len<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(r: PluginRegistry<P, S>) -> u64 {
+    r.plugins.len()
+}
+
+/// True when there are no registered plugins.
+pub fn PluginRegistry.is_empty<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(r: PluginRegistry<P, S>) -> bool {
+    r.plugins.is_empty()
+}
+
+/// Whether one specific plugin is enabled.
+pub fn PluginRegistry.is_enabled<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(r: PluginRegistry<P, S>, id: str) -> bool {
+    let out = loop (i: u64 = 0, done: bool = false) {
+        if i >= r.plugins.len() {
+            break false
+        }
+        if r.plugins[i].id == id {
+            break r.plugins[i].enabled && r.plugins[i].health != port.plugin_api.health.PluginHealth.Disabled
+        }
+        continue(i + 1, done)
+    }
+    out
+}
+
+/// Enables or disables a plugin by its identifier.
+pub fn PluginRegistry.set_enabled<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, id: str, enabled: bool) -> bool {
+    let out = loop (i: u64 = 0, done: bool = false) {
+        if i >= r.plugins.len() {
+            break false
+        }
+        if r.plugins[i].id == id {
+            if r.plugins[i].health == port.plugin_api.health.PluginHealth.Disabled {
+                break false
+            }
+            r.plugins[i].enabled = enabled
+            break true
+        }
+        continue(i + 1, done)
+    }
+    out
+}
+
+/// Toggles the active state of a plugin by its identifier.
+pub fn PluginRegistry.toggle_enabled<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, id: str) -> Option<bool> {
+    let out = loop (i: u64 = 0, found: Option<bool> = .None) {
+        if i >= r.plugins.len() {
+            break .None
+        }
+        if r.plugins[i].id == id {
+            if r.plugins[i].health == port.plugin_api.health.PluginHealth.Disabled {
+                break .None
+            }
+            r.plugins[i].enabled = !r.plugins[i].enabled
+            break .Some(r.plugins[i].enabled)
+        }
+        continue(i + 1, found)
+    }
+    out
+}
+
+/// Toggles the active state by position index.
+pub fn PluginRegistry.toggle_enabled_at<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, index: u64) -> Option<bool> {
+    if index >= r.plugins.len() {
+        return .None
+    }
+    if r.plugins[index].health == port.plugin_api.health.PluginHealth.Disabled {
+        return .None
+    }
+    r.plugins[index].enabled = !r.plugins[index].enabled
+    .Some(r.plugins[index].enabled)
+}
+
+/// The descriptive list of all the plugins and their activation state.
+pub fn PluginRegistry.list_plugins<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(r: PluginRegistry<P, S>) -> Vec<PluginInfo> {
+    let out: Vec<PluginInfo> = []
+    let n = r.plugins.len()
+    let i = 0u64
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let pid = r.plugins[i].id.clone()
+        let name = port.plugin_api.hooks.Plugin.name(r.values[i])
+        let version = port.plugin_api.hooks.Plugin.version(r.values[i])
+        out.push(PluginInfo {
+            id: pid,
+            name: name,
+            version: version,
+            enabled: r.plugins[i].enabled,
+            health: r.plugins[i].health,
+        })
+        continue(i + 1)
+    }
+    out
+}
+
+/// Collects the default configurations of every registered plugin,
+/// including their enabled = true state.
+pub fn PluginRegistry.default_configs<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(r: PluginRegistry<P, S>) -> Map<str, port.plugin_api.config.PluginConfig> {
+    let map: Map<str, port.plugin_api.config.PluginConfig> = Map.new()
+    // The two native sections go into the file with the core's values: the
+    // distributed file and the defaults cannot diverge.
+    let _ = map.put(port.plugin_api.native.FONT_SECTION.clone(), port.plugin_api.native.font_default_config(r.native_font.clone()))
+    let _ = map.put(port.plugin_api.native.SELECTION_SECTION.clone(), port.plugin_api.native.mouse_policy_default_config(r.native_mouse_policy))
+    let n = r.values.len()
+    let i = 0u64
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let pid = r.plugins[i].id.clone()
+        let cfg = match port.plugin_api.hooks.Plugin.default_config(r.values[i]) {
+            .Some(c) => c,
+            .None => port.plugin_api.config.PluginConfig.new(),
+        }
+        match cfg.get("enabled") {
+            .Some(_) => {},
+            .None => cfg.set_bool("enabled", true),
+        }
+        let _ = map.put(pid, cfg)
+        continue(i + 1)
+    }
+    map
+}
+
+/// Applies the configuration read from the file: first the native sections
+/// and then every registered plugin, also updating its `enabled`.
+pub fn PluginRegistry.load_configs<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, move configs: Map<str, port.plugin_api.config.PluginConfig>) needs { std.sys.Stdio } {
+    apply_native_sections(mut r, configs)
+    let n = r.plugins.len()
+    let i = 0u64
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let pid = r.plugins[i].id.clone()
+        match configs.lookup_str(pid.clone()) {
+            .Some(cfg) => {
+                match cfg.get_bool("enabled") {
+                    .Some(on) => {
+                        r.plugins[i].enabled = on
+                    }
+                    .None => {},
+                }
+                // The plugin is only warned when its block really changed.
+                let unchanged = match r.last_configs.lookup_str(pid.clone()) {
+                    .Some(previous) => configs_equal(previous, cfg),
+                    .None => false,
+                }
+                if !unchanged {
+                    port.plugin_api.hooks.Plugin.load_config(mut r.values[i], cfg)
+                }
+            }
+            .None => {},
+        }
+        continue(i + 1)
+    }
+    r.last_configs = configs
+}
+
+/// Loads the configuration from the default path
+/// (`~/.config/port/config.md`) or creates it with the plugins' defaults if
+/// it does not exist.
+pub fn PluginRegistry.load_or_create_default_config<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let path = port.plugin_api.config.ConfigFile.default_path()
+    PluginRegistry.load_or_create_config(mut r, path.clone())?
+    path
+}
+
+/// Loads the configuration from one path or creates it if it does not exist.
+pub fn PluginRegistry.load_or_create_config<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, move path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let defaults = PluginRegistry.default_configs(r)
+    let configs = port.plugin_api.config.ConfigFile.load_or_create(path, defaults)?
+    PluginRegistry.load_configs(mut r, configs)
+    r.config_path = .Some(path.clone())
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return }
+    r.last_modified = .Some(st.modified.ns.to_u64())
+    return
+}
+
+/// Checks whether the configuration file was modified on disk since the last
+/// read. If it changed, the plugins' configurations are reloaded and true is
+/// returned.
+pub fn PluginRegistry.reload_if_modified<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let path = match r.config_path {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return false }
+    let current = st.modified.ns.to_u64()
+    match r.last_modified {
+        .Some(prev) => {
+            if prev == current {
+                return false
+            }
+        }
+        .None => {},
+    }
+    let content = std.sys.Fs.read_text(path)?
+    let configs = port.plugin_api.config.ConfigFile.parse(content)
+    PluginRegistry.load_configs(mut r, configs)
+    r.last_modified = .Some(current)
+    true
+}
+
+/// Saves the current configuration of one specific plugin to the file,
+/// including `enabled`.
+pub fn PluginRegistry.save_plugin_config<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, plugin_id: str, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let n = r.plugins.len()
+    let i = 0u64
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        if r.plugins[i].id == plugin_id {
+            let cfg = match port.plugin_api.hooks.Plugin.save_config(r.values[i]) {
+                .Some(c) => c,
+                .None => port.plugin_api.config.PluginConfig.new(),
+            }
+            cfg.set_bool("enabled", r.plugins[i].enabled)
+            port.plugin_api.config.ConfigFile.save_plugin(path, plugin_id, cfg)?
+            // What was saved is what the plugin already has: the applied map
+            // has to say the same, or the next reload would warn it of a
+            // change it wrote itself.
+            let _ = r.last_configs.put(plugin_id.clone(), cfg)
+            match r.config_path {
+                .Some(p) => {
+                    if p == path {
+                        let st = try { std.sys.Fs.lstat(path)? } catch { _ => return true }
+                        r.last_modified = .Some(st.modified.ns.to_u64())
+                    }
+                }
+                .None => {},
+            }
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+/// Saves the current configuration and state of every registered plugin.
+pub fn PluginRegistry.save_all_configs<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let n = r.plugins.len()
+    let i = 0u64
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let pid = r.plugins[i].id.clone()
+        let cfg = match port.plugin_api.hooks.Plugin.save_config(r.values[i]) {
+            .Some(c) => c,
+            .None => port.plugin_api.config.PluginConfig.new(),
+        }
+        cfg.set_bool("enabled", r.plugins[i].enabled)
+        port.plugin_api.config.ConfigFile.save_plugin(path, pid, cfg)?
+        let _ = r.last_configs.put(pid, cfg)
+        continue(i + 1)
+    }
+    match r.config_path {
+        .Some(p) => {
+            if p == path {
+                let st = try { std.sys.Fs.lstat(path)? } catch { _ => return }
+                r.last_modified = .Some(st.modified.ns.to_u64())
+            }
+        }
+        .None => {},
+    }
+    return
+}
+
+/// Saves every plugin to the configured default path
+/// (`~/.config/port/config.md`).
+pub fn PluginRegistry.save_all_to_default_file<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api.services.Service>(mut r: PluginRegistry<P, S>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let path = port.plugin_api.config.ConfigFile.default_path()
+    PluginRegistry.save_all_configs(mut r, path)?
+}

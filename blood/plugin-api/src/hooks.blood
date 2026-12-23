@@ -1,0 +1,377 @@
+//! Hooks a plugin may implement and the base `Plugin` contract.
+//!
+//! This piece defines *what* a plugin can contribute (appearance, input,
+//! mouse, layout, spaces and lifecycle) and the trait that carries those
+//! hooks. It runs nothing and keeps no state: the registry invokes the hooks
+//! and applies the watchdog policy.
+//!
+//! # Adaptations from Rust
+//!
+//! - Blood 0.0.19 traits are strictly pure (an impl body may not call
+//!   capability-bearing functions) and there are no trait objects, so Rust's
+//!   `Option<&dyn Hook>` accessors become presence flags (`has_*`) plus the
+//!   hook methods flattened onto the `Plugin` trait. Each flag mirrors the
+//!   presence of the corresponding Rust hook.
+//! - There is no GPUI `AnyElement`: the element slots of `LayoutHook`
+//!   (`top_bar`, `left_sidebar`, `bottom_bar`) are **deferred to the T6 UI
+//!   slice**, which will port them as declarative layout data. What is
+//!   portable now and ported here: `top_bar_height`, `left_sidebar_width`,
+//!   `bottom_bar_height` and `needs_animation`. `SpaceHook` keeps its
+//!   session/lifecycle surface in full.
+//! - Blood has no interior mutability, so hooks that Rust fed with per-call
+//!   state (counters, pending requests) take `mut p: Self`; the registry
+//!   hands the plugin value over and stores the mutated value back.
+//! - The trait is generic over `S`, the type of the services the plugin
+//!   publishes (`Vec<S>`). The parameter is unbounded because bounded generic
+//!   traits are refused in Blood 0.0.19; the registry bounds `S: Service` at
+//!   every use.
+//! - Rust's `catch_unwind` panic isolation has no Blood equivalent; hooks
+//!   run unguarded (noted in `health.blood` too).
+
+namespace port.plugin_api.hooks
+
+/// Action resulting from processing a key press in an input hook.
+@derive(Eq, Copy)
+pub enum KeyAction {
+    /// The key continues its normal course to the PTY and other plugins.
+    Pass
+    /// The plugin consumed the key. It is not sent to the PTY.
+    Consume
+}
+
+/// Agent state of a session, with the Herdr model.
+@derive(Eq, Copy)
+pub enum AgentState {
+    Unknown
+    Idle
+    Working
+    Blocked
+}
+
+pub fn AgentState.default() -> AgentState {
+    AgentState.Unknown
+}
+
+/// `true` when the state demands the user go attend the session.
+pub fn AgentState.needs_attention(a: AgentState) -> bool {
+    a is .Blocked
+}
+
+/// Decision a plugin takes when the user asks to close the window.
+@derive(Eq, Copy)
+pub enum CloseDecision {
+    /// Close without asking.
+    Allow
+    /// Block the close and ask the user for confirmation.
+    Confirm
+}
+
+/// Rectangle in fractional cell coordinates, relative to the visible
+/// viewport: 0.0 is the left/top edge of column/row 0. The plugin positions
+/// in cells and never sees pixels, DPI, padding or bounds.
+@derive(Eq, Copy)
+pub struct CellRect {
+    pub column: f32
+    pub row: f32
+    pub width: f32
+    pub height: f32
+}
+
+/// State of the cursor in the frame being painted.
+@derive(Eq, Copy)
+pub struct CursorState {
+    /// Native footprint: the whole cell PORT would invert.
+    pub rect: CellRect
+    /// Real shape of the cursor. The plugin never assumes Block: it may emit
+    /// a narrow overlay when it is Beam or Underline.
+    pub shape: port.term_core.frame.CursorShape
+    /// Fill the native inversion would produce for that cell.
+    pub color: port.term_core.frame.Rgb
+}
+
+/// Read-only view of the frame for an overlay hook.
+@derive(Eq)
+pub struct FrameView {
+    /// None when there is no paintable cursor (invisible, Hidden or outside
+    /// the viewport). The host invokes all the same: None means clear your
+    /// state and return None.
+    pub cursor: Option<CursorState>
+    /// Monotonic host clock, in milliseconds. Only differences count.
+    pub now_ms: u64
+    /// True if the window has focus.
+    pub focused: bool
+}
+
+/// One overlay quad: position in cells, style in pixels.
+@derive(Eq)
+pub struct OverlayQuad {
+    pub rect: CellRect
+    pub color: port.term_core.frame.Rgb
+    /// 0.0..=1.0; the host multiplies it by the window opacity.
+    pub opacity: f32
+    /// Corner radius in pixels, as configured by the user.
+    pub corner_radius_px: f32
+}
+
+/// What the plugin asks to paint in place of the native cursor.
+@derive(Eq)
+pub struct Overlay {
+    /// Quads in painting order.
+    pub quads: Vec<OverlayQuad>
+    /// True suppresses the native inversion in this frame. Evaluated only
+    /// from this frame's result: no state sticks between frames.
+    pub suppress_native_cursor: bool
+}
+
+/// Base contract every PORT plugin implements.
+///
+/// The `has_*` flags mirror the Rust `Option<&dyn Hook>` accessors: the
+/// registry uses them to know which hooks a plugin implements before paying
+/// an invocation. The method bodies below are the Rust defaults.
+pub trait Plugin<S> {
+    /// Unique id of the plugin in kebab-case (e.g. "transparency", "font-zoom").
+    fn id(p: Self) -> str;
+
+    /// Readable name of the plugin.
+    fn name(p: Self) -> str;
+
+    /// Semantic version of the plugin.
+    fn version(p: Self) -> str {
+        "0.1.0"
+    }
+
+    // --- Appearance hook (Rust: Option<&dyn AppearanceHook>) ---
+
+    fn has_appearance(p: Self) -> bool {
+        false
+    }
+
+    /// Opacity wanted for the window background (0.0 translucent ..= 1.0
+    /// opaque).
+    fn opacity(mut p: Self) -> Option<f32> {
+        .None
+    }
+
+    /// Tint or modification over the base terminal background colour.
+    fn background_tint(p: Self, base: port.term_core.frame.Rgb) -> port.term_core.frame.Rgb {
+        base
+    }
+
+    /// Preferred font family name (e.g. "JetBrainsMono Nerd Font Mono").
+    fn font_family(p: Self) -> Option<str> {
+        .None
+    }
+
+    /// Font size in logical points or pixels.
+    fn font_size(p: Self) -> Option<f32> {
+        .None
+    }
+
+    /// Ordered fallback fonts for symbols and special characters.
+    fn font_fallbacks(p: Self) -> Option<Vec<str>> {
+        .None
+    }
+
+    // --- Input hook (Rust: Option<&dyn InputHook>) ---
+
+    fn has_input(p: Self) -> bool {
+        false
+    }
+
+    /// Lets a plugin intercept or consume a key before the PTY.
+    fn on_key(p: Self, key: port.term_core.input.Key) -> KeyAction {
+        KeyAction.Pass
+    }
+
+    // --- Mouse hook (Rust: Option<&dyn MouseHook>) ---
+
+    fn has_mouse(p: Self) -> bool {
+        false
+    }
+
+    /// Current policy. The default is PORT's behavior.
+    fn mouse_policy(p: Self) -> port.term_core.session_mouse.MousePolicy {
+        port.term_core.session_mouse.MousePolicy.default()
+    }
+
+    // --- Layout hook (Rust: Option<&dyn LayoutHook>) ---
+    //
+    // The element slots (top_bar / left_sidebar / bottom_bar, GPUI
+    // AnyElement) are deferred to the T6 UI slice as declarative layout
+    // data. The numeric and animation parts are here.
+
+    fn has_layout(p: Self) -> bool {
+        false
+    }
+
+    /// Height in pixels of the top bar, deducted from the PTY grid. Takes
+    /// the plugin mutably: a slow hook counts its own calls (Blood has no
+    /// interior mutability).
+    fn top_bar_height(mut p: Self) -> f32 {
+        0.0
+    }
+
+    /// Width in pixels of the left sidebar, deducted from the PTY grid.
+    fn left_sidebar_width(p: Self) -> f32 {
+        0.0
+    }
+
+    /// Height in pixels of the bottom bar, deducted from the PTY grid.
+    fn bottom_bar_height(p: Self) -> f32 {
+        0.0
+    }
+
+    /// True if the plugin paints something clock-animated and needs the
+    /// window to keep asking for frames.
+    fn layout_needs_animation(p: Self) -> bool {
+        false
+    }
+
+    // --- Space hook (Rust: Option<&dyn SpaceHook>) ---
+
+    fn has_space(p: Self) -> bool {
+        false
+    }
+
+    /// Id of the active PTY session that should receive input and render.
+    fn active_session(p: Self) -> u64 {
+        Plugin.active_space(p)
+    }
+
+    /// Index of the currently active space.
+    fn active_space(p: Self) -> u64 {
+        0
+    }
+
+    /// Whether the plugin asks for a new shell session/space/tab. Consumes
+    /// the request and returns true when one should be created.
+    fn take_new_session_request(mut p: Self) -> bool {
+        Plugin.take_new_space_request(mut p)
+    }
+
+    /// New-session request that runs its own program instead of the default
+    /// shell. None when the plugin asks for nothing.
+    fn take_spawn_session_request(mut p: Self) -> Option<port.term_core.pty.PtyConfig> {
+        .None
+    }
+
+    /// Tells the plugin the id of the session just created in the core.
+    fn on_session_created(mut p: Self, session_id: u64) {}
+
+    /// Tells the plugin the current working directory and folder name of a
+    /// session.
+    fn update_session_cwd(mut p: Self, session_id: u64, cwd: str, folder_name: str) {}
+
+    /// Tells the plugin which program runs in the foreground of a session.
+    fn update_session_app(mut p: Self, session_id: u64, app: Option<port.term_core.pty.RunningApp>) {}
+
+    /// Tells the agent state of a session. Invoked only when it changes.
+    fn update_session_agent(mut p: Self, session_id: u64, state: AgentState, seen: bool) {}
+
+    /// Sessions whose grid the plugin needs to see.
+    fn watched_sessions(p: Self) -> Vec<u64> {
+        []
+    }
+
+    /// Hands the grid of a session the plugin declared it wants to see.
+    fn update_session_frame(mut p: Self, session_id: u64, frame: port.term_core.frame.Frame) {}
+
+    /// Input the plugin wants to inject into a session, drained per frame.
+    fn take_session_input(mut p: Self) -> Vec<(u64, Vec<u8>)> {
+        []
+    }
+
+    /// Resizes the plugin asks for a session.
+    fn take_session_resize(mut p: Self) -> Vec<(u64, port.term_core.session.GridSize)> {
+        []
+    }
+
+    /// Environment variables the plugin adds to each new session. Additive on
+    /// purpose: summed to the panel environment without touching the command.
+    fn session_env(p: Self) -> Vec<(str, str)> {
+        []
+    }
+
+    /// Whether the plugin asks to close one specific session.
+    fn take_close_session_request(mut p: Self) -> Option<u64> {
+        Plugin.take_close_space_request(mut p)
+    }
+
+    /// Tells the plugin a session disappeared because its shell ended.
+    fn on_session_closed(mut p: Self, session_id: u64) {}
+
+    /// Previous-compatibility alias.
+    fn take_new_space_request(mut p: Self) -> bool {
+        false
+    }
+
+    /// Previous-compatibility alias.
+    fn take_close_space_request(mut p: Self) -> Option<u64> {
+        .None
+    }
+
+    // --- Lifecycle hook (Rust: Option<&dyn LifecycleHook>) ---
+
+    fn has_lifecycle(p: Self) -> bool {
+        false
+    }
+
+    /// Consulted when the window is asked to close. `Confirm` cancels the
+    /// close and lets the plugin show its dialog.
+    fn on_close_request(p: Self) -> CloseDecision {
+        CloseDecision.Allow
+    }
+
+    /// Tells the plugin the close was accepted, so it can clean its dialog
+    /// state.
+    fn on_close_confirmed(mut p: Self) {}
+
+    // --- Overlay hook (Rust: Option<&dyn OverlayHook>) ---
+
+    fn has_overlay(p: Self) -> bool {
+        false
+    }
+
+    /// Overlay for this frame, or None to leave everything as always. None
+    /// never suppresses anything: it is pure passthrough and the safety net
+    /// when the plugin gets it wrong.
+    fn overlay(mut p: Self, view: FrameView) -> Option<Overlay> {
+        .None
+    }
+
+    /// True while the plugin needs frames even with a silent PTY. It must
+    /// fall back to false when the transition ends.
+    fn overlay_needs_animation(p: Self) -> bool {
+        false
+    }
+
+    // --- Configuration ---
+
+    /// Default configuration this plugin defines when creating the file.
+    fn default_config(p: Self) -> Option<port.plugin_api.config.PluginConfig> {
+        .None
+    }
+
+    /// Loads the persisted configuration read from the file for this plugin.
+    fn load_config(mut p: Self, config: port.plugin_api.config.PluginConfig) {}
+
+    /// Current configuration this plugin wants to save to the file.
+    fn save_config(p: Self) -> Option<port.plugin_api.config.PluginConfig> {
+        .None
+    }
+
+    // --- Services ---
+
+    /// Capabilities this plugin publishes for other plugins to use. The
+    /// registry publishes them in the services directory on registration.
+    fn services(p: Self) -> Vec<S> {
+        []
+    }
+
+    // Rust's `attach_services` handed the plugin a shared `Arc<Services>`;
+    // Blood has no shared handles, so the registry cannot pass the live
+    // directory without giving it away, and the trait's unbounded `S` cannot
+    // name `Services<S>` (that struct requires `S: Service`). The method is
+    // dropped: a plugin that needs to *use* another plugin's service
+    // receives the directory through its own composition.
+}
