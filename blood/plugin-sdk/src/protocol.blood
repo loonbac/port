@@ -1,0 +1,464 @@
+//! Protocol between the PORT core and external plugins.
+//!
+//! # Why a separate process
+//!
+//! A plugin loaded as a dynamic library shares the heap, the Rust runtime and
+//! every GPUI type with the core. Any compiler or GPUI version change turns
+//! that boundary into a source of undefined behaviour that only shows up on
+//! another user's machine. A separate process removes that whole class of
+//! problem: if the plugin does not speak the protocol, it does not start.
+//!
+//! A plugin is therefore its own executable that reads requests from stdin and
+//! writes replies to stdout, one per line (JSON Lines).
+//!
+//! # Why nothing is asked on every keystroke
+//!
+//! A round trip over a pipe on every keypress would add typing latency, which
+//! is exactly what the user notices. So the plugin declares in its greeting
+//! which combinations it wants, and the core resolves them **locally**. Only
+//! when a combination matches is the owning plugin asked, with a deadline: if
+//! it does not answer, the key falls through.
+//!
+//! # What crosses the boundary
+//!
+//! Hooks that return values (appearance, keys, lifecycle) translate to JSON
+//! losslessly. `LayoutHook` stays out of this protocol: a GPUI `AnyElement`
+//! does not serialize. External plugins declare the `layout` capability only
+//! once a declarative view exists.
+
+namespace port.plugin_sdk.protocol
+
+/// Version of the protocol. Changes when the contract breaks; the core
+/// refuses to talk to a plugin that announces a higher one.
+pub const PROTOCOL_VERSION: u32 = 1
+
+/// How long the core waits for a reply before giving it up as lost.
+pub const DEFAULT_TIMEOUT_MS: u64 = 250
+
+/// Capability a plugin may announce.
+@derive(Eq, Copy)
+pub enum Capability {
+    /// Adjust opacity, background colour and typography.
+    Appearance
+    /// Answer key combinations.
+    Input
+    /// Create or select sessions and spaces.
+    Session
+    /// Veto closing the window.
+    Lifecycle
+}
+
+/// Wire name of a capability.
+pub fn Capability.wire(c: Capability) -> str {
+    match c {
+        .Appearance => "appearance",
+        .Input => "input",
+        .Session => "session",
+        .Lifecycle => "lifecycle",
+    }
+}
+
+/// Capability for a wire name, if it is one this version knows.
+pub fn capability_from_wire(name: str) -> Option<Capability> {
+    match name {
+        "appearance" => .Some(.Appearance),
+        "input" => .Some(.Input),
+        "session" => .Some(.Session),
+        "lifecycle" => .Some(.Lifecycle),
+        _ => .None,
+    }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// Key combination a plugin claims in its greeting.
+///
+/// The core keeps them and resolves them without asking, so declaring a
+/// combination costs nothing at typing time.
+@derive(std.Json, Eq)
+pub struct Binding {
+    /// Key name as reported by the toolkit: `t`, `F5`, `Up`.
+    pub key: str
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    /// Action the plugin runs when pressed.
+    pub action: str
+}
+
+/// `true` if the incoming key matches this combination.
+///
+/// `shift` is compared against the real keyboard state, not the character: in
+/// a terminal `Shift`+`1` arrives as `!`, and comparing the character would
+/// fail on every top-row key.
+pub fn Binding.matches(b: Binding, key: str, ctrl: bool, alt: bool, shift: bool) -> bool {
+    b.ctrl == ctrl
+        && b.alt == alt
+        && b.shift == shift
+        && ascii_eq_ignore_case(b.key, key)
+}
+
+/// Visual state a plugin may request.
+///
+/// Field defaults make an absent field mean "this plugin does not speak",
+/// not a deserialization error.
+@derive(std.Json, Eq)
+pub struct Appearance {
+    /// Background opacity, from 0.0 to 1.0.
+    pub opacity: Option<f32> = .None
+    /// Font family.
+    pub font_family: Option<str> = .None
+    /// Font size in points.
+    pub font_size: Option<f32> = .None
+    /// Background colour as `#RRGGBB`.
+    pub background: Option<str> = .None
+}
+
+/// Appearance that contributes nothing.
+pub fn Appearance.default() -> Appearance {
+    Appearance {}
+}
+
+/// Request from the core to the plugin.
+pub enum HostRequest {
+    /// Initial greeting. The core answers with [`PluginReply::Ready`].
+    Hello { api: u32 }
+    /// Applies the plugin's configuration block.
+    Configure { values: Map<str, str> }
+    /// Runs an action. `seq` pairs the reply with its request.
+    Invoke { seq: u64, action: str }
+    /// Announces that the window is closing; the plugin may veto it.
+    Shutdown
+}
+
+/// Reply from the plugin to the core.
+pub enum PluginReply {
+    /// Greeting. Announces identity, capabilities, bindings and appearance.
+    Ready {
+        name: str,
+        version: str,
+        capabilities: Vec<Capability>,
+        bindings: Vec<Binding>,
+        appearance: Appearance,
+    }
+    /// Acknowledgement of a request.
+    Ack
+    /// Reply to an `Invoke`.
+    Result { seq: u64, ok: bool, value: std.json.Value }
+    /// Spontaneous event: the plugin asks something of the core.
+    Event { name: str, value: std.json.Value }
+}
+
+/// On-disk shape of an installed plugin, next to its executable.
+///
+/// One text file per plugin, not a database: it can be edited by hand, kept
+/// in version control and removed without tools.
+pub struct PluginManifest {
+    /// Identifier the plugin registers under.
+    pub id: str
+    /// Human-readable name.
+    pub name: str
+    /// Semantic version.
+    pub version: str
+    /// Absolute path of the executable.
+    pub executable: str
+    /// Repository it came from.
+    ///
+    /// Empty = old installation with no source recorded.
+    pub source: str
+    /// Capabilities announced in the last greeting.
+    pub capabilities: Vec<Capability>
+}
+
+priv fn push_quoted(mut out: str, text: str) {
+    out.push(std.json.encode(text))
+}
+
+priv fn push_bool(mut out: str, b: bool) {
+    if b { out.push("true") } else { out.push("false") }
+}
+
+priv fn push_value(mut out: str, v: std.json.Value) {
+    out.push(std.json.encode(v))
+}
+
+/// Encodes a host request as one JSON line body (no newline).
+pub fn encode_host_request(req: HostRequest) -> str {
+    let out = ""
+    match req {
+        .Hello { api } => {
+            out.push("{\"t\":\"hello\",\"api\":")
+            out.push_u64(api.to_u64())
+            out.push("}")
+        }
+        .Configure { values } => {
+            out.push("{\"t\":\"configure\",\"values\":{")
+            let first = true
+            for k in values.keys_view() {
+                if !first { out.push(",") }
+                first = false
+                push_quoted(mut out, k)
+                out.push(":")
+                push_quoted(mut out, values.get_view(k) ?? "")
+            }
+            out.push("}}")
+        }
+        .Invoke { seq, action } => {
+            out.push("{\"t\":\"invoke\",\"seq\":")
+            out.push_u64(seq)
+            out.push(",\"action\":")
+            push_quoted(mut out, action)
+            out.push("}")
+        }
+        .Shutdown => {
+            out.push("{\"t\":\"shutdown\"}")
+        }
+    }
+    out
+}
+
+priv fn field_str(v: std.json.Value, name: str) -> Option<str> {
+    match std.json.Value.get_view(v, name) {
+        .Some(f) => std.json.Value.as_str(f),
+        .None => .None,
+    }
+}
+
+priv fn field_u64(v: std.json.Value, name: str) -> u64 {
+    match std.json.Value.get_view(v, name) {
+        .Some(f) => std.json.Value.as_u64(f) ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn field_bool(v: std.json.Value, name: str) -> bool {
+    match std.json.Value.get_view(v, name) {
+        .Some(f) => std.json.Value.as_bool(f) ?? false,
+        .None => false,
+    }
+}
+
+/// Parses a host request from one JSON line, or `.None` for an unreadable or
+/// unknown message.
+pub fn decode_host_request(line: str) -> Option<HostRequest> {
+    let value = std.json.Value.parse(line) ?? std.json.Value.Null
+    let .Some(t) = field_str(value, "t") else { return .None }
+    match t {
+        "hello" => .Some(HostRequest.Hello { api: field_u64(value, "api").to_u32() }),
+        "configure" => {
+            let values: Map<str, str> = Map.new()
+            match std.json.Value.get_view(value, "values") {
+                .Some(f) => match f {
+                    .Object { keys, values: vals } => {
+                        for i in 0..keys.len() {
+                            let entry = std.json.Value.as_str(vals[i]) ?? ""
+                            values.insert(keys[i].clone(), entry)
+                        }
+                    }
+                    _ => {}
+                }
+                .None => {}
+            }
+            .Some(HostRequest.Configure { values })
+        }
+        "invoke" => {
+            let .Some(action) = field_str(value, "action") else { return .None }
+            .Some(HostRequest.Invoke {
+                seq: field_u64(value, "seq"),
+                action,
+            })
+        }
+        "shutdown" => .Some(HostRequest.Shutdown),
+        _ => .None,
+    }
+}
+
+/// Encodes a plugin reply as one JSON line body (no newline).
+pub fn encode_plugin_reply(reply: PluginReply) -> str {
+    let out = ""
+    match reply {
+        .Ready { name, version, capabilities, bindings, appearance } => {
+            out.push("{\"t\":\"ready\",\"name\":")
+            push_quoted(mut out, name)
+            out.push(",\"version\":")
+            push_quoted(mut out, version)
+            out.push(",\"capabilities\":[")
+            let first = true
+            for c in capabilities {
+                if !first { out.push(",") }
+                first = false
+                push_quoted(mut out, c.wire())
+            }
+            out.push("],\"bindings\":[")
+            let first_b = true
+            for b in bindings {
+                if !first_b { out.push(",") }
+                first_b = false
+                out.push(std.json.encode(b))
+            }
+            out.push("],\"appearance\":")
+            out.push(std.json.encode(appearance))
+            out.push("}")
+        }
+        .Ack => {
+            out.push("{\"t\":\"ack\"}")
+        }
+        .Result { seq, ok, value } => {
+            out.push("{\"t\":\"result\",\"seq\":")
+            out.push_u64(seq)
+            out.push(",\"ok\":")
+            push_bool(mut out, ok)
+            out.push(",\"value\":")
+            push_value(mut out, value)
+            out.push("}")
+        }
+        .Event { name, value } => {
+            out.push("{\"t\":\"event\",\"name\":")
+            push_quoted(mut out, name)
+            out.push(",\"value\":")
+            push_value(mut out, value)
+            out.push("}")
+        }
+    }
+    out
+}
+
+priv fn parse_binding_value(v: std.json.Value) -> Option<Binding> {
+    let b = try {
+        std.json.decode<Binding>(std.json.encode(v))?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(b)
+}
+
+priv fn parse_appearance_value(v: std.json.Value) -> Appearance {
+    std.json.decode<Appearance>(std.json.encode(v)) ?? Appearance.default()
+}
+
+/// Parses a plugin reply from one JSON line, or `.None` when unreadable.
+pub fn decode_plugin_reply(line: str) -> Option<PluginReply> {
+    let value = std.json.Value.parse(line) ?? std.json.Value.Null
+    let .Some(t) = field_str(value, "t") else { return .None }
+    match t {
+        "ready" => {
+            let name = field_str(value, "name") ?? ""
+            let version = field_str(value, "version") ?? ""
+            let capabilities: Vec<Capability> = []
+            match std.json.Value.get_view(value, "capabilities") {
+                .Some(cf) => match cf {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            let s = std.json.Value.as_str(items[i]) ?? ""
+                            match capability_from_wire(s) {
+                                .Some(c) => capabilities.push(c),
+                                .None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                .None => {}
+            }
+            let bindings: Vec<Binding> = []
+            match std.json.Value.get_view(value, "bindings") {
+                .Some(bf) => match bf {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            match parse_binding_value(items[i]) {
+                                .Some(b) => bindings.push(b),
+                                .None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                .None => {}
+            }
+            let appearance = match std.json.Value.get_view(value, "appearance") {
+                .Some(af) => parse_appearance_value(af),
+                .None => Appearance.default(),
+            }
+            .Some(PluginReply.Ready { name, version, capabilities, bindings, appearance })
+        }
+        "ack" => .Some(PluginReply.Ack),
+        "result" => {
+            let seq = field_u64(value, "seq")
+            let ok = field_bool(value, "ok")
+            let v = match std.json.Value.get_view(value, "value") {
+                .Some(vf) => std.json.Value.parse(std.json.encode(vf)) ?? std.json.Value.Null,
+                .None => std.json.Value.Null,
+            }
+            .Some(PluginReply.Result { seq, ok, value: v })
+        }
+        "event" => {
+            let name = field_str(value, "name") ?? ""
+            let v = match std.json.Value.get_view(value, "value") {
+                .Some(vf) => std.json.Value.parse(std.json.encode(vf)) ?? std.json.Value.Null,
+                .None => std.json.Value.Null,
+            }
+            .Some(PluginReply.Event { name, value: v })
+        }
+        _ => .None,
+    }
+}
+
+/// Encodes a plugin manifest as JSON.
+pub fn encode_manifest(m: PluginManifest) -> str {
+    let out = "{\"id\":"
+    push_quoted(mut out, m.id)
+    out.push(",\"name\":")
+    push_quoted(mut out, m.name)
+    out.push(",\"version\":")
+    push_quoted(mut out, m.version)
+    out.push(",\"executable\":")
+    push_quoted(mut out, m.executable)
+    out.push(",\"source\":")
+    push_quoted(mut out, m.source)
+    out.push(",\"capabilities\":[")
+    let first = true
+    for c in m.capabilities {
+        if !first { out.push(",") }
+        first = false
+        push_quoted(mut out, c.wire())
+    }
+    out.push("]}")
+    out
+}
+
+/// Parses a plugin manifest from JSON.
+pub fn decode_manifest(text: str) -> Option<PluginManifest> {
+    let value = std.json.Value.parse(text) ?? std.json.Value.Null
+    let id = field_str(value, "id") ?? ""
+    let name = field_str(value, "name") ?? ""
+    let version = field_str(value, "version") ?? ""
+    let executable = field_str(value, "executable") ?? ""
+    let source = field_str(value, "source") ?? ""
+    let capabilities: Vec<Capability> = []
+    match std.json.Value.get_view(value, "capabilities") {
+        .Some(cf) => match cf {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let s = std.json.Value.as_str(items[i]) ?? ""
+                    match capability_from_wire(s) {
+                        .Some(c) => capabilities.push(c),
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    .Some(PluginManifest { id, name, version, executable, source, capabilities })
+}
