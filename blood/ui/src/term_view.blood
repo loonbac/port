@@ -110,7 +110,7 @@ priv fn named_id(key: ui.KeyIn) -> u32 {
         .Right => NAMED_RIGHT
         .Up => NAMED_UP
         .Down => NAMED_DOWN
-        .F { n } => NAMED_F_BASE + n.to_u32()
+        .F { n } => if n >= 1u8 && n <= 12u8 { NAMED_F_BASE + n.to_u32() } else { 0u32 }
         .Char { ch } => ch
         .Hotkey { id } => 0u32
     }
@@ -164,6 +164,27 @@ pub fn pack_text(text: str, mods: ui.Mods) -> u32 {
         return 0u32
     }
     pack_keyin(ui.KeyIn.Char { ch: scalar }, mods, true)
+}
+
+/// Pack every UTF-8 scalar of a text event into `out` (one packed key per scalar).
+pub fn pack_text_into(mut out: Vec<u32>, text: str, mods: ui.Mods) {
+    let start = 0u64
+    while start < text.len() {
+        let b0 = text.byte(start)
+        let len: u64 = if (b0 & 0x80u8) == 0u8 { 1u64 }
+            else if (b0 & 0xE0u8) == 0xC0u8 { 2u64 }
+            else if (b0 & 0xF0u8) == 0xE0u8 { 3u64 }
+            else if (b0 & 0xF8u8) == 0xF0u8 { 4u64 }
+            else { 1u64 }
+        if start + len > text.len() {
+            break
+        }
+        let packed = pack_text(text[start..start + len], mods)
+        if packed != 0u32 {
+            out.push(packed)
+        }
+        start += len
+    }
 }
 
 /// Decode the u32 from `Msg.Key` back into a PORT core key.
@@ -262,7 +283,8 @@ pub fn key_from_host(kind: u32, mods: u32, a: i32, b: i32) -> Option<port.term_c
             let key = port.term_core.input.Key.new(name)
             return .Some(apply_mods(key, ctrl, alt, shift))
         }
-        if a >= 32 && (a < 0xF700 || a > 0xF8FF) {
+        if a >= 32 && (a < 0xF700 || a > 0xF8FF)
+            && !(a >= 0xD800 && a <= 0xDFFF) && a <= 0x10FFFF {
             let ch = std.text.from_scalar(a.to_u32())
             let key = port.term_core.input.Key.new(ch)
             return .Some(apply_mods(key, ctrl, alt, shift))

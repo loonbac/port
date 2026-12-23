@@ -14,11 +14,14 @@
 //!   `Frame`, one `v.text` per row (runs joined) inside a gap-0 `v.col`, with
 //!   per-row foreground/background colors mapped to `ui.Color.srgb` and the
 //!   mono face.
-//! - Input: `Msg.Tick` (scheduled with `cmds.after(16 ms)` from `on`) pumps the
-//!   PTY and refreshes the frame; keyboard goes through a root `View.on_input`
-//!   handler (focus the terminal with a click) that packs the key/text and
-//!   modifiers into `Msg.Key(u32)`. The handler encodes bytes with
-//!   `port.term_core.input.encode` and writes them to the active session.
+//! - Loop: `run_window` drives `ui.app.Runner.open<ui.app.Main, Msg>()` with
+//!   `r.next(...)`; its shell declares the window and a 16 ms timer
+//!   (`sh.every("tick", 16ms, Msg.Tick)`), so `Msg.Tick` pumps the PTY and
+//!   refreshes the cached frame.
+//! - Input: a root `View.on_input` handler (focus with a click) packs keys as
+//!   `Msg.Key(u32)` and text events as `Msg.Text(str)`; `on` decodes them and
+//!   `send_key` encodes the bytes with `port.term_core.input.encode` and
+//!   writes them to the active session.
 //!   Gap vs bterm: `pkg/ui/terminal` is not used, so there is no IME/IME
 //!   commit, mouse reporting, selection/clipboard, or cursor cell painting yet.
 //!   pkg/ui's own `ui.app.run` polls the window, routes host events into the
@@ -28,11 +31,12 @@
 
 namespace port.ui.main
 
-/// UI messages: timer tick, packed key input, clean quit.
-@derive(Copy, Eq)
+/// UI messages: timer tick, packed key input, committed text, clean quit.
+@derive(Eq)
 pub enum Msg {
     Tick
     Key(u32)
+    Text(str)
     Quit
 }
 
@@ -57,11 +61,10 @@ priv fn on_term_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
         return .Send(Msg.Key(packed))
     }
     if e.kind is .Text { text } {
-        let packed = port.ui.term_view.pack_text(text, e.mods)
-        if packed == 0u32 {
+        if text.len() == 0u64 {
             return .Pass
         }
-        return .Send(Msg.Key(packed))
+        return .Send(Msg.Text(text.clone()))
     }
     if e.kind is .Down { .. } {
         // Clicking the terminal focuses it so key/text events route here.
@@ -127,6 +130,14 @@ priv fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { pty.P
         }
         .Key(packed) => {
             send_key(s.session, packed)
+            s.frame = refresh_frame(s.session)
+        }
+        .Text(text) => {
+            let packed_keys: Vec<u32> = []
+            port.ui.term_view.pack_text_into(mut packed_keys, text, ui.Mods {})
+            for i in 0..packed_keys.len() {
+                send_key(s.session, packed_keys[i])
+            }
             s.frame = refresh_frame(s.session)
         }
         .Quit => cmds.quit()

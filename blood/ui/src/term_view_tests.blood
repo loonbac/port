@@ -156,3 +156,20 @@ test "pack_text_decodes_utf8_scalars" (seed: u64, mut t: std.Tape) {
     assert k is .Some(key) && key.key == "€"
     assert port.ui.term_view.pack_text("", plain) == 0u32
 }
+
+test "pack_text_into_keeps_every_scalar" (seed: u64, mut t: std.Tape) {
+    let out: Vec<u32> = []
+    port.ui.term_view.pack_text_into(mut out, "ab", ui.Mods {})
+    assert out.len() == 2u64
+    let a = port.ui.term_view.core_key_from_packed(out[0])
+    let b = port.ui.term_view.core_key_from_packed(out[1])
+    assert a is .Some(ka) && ka.text is .Some("a")
+    assert b is .Some(kb) && kb.text is .Some("b")
+}
+
+test "pack_keyin_rejects_function_keys_out_of_range" (seed: u64, mut t: std.Tape) {
+    assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 1u8 }, ui.Mods {}, false) != 0u32
+    assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 12u8 }, ui.Mods {}, false) != 0u32
+    assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 0u8 }, ui.Mods {}, false) == 0u32
+    assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 13u8 }, ui.Mods {}, false) == 0u32
+}
