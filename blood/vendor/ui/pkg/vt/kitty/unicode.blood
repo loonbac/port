@@ -1,0 +1,440 @@
+/// Kitty graphics protocol unicode placeholder (`U+10EEEE`) diacritic table,
+/// single-cell decoder, and coalescing viewport scanner (matching `libghostty-vt` 1.1.0).
+namespace vt
+
+/// Unicode scalar for the Kitty graphics virtual placement placeholder character.
+pub const KITTY_PLACEHOLDER: u32 = 0x10EEEEu32
+
+/// Number of diacritic scalars in the Kitty row/column/MSB placeholder table.
+pub const KITTY_DIACRITIC_COUNT: u64 = 297u64
+
+priv const KU_DIACRITIC_MIN: u32 = 0x0305u32
+priv const KU_DIACRITIC_MAX: u32 = 0x1D244u32
+priv const KU_TAG_SCALAR_MASK: u64 = (CELL_TAG_MASK << CELL_TAG_SHIFT) | CELL_SCALAR_MASK
+priv const KU_PLACEHOLDER_U64: u64 = 0x10EEEEu64
+priv const KU_IMAGE_ID_LOW_MASK: u32 = 0x00FF_FFFFu32
+
+/// Strictly ascending table of the 297 Kitty placeholder diacritics (index = encoded value),
+/// matching `rowcolumn-diacritics.txt` / `libghostty-vt` `terminal/kitty/graphics_unicode.zig`.
+priv const KU_DIACRITICS: [u32; 297] = [
+    0x0305u32, 0x030Du32, 0x030Eu32, 0x0310u32, 0x0312u32, 0x033Du32, 0x033Eu32, 0x033Fu32,
+    0x0346u32, 0x034Au32, 0x034Bu32, 0x034Cu32, 0x0350u32, 0x0351u32, 0x0352u32, 0x0357u32,
+    0x035Bu32, 0x0363u32, 0x0364u32, 0x0365u32, 0x0366u32, 0x0367u32, 0x0368u32, 0x0369u32,
+    0x036Au32, 0x036Bu32, 0x036Cu32, 0x036Du32, 0x036Eu32, 0x036Fu32, 0x0483u32, 0x0484u32,
+    0x0485u32, 0x0486u32, 0x0487u32, 0x0592u32, 0x0593u32, 0x0594u32, 0x0595u32, 0x0597u32,
+    0x0598u32, 0x0599u32, 0x059Cu32, 0x059Du32, 0x059Eu32, 0x059Fu32, 0x05A0u32, 0x05A1u32,
+    0x05A8u32, 0x05A9u32, 0x05ABu32, 0x05ACu32, 0x05AFu32, 0x05C4u32, 0x0610u32, 0x0611u32,
+    0x0612u32, 0x0613u32, 0x0614u32, 0x0615u32, 0x0616u32, 0x0617u32, 0x0657u32, 0x0658u32,
+    0x0659u32, 0x065Au32, 0x065Bu32, 0x065Du32, 0x065Eu32, 0x06D6u32, 0x06D7u32, 0x06D8u32,
+    0x06D9u32, 0x06DAu32, 0x06DBu32, 0x06DCu32, 0x06DFu32, 0x06E0u32, 0x06E1u32, 0x06E2u32,
+    0x06E4u32, 0x06E7u32, 0x06E8u32, 0x06EBu32, 0x06ECu32, 0x0730u32, 0x0732u32, 0x0733u32,
+    0x0735u32, 0x0736u32, 0x073Au32, 0x073Du32, 0x073Fu32, 0x0740u32, 0x0741u32, 0x0743u32,
+    0x0745u32, 0x0747u32, 0x0749u32, 0x074Au32, 0x07EBu32, 0x07ECu32, 0x07EDu32, 0x07EEu32,
+    0x07EFu32, 0x07F0u32, 0x07F1u32, 0x07F3u32, 0x0816u32, 0x0817u32, 0x0818u32, 0x0819u32,
+    0x081Bu32, 0x081Cu32, 0x081Du32, 0x081Eu32, 0x081Fu32, 0x0820u32, 0x0821u32, 0x0822u32,
+    0x0823u32, 0x0825u32, 0x0826u32, 0x0827u32, 0x0829u32, 0x082Au32, 0x082Bu32, 0x082Cu32,
+    0x082Du32, 0x0951u32, 0x0953u32, 0x0954u32, 0x0F82u32, 0x0F83u32, 0x0F86u32, 0x0F87u32,
+    0x135Du32, 0x135Eu32, 0x135Fu32, 0x17DDu32, 0x193Au32, 0x1A17u32, 0x1A75u32, 0x1A76u32,
+    0x1A77u32, 0x1A78u32, 0x1A79u32, 0x1A7Au32, 0x1A7Bu32, 0x1A7Cu32, 0x1B6Bu32, 0x1B6Du32,
+    0x1B6Eu32, 0x1B6Fu32, 0x1B70u32, 0x1B71u32, 0x1B72u32, 0x1B73u32, 0x1CD0u32, 0x1CD1u32,
+    0x1CD2u32, 0x1CDAu32, 0x1CDBu32, 0x1CE0u32, 0x1DC0u32, 0x1DC1u32, 0x1DC3u32, 0x1DC4u32,
+    0x1DC5u32, 0x1DC6u32, 0x1DC7u32, 0x1DC8u32, 0x1DC9u32, 0x1DCBu32, 0x1DCCu32, 0x1DD1u32,
+    0x1DD2u32, 0x1DD3u32, 0x1DD4u32, 0x1DD5u32, 0x1DD6u32, 0x1DD7u32, 0x1DD8u32, 0x1DD9u32,
+    0x1DDAu32, 0x1DDBu32, 0x1DDCu32, 0x1DDDu32, 0x1DDEu32, 0x1DDFu32, 0x1DE0u32, 0x1DE1u32,
+    0x1DE2u32, 0x1DE3u32, 0x1DE4u32, 0x1DE5u32, 0x1DE6u32, 0x1DFEu32, 0x20D0u32, 0x20D1u32,
+    0x20D4u32, 0x20D5u32, 0x20D6u32, 0x20D7u32, 0x20DBu32, 0x20DCu32, 0x20E1u32, 0x20E7u32,
+    0x20E9u32, 0x20F0u32, 0x2CEFu32, 0x2CF0u32, 0x2CF1u32, 0x2DE0u32, 0x2DE1u32, 0x2DE2u32,
+    0x2DE3u32, 0x2DE4u32, 0x2DE5u32, 0x2DE6u32, 0x2DE7u32, 0x2DE8u32, 0x2DE9u32, 0x2DEAu32,
+    0x2DEBu32, 0x2DECu32, 0x2DEDu32, 0x2DEEu32, 0x2DEFu32, 0x2DF0u32, 0x2DF1u32, 0x2DF2u32,
+    0x2DF3u32, 0x2DF4u32, 0x2DF5u32, 0x2DF6u32, 0x2DF7u32, 0x2DF8u32, 0x2DF9u32, 0x2DFAu32,
+    0x2DFBu32, 0x2DFCu32, 0x2DFDu32, 0x2DFEu32, 0x2DFFu32, 0xA66Fu32, 0xA67Cu32, 0xA67Du32,
+    0xA6F0u32, 0xA6F1u32, 0xA8E0u32, 0xA8E1u32, 0xA8E2u32, 0xA8E3u32, 0xA8E4u32, 0xA8E5u32,
+    0xA8E6u32, 0xA8E7u32, 0xA8E8u32, 0xA8E9u32, 0xA8EAu32, 0xA8EBu32, 0xA8ECu32, 0xA8EDu32,
+    0xA8EEu32, 0xA8EFu32, 0xA8F0u32, 0xA8F1u32, 0xAAB0u32, 0xAAB2u32, 0xAAB3u32, 0xAAB7u32,
+    0xAAB8u32, 0xAABEu32, 0xAABFu32, 0xAAC1u32, 0xFE20u32, 0xFE21u32, 0xFE22u32, 0xFE23u32,
+    0xFE24u32, 0xFE25u32, 0xFE26u32, 0x10A0Fu32, 0x10A38u32, 0x1D185u32, 0x1D186u32, 0x1D187u32,
+    0x1D188u32, 0x1D189u32, 0x1D1AAu32, 0x1D1ABu32, 0x1D1ACu32, 0x1D1ADu32, 0x1D242u32, 0x1D243u32,
+    0x1D244u32,
+]
+
+/// Return the 0-based Kitty placeholder index for diacritic scalar `cp`, or `.None`
+/// if `cp` is not one of the 297 row/column/MSB diacritics.
+pub fn kitty_diacritic_index(cp: u32) -> Option<u16> {
+    if cp < KU_DIACRITIC_MIN || cp > KU_DIACRITIC_MAX {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = KITTY_DIACRITIC_COUNT
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u32 = KU_DIACRITICS[mid]
+        if cur == cp {
+            return .Some(mid.to_u16())
+        } else if cur < cp {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Return the diacritic scalar at 0-based index `idx`, or `.None` if out of range.
+@inline(always)
+pub fn kitty_index_diacritic(idx: u16) -> Option<u32> {
+    let i: u64 = idx.to_u64()
+    if i >= KITTY_DIACRITIC_COUNT {
+        return .None
+    }
+    .Some(KU_DIACRITICS[i])
+}
+
+/// Decoded placement metadata carried by a single `U+10EEEE` placeholder cell.
+/// `image_id` already incorporates `msb_byte` shifted into bits 24..31 when present.
+@derive(Copy, Eq, Hash, Show)
+pub struct KittyPlaceholderCell {
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub row: Option<u16>,
+    pub col: Option<u16>,
+    pub msb_byte: Option<u8>,
+}
+
+/// A contiguous horizontal run of compatible `U+10EEEE` placeholder cells on one viewport row.
+@derive(Copy, Eq, Hash, Show)
+pub struct KittyVirtualRun {
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub row: u64,
+    pub col: u64,
+    pub src_row: u32,
+    pub src_col: u32,
+    pub width_cols: u32,
+    pub height_rows: u32,
+}
+
+@derive(Copy, Eq)
+priv struct KuRun {
+    priv id_low: u32,
+    priv msb: Option<u8>,
+    priv placement_id: u32,
+    priv col: u64,
+    priv src_row: u32,
+    priv src_col: u32,
+    priv width: u32,
+}
+
+@inline(always)
+priv fn ku_color_to_id(c: Color) -> u32 {
+    match c {
+        .Default => 0u32,
+        .Indexed(i) => i.to_u32(),
+        .Rgb { r, g, b } => (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32(),
+    }
+}
+
+/// Decode a single `U+10EEEE` placeholder cell from its foreground color (`fg`),
+/// underline color (`ul`), and trailing combining scalars (`extras`) after `U+10EEEE`.
+///
+/// `fg` supplies bits 0..23 of `image_id` and `ul` supplies `placement_id` (indexed colors
+/// encode their index directly; `.Default` yields `0`). `extras[0]` decodes `row`,
+/// `extras[1]` decodes `col`, and `extras[2]` decodes `msb_byte` when its index is
+/// `<= 255` (OR'd into bits 24..31 of `image_id`). Unrecognized diacritics yield `.None`
+/// for their respective slot and extra scalars beyond the third are ignored.
+pub fn kitty_decode_placeholder(fg: Color, ul: Color, extras: [u32]) -> KittyPlaceholderCell {
+    let image_id: u32 = ku_color_to_id(fg)
+    let placement_id: u32 = ku_color_to_id(ul)
+    let n: u64 = extras.len()
+    let row: Option<u16> = if n > 0u64 { kitty_diacritic_index(extras[0u64]) } else { .None }
+    let col: Option<u16> = if n > 1u64 { kitty_diacritic_index(extras[1u64]) } else { .None }
+    let msb_byte: Option<u8> = if n > 2u64 {
+        match kitty_diacritic_index(extras[2u64]) {
+            .Some(hi) => if hi <= 255u16 { .Some(hi.to_u8()) } else { .None },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if msb_byte is .Some(msb) {
+        image_id = image_id | (msb.to_u32() << 24u32)
+    }
+    KittyPlaceholderCell {
+        image_id,
+        placement_id,
+        row,
+        col,
+        msb_byte,
+    }
+}
+
+@inline(always)
+priv fn ku_run_start(col: u64, cell: KittyPlaceholderCell) -> KuRun {
+    let sr: u32 = match cell.row {
+        .Some(r) => r.to_u32(),
+        .None => 0u32,
+    }
+    let sc: u32 = match cell.col {
+        .Some(c) => c.to_u32(),
+        .None => 0u32,
+    }
+    KuRun {
+        id_low: cell.image_id & KU_IMAGE_ID_LOW_MASK,
+        msb: cell.msb_byte,
+        placement_id: cell.placement_id,
+        col,
+        src_row: sr,
+        src_col: sc,
+        width: 1u32,
+    }
+}
+
+@inline(always)
+priv fn ku_run_can_append(run: KuRun, cell: KittyPlaceholderCell) -> bool {
+    let cell_low: u32 = cell.image_id & KU_IMAGE_ID_LOW_MASK
+    if run.id_low != cell_low || run.placement_id != cell.placement_id {
+        return false
+    }
+    if cell.row is .Some(r) {
+        if r.to_u32() != run.src_row {
+            return false
+        }
+    }
+    if cell.col is .Some(c) {
+        if c.to_u32() != run.src_col + run.width {
+            return false
+        }
+    }
+    if cell.msb_byte is .Some(m) {
+        match run.msb {
+            .Some(rm) => {
+                if rm != m {
+                    return false
+                }
+            },
+            .None => {
+                return false
+            },
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn ku_run_push(run: KuRun, vp_row: u64, mut out: Vec<KittyVirtualRun>) {
+    let image_id: u32 = match run.msb {
+        .Some(m) => run.id_low | (m.to_u32() << 24u32),
+        .None => run.id_low,
+    }
+    out.push(KittyVirtualRun {
+        image_id,
+        placement_id: run.placement_id,
+        row: vp_row,
+        col: run.col,
+        src_row: run.src_row,
+        src_col: run.src_col,
+        width_cols: run.width,
+        height_rows: 1u32,
+    })
+}
+
+@inline(always)
+priv fn ku_step_run(
+    mut cur: Option<KuRun>,
+    vp_row: u64,
+    col: u64,
+    cell: Option<KittyPlaceholderCell>,
+    mut out: Vec<KittyVirtualRun>,
+) {
+    match cell {
+        .Some(pc) => {
+            if cur is .Some(r) {
+                if ku_run_can_append(r, pc) {
+                    cur = .Some(KuRun { width: r.width + 1u32, ..r })
+                } else {
+                    ku_run_push(r, vp_row, mut out)
+                    cur = .Some(ku_run_start(col, pc))
+                }
+            } else {
+                cur = .Some(ku_run_start(col, pc))
+            }
+        },
+        .None => {
+            if cur is .Some(r) {
+                ku_run_push(r, vp_row, mut out)
+                cur = .None
+            }
+        },
+    }
+}
+
+@inline(always)
+priv fn ku_style_for_id(p: Page, sid: u16, mut prev_sid: u16, mut prev_st: Style) -> Style {
+    if sid == 0u16 {
+        Style.default()
+    } else if sid == prev_sid {
+        prev_st
+    } else {
+        prev_sid = sid
+        prev_st = p.styles.get(sid)
+        prev_st
+    }
+}
+
+priv fn ku_try_decode_cell(
+    p: Page,
+    raw: u64,
+    ts: u64,
+    mut prev_sid: u16,
+    mut prev_st: Style,
+) -> Option<KittyPlaceholderCell> {
+    let wb: u64 = (raw >> CELL_WIDTH_SHIFT) & CELL_WIDTH_MASK
+    if wb == WIDE_TAIL || wb == WIDE_HEAD {
+        return .None
+    }
+    let sid: u16 = ((raw >> CELL_STYLE_SHIFT) & CELL_STYLE_MASK).to_u16()
+    if ts == KU_PLACEHOLDER_U64 {
+        let st: Style = ku_style_for_id(p, sid, mut prev_sid, mut prev_st)
+        let empty: [u32] = []
+        return .Some(kitty_decode_placeholder(st.fg(), st.underline_color(), empty))
+    }
+    let sc: [u32] = p.graphemes.get((ts & CELL_SCALAR_MASK).to_u32())
+    if sc.len() == 0u64 || sc[0u64] != KITTY_PLACEHOLDER {
+        return .None
+    }
+    let st: Style = ku_style_for_id(p, sid, mut prev_sid, mut prev_st)
+    let extras: [u32] = sc[1u64..sc.len()]
+    .Some(kitty_decode_placeholder(st.fg(), st.underline_color(), extras))
+}
+
+priv fn ku_scan_row_page(
+    p: Page,
+    cell_off: u64,
+    cols: u64,
+    meta: RowMeta,
+    vp_row: u64,
+    mut out: Vec<KittyVirtualRun>,
+) {
+    let cells: [u64] = std.buf.view_of<u64>(p.cells)
+    let clen: u64 = cells.len()
+    if cell_off >= clen {
+        return
+    }
+    let avail: u64 = clen - cell_off
+    let uc: u64 = meta.used_cols.to_u64()
+    let lim0: u64 = if uc < cols { uc } else { cols }
+    let lim: u64 = if lim0 < avail { lim0 } else { avail }
+    if lim == 0u64 {
+        return
+    }
+    let has_grapheme: bool = (meta.flags & ROW_HAS_GRAPHEME) != 0u16
+    let cur: Option<KuRun> = .None
+    let prev_sid: u16 = 0u16
+    let prev_st: Style = Style.default()
+    let col: u64 = 0u64
+    while col < lim {
+        let raw: u64 = cells[cell_off + col]
+        let ts: u64 = raw & KU_TAG_SCALAR_MASK
+        if ts == KU_PLACEHOLDER_U64 || (has_grapheme && (ts >> CELL_TAG_SHIFT) == TAG_GRAPHEME) {
+            let cell: Option<KittyPlaceholderCell> = ku_try_decode_cell(p, raw, ts, mut prev_sid, mut prev_st)
+            ku_step_run(mut cur, vp_row, col, cell, mut out)
+        } else if cur is .Some(r) {
+            ku_run_push(r, vp_row, mut out)
+            cur = .None
+        }
+        col += 1u64
+    }
+    if cur is .Some(r) {
+        ku_run_push(r, vp_row, mut out)
+    }
+}
+
+/// Fast single-pass check for whether the slice `[cell_off, cell_off + cols)` on `p`
+/// contains any `U+10EEEE` placeholder cell (bare codepoint or multi-scalar grapheme).
+pub fn kitty_row_has_placeholder(p: Page, cell_off: u64, cols: u64) -> bool {
+    let cells: [u64] = std.buf.view_of<u64>(p.cells)
+    let clen: u64 = cells.len()
+    if cols == 0u64 || cell_off >= clen {
+        return false
+    }
+    let avail: u64 = clen - cell_off
+    let lim: u64 = if cols < avail { cols } else { avail }
+    let col: u64 = 0u64
+    while col < lim {
+        let raw: u64 = cells[cell_off + col]
+        let ts: u64 = raw & KU_TAG_SCALAR_MASK
+        if ts == KU_PLACEHOLDER_U64 {
+            let wb: u64 = (raw >> CELL_WIDTH_SHIFT) & CELL_WIDTH_MASK
+            if wb != WIDE_TAIL && wb != WIDE_HEAD {
+                return true
+            }
+        } else if (ts >> CELL_TAG_SHIFT) == TAG_GRAPHEME {
+            let wb: u64 = (raw >> CELL_WIDTH_SHIFT) & CELL_WIDTH_MASK
+            if wb != WIDE_TAIL && wb != WIDE_HEAD {
+                let sc: [u32] = p.graphemes.get((ts & CELL_SCALAR_MASK).to_u32())
+                if sc.len() > 0u64 && sc[0u64] == KITTY_PLACEHOLDER {
+                    return true
+                }
+            }
+        }
+        col += 1u64
+    }
+    false
+}
+
+/// Scan the visible viewport rows of `s` (honoring `s.scroll_offset` and decoding cold
+/// scrollback pages via `PageReadCache` when `s.pages.cold_count > 0`) and return coalesced
+/// horizontal `KittyVirtualRun` spans.
+///
+/// Indexed colors encode their palette index directly rather than resolving through `palette`.
+/// Returns an empty `Vec` with zero heap allocations when visited pages are live and contain
+/// no `U+10EEEE` placeholder cells.
+pub fn kitty_scan_screen_placeholders(s: Screen, palette: Palette) -> Vec<KittyVirtualRun> {
+    let _ = palette.base_fg
+    let out: Vec<KittyVirtualRun> = Vec.new<KittyVirtualRun>()
+    let rows: u64 = s.rows
+    let cols: u64 = s.cols
+    let total: u64 = s.pages.total_rows
+    if rows == 0u64 || cols == 0u64 || total == 0u64 {
+        return out
+    }
+    if s.pages.cold_count == 0u64 {
+        let row_idx: u64 = 0u64
+        while row_idx < rows {
+            let abs_r: u64 = s.viewport_abs_row(row_idx)
+            if abs_r >= total { break }
+            let loc: RowLoc = s.pages.locate(abs_r)
+            let pid: u64 = loc.page_id.to_u64()
+            let meta: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, loc.row_in_page.to_u64())
+            ku_scan_row_page(s.pages.pages[pid], loc.cell_off, cols, meta, row_idx, mut out)
+            row_idx += 1u64
+        }
+        return out
+    }
+    let cache: PageReadCache = cm_cache_new()
+    let row_idx: u64 = 0u64
+    while row_idx < rows {
+        let abs_r: u64 = s.viewport_abs_row(row_idx)
+        if abs_r >= total { break }
+        let loc: RowLoc = s.pages.locate(abs_r)
+        let pid: u64 = loc.page_id.to_u64()
+        let rip: u64 = loc.row_in_page.to_u64()
+        if cm_cache_load(mut cache, s.pages, pid) {
+            let meta: RowMeta = std.buf.get<RowMeta>(cache.page.meta, rip)
+            ku_scan_row_page(cache.page, loc.cell_off, cols, meta, row_idx, mut out)
+        } else {
+            let meta: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+            ku_scan_row_page(s.pages.pages[pid], loc.cell_off, cols, meta, row_idx, mut out)
+        }
+        row_idx += 1u64
+    }
+    out
+}
+
+/// Scan the visible viewport rows of `t`'s active screen (primary or alternate) and return
+/// coalesced horizontal `KittyVirtualRun` spans.
+pub fn kitty_scan_viewport_placeholders(t: Terminal) -> Vec<KittyVirtualRun> {
+    match t.modes.screen {
+        .Primary => kitty_scan_screen_placeholders(t.primary, t.palette),
+        .Alternate => kitty_scan_screen_placeholders(t.alt, t.palette),
+    }
+}

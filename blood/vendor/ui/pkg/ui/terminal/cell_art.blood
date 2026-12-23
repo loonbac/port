@@ -1,0 +1,533 @@
+/// Pixel-snapped vector cell art in normalized cell coordinates (x in 0..1, y in 0..1):
+/// rects, lines, quad Beziers and triangles for Box Drawing, Block Elements, Braille Patterns,
+/// Powerline separators and text underlines. Pure arithmetic over u32/u8/f32 with no heap work.
+namespace ui.terminal
+
+/// One vector primitive in a cell. Coordinates are normalized to the cell box so the renderer
+/// scales them to the device pixel grid; alpha is clamped to 0..1.
+@derive(Copy, Eq, Show)
+pub enum ArtPrim {
+    Rect { x: f32, y: f32, w: f32, h: f32, alpha: f32 }
+    Line { x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32 }
+    Quad { x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, thickness: f32 }
+    Tri { x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, flags: u32 = 0u32 }
+}
+
+/// Fixed inline stack list of up to 12 primitives: covers every box glyph (four double-weight arms
+/// at two lines each = 8), all 8 Braille dots, and Powerline shapes without any heap allocation.
+pub struct ArtList {
+    priv prims: [ArtPrim; 12]
+    priv len: u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_zero_prim() -> ArtPrim {
+    ArtPrim.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0, alpha: 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArtList.empty() -> ArtList {
+    ArtList { prims: [ca_zero_prim(); 12], len: 0u8 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArtList.push(mut a: ArtList, p: ArtPrim) {
+    if a.len < 12u8 {
+        a.prims[a.len.to_u64()] = p
+        a.len = a.len + 1u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArtList.len(a: ArtList) -> u64 {
+    a.len.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArtList.is_empty(a: ArtList) -> bool {
+    a.len == 0u8
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArtList.get(a: ArtList, i: u64) -> Option<ArtPrim> {
+    if i < a.len.to_u64() && i < 12u64 {
+        .Some(a.prims[i])
+    } else {
+        .None
+    }
+}
+
+/// True for every codepoint this module can draw as cell art: Box Drawing (U+2500..=U+257F),
+/// Block Elements (U+2580..=U+259F), Braille Patterns (U+2800..=U+28FF), and Powerline
+/// separators (U+E0B0..=U+E0B7). U+2800 is the blank Braille cell and yields no primitives.
+@budget(max_heap_allocs: 0)
+pub fn is_cell_art(cp: u32) -> bool {
+    (cp >= 0x2500u32 && cp <= 0x259fu32)
+        || (cp >= 0x2800u32 && cp <= 0x28ffu32)
+        || (cp >= 0xe0b0u32 && cp <= 0xe0b7u32)
+}
+
+priv const ca_MAX_UNDERLINE_COLS: u64 = 65_535u64
+priv const ca_MAX_CELL_DIM: f32 = 1_000_000.0
+priv const ca_HALF_CIRCLE_SEGS: u64 = 8u64
+priv const ca_HALF_CIRCLE_COS: [f32; 9] = [
+    0.0, 0.38268343, 0.70710678, 0.92387953, 1.0, 0.92387953, 0.70710678, 0.38268343, 0.0,
+]
+priv const ca_HALF_CIRCLE_SIN: [f32; 9] = [
+    -1.0, -0.92387953, -0.70710678, -0.38268343, 0.0, 0.38268343, 0.70710678, 0.92387953, 1.0,
+]
+
+@budget(max_heap_allocs: 0)
+priv fn ca_pos_finite(v: f32) -> bool {
+    std.f32.is_finite(v) && v > 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_nonneg(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_clamp_ul_y(y: f32, cell_h: f32, bottom_pad: f32) -> f32 {
+    if cell_h <= bottom_pad {
+        return ca_nonneg(y)
+    }
+    let max_y: f32 = cell_h - bottom_pad
+    if y > max_y { max_y } else { ca_nonneg(y) }
+}
+
+@budget(max_heap_allocs: 0)
+fn ca_light_t(cell_h: f32) -> f32 {
+    if !ca_pos_finite(cell_h) { return 1.0 }
+    let raw: f32 = cell_h / 16.0 + 0.5
+    if !std.f32.is_finite(raw) || raw >= 65_535.0 { return 65_535.0 }
+    let snapped: f32 = raw.to_u32().to_f32()
+    if snapped < 1.0 { 1.0 } else { snapped }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_push_rect(mut out: ArtList, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    out.push(ArtPrim.Rect { x: x, y: y, w: w, h: h, alpha: alpha })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_push_h(mut out: ArtList, weight: u8, x0: f32, x1: f32, cy: f32, t: f32) {
+    let w: f32 = x1 - x0
+    if weight == 3u8 {
+        ca_push_rect(mut out, x0, ca_nonneg(cy - t * 1.5), w, t, 1.0)
+        ca_push_rect(mut out, x0, ca_nonneg(cy + t * 0.5), w, t, 1.0)
+    } else {
+        let th: f32 = if weight == 2u8 { t * 2.0 } else { t }
+        ca_push_rect(mut out, x0, ca_nonneg(cy - th * 0.5), w, th, 1.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_push_v(mut out: ArtList, weight: u8, y0: f32, y1: f32, cx: f32, t: f32) {
+    let h: f32 = y1 - y0
+    if weight == 3u8 {
+        ca_push_rect(mut out, ca_nonneg(cx - t * 1.5), y0, t, h, 1.0)
+        ca_push_rect(mut out, ca_nonneg(cx + t * 0.5), y0, t, h, 1.0)
+    } else {
+        let th: f32 = if weight == 2u8 { t * 2.0 } else { t }
+        ca_push_rect(mut out, ca_nonneg(cx - th * 0.5), y0, th, h, 1.0)
+    }
+}
+
+/// Two bits per arm (up, right, down, left) for U+2500..=U+257F: 0 none, 1 light, 2 heavy,
+/// 3 double. Dashed, rounded-arc and diagonal codepoints hold 0 and take explicit paths.
+priv const ca_box_arms_table: [u8; 128] = [
+    0x44, 0x88, 0x11, 0x22, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x14, 0x18, 0x24, 0x28,
+    0x50, 0x90, 0x60, 0xA0, 0x05, 0x09, 0x06, 0x0A,
+    0x41, 0x81, 0x42, 0x82, 0x15, 0x19, 0x16, 0x25,
+    0x26, 0x1A, 0x29, 0x2A, 0x51, 0x91, 0x52, 0x61,
+    0x62, 0x92, 0xA1, 0xA2, 0x54, 0x94, 0x58, 0x98,
+    0x64, 0xA4, 0x68, 0xA8, 0x45, 0x85, 0x49, 0x89,
+    0x46, 0x86, 0x4A, 0x8A, 0x55, 0x95, 0x59, 0x99,
+    0x56, 0x65, 0x66, 0x96, 0x5A, 0xA5, 0x69, 0x9A,
+    0xA9, 0xA6, 0x6A, 0xAA, 0x00, 0x00, 0x00, 0x00,
+    0xCC, 0x33, 0x1C, 0x34, 0x3C, 0xD0, 0x70, 0xF0,
+    0x0D, 0x07, 0x0F, 0xC1, 0x43, 0xC3, 0x1D, 0x37,
+    0x3F, 0xD1, 0x73, 0xF3, 0xDC, 0x74, 0xFC, 0xCD,
+    0x47, 0xCF, 0xDD, 0x77, 0xFF, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0x04, 0x10,
+    0x80, 0x02, 0x08, 0x20, 0x48, 0x21, 0x84, 0x12,
+]
+
+@budget(max_heap_allocs: 0)
+priv fn ca_box_arms(mut out: ArtList, up: u8, rt: u8, dn: u8, lf: u8, cw: f32, ch: f32, t: f32) {
+    let cx: f32 = cw * 0.5
+    let cy: f32 = ch * 0.5
+    if lf > 0u8 && rt > 0u8 && lf == rt {
+        ca_push_h(mut out, lf, 0.0, cw, cy, t)
+    } else {
+        if lf > 0u8 { ca_push_h(mut out, lf, 0.0, cx, cy, t) }
+        if rt > 0u8 { ca_push_h(mut out, rt, cx, cw, cy, t) }
+    }
+    if up > 0u8 && dn > 0u8 && up == dn {
+        ca_push_v(mut out, up, 0.0, ch, cx, t)
+    } else {
+        if up > 0u8 { ca_push_v(mut out, up, 0.0, cy, cx, t) }
+        if dn > 0u8 { ca_push_v(mut out, dn, cy, ch, cx, t) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_dash_h(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: f32) {
+    let th: f32 = if weight == 2u8 { t * 2.0 } else { t }
+    let n: u64 = count.to_u64()
+    let slot: f32 = cw / count.to_f32()
+    let seg: f32 = slot * 0.62
+    let pad: f32 = (slot - seg) * 0.5
+    let i: u64 = 0u64
+    while i < n {
+        let x: f32 = i.to_f32() * slot + pad
+        ca_push_rect(mut out, x, ca_nonneg(ch * 0.5 - th * 0.5), seg, th, 1.0)
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_dash_v(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: f32) {
+    let th: f32 = if weight == 2u8 { t * 2.0 } else { t }
+    let n: u64 = count.to_u64()
+    let slot: f32 = ch / count.to_f32()
+    let seg: f32 = slot * 0.62
+    let pad: f32 = (slot - seg) * 0.5
+    let i: u64 = 0u64
+    while i < n {
+        let y: f32 = i.to_f32() * slot + pad
+        ca_push_rect(mut out, ca_nonneg(cw * 0.5 - th * 0.5), y, th, seg, 1.0)
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_box_art(cp: u32, cw: f32, ch: f32, t: f32, mut out: ArtList) {
+    if cp == 0x2504u32 {
+        ca_dash_h(mut out, 3u8, 1u8, cw, ch, t)
+        return
+    }
+    if cp == 0x2505u32 {
+        ca_dash_h(mut out, 3u8, 2u8, cw, ch, t)
+        return
+    }
+    if cp == 0x2506u32 {
+        ca_dash_v(mut out, 3u8, 1u8, cw, ch, t)
+        return
+    }
+    if cp == 0x2507u32 {
+        ca_dash_v(mut out, 3u8, 2u8, cw, ch, t)
+        return
+    }
+    if cp == 0x2508u32 {
+        ca_dash_h(mut out, 4u8, 1u8, cw, ch, t)
+        return
+    }
+    if cp == 0x2509u32 {
+        ca_dash_h(mut out, 4u8, 2u8, cw, ch, t)
+        return
+    }
+    if cp == 0x250au32 {
+        ca_dash_v(mut out, 4u8, 1u8, cw, ch, t)
+        return
+    }
+    if cp == 0x250bu32 {
+        ca_dash_v(mut out, 4u8, 2u8, cw, ch, t)
+        return
+    }
+    if cp == 0x254cu32 {
+        ca_dash_h(mut out, 2u8, 1u8, cw, ch, t)
+        return
+    }
+    if cp == 0x254du32 {
+        ca_dash_h(mut out, 2u8, 2u8, cw, ch, t)
+        return
+    }
+    if cp == 0x254eu32 {
+        ca_dash_v(mut out, 2u8, 1u8, cw, ch, t)
+        return
+    }
+    if cp == 0x254fu32 {
+        ca_dash_v(mut out, 2u8, 2u8, cw, ch, t)
+        return
+    }
+    let cx: f32 = cw * 0.5
+    let cy: f32 = ch * 0.5
+    if cp == 0x256du32 {
+        out.push(ArtPrim.Quad { x0: cx, y0: ch, cx: cx, cy: cy, x1: cw, y1: cy, thickness: t })
+        return
+    }
+    if cp == 0x256eu32 {
+        out.push(ArtPrim.Quad { x0: cx, y0: ch, cx: cx, cy: cy, x1: 0.0, y1: cy, thickness: t })
+        return
+    }
+    if cp == 0x256fu32 {
+        out.push(ArtPrim.Quad { x0: cx, y0: 0.0, cx: cx, cy: cy, x1: 0.0, y1: cy, thickness: t })
+        return
+    }
+    if cp == 0x2570u32 {
+        out.push(ArtPrim.Quad { x0: cx, y0: 0.0, cx: cx, cy: cy, x1: cw, y1: cy, thickness: t })
+        return
+    }
+    if cp == 0x2571u32 {
+        out.push(ArtPrim.Line { x0: cw, y0: 0.0, x1: 0.0, y1: ch, thickness: t })
+        return
+    }
+    if cp == 0x2572u32 {
+        out.push(ArtPrim.Line { x0: 0.0, y0: 0.0, x1: cw, y1: ch, thickness: t })
+        return
+    }
+    if cp == 0x2573u32 {
+        out.push(ArtPrim.Line { x0: cw, y0: 0.0, x1: 0.0, y1: ch, thickness: t })
+        out.push(ArtPrim.Line { x0: 0.0, y0: 0.0, x1: cw, y1: ch, thickness: t })
+        return
+    }
+    let bits: u32 = ca_box_arms_table[(cp - 0x2500u32).to_u64()].to_u32()
+    let up: u8 = (bits & 3u32).to_u8()
+    let rt: u8 = ((bits >> 2u32) & 3u32).to_u8()
+    let dn: u8 = ((bits >> 4u32) & 3u32).to_u8()
+    let lf: u8 = ((bits >> 6u32) & 3u32).to_u8()
+    ca_box_arms(mut out, up, rt, dn, lf, cw, ch, t)
+}
+
+priv const ca_quad_masks: [u8; 10] = [
+    4u8, 8u8, 1u8, 13u8, 9u8, 7u8, 11u8, 2u8, 6u8, 14u8,
+]
+
+@budget(max_heap_allocs: 0)
+priv fn ca_block_art(cp: u32, cw: f32, ch: f32, mut out: ArtList) {
+    if cp == 0x2580u32 {
+        ca_push_rect(mut out, 0.0, 0.0, cw, ch * 0.5, 1.0)
+        return
+    }
+    if cp >= 0x2581u32 && cp <= 0x2587u32 {
+        let n: u32 = cp - 0x2580u32
+        let h: f32 = ch * (n.to_f32() / 8.0)
+        ca_push_rect(mut out, 0.0, ch - h, cw, h, 1.0)
+        return
+    }
+    if cp == 0x2588u32 {
+        ca_push_rect(mut out, 0.0, 0.0, cw, ch, 1.0)
+        return
+    }
+    if cp >= 0x2589u32 && cp <= 0x258fu32 {
+        let n: u32 = 0x2590u32 - cp
+        let w: f32 = cw * (n.to_f32() / 8.0)
+        ca_push_rect(mut out, 0.0, 0.0, w, ch, 1.0)
+        return
+    }
+    if cp == 0x2590u32 {
+        ca_push_rect(mut out, cw * 0.5, 0.0, cw * 0.5, ch, 1.0)
+        return
+    }
+    if cp >= 0x2591u32 && cp <= 0x2593u32 {
+        let n: u32 = cp - 0x2590u32
+        let a: f32 = n.to_f32() * 0.25
+        ca_push_rect(mut out, 0.0, 0.0, cw, ch, a)
+        return
+    }
+    if cp == 0x2594u32 {
+        ca_push_rect(mut out, 0.0, 0.0, cw, ch * 0.125, 1.0)
+        return
+    }
+    if cp == 0x2595u32 {
+        ca_push_rect(mut out, cw * 0.875, 0.0, cw * 0.125, ch, 1.0)
+        return
+    }
+    if cp >= 0x2596u32 && cp <= 0x259fu32 {
+        let mask: u8 = ca_quad_masks[(cp - 0x2596u32).to_u64()]
+        let hw: f32 = cw * 0.5
+        let hh: f32 = ch * 0.5
+        if mask & 1u8 != 0u8 { ca_push_rect(mut out, 0.0, 0.0, hw, hh, 1.0) }
+        if mask & 2u8 != 0u8 { ca_push_rect(mut out, hw, 0.0, hw, hh, 1.0) }
+        if mask & 4u8 != 0u8 { ca_push_rect(mut out, 0.0, hh, hw, hh, 1.0) }
+        if mask & 8u8 != 0u8 { ca_push_rect(mut out, hw, hh, hw, hh, 1.0) }
+    }
+}
+
+priv const ca_dot_cols: [u8; 8] = [0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 1u8]
+priv const ca_dot_rows: [u8; 8] = [0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 3u8, 3u8]
+
+@budget(max_heap_allocs: 0)
+priv fn ca_braille_art(cp: u32, cw: f32, ch: f32, mut out: ArtList) {
+    let mask: u32 = cp - 0x2800u32
+    let sub_w: f32 = cw * 0.5
+    let sub_h: f32 = ch * 0.25
+    let base: f32 = if sub_w < sub_h { sub_w } else { sub_h }
+    let d: f32 = base * 0.7
+    let half: f32 = d * 0.5
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if mask & (1u32 << i.to_u32()) != 0u32 {
+            let col: f32 = ca_dot_cols[i].to_f32()
+            let row: f32 = ca_dot_rows[i].to_f32()
+            let px: f32 = (col + 0.5) * sub_w
+            let py: f32 = (row + 0.5) * sub_h
+            ca_push_rect(mut out, px - half, py - half, d, d, 1.0)
+        }
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_push_half_circle(mut out: ArtList, cw: f32, ch: f32, faces_right: bool) {
+    let cy: f32 = ch * 0.5
+    let center_x: f32 = if faces_right { 0.0 } else { cw }
+    let i: u64 = 0u64
+    while i < ca_HALF_CIRCLE_SEGS {
+        let c0: f32 = ca_HALF_CIRCLE_COS[i]
+        let s0: f32 = ca_HALF_CIRCLE_SIN[i]
+        let c1: f32 = ca_HALF_CIRCLE_COS[i + 1u64]
+        let s1: f32 = ca_HALF_CIRCLE_SIN[i + 1u64]
+        let x1: f32 = if faces_right { cw * c0 } else { cw - cw * c0 }
+        let y1: f32 = cy + cy * s0
+        let x2: f32 = if faces_right { cw * c1 } else { cw - cw * c1 }
+        let y2: f32 = cy + cy * s1
+        let spoke_flags: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
+        out.push(ArtPrim.Tri { x0: center_x, y0: cy, x1: x1, y1: y1, x2: x2, y2: y2, flags: spoke_flags })
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ca_powerline_art(cp: u32, cw: f32, ch: f32, t: f32, mut out: ArtList) {
+    let cy: f32 = ch * 0.5
+    if cp == 0xe0b0u32 {
+        out.push(ArtPrim.Tri { x0: 0.0, y0: 0.0, x1: 0.0, y1: ch, x2: cw, y2: cy })
+        return
+    }
+    if cp == 0xe0b1u32 {
+        out.push(ArtPrim.Line { x0: 0.0, y0: 0.0, x1: cw, y1: cy, thickness: t })
+        out.push(ArtPrim.Line { x0: cw, y0: cy, x1: 0.0, y1: ch, thickness: t })
+        return
+    }
+    if cp == 0xe0b2u32 {
+        out.push(ArtPrim.Tri { x0: cw, y0: 0.0, x1: cw, y1: ch, x2: 0.0, y2: cy })
+        return
+    }
+    if cp == 0xe0b3u32 {
+        out.push(ArtPrim.Line { x0: cw, y0: 0.0, x1: 0.0, y1: cy, thickness: t })
+        out.push(ArtPrim.Line { x0: 0.0, y0: cy, x1: cw, y1: ch, thickness: t })
+        return
+    }
+    if cp == 0xe0b4u32 {
+        ca_push_half_circle(mut out, cw, ch, true)
+        return
+    }
+    if cp == 0xe0b5u32 {
+        out.push(ArtPrim.Quad { x0: 0.0, y0: 0.0, cx: cw, cy: 0.0, x1: cw, y1: cy, thickness: t })
+        out.push(ArtPrim.Quad { x0: 0.0, y0: ch, cx: cw, cy: ch, x1: cw, y1: cy, thickness: t })
+        return
+    }
+    if cp == 0xe0b6u32 {
+        ca_push_half_circle(mut out, cw, ch, false)
+        return
+    }
+    if cp == 0xe0b7u32 {
+        out.push(ArtPrim.Quad { x0: cw, y0: 0.0, cx: 0.0, cy: 0.0, x1: 0.0, y1: cy, thickness: t })
+        out.push(ArtPrim.Quad { x0: cw, y0: ch, cx: 0.0, cy: ch, x1: 0.0, y1: cy, thickness: t })
+    }
+}
+
+/// Primitives for one cell-art glyph, snapped to the cell dimensions (no allocation). Returns an
+/// empty list for non-art codepoints, U+2800 (blank Braille), and non-finite or non-positive sizes.
+@budget(max_heap_allocs: 0)
+pub fn cell_art_prims(cp: u32, cell_w: f32, cell_h: f32) -> ArtList {
+    let out: ArtList = ArtList.empty()
+    if !ca_pos_finite(cell_w) || !ca_pos_finite(cell_h) || cell_w > ca_MAX_CELL_DIM || cell_h > ca_MAX_CELL_DIM {
+        return out
+    }
+    let t: f32 = ca_light_t(cell_h)
+    if cp >= 0x2500u32 && cp <= 0x257fu32 {
+        ca_box_art(cp, cell_w, cell_h, t, mut out)
+    } else if cp >= 0x2580u32 && cp <= 0x259fu32 {
+        ca_block_art(cp, cell_w, cell_h, mut out)
+    } else if cp >= 0x2800u32 && cp <= 0x28ffu32 {
+        ca_braille_art(cp, cell_w, cell_h, mut out)
+    } else if cp >= 0xe0b0u32 && cp <= 0xe0b7u32 {
+        ca_powerline_art(cp, cell_w, cell_h, t, mut out)
+    }
+    out
+}
+
+/// Underline treatments. Each maps to a distinct merged geometry across a run of cells.
+@derive(Copy, Eq, Hash, Show)
+pub enum UnderlineStyle {
+    None
+    Single
+    Double
+    Curly
+    Dotted
+    Dashed
+}
+
+/// Appends underline primitives spanning `cols` cells into `out`. `baseline_y` is the normalized
+/// baseline within the cell (0 top, 1 bottom); Single and Double are one merged rect per line,
+/// Dotted and Dashed emit per-cell segments, and Curly is two continuous alternating quad Beziers
+/// per cell that meet with matching tangent at the baseline. Returns without appending when `cols`
+/// is 0 or exceeds 65535, when `cell_w`, `cell_h`, or `baseline_y` is non-finite or `<= 0.0`, or
+/// when `cell_w` or `cell_h` exceeds `1_000_000.0`.
+pub fn underline_prims(style: UnderlineStyle, cols: u64, cell_w: f32, cell_h: f32, baseline_y: f32, mut out: Vec<ArtPrim>) {
+    if style == UnderlineStyle.None || cols == 0u64 || cols > ca_MAX_UNDERLINE_COLS { return }
+    if !ca_pos_finite(cell_w) || !ca_pos_finite(cell_h) || !ca_pos_finite(baseline_y) { return }
+    if cell_w > ca_MAX_CELL_DIM || cell_h > ca_MAX_CELL_DIM { return }
+    let width: f32 = cols.to_f32() * cell_w
+    let y: f32 = baseline_y * cell_h
+    if !std.f32.is_finite(width) || !std.f32.is_finite(y) { return }
+    let t: f32 = ca_light_t(cell_h)
+    let sy: f32 = ca_clamp_ul_y(y, cell_h, t * 0.5 + 0.5)
+    if style == UnderlineStyle.Single {
+        out.push(ArtPrim.Rect { x: 0.0, y: ca_nonneg(sy - t * 0.5), w: width, h: t, alpha: 1.0 })
+        return
+    }
+    if style == UnderlineStyle.Double {
+        let dy: f32 = ca_clamp_ul_y(y, cell_h, t * 1.5 + 0.5)
+        let lower_y: f32 = ca_nonneg(dy + t * 0.5)
+        if !std.f32.is_finite(lower_y) { return }
+        out.push(ArtPrim.Rect { x: 0.0, y: ca_nonneg(dy - t * 1.5), w: width, h: t, alpha: 1.0 })
+        out.push(ArtPrim.Rect { x: 0.0, y: lower_y, w: width, h: t, alpha: 1.0 })
+        return
+    }
+    if style == UnderlineStyle.Dotted {
+        let total: u64 = cols * 2u64
+        let slot: f32 = cell_w * 0.5
+        let pad: f32 = ca_nonneg((slot - t) * 0.5)
+        let i: u64 = 0u64
+        while i < total {
+            let x: f32 = i.to_f32() * slot + pad
+            out.push(ArtPrim.Rect { x: x, y: ca_nonneg(sy - t * 0.5), w: t, h: t, alpha: 1.0 })
+            i += 1u64
+        }
+        return
+    }
+    if style == UnderlineStyle.Dashed {
+        let seg_w: f32 = cell_w * 0.6
+        let pad: f32 = cell_w * 0.2
+        let c: u64 = 0u64
+        while c < cols {
+            let x: f32 = c.to_f32() * cell_w + pad
+            out.push(ArtPrim.Rect { x: x, y: ca_nonneg(sy - t * 0.5), w: seg_w, h: t, alpha: 1.0 })
+            c += 1u64
+        }
+        return
+    }
+    let amp: f32 = if cell_h * 0.08 < cell_w * 0.2 { cell_h * 0.08 } else { cell_w * 0.2 }
+    let margin: f32 = if t * 0.5 > 0.5 { t * 0.5 } else { 0.5 }
+    let cy: f32 = ca_clamp_ul_y(y, cell_h, amp + margin)
+    if !std.f32.is_finite(cy + amp * 2.0) { return }
+    let half_slot: f32 = cell_w * 0.5
+    let total: u64 = cols * 2u64
+    let i: u64 = 0u64
+    while i < total {
+        let x0: f32 = i.to_f32() * half_slot
+        let x1: f32 = x0 + half_slot
+        let ctrl_x: f32 = (x0 + x1) * 0.5
+        let dir: f32 = if i % 2u64 == 0u64 { -1.0 } else { 1.0 }
+        let ctrl_y: f32 = ca_nonneg(cy + dir * amp * 2.0)
+        if !std.f32.is_finite(ctrl_x) || !std.f32.is_finite(ctrl_y) { return }
+        out.push(ArtPrim.Quad { x0: x0, y0: cy, cx: ctrl_x, cy: ctrl_y, x1: x1, y1: cy, thickness: t })
+        i += 1u64
+    }
+}

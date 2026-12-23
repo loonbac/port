@@ -1,0 +1,403 @@
+/// Safe local Kitty graphics transfer loader (`t=f`, `t=t`, `t=s`) for trusted PTY streams
+/// (`namespace ui.terminal`).
+///
+/// Only wired from `PaneState.feed_local`; `PaneState.feed` stays pure and rejects non-direct
+/// media in `vt`. Linux and macOS resolve regular files via `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY`,
+/// traverse `t=t` paths under allowlisted temp roots with descriptor-relative `openat`/`unlinkat`
+/// (rejecting symlinks and non-regular files before unlinking), and read/unlink `t=s` objects via
+/// the bounded opaque-token `KittyTransferSys` FFI (`kitty_transfer.c`). Windows and Wasm return
+/// `vt.KittyTransferError.Unsupported`.
+namespace ui.terminal
+
+priv const kt_OK: i32 = 0i32
+priv const kt_UNSUPPORTED: i32 = 1i32
+priv const kt_NOT_FOUND: i32 = 2i32
+priv const kt_ACCESS_DENIED: i32 = 3i32
+priv const kt_TOO_LARGE: i32 = 4i32
+priv const kt_INVALID_PATH: i32 = 5i32
+priv const kt_INVALID_OFFSET: i32 = 6i32
+
+priv const kt_MAX_PATH: u64 = 4096u64
+priv const kt_TEMP_MARKER: str = "tty-graphics-protocol"
+
+/// Low-level POSIX transfer ABI backing local Kitty `t=f`, `t=t`, and `t=s` loads
+/// (`kitty_transfer.c`).
+///
+/// Thread-safe: `kitty_transfer.c` guards its 16-slot result table with a `pthread_mutex_t` and
+/// hands back opaque monotonic nonzero tokens so Blood never holds raw pointers.
+pub shareable extern service KittyTransferSys {
+    @target(os = "linux", os = "macos")
+    priv fn file_take(
+        path: [u8],
+        offset: u64,
+        req_size: u64,
+        max_bytes: u64,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "blood_ui_terminal_kt_file_take"
+
+    @target(os = "linux", os = "macos")
+    priv fn temp_take(
+        dir: [u8],
+        rel: [u8],
+        offset: u64,
+        req_size: u64,
+        max_bytes: u64,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "blood_ui_terminal_kt_temp_take"
+
+    @target(os = "linux", os = "macos")
+    priv fn shm_take(
+        name: [u8],
+        offset: u64,
+        req_size: u64,
+        max_bytes: u64,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "blood_ui_terminal_kt_shm_take"
+
+    @target(os = "linux", os = "macos")
+    priv fn copy(token: u64, mut dst: [u8]) -> i32 = "blood_ui_terminal_kt_copy"
+
+    @target(os = "linux", os = "macos")
+    priv fn free(token: u64) = "blood_ui_terminal_kt_free"
+}
+
+/// Policy controlling which non-direct Kitty graphics transmission media (`t=f`, `t=t`, `t=s`)
+/// `load_kitty_transfer` and `PaneState.feed_local` will read from the local host.
+@derive(Eq, Show)
+pub struct KittyTransferLimits {
+    allow_file: bool,
+    allow_temp_file: bool,
+    allow_shared_mem: bool,
+    temp_dirs: Vec<str>,
+}
+
+/// Disables all non-direct Kitty graphics transfers (`t=f`, `t=t`, `t=s`).
+pub fn KittyTransferLimits.none() -> KittyTransferLimits {
+    KittyTransferLimits {
+        allow_file: false,
+        allow_temp_file: false,
+        allow_shared_mem: false,
+        temp_dirs: Vec.new<str>(),
+    }
+}
+
+priv fn kt_trimmed_dir_len(bytes: [u8]) -> u64 {
+    let end: u64 = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn kt_push_temp_dir(mut dirs: Vec<str>, raw: str) {
+    let bs: [u8] = raw
+    let end: u64 = kt_trimmed_dir_len(bs)
+    if end == 0u64 || bs[0u64] != '/' {
+        return
+    }
+    let trimmed: [u8] = bs[0..end]
+    if std.bytes.find_byte_opt(trimmed, 0u8) is .Some(_) {
+        return
+    }
+    let norm: str = try {
+        std.bytes.to_str(trimmed)?
+    } catch {
+        std.Malformed { .. } => return,
+    }
+    for i in 0..dirs.len() {
+        if dirs[i] == norm {
+            return
+        }
+    }
+    dirs.push(move norm)
+}
+
+/// Enables local `t=f`, `t=t`, and `t=s` transfers with `t=t` deletion restricted to `tmpdir`
+/// (when absolute, non-empty, and non-root), `"/tmp"`, and `"/private/tmp"`.
+pub fn KittyTransferLimits.local_with_tmpdir(tmpdir: Option<str>) -> KittyTransferLimits {
+    let dirs: Vec<str> = Vec.new<str>()
+    if tmpdir is .Some(dir) {
+        kt_push_temp_dir(mut dirs, dir)
+    }
+    kt_push_temp_dir(mut dirs, "/tmp")
+    kt_push_temp_dir(mut dirs, "/private/tmp")
+    KittyTransferLimits {
+        allow_file: true,
+        allow_temp_file: true,
+        allow_shared_mem: true,
+        temp_dirs: move dirs,
+    }
+}
+
+priv fn kt_status_to_error(code: i32) -> vt.KittyTransferError {
+    if code == kt_UNSUPPORTED {
+        vt.KittyTransferError.Unsupported
+    } else if code == kt_NOT_FOUND {
+        vt.KittyTransferError.NotFound
+    } else if code == kt_ACCESS_DENIED {
+        vt.KittyTransferError.AccessDenied
+    } else if code == kt_TOO_LARGE {
+        vt.KittyTransferError.TooLarge
+    } else if code == kt_INVALID_PATH {
+        vt.KittyTransferError.InvalidPath
+    } else if code == kt_INVALID_OFFSET {
+        vt.KittyTransferError.InvalidOffset
+    } else {
+        vt.KittyTransferError.IoFailed
+    }
+}
+
+priv fn kt_has_segment_prefix(rest: [u8], name: [u8]) -> bool {
+    if rest.len() < name.len() {
+        return false
+    }
+    if !std.bytes.eq(rest[0..name.len()], name) {
+        return false
+    }
+    rest.len() == name.len() || rest[name.len()] == '/'
+}
+
+priv fn kt_has_dot_segment(path: [u8]) -> bool {
+    let at: u64 = 0u64
+    while at < path.len() {
+        let sep: u64 = std.bytes.find_byte(path, at, path.len(), '/')
+        let slen: u64 = sep - at
+        if (slen == 1u64 && path[at] == '.')
+            || (slen == 2u64 && path[at] == '.' && path[at + 1u64] == '.')
+        {
+            return true
+        }
+        if sep == path.len() {
+            return false
+        }
+        at = sep + 1u64
+    }
+    false
+}
+
+priv fn kt_is_blocked_file_path(path: [u8]) -> bool {
+    let start: u64 = 0u64
+    while start < path.len() && path[start] == '/' {
+        start += 1u64
+    }
+    let rest: [u8] = path[start..path.len()]
+    kt_has_segment_prefix(rest, b"dev")
+        || kt_has_segment_prefix(rest, b"proc")
+        || kt_has_segment_prefix(rest, b"sys")
+}
+
+priv fn kt_valid_shm_name(nb: [u8]) -> bool {
+    if nb.len() == 0u64 || nb.len() > 255u64 {
+        return false
+    }
+    let start: u64 = if nb[0u64] == '/' { 1u64 } else { 0u64 }
+    let rem_len: u64 = nb.len() - start
+    if rem_len == 0u64 {
+        return false
+    }
+    if (rem_len == 1u64 && nb[start] == '.')
+        || (rem_len == 2u64 && nb[start] == '.' && nb[start + 1u64] == '.')
+    {
+        return false
+    }
+    let i: u64 = start
+    while i < nb.len() {
+        if nb[i] == '/' || nb[i] == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn kt_match_temp_dir(path: [u8], temp_dirs: Vec<str>) -> Option<(u64, u64)> {
+    let found: bool = false
+    let best_idx: u64 = 0u64
+    let best_len: u64 = 0u64
+    for i in 0..temp_dirs.len() {
+        let db: [u8] = temp_dirs[i]
+        let dlen: u64 = kt_trimmed_dir_len(db)
+        if dlen == 0u64 || db[0u64] != '/' {
+            continue
+        }
+        if std.bytes.find_byte_opt(db[0..dlen], 0u8) is .Some(_) {
+            continue
+        }
+        if path.len() <= dlen || path[dlen] != '/' {
+            continue
+        }
+        if std.bytes.eq(path[0..dlen], db[0..dlen]) && (!found || dlen > best_len) {
+            found = true
+            best_idx = i
+            best_len = dlen
+        }
+    }
+    if found {
+        .Some((best_idx, best_len))
+    } else {
+        .None
+    }
+}
+
+priv fn kt_valid_temp_suffix(suffix: [u8]) -> bool {
+    if suffix.len() == 0u64 {
+        return false
+    }
+    let at: u64 = 0u64
+    while at < suffix.len() {
+        let sep: u64 = std.bytes.find_byte(suffix, at, suffix.len(), '/')
+        let slen: u64 = sep - at
+        if slen == 0u64 {
+            return false
+        }
+        if slen == 1u64 && suffix[at] == '.' {
+            return false
+        }
+        if slen == 2u64 && suffix[at] == '.' && suffix[at + 1u64] == '.' {
+            return false
+        }
+        if sep == suffix.len() {
+            return true
+        }
+        if sep + 1u64 == suffix.len() {
+            return false
+        }
+        at = sep + 1u64
+    }
+    false
+}
+
+priv fn kt_finish_take(
+    rc: i32,
+    token: u64,
+    len: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, vt.KittyTransferError> needs { KittyTransferSys } {
+    if std.os.target_os() >= 2u8 {
+        return .Err(.Unsupported)
+    }
+    defer KittyTransferSys.free(token)
+    if rc != kt_OK {
+        return .Err(kt_status_to_error(rc))
+    }
+    if len == 0u64 {
+        return .Ok(Vec.new<u8>())
+    }
+    if len > max_bytes {
+        return .Err(.TooLarge)
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(len)
+    let dst: [u8] = raw.slice_mut(0u64, len)
+    let crc: i32 = KittyTransferSys.copy(token, mut dst)
+    if crc != kt_OK {
+        return .Err(.IoFailed)
+    }
+    .Ok(raw.into_vec())
+}
+
+priv fn kt_load_file(
+    req: vt.KittyTransferRequest,
+    limits: KittyTransferLimits,
+) -> Result<Vec<u8>, vt.KittyTransferError> needs { KittyTransferSys } {
+    if !limits.allow_file {
+        return .Err(.Unsupported)
+    }
+    let pb: [u8] = req.path
+    if pb.len() == 0u64 || pb.len() > kt_MAX_PATH || pb[0u64] != '/' {
+        return .Err(.InvalidPath)
+    }
+    if std.bytes.find_byte_opt(pb, 0u8) is .Some(_) {
+        return .Err(.InvalidPath)
+    }
+    if kt_has_dot_segment(pb) {
+        return .Err(.InvalidPath)
+    }
+    if kt_is_blocked_file_path(pb) {
+        return .Err(.AccessDenied)
+    }
+    if std.os.target_os() >= 2u8 {
+        return .Err(.Unsupported)
+    }
+    let token: u64 = 0u64
+    let n: u64 = 0u64
+    let rc: i32 = KittyTransferSys.file_take(pb, req.offset, req.size, req.max_bytes, mut token, mut n)
+    kt_finish_take(rc, token, n, req.max_bytes)
+}
+
+priv fn kt_load_temp_file(
+    req: vt.KittyTransferRequest,
+    limits: KittyTransferLimits,
+) -> Result<Vec<u8>, vt.KittyTransferError> needs { KittyTransferSys } {
+    if !limits.allow_temp_file {
+        return .Err(.Unsupported)
+    }
+    let pb: [u8] = req.path
+    if pb.len() == 0u64 || pb.len() > kt_MAX_PATH || pb[0u64] != '/' {
+        return .Err(.InvalidPath)
+    }
+    if std.bytes.find_byte_opt(pb, 0u8) is .Some(_) {
+        return .Err(.InvalidPath)
+    }
+    if !std.text.contains(req.path, kt_TEMP_MARKER) {
+        return .Err(.InvalidPath)
+    }
+    let .Some((dir_idx, dir_len)) = kt_match_temp_dir(pb, limits.temp_dirs) else {
+        return .Err(.AccessDenied)
+    }
+    let suffix: [u8] = pb[(dir_len + 1u64)..pb.len()]
+    if !kt_valid_temp_suffix(suffix) {
+        return .Err(.InvalidPath)
+    }
+    if std.os.target_os() >= 2u8 {
+        return .Err(.Unsupported)
+    }
+    let root_bytes: [u8] = limits.temp_dirs[dir_idx]
+    let token: u64 = 0u64
+    let n: u64 = 0u64
+    let rc: i32 = KittyTransferSys.temp_take(
+        root_bytes[0..dir_len],
+        suffix,
+        req.offset,
+        req.size,
+        req.max_bytes,
+        mut token,
+        mut n,
+    )
+    kt_finish_take(rc, token, n, req.max_bytes)
+}
+
+priv fn kt_load_shm(
+    req: vt.KittyTransferRequest,
+    limits: KittyTransferLimits,
+) -> Result<Vec<u8>, vt.KittyTransferError> needs { KittyTransferSys } {
+    if !limits.allow_shared_mem {
+        return .Err(.Unsupported)
+    }
+    let nb: [u8] = req.path
+    if !kt_valid_shm_name(nb) {
+        return .Err(.InvalidPath)
+    }
+    if std.os.target_os() >= 2u8 {
+        return .Err(.Unsupported)
+    }
+    let token: u64 = 0u64
+    let n: u64 = 0u64
+    let rc: i32 = KittyTransferSys.shm_take(nb, req.offset, req.size, req.max_bytes, mut token, mut n)
+    kt_finish_take(rc, token, n, req.max_bytes)
+}
+
+/// Resolves one non-direct Kitty graphics transfer (`t=f`, `t=t`, `t=s`) under `limits`.
+pub fn load_kitty_transfer(
+    req: vt.KittyTransferRequest,
+    limits: KittyTransferLimits,
+) -> Result<Vec<u8>, vt.KittyTransferError> needs { KittyTransferSys } {
+    match req.medium {
+        .Direct => .Err(.Unsupported),
+        .File => kt_load_file(req, limits),
+        .TempFile => kt_load_temp_file(req, limits),
+        .SharedMem => kt_load_shm(req, limits),
+    }
+}

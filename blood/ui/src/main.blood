@@ -1,0 +1,21 @@
+namespace port.ui.main
+
+pub enum Msg { Quit }
+
+priv fn draw(s: u64, mut v: ui.View<Msg>) {
+ 
+}
+
+priv fn on(mut s: u64, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Quit => cmds.quit()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { ui.WindowHost } {
+            ui.app.run("PORT", 900.0, 600.0, 0u64, draw, on)
+        }
+    }
+}

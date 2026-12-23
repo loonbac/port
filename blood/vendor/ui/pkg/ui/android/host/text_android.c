@@ -1,0 +1,651 @@
+// C23 Android JNI text measurement, font metrics, and alpha rasterization backend.
+//
+// Decodes UTF-8 strictly per RFC 3629 (Unicode Table 3-7 maximal subpart replacement
+// with U+FFFD) into UTF-16 for `JNIEnv::NewString` so supplementary code points never
+// hit ART's Modified UTF-8 abort in `NewStringUTF`.
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "text_android.h"
+
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
+#define BLOOD_TEXT_LOG_TAG             "BloodAndroid"
+#define BLOOD_TEXT_FACE_SLOTS          7u
+#define BLOOD_TEXT_MAX_BYTES           1048576u
+#define BLOOD_TEXT_MAX_FAMILY_BYTES    4096u
+#define BLOOD_TEXT_STACK_UTF16         256u
+#define BLOOD_TEXT_MAX_PX_DIM          4096
+#define BLOOD_TEXT_MAX_PX_SIZE         4096.0
+#define BLOOD_TEXT_MAX_PIXELS          (4096uLL * 1024uLL)
+#define BLOOD_TEXT_PIXEL_CHUNK         4096
+#define BLOOD_PAINT_ANTI_ALIAS_FLAG    1
+#define BLOOD_PAINT_SUBPIXEL_TEXT_FLAG 128
+
+static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
+
+struct BloodAndroidText {
+    pthread_mutex_t mu;
+    bool mu_init;
+    JavaVM *vm;
+
+    // Cached global references (released in `text_release_refs`).
+    jclass cls_paint, cls_fm, cls_typeface, cls_rect, cls_bitmap, cls_config, cls_canvas;
+    jobject paint, fm, rect, argb_8888, default_tf;
+    jstring tnum_str, cap_h_str;
+    jobject typefaces[BLOOD_TEXT_FACE_SLOTS];
+
+    // Cached method and field IDs (not object references; never freed).
+    jmethodID paint_init, paint_set_color, paint_set_text_size, paint_set_typeface;
+    jmethodID paint_set_features, paint_measure_text, paint_get_fm, paint_get_text_bounds;
+    jmethodID fm_init, tf_create_weight, tf_create_family, rect_init;
+    jmethodID bmp_create, bmp_get_pixels, bmp_recycle, canvas_init, canvas_draw_text;
+    jfieldID fm_ascent, fm_descent, fm_leading, tf_default, tf_sans_serif, tf_monospace;
+    jfieldID rect_left, rect_top, rect_right, rect_bottom, cfg_argb_8888;
+};
+
+static bool jni_clear_exc(JNIEnv *env) {
+    if (!(*env)->ExceptionCheck(env)) return false;
+    (*env)->ExceptionClear(env);
+    return true;
+}
+
+static void jni_unref_local(JNIEnv *env, jobject obj) {
+    if (obj != NULL) (*env)->DeleteLocalRef(env, obj);
+}
+
+static void jni_unref_global(JNIEnv *env, jobject obj) {
+    if (obj != NULL) (*env)->DeleteGlobalRef(env, obj);
+}
+
+static void jni_detach(JavaVM *vm, bool attached) {
+    if (attached && vm != NULL) (void)(*vm)->DetachCurrentThread(vm);
+}
+
+static bool jni_attach_raw(JavaVM *vm, JNIEnv **out_env, bool *out_attached) {
+    *out_env = NULL;
+    *out_attached = false;
+    if (vm == NULL) return false;
+    void *raw = NULL;
+    jint rc = (*vm)->GetEnv(vm, &raw, JNI_VERSION_1_6);
+    if (rc == JNI_OK) {
+        if (raw == NULL) return false;
+        *out_env = (JNIEnv *)raw;
+        return true;
+    }
+    if (rc == JNI_EDETACHED) {
+        JNIEnv *env = NULL;
+        if ((*vm)->AttachCurrentThread(vm, &env, NULL) == JNI_OK) {
+            if (env == NULL) {
+                (void)(*vm)->DetachCurrentThread(vm);
+                return false;
+            }
+            *out_env = env;
+            *out_attached = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool jni_attach(JavaVM *vm, JNIEnv **out_env, bool *out_attached) {
+    if (!jni_attach_raw(vm, out_env, out_attached)) return false;
+    if ((**out_env)->ExceptionCheck(*out_env)) {
+        jni_detach(vm, *out_attached);
+        *out_env = NULL;
+        *out_attached = false;
+        return false;
+    }
+    return true;
+}
+
+static bool text_enter(BloodAndroidText *t, JNIEnv **env, bool *attached) {
+    if (!jni_attach(t->vm, env, attached)) return false;
+    if (pthread_mutex_lock(&t->mu) == 0) return true;
+    jni_detach(t->vm, *attached);
+    *env = NULL;
+    *attached = false;
+    return false;
+}
+
+static void text_leave(BloodAndroidText *t, bool attached) {
+    (void)pthread_mutex_unlock(&t->mu);
+    jni_detach(t->vm, attached);
+}
+
+// Consumes `local` (always deletes it) and returns a new global ref, or `NULL`.
+static jobject jni_take_global(JNIEnv *env, jobject local) {
+    if (jni_clear_exc(env) || local == NULL) {
+        jni_unref_local(env, local);
+        return NULL;
+    }
+    jobject g = (*env)->NewGlobalRef(env, local);
+    jni_unref_local(env, local);
+    if (jni_clear_exc(env) || g == NULL) {
+        jni_unref_global(env, g);
+        return NULL;
+    }
+    return g;
+}
+
+static jclass jni_find_class(JNIEnv *env, const char *name) {
+    return (jclass)jni_take_global(env, (*env)->FindClass(env, name));
+}
+
+static jstring jni_new_jchar_global(JNIEnv *env, const jchar *chars, jsize len) {
+    return (jstring)jni_take_global(env, (*env)->NewString(env, chars, len));
+}
+
+static bool jni_mid(JNIEnv *e, jclass c, const char *n, const char *s, jmethodID *o) {
+    *o = (*e)->GetMethodID(e, c, n, s);
+    return (!jni_clear_exc(e) && *o != NULL) ? true : ((*o = NULL), false);
+}
+
+static bool jni_smid(JNIEnv *e, jclass c, const char *n, const char *s, jmethodID *o) {
+    *o = (*e)->GetStaticMethodID(e, c, n, s);
+    return (!jni_clear_exc(e) && *o != NULL) ? true : ((*o = NULL), false);
+}
+
+static bool jni_fid(JNIEnv *e, jclass c, const char *n, const char *s, jfieldID *o) {
+    *o = (*e)->GetFieldID(e, c, n, s);
+    return (!jni_clear_exc(e) && *o != NULL) ? true : ((*o = NULL), false);
+}
+
+static bool jni_sfid(JNIEnv *e, jclass c, const char *n, const char *s, jfieldID *o) {
+    *o = (*e)->GetStaticFieldID(e, c, n, s);
+    return (!jni_clear_exc(e) && *o != NULL) ? true : ((*o = NULL), false);
+}
+
+// Strict RFC 3629 UTF-8 to UTF-16 decoder using Unicode Table 3-7 maximal subpart
+// replacement (emitting U+FFFD per ill-formed maximal subpart). Caller provides `dst`
+// of capacity >= `len` (UTF-16 code unit count never exceeds UTF-8 byte count).
+static jsize utf8_to_utf16(const uint8_t *src, size_t len, jchar *dst) {
+    size_t i = 0u, out = 0u;
+    while (i < len) {
+        uint8_t b0 = src[i];
+        if (b0 < 0x80u) { dst[out++] = (jchar)b0; i += 1u; continue; }
+        size_t need = 0u;
+        uint8_t lo = 0x80u, hi = 0xBFu;
+        uint32_t cp = 0u;
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            need = 2u; cp = b0 & 0x1Fu;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            need = 3u; cp = b0 & 0x0Fu;
+            if (b0 == 0xE0u) lo = 0xA0u;
+            if (b0 == 0xEDu) hi = 0x9Fu;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            need = 4u; cp = b0 & 0x07u;
+            if (b0 == 0xF0u) lo = 0x90u;
+            if (b0 == 0xF4u) hi = 0x8Fu;
+        } else {
+            dst[out++] = 0xFFFDu; i += 1u; continue;
+        }
+        size_t k = 1u;
+        for (; k < need && i + k < len; ++k) {
+            uint8_t bk = src[i + k];
+            uint8_t clo = (k == 1u) ? lo : 0x80u;
+            uint8_t chi = (k == 1u) ? hi : 0xBFu;
+            if (bk < clo || bk > chi) break;
+            cp = (cp << 6u) | (bk & 0x3Fu);
+        }
+        if (k < need) {
+            dst[out++] = 0xFFFDu;
+            i += k;
+        } else if (cp >= 0x10000u) {
+            uint32_t u = cp - 0x10000u;
+            dst[out++] = (jchar)(0xD800u | (u >> 10u));
+            dst[out++] = (jchar)(0xDC00u | (u & 0x3FFu));
+            i += need;
+        } else {
+            dst[out++] = (jchar)cp;
+            i += need;
+        }
+    }
+    return (jsize)out;
+}
+
+static jstring jni_new_string_utf8(
+    JNIEnv *env, const uint8_t *src, size_t len, jsize *out_utf16_len) {
+    if (out_utf16_len != NULL) *out_utf16_len = 0;
+    if (src == NULL || len == 0u || len > BLOOD_TEXT_MAX_BYTES) return NULL;
+    jchar stack[BLOOD_TEXT_STACK_UTF16];
+    jchar *heap = (len > BLOOD_TEXT_STACK_UTF16) ? (jchar *)malloc(len * sizeof(jchar)) : NULL;
+    if (len > BLOOD_TEXT_STACK_UTF16 && heap == NULL) return NULL;
+    jchar *buf = (heap != NULL) ? heap : stack;
+    jsize n = utf8_to_utf16(src, len, buf);
+    jstring s = (*env)->NewString(env, buf, n);
+    free(heap);
+    if (jni_clear_exc(env) || s == NULL) {
+        jni_unref_local(env, s);
+        return NULL;
+    }
+    if (out_utf16_len != NULL) *out_utf16_len = n;
+    return s;
+}
+
+// Matches `ft_size_milli` in `pkg/ui/linux/text_linux.c`; invalid sizes return `0.0f`.
+static float size_milli_quantize(float size_pt) {
+    if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0.0f;
+    if (size_pt >= 4095.9375f) return 65535.0f / 16.0f;
+    long long sm = llround((double)size_pt * 16.0);
+    return (float)(sm < 1 ? 1 : sm) / 16.0f;
+}
+
+static void text_release_refs(BloodAndroidText *t, JNIEnv *env) {
+    jobject *slots[] = {
+        &t->cap_h_str, &t->tnum_str, &t->default_tf, &t->argb_8888, &t->rect, &t->fm, &t->paint,
+        &t->cls_canvas, &t->cls_config, &t->cls_bitmap, &t->cls_rect,
+        &t->cls_typeface, &t->cls_fm, &t->cls_paint,
+    };
+    for (uint32_t i = 0u; i < BLOOD_TEXT_FACE_SLOTS; ++i) {
+        jni_unref_global(env, t->typefaces[i]);
+        t->typefaces[i] = NULL;
+    }
+    for (size_t i = 0u; i < sizeof(slots) / sizeof(slots[0]); ++i) {
+        jni_unref_global(env, *slots[i]);
+        *slots[i] = NULL;
+    }
+}
+
+static bool text_resolve_ids(BloodAndroidText *t, JNIEnv *env) {
+    static const char *const k_names[] = {
+        "android/graphics/Paint", "android/graphics/Paint$FontMetrics",
+        "android/graphics/Typeface", "android/graphics/Rect",
+        "android/graphics/Bitmap", "android/graphics/Bitmap$Config",
+        "android/graphics/Canvas",
+    };
+    jclass *cls_dst[] = {
+        &t->cls_paint, &t->cls_fm, &t->cls_typeface, &t->cls_rect,
+        &t->cls_bitmap, &t->cls_config, &t->cls_canvas,
+    };
+    for (size_t i = 0u; i < sizeof(k_names) / sizeof(k_names[0]); ++i) {
+        if (!(*cls_dst[i] = jni_find_class(env, k_names[i]))) return false;
+    }
+    return jni_mid(env, t->cls_paint, "<init>", "(I)V", &t->paint_init)
+        && jni_mid(env, t->cls_paint, "setColor", "(I)V", &t->paint_set_color)
+        && jni_mid(env, t->cls_paint, "setTextSize", "(F)V", &t->paint_set_text_size)
+        && jni_mid(env, t->cls_paint, "setTypeface",
+            "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;", &t->paint_set_typeface)
+        && jni_mid(env, t->cls_paint, "setFontFeatureSettings",
+            "(Ljava/lang/String;)V", &t->paint_set_features)
+        && jni_mid(env, t->cls_paint, "measureText", "(Ljava/lang/String;)F", &t->paint_measure_text)
+        && jni_mid(env, t->cls_paint, "getFontMetrics",
+            "(Landroid/graphics/Paint$FontMetrics;)F", &t->paint_get_fm)
+        && jni_mid(env, t->cls_paint, "getTextBounds",
+            "(Ljava/lang/String;IILandroid/graphics/Rect;)V", &t->paint_get_text_bounds)
+        && jni_mid(env, t->cls_fm, "<init>", "()V", &t->fm_init)
+        && jni_fid(env, t->cls_fm, "ascent", "F", &t->fm_ascent)
+        && jni_fid(env, t->cls_fm, "descent", "F", &t->fm_descent)
+        && jni_fid(env, t->cls_fm, "leading", "F", &t->fm_leading)
+        && jni_smid(env, t->cls_typeface, "create",
+            "(Landroid/graphics/Typeface;IZ)Landroid/graphics/Typeface;", &t->tf_create_weight)
+        && jni_smid(env, t->cls_typeface, "create",
+            "(Ljava/lang/String;I)Landroid/graphics/Typeface;", &t->tf_create_family)
+        && jni_sfid(env, t->cls_typeface, "DEFAULT", "Landroid/graphics/Typeface;", &t->tf_default)
+        && jni_sfid(env, t->cls_typeface, "SANS_SERIF", "Landroid/graphics/Typeface;", &t->tf_sans_serif)
+        && jni_sfid(env, t->cls_typeface, "MONOSPACE", "Landroid/graphics/Typeface;", &t->tf_monospace)
+        && jni_mid(env, t->cls_rect, "<init>", "()V", &t->rect_init)
+        && jni_fid(env, t->cls_rect, "left", "I", &t->rect_left)
+        && jni_fid(env, t->cls_rect, "top", "I", &t->rect_top)
+        && jni_fid(env, t->cls_rect, "right", "I", &t->rect_right)
+        && jni_fid(env, t->cls_rect, "bottom", "I", &t->rect_bottom)
+        && jni_smid(env, t->cls_bitmap, "createBitmap",
+            "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;", &t->bmp_create)
+        && jni_mid(env, t->cls_bitmap, "getPixels", "([IIIIIII)V", &t->bmp_get_pixels)
+        && jni_mid(env, t->cls_bitmap, "recycle", "()V", &t->bmp_recycle)
+        && jni_sfid(env, t->cls_config, "ARGB_8888",
+            "Landroid/graphics/Bitmap$Config;", &t->cfg_argb_8888)
+        && jni_mid(env, t->cls_canvas, "<init>", "(Landroid/graphics/Bitmap;)V", &t->canvas_init)
+        && jni_mid(env, t->cls_canvas, "drawText",
+            "(Ljava/lang/String;FFLandroid/graphics/Paint;)V", &t->canvas_draw_text);
+}
+
+static bool text_init_objects(BloodAndroidText *t, JNIEnv *env) {
+    static const jchar k_tnum[4] = { 't', 'n', 'u', 'm' };
+    static const jchar k_cap_h[1] = { 'H' };
+    jobject sans = NULL, mono = NULL;
+    bool ok = false;
+
+    t->paint = jni_take_global(env, (*env)->NewObject(
+        env, t->cls_paint, t->paint_init,
+        (jint)(BLOOD_PAINT_ANTI_ALIAS_FLAG | BLOOD_PAINT_SUBPIXEL_TEXT_FLAG)));
+    if (t->paint == NULL) goto done;
+    (*env)->CallVoidMethod(env, t->paint, t->paint_set_color, (jint)-1);
+    if (jni_clear_exc(env)) goto done;
+
+    if (!(t->fm = jni_take_global(env, (*env)->NewObject(env, t->cls_fm, t->fm_init)))
+        || !(t->rect = jni_take_global(env, (*env)->NewObject(env, t->cls_rect, t->rect_init)))
+        || !(t->argb_8888 = jni_take_global(
+            env, (*env)->GetStaticObjectField(env, t->cls_config, t->cfg_argb_8888)))
+        || !(t->default_tf = jni_take_global(
+            env, (*env)->GetStaticObjectField(env, t->cls_typeface, t->tf_default)))
+        || !(t->tnum_str = jni_new_jchar_global(env, k_tnum, 4))
+        || !(t->cap_h_str = jni_new_jchar_global(env, k_cap_h, 1))) {
+        goto done;
+    }
+
+    sans = (*env)->GetStaticObjectField(env, t->cls_typeface, t->tf_sans_serif);
+    if (jni_clear_exc(env) || sans == NULL) goto done;
+    mono = (*env)->GetStaticObjectField(env, t->cls_typeface, t->tf_monospace);
+    if (jni_clear_exc(env) || mono == NULL) goto done;
+
+    for (uint32_t i = 0u; i < BLOOD_TEXT_FACE_SLOTS; ++i) {
+        jobject base = (i == 4u || i == 6u) ? mono : sans;
+        jobject tf = (*env)->CallStaticObjectMethod(
+            env, t->cls_typeface, t->tf_create_weight, base, k_face_weights[i], (jint)JNI_FALSE);
+        if (!(t->typefaces[i] = jni_take_global(env, tf))) goto done;
+    }
+    ok = true;
+
+done:
+    jni_unref_local(env, mono);
+    jni_unref_local(env, sans);
+    return ok;
+}
+
+static bool ascii_eq_ci(const uint8_t *s, size_t len, const char *lit) {
+    for (size_t i = 0u; i < len; ++i) {
+        uint8_t c = (uint8_t)lit[i];
+        if (c == 0u) return false;
+        uint8_t a = s[i];
+        if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + ('a' - 'A'));
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + ('a' - 'A'));
+        if (a != c) return false;
+    }
+    return lit[len] == '\0';
+}
+
+static bool apply_paint(
+    BloodAndroidText *t, JNIEnv *env, float size, uint32_t face,
+    const uint8_t *family, uint64_t family_len) {
+    uint32_t slot = face < BLOOD_TEXT_FACE_SLOTS ? face : 0u;
+    (*env)->CallVoidMethod(env, t->paint, t->paint_set_text_size, (jfloat)size);
+    if (jni_clear_exc(env)) return false;
+
+    jobject chosen = t->typefaces[slot], custom = NULL;
+    if (family != NULL && family_len > 0u && family_len <= BLOOD_TEXT_MAX_FAMILY_BYTES &&
+        memchr(family, 0, (size_t)family_len) == NULL) {
+        // AOSP Typeface.create(String, int) returns Typeface.DEFAULT (never NULL) when a
+        // family is unknown; keep the built-in slot (e.g. MONOSPACE) unless the caller
+        // explicitly asked for sans-serif or roboto.
+        bool wants_default = ascii_eq_ci(family, (size_t)family_len, "sans-serif")
+            || ascii_eq_ci(family, (size_t)family_len, "roboto");
+        jstring fam_s = jni_new_string_utf8(env, family, (size_t)family_len, NULL);
+        if (fam_s != NULL) {
+            jobject base = (*env)->CallStaticObjectMethod(
+                env, t->cls_typeface, t->tf_create_family, fam_s, (jint)0);
+            jni_unref_local(env, fam_s);
+            if (!jni_clear_exc(env) && base != NULL &&
+                (wants_default || (*env)->IsSameObject(env, base, t->default_tf) == JNI_FALSE)) {
+                jobject weighted = (*env)->CallStaticObjectMethod(
+                    env, t->cls_typeface, t->tf_create_weight,
+                    base, k_face_weights[slot], (jint)JNI_FALSE);
+                if (!jni_clear_exc(env) && weighted != NULL) chosen = custom = weighted;
+                else jni_unref_local(env, weighted);
+            }
+            jni_unref_local(env, base);
+        }
+    }
+
+    jobject ret_tf = (*env)->CallObjectMethod(env, t->paint, t->paint_set_typeface, chosen);
+    jni_unref_local(env, ret_tf);
+    jni_unref_local(env, custom);
+    if (jni_clear_exc(env)) return false;
+
+    (*env)->CallVoidMethod(env, t->paint, t->paint_set_features, (slot == 6u) ? t->tnum_str : NULL);
+    return !jni_clear_exc(env);
+}
+
+static bool valid_text_args(
+    const BloodAndroidText *t, const uint8_t *text, uint64_t text_len,
+    const uint8_t *family, uint64_t family_len) {
+    return t != NULL && text != NULL && text_len > 0u && text_len <= BLOOD_TEXT_MAX_BYTES
+        && (family_len == 0u || family != NULL);
+}
+
+BloodAndroidText *blood_android_text_create(JavaVM *vm) {
+    if (vm == NULL) return NULL;
+    BloodAndroidText *t = (BloodAndroidText *)calloc(1u, sizeof(*t));
+    if (t == NULL) return NULL;
+    t->vm = vm;
+
+    JNIEnv *env = NULL;
+    bool attached = false;
+    if (!jni_attach(vm, &env, &attached)) { free(t); return NULL; }
+    if (pthread_mutex_init(&t->mu, NULL) != 0) { jni_detach(vm, attached); free(t); return NULL; }
+    t->mu_init = true;
+
+    if (!text_resolve_ids(t, env) || !text_init_objects(t, env)) {
+        (void)jni_clear_exc(env);
+        text_release_refs(t, env);
+        jni_detach(vm, attached);
+        (void)pthread_mutex_destroy(&t->mu);
+        free(t);
+        return NULL;
+    }
+    jni_detach(vm, attached);
+    return t;
+}
+
+void blood_android_text_destroy(BloodAndroidText *t) {
+    if (t == NULL) return;
+    JNIEnv *env = NULL;
+    bool attached = false;
+    if (jni_attach_raw(t->vm, &env, &attached)) {
+        text_release_refs(t, env);
+        jni_detach(t->vm, attached);
+    } else {
+#if defined(__ANDROID__)
+        __android_log_print(
+            ANDROID_LOG_WARN, BLOOD_TEXT_LOG_TAG,
+            "blood_android_text_destroy: failed to attach JavaVM; skipping global ref release");
+#endif
+    }
+    if (t->mu_init) { (void)pthread_mutex_destroy(&t->mu); t->mu_init = false; }
+    free(t);
+}
+
+float blood_android_text_measure(
+    BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
+    uint32_t face, const uint8_t *family, uint64_t family_len) {
+    if (!valid_text_args(t, text, text_len, family, family_len)) return 0.0f;
+    float pt = size_milli_quantize(size_pt);
+    if (pt == 0.0f) return 0.0f;
+
+    JNIEnv *env = NULL;
+    bool attached = false;
+    if (!text_enter(t, &env, &attached)) return 0.0f;
+
+    float width = 0.0f;
+    if (apply_paint(t, env, pt, face, family, family_len)) {
+        jstring jstr = jni_new_string_utf8(env, text, (size_t)text_len, NULL);
+        if (jstr != NULL) {
+            jfloat w = (*env)->CallFloatMethod(env, t->paint, t->paint_measure_text, jstr);
+            jni_unref_local(env, jstr);
+            if (!jni_clear_exc(env) && isfinite(w) && w > 0.0f) width = w;
+        }
+    }
+    text_leave(t, attached);
+    return width;
+}
+
+bool blood_android_text_font_metrics(
+    BloodAndroidText *t, float size_pt, uint32_t face, float out[4]) {
+    if (t == NULL || out == NULL) return false;
+    float pt = size_milli_quantize(size_pt);
+    if (pt == 0.0f) return false;
+
+    JNIEnv *env = NULL;
+    bool attached = false;
+    if (!text_enter(t, &env, &attached)) return false;
+
+    bool ok = false;
+    if (!apply_paint(t, env, pt, face, NULL, 0u)) goto cleanup;
+    (void)(*env)->CallFloatMethod(env, t->paint, t->paint_get_fm, t->fm);
+    if (jni_clear_exc(env)) goto cleanup;
+    jfloat raw_asc = (*env)->GetFloatField(env, t->fm, t->fm_ascent);
+    jfloat raw_desc = (*env)->GetFloatField(env, t->fm, t->fm_descent);
+    jfloat raw_lead = (*env)->GetFloatField(env, t->fm, t->fm_leading);
+    if (jni_clear_exc(env) || !isfinite(raw_asc) || !isfinite(raw_desc) || !isfinite(raw_lead)) {
+        goto cleanup;
+    }
+    (*env)->CallVoidMethod(
+        env, t->paint, t->paint_get_text_bounds, t->cap_h_str, (jint)0, (jint)1, t->rect);
+    if (jni_clear_exc(env)) goto cleanup;
+    jint rtop = (*env)->GetIntField(env, t->rect, t->rect_top);
+    jint rbot = (*env)->GetIntField(env, t->rect, t->rect_bottom);
+    if (jni_clear_exc(env)) goto cleanup;
+
+    float ascent = -raw_asc;
+    float descent = fmaxf(raw_desc, 0.0f);
+    float leading = fmaxf(raw_lead, 0.0f);
+    float cap = (float)fmax((double)((int64_t)rbot - (int64_t)rtop), 0.0);
+    if (isfinite(ascent) && ascent > 0.0f && isfinite(descent) && isfinite(leading) && isfinite(cap)) {
+        out[0] = ascent; out[1] = descent; out[2] = leading; out[3] = cap;
+        ok = true;
+    }
+
+cleanup:
+    text_leave(t, attached);
+    return ok;
+}
+
+bool blood_android_text_rasterize(
+    BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
+    uint32_t face, const uint8_t *family, uint64_t family_len, float scale,
+    BloodAndroidTextBitmap *out) {
+    if (out != NULL) memset(out, 0, sizeof(*out));
+    if (!valid_text_args(t, text, text_len, family, family_len) || out == NULL) return false;
+    if (!isfinite(scale) || !(scale > 0.0f)) return false;
+
+    float pt = size_milli_quantize(size_pt);
+    if (pt == 0.0f) return false;
+    double px_size_d = (double)pt * (double)scale;
+    if (!isfinite(px_size_d) || !(px_size_d > 0.0) || px_size_d > BLOOD_TEXT_MAX_PX_SIZE) {
+        return false;
+    }
+    float px_size = (float)px_size_d;
+    if (!(px_size > 0.0f) || !isfinite(px_size)) return false;
+
+    JNIEnv *env = NULL;
+    bool attached = false;
+    if (!text_enter(t, &env, &attached)) return false;
+
+    bool ok = false;
+    jstring jstr = NULL;
+    jobject bitmap = NULL, canvas = NULL;
+    jintArray arr = NULL;
+    uint8_t *alpha = NULL;
+
+    if (!apply_paint(t, env, px_size, face, family, family_len)) goto cleanup;
+    jsize utf16_len = 0;
+    jstr = jni_new_string_utf8(env, text, (size_t)text_len, &utf16_len);
+    if (jstr == NULL || utf16_len <= 0) goto cleanup;
+
+    jfloat adv_px = (*env)->CallFloatMethod(env, t->paint, t->paint_measure_text, jstr);
+    if (jni_clear_exc(env) || !isfinite(adv_px) || adv_px < 0.0f) goto cleanup;
+    float adv_dp = (adv_px == 0.0f) ? 0.0f : (adv_px / scale);
+    if (!isfinite(adv_dp) || adv_dp < 0.0f) goto cleanup;
+
+    (void)(*env)->CallFloatMethod(env, t->paint, t->paint_get_fm, t->fm);
+    if (jni_clear_exc(env)) goto cleanup;
+    jfloat raw_asc = (*env)->GetFloatField(env, t->fm, t->fm_ascent);
+    jfloat raw_desc = (*env)->GetFloatField(env, t->fm, t->fm_descent);
+    if (jni_clear_exc(env) || !isfinite(raw_asc) || !isfinite(raw_desc)) goto cleanup;
+    double asc_d = ceil(fmax(-(double)raw_asc, 0.0));
+    double desc_d = ceil(fmax((double)raw_desc, 0.0));
+    if (!isfinite(asc_d) || !isfinite(desc_d) || asc_d > 65536.0 || desc_d > 65536.0) goto cleanup;
+
+    (*env)->CallVoidMethod(
+        env, t->paint, t->paint_get_text_bounds, jstr, (jint)0, utf16_len, t->rect);
+    if (jni_clear_exc(env)) goto cleanup;
+    jint rl = (*env)->GetIntField(env, t->rect, t->rect_left);
+    jint rt = (*env)->GetIntField(env, t->rect, t->rect_top);
+    jint rr = (*env)->GetIntField(env, t->rect, t->rect_right);
+    jint rb = (*env)->GetIntField(env, t->rect, t->rect_bottom);
+    if (jni_clear_exc(env)) goto cleanup;
+
+    int64_t min_x = rl < 0 ? (int64_t)rl : 0;
+    int64_t adv_ceil = (adv_px > 65536.0f) ? 65537 : (int64_t)ceil((double)adv_px);
+    int64_t max_x = (int64_t)rr > adv_ceil ? (int64_t)rr : adv_ceil;
+    int64_t top_y = (int64_t)rt < -(int64_t)asc_d ? (int64_t)rt : -(int64_t)asc_d;
+    int64_t bot_y = (int64_t)rb > (int64_t)desc_d ? (int64_t)rb : (int64_t)desc_d;
+    int64_t w_px = max_x - min_x, h_px = bot_y - top_y;
+    if (w_px <= 0 || h_px <= 0 || w_px > BLOOD_TEXT_MAX_PX_DIM || h_px > BLOOD_TEXT_MAX_PX_DIM) {
+        goto cleanup;
+    }
+    uint64_t total_px = (uint64_t)w_px * (uint64_t)h_px;
+    if (total_px > BLOOD_TEXT_MAX_PIXELS) goto cleanup;
+    int64_t baseline_y = -top_y;
+
+    alpha = (uint8_t *)malloc((size_t)total_px);
+    if (alpha == NULL) goto cleanup;
+
+    jobject bmp_local = (*env)->CallStaticObjectMethod(
+        env, t->cls_bitmap, t->bmp_create, (jint)w_px, (jint)h_px, t->argb_8888);
+    if (jni_clear_exc(env) || bmp_local == NULL) { jni_unref_local(env, bmp_local); goto cleanup; }
+    bitmap = bmp_local;
+
+    canvas = (*env)->NewObject(env, t->cls_canvas, t->canvas_init, bitmap);
+    if (jni_clear_exc(env) || canvas == NULL) goto cleanup;
+    (*env)->CallVoidMethod(
+        env, canvas, t->canvas_draw_text, jstr, (jfloat)(-min_x), (jfloat)baseline_y, t->paint);
+    if (jni_clear_exc(env)) goto cleanup;
+
+    arr = (*env)->NewIntArray(env, (jsize)total_px);
+    if (jni_clear_exc(env) || arr == NULL) goto cleanup;
+    (*env)->CallVoidMethod(
+        env, bitmap, t->bmp_get_pixels,
+        arr, (jint)0, (jint)w_px, (jint)0, (jint)0, (jint)w_px, (jint)h_px);
+    if (jni_clear_exc(env)) goto cleanup;
+
+    jint chunk[BLOOD_TEXT_PIXEL_CHUNK];
+    for (size_t off = 0u, total = (size_t)total_px; off < total;) {
+        size_t rem = total - off;
+        jsize n = (rem > (size_t)BLOOD_TEXT_PIXEL_CHUNK) ? (jsize)BLOOD_TEXT_PIXEL_CHUNK : (jsize)rem;
+        (*env)->GetIntArrayRegion(env, arr, (jsize)off, n, chunk);
+        if (jni_clear_exc(env)) goto cleanup;
+        for (jsize k = 0; k < n; ++k) alpha[off + (size_t)k] = (uint8_t)((uint32_t)chunk[k] >> 24u);
+        off += (size_t)n;
+    }
+
+    out->width = (uint32_t)w_px;
+    out->height = (uint32_t)h_px;
+    out->offset_x = (int32_t)min_x;
+    out->baseline_y = (int32_t)baseline_y;
+    out->advance_dp = adv_dp;
+    out->alpha = alpha;
+    alpha = NULL;
+    ok = true;
+
+cleanup:
+    if (bitmap != NULL) {
+        (*env)->CallVoidMethod(env, bitmap, t->bmp_recycle);
+        (void)jni_clear_exc(env);
+    }
+    jni_unref_local(env, arr);
+    jni_unref_local(env, canvas);
+    jni_unref_local(env, bitmap);
+    jni_unref_local(env, jstr);
+    free(alpha);
+    text_leave(t, attached);
+    return ok;
+}
+
+void blood_android_text_free_bitmap(BloodAndroidTextBitmap *bmp) {
+    if (bmp == NULL) return;
+    free(bmp->alpha);
+    memset(bmp, 0, sizeof(*bmp));
+}

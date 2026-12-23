@@ -1,0 +1,3792 @@
+/// Pure functional-core terminal pane controller (`namespace ui.terminal`).
+/// Zero I/O, zero `unsafe`, and zero `WindowHost` calls: callers drive `feed`, `handle_input`, and
+/// `tick` and drain the emitted `PaneAction` list.
+namespace ui.terminal
+
+priv const se_BLINK_PERIOD_NS: u64 = 530_000_000u64
+priv const se_BLINK_IDLE_STOP_NS: u64 = 60_000_000_000u64
+/// Maximum duration a DEC 2026 synchronized-output hold defers snapshot publication (1 s).
+pub const SYNC_HOLD_MAX_NS: u64 = 1_000_000_000u64
+priv const se_RESIZE_DEBOUNCE_NS: u64 = 50_000_000u64
+priv const se_FIND_DEBOUNCE_NS: u64 = 50_000_000u64
+priv const se_DEFAULT_SCROLLBACK_LINES: u64 = 10_000u64
+priv const se_DEFAULT_FONT_SIZE_PT: f32 = 13.0
+priv const se_MAX_SCROLL_STEPS: u64 = 16u64
+priv const se_MAX_ALT_SCROLL_ARROWS: u64 = 60u64
+priv const se_MAX_LOCAL_SCROLL: i64 = 1_000i64
+priv const se_COMPRESS_INTERVAL_NS: u64 = 20_000_000u64
+priv const se_COMPRESS_BATCH_PAGES: u64 = 2u64
+priv const se_FIND_PREFILL_MAX_BYTES: u64 = 200u64
+priv const se_PUBLISHED_HTML_MAX_BYTES: u64 = 65_536u64
+
+/// Idle time before `PaneState.tick` begins incrementally compressing cold scrollback pages (3 s).
+pub const IDLE_COMPRESS_NS: u64 = 3_000_000_000u64
+/// Edge zone height (in logical points) that triggers auto-scroll during a local drag selection.
+pub const EDGE_SCROLL_MARGIN_PT: f32 = 30.0
+/// Minimum interval between consecutive drag-selection edge auto-scroll steps (50 ms).
+pub const EDGE_SCROLL_INTERVAL_NS: u64 = 50_000_000u64
+/// Maximum number of lines scrolled per drag-selection edge auto-scroll step.
+pub const EDGE_SCROLL_MAX_LINES: u64 = 3u64
+
+/// Active find-bar overlay state.
+@derive(Eq, Show)
+pub struct FindBar {
+    query: str,
+    matches: Vec<vt.SearchMatch>,
+    active: u64,
+    case_sensitive: bool,
+}
+
+/// Active safe-paste confirmation dialog state.
+@derive(Eq, Show)
+pub struct SafePastePrompt {
+    text: str,
+    line_count: u64,
+    has_control: bool,
+    has_bracket_end: bool,
+    presented: bool = false,
+}
+
+/// At most one modal or transient overlay can be open at a time.
+@derive(Eq, Show)
+pub enum Overlay {
+    None,
+    Find(FindBar),
+    SafePaste(SafePastePrompt),
+}
+
+/// Active pointer drag state. Illegal combinations (e.g. a forwarded drag without a held button)
+/// are unrepresentable.
+@derive(Copy, Eq, Hash, Show)
+pub enum DragState {
+    None,
+    LocalSelecting {
+        anchor: vt.AbsPoint,
+        anchor_row_id: vt.RowId,
+        screen: vt.ActiveScreen,
+        kind: vt.SelectionKind,
+        moved: bool,
+        drag_moved_ptr: bool,
+    },
+    ForwardedMouse {
+        button: vt.MouseButton,
+    },
+}
+
+/// Mouse release deferred while the modal `SafePaste` confirmation dialog is open, replayed
+/// when the dialog closes so the PTY observes a balanced press/release pair.
+@derive(Copy, Eq)
+priv struct PendingMouseRelease {
+    button: vt.MouseButton,
+    mods: vt.KeyMods,
+    col: u64,
+    row: u64,
+    x_pt: f32,
+    y_pt: f32,
+}
+
+/// Clickable link currently hovered in the visible viewport.
+@derive(Eq, Show)
+pub struct HoverLink {
+    row: u64,
+    start_col: u64,
+    end_col: u64,
+    target: LinkTarget,
+}
+
+/// Active IME preedit composition state.
+@derive(Eq, Show)
+pub enum ImeState {
+    Inactive,
+    Preedit { text: str, cursor: u64 },
+}
+
+/// Outbound side effect requested by `PaneState`.
+pub enum PaneAction {
+    SendBytes(std.bytes.Bytes),
+    ResizePty { size: vt.GridSize, pixels: Option<vt.PixelSize> },
+    CopyText(str),
+    OpenLink(LinkTarget),
+    RequestPaste,
+    Bell,
+    TitleChanged(str),
+    CwdChanged(str),
+    OscExt(vt.OscExtEvent),
+    TmuxControl(vt.TmuxCcEvent),
+}
+
+/// Maximum encoded base64 length accepted for iTerm2 OSC 1337 `Copy=` payloads (~768 KiB decoded).
+priv const se_MAX_ITERM2_COPY_B64_BYTES: u64 = 1_048_576u64
+
+/// Complete state of one terminal pane.
+pub struct PaneState {
+    term: vt.Terminal,
+    snap: vt.Snapshot,
+    snap_palette: vt.Palette,
+    snap_theme: Theme,
+    snap_reverse_video: bool,
+    snap_width_method: ui.tokens.WidthMethod,
+    snap_top_continued: bool,
+    priv snap_evicted_rows: u64,
+    snap_cwd: str,
+    priv snap_title: str,
+    snap_unmerged_ri: Vec<u64>,
+    snap_wide_pua: Vec<u64>,
+    snap_dirty: bool,
+    priv deferred_find_flush: bool,
+    theme: Theme,
+    priv theme_kind: ThemeKind,
+    metrics: CellMetrics,
+    priv view_h_pt: f32,
+    selection: Option<vt.Selection>,
+    sel_line_range: Option<(u64, u64)>,
+    selection_from_hold: bool,
+    priv held_sel_row_ids: Option<(vt.RowId, vt.RowId)>,
+    priv held_anchor_row_id: Option<vt.RowId>,
+    priv published_selection_text: Option<str>,
+    priv published_selection_html: Option<str>,
+    focused: bool,
+    overlay: Overlay,
+    priv safepaste_entry_focused: bool = false,
+    priv safepaste_focus_pending: bool = false,
+    priv safepaste_mouse_release: Option<PendingMouseRelease> = .None,
+    priv safepaste_held_mouse: Option<vt.MouseButton> = .None,
+    find_dirty: bool,
+    find_dirty_since_ns: u64,
+    drag: DragState,
+    priv drag_last_x_pt: f32,
+    priv drag_last_y_pt: f32,
+    priv last_edge_scroll_ns: Option<u64>,
+    last_mouse_cell: Option<(u64, u64)>,
+    hover: Option<HoverLink>,
+    ime: ImeState,
+    priv password_input: bool,
+    last_activity_ns: u64,
+    blink_epoch_ns: u64,
+    cursor_blink_on: bool,
+    priv compress_pending: bool,
+    priv compressed_since_trim: bool,
+    priv last_compress_ns: Option<u64>,
+    priv last_tick_compressed: u64,
+    sync_hold_since_ns: Option<u64>,
+    pending_resize: Option<vt.GridSize>,
+    pending_resize_at_ns: Option<u64>,
+    platform: HostPlatform,
+    option_as_alt: vt.OptionAsAlt,
+    min_contrast: f32,
+    font_size_pt: f32,
+    scrollback_lines: u64 = se_DEFAULT_SCROLLBACK_LINES,
+    mono_face: u8,
+    bold_face: u8,
+    italic_face: u8,
+    bold_italic_face: u8 = ui.FACE_MONO,
+    pub color_emoji_icons: bool = false,
+    pub bg_alpha: f32 = 1.0,
+    pub dim_alpha: f32 = 0.0,
+    pub cursor_blink_enabled: bool = true,
+    pub copy_on_select: bool = false,
+    media: MediaSnapshot,
+    media_cache: MediaCache,
+    priv kitty_anim: KittyAnimTracker,
+    selection_bg_override: Option<Srgb>,
+    selection_fg_override: Option<Srgb>,
+    priv live_selection_bg_override: Option<Srgb>,
+    priv live_selection_fg_override: Option<Srgb>,
+    priv live_fg_color: Srgb,
+    priv reported_pixel_size: Option<vt.PixelSize>,
+    dirty: bool,
+}
+
+priv fn se_srgb_to_rgb(c: Srgb) -> vt.Rgb {
+    vt.Rgb.new(c.r, c.g, c.b)
+}
+
+priv fn se_theme_to_palette(theme: Theme) -> vt.Palette {
+    let ansi: [vt.Rgb; 16] = [
+        se_srgb_to_rgb(theme.ansi[0u64]),
+        se_srgb_to_rgb(theme.ansi[1u64]),
+        se_srgb_to_rgb(theme.ansi[2u64]),
+        se_srgb_to_rgb(theme.ansi[3u64]),
+        se_srgb_to_rgb(theme.ansi[4u64]),
+        se_srgb_to_rgb(theme.ansi[5u64]),
+        se_srgb_to_rgb(theme.ansi[6u64]),
+        se_srgb_to_rgb(theme.ansi[7u64]),
+        se_srgb_to_rgb(theme.ansi[8u64]),
+        se_srgb_to_rgb(theme.ansi[9u64]),
+        se_srgb_to_rgb(theme.ansi[10u64]),
+        se_srgb_to_rgb(theme.ansi[11u64]),
+        se_srgb_to_rgb(theme.ansi[12u64]),
+        se_srgb_to_rgb(theme.ansi[13u64]),
+        se_srgb_to_rgb(theme.ansi[14u64]),
+        se_srgb_to_rgb(theme.ansi[15u64]),
+    ]
+    vt.Palette {
+        base_ansi: ansi,
+        base_fg: se_srgb_to_rgb(theme.fg),
+        base_bg: se_srgb_to_rgb(theme.bg),
+        base_cursor: se_srgb_to_rgb(theme.cursor),
+        overrides: Vec.new<Option<vt.Rgb>>(),
+        fg_override: .None,
+        bg_override: .None,
+        cursor_override: .None,
+    }
+}
+
+priv fn se_clone_palette(p: vt.Palette) -> vt.Palette {
+    let overrides: Vec<Option<vt.Rgb>> = if p.overrides.len() == 0u64 {
+        Vec.new<Option<vt.Rgb>>()
+    } else {
+        let out: Vec<Option<vt.Rgb>> = Vec.filled<Option<vt.Rgb>>(p.overrides.len(), .None)
+        let i: u64 = 0u64
+        while i < p.overrides.len() {
+            out[i] = p.overrides[i]
+            i += 1u64
+        }
+        out
+    }
+    vt.Palette {
+        base_ansi: p.base_ansi,
+        base_fg: p.base_fg,
+        base_bg: p.base_bg,
+        base_cursor: p.base_cursor,
+        overrides: move overrides,
+        fg_override: p.fg_override,
+        bg_override: p.bg_override,
+        cursor_override: p.cursor_override,
+    }
+}
+
+/// Default `Option`/`Alt` handling for `platform`: `None` on macOS (preserving Option-composed
+/// characters) and `Both` on Linux/Windows (emitting `ESC`-prefixed Alt chords).
+pub fn default_option_as_alt(platform: HostPlatform) -> vt.OptionAsAlt {
+    match platform {
+        .MacOs => vt.OptionAsAlt.None,
+        .Other => vt.OptionAsAlt.Both,
+    }
+}
+
+/// Creates a new `PaneState` sized `(rows, cols)` (clamped to at least `1x1`) using `theme_kind`
+/// and `HostPlatform.current()` defaults.
+pub fn PaneState.new(rows: u64, cols: u64, theme_kind: ThemeKind) -> PaneState {
+    PaneState.with_platform(rows, cols, theme_kind, HostPlatform.current())
+}
+
+/// Creates a new `PaneState` configured for an explicit `platform` (governing `option_as_alt`).
+pub fn PaneState.with_platform(rows: u64, cols: u64, theme_kind: ThemeKind, platform: HostPlatform) -> PaneState {
+    PaneState.with_scrollback(rows, cols, theme_kind, se_DEFAULT_SCROLLBACK_LINES, platform)
+}
+
+/// Creates a new `PaneState` with `scrollback_lines` passed to `vt.Scrollback.Lines` (an
+/// approximate line-count budget; `0` selects `vt.Scrollback.Disabled`) and `platform`.
+pub fn PaneState.with_scrollback(
+    rows: u64,
+    cols: u64,
+    theme_kind: ThemeKind,
+    scrollback_lines: u64,
+    platform: HostPlatform,
+) -> PaneState {
+    let safe_rows: u64 = if rows == 0u64 { 1u64 } else { rows }
+    let safe_cols: u64 = if cols == 0u64 { 1u64 } else { cols }
+    let color_scheme: vt.ColorScheme = match theme_kind {
+        .Dark => vt.ColorScheme.Dark,
+        .Light => vt.ColorScheme.Light,
+    }
+    let config: vt.Config = vt.Config {
+        size: vt.GridSize.new(safe_rows, safe_cols),
+        scrollback: if scrollback_lines == 0u64 { vt.Scrollback.Disabled } else { vt.Scrollback.Lines(scrollback_lines) },
+        color_scheme,
+    }
+    let theme: Theme = Theme.for_kind(theme_kind)
+    let init_fg: Srgb = theme.fg
+    let term_pal: vt.Palette = se_theme_to_palette(theme)
+    let snap_pal: vt.Palette = se_theme_to_palette(theme)
+    let term: vt.Terminal = vt.Terminal.with_config(config)
+    term.set_palette(move term_pal)
+    let width_method: ui.tokens.WidthMethod = term.width_method()
+    let snap: vt.Snapshot = vt.Snapshot.empty()
+    term.snapshot_into(mut snap)
+    term.clear_dirty()
+    let metrics: CellMetrics = CellMetrics.default_mono()
+    let view_h_pt: f32 = se_default_view_h(metrics, safe_rows)
+    PaneState {
+        term: move term,
+        snap: move snap,
+        snap_palette: move snap_pal,
+        snap_theme: se_clone_theme(theme),
+        snap_reverse_video: false,
+        snap_width_method: width_method,
+        snap_top_continued: false,
+        snap_evicted_rows: 0u64,
+        snap_cwd: "",
+        snap_title: "",
+        snap_unmerged_ri: Vec.new<u64>(),
+        snap_wide_pua: Vec.new<u64>(),
+        snap_dirty: false,
+        deferred_find_flush: false,
+        theme,
+        theme_kind,
+        metrics,
+        view_h_pt,
+        selection: .None,
+        sel_line_range: .None,
+        selection_from_hold: false,
+        held_sel_row_ids: .None,
+        held_anchor_row_id: .None,
+        published_selection_text: .None,
+        published_selection_html: .None,
+        focused: true,
+        overlay: Overlay.None,
+        find_dirty: false,
+        find_dirty_since_ns: 0u64,
+        drag: DragState.None,
+        drag_last_x_pt: 0.0,
+        drag_last_y_pt: 0.0,
+        last_edge_scroll_ns: .None,
+        last_mouse_cell: .None,
+        hover: .None,
+        ime: ImeState.Inactive,
+        password_input: false,
+        last_activity_ns: 0u64,
+        blink_epoch_ns: 0u64,
+        cursor_blink_on: true,
+        compress_pending: false,
+        compressed_since_trim: false,
+        last_compress_ns: .None,
+        last_tick_compressed: 0u64,
+        sync_hold_since_ns: .None,
+        pending_resize: .None,
+        pending_resize_at_ns: .None,
+        platform,
+        option_as_alt: default_option_as_alt(platform),
+        min_contrast: 1.0,
+        font_size_pt: se_DEFAULT_FONT_SIZE_PT,
+        scrollback_lines,
+        mono_face: ui.FACE_MONO,
+        bold_face: ui.FACE_MONO,
+        italic_face: ui.FACE_MONO,
+        bold_italic_face: ui.FACE_MONO,
+        color_emoji_icons: false,
+        media: MediaSnapshot.empty(),
+        media_cache: MediaCache.new(),
+        kitty_anim: KittyAnimTracker.new(),
+        selection_bg_override: .None,
+        selection_fg_override: .None,
+        live_selection_bg_override: .None,
+        live_selection_fg_override: .None,
+        live_fg_color: init_fg,
+        reported_pixel_size: .None,
+        dirty: true,
+    }
+}
+
+priv fn se_default_view_h(metrics: CellMetrics, rows: u64) -> f32 {
+    let ch: f32 = if std.f32.is_finite(metrics.cell_h) && metrics.cell_h > 0.0 { metrics.cell_h } else { 18.0 }
+    let py: f32 = if std.f32.is_finite(metrics.pad_y) && metrics.pad_y > 0.0 { metrics.pad_y } else { 0.0 }
+    rows.to_f32() * ch + py * 2.0
+}
+
+priv fn se_clone_theme(t: Theme) -> Theme {
+    Theme {
+        fg: t.fg,
+        bg: t.bg,
+        cursor: t.cursor,
+        cursor_text: t.cursor_text,
+        selection_bg: t.selection_bg,
+        selection_alpha: t.selection_alpha,
+        match_bg: t.match_bg,
+        active_match_bg: t.active_match_bg,
+        link_color: t.link_color,
+        ansi: t.ansi,
+    }
+}
+
+/// Replaces the pane's theme palette with the built-in dark or light preset and notifies the
+/// emulator of the updated color scheme.
+pub fn PaneState.set_theme(mut state: PaneState, kind: ThemeKind) {
+    state.set_custom_theme(move Theme.for_kind(kind), kind)
+}
+
+/// Replaces the pane's theme with a custom `Theme` palette and its dark/light `kind` classification,
+/// updating the emulator palette and color scheme.
+pub fn PaneState.set_custom_theme(mut state: PaneState, move theme: Theme, kind: ThemeKind) {
+    let pal: vt.Palette = se_theme_to_palette(theme)
+    state.theme = theme
+    state.theme_kind = kind
+    state.live_selection_bg_override = .None
+    state.live_selection_fg_override = .None
+    state.live_fg_color = state.theme.fg
+    state.term.set_palette(move pal)
+    if state.media.glyph_entries.len() > 0u64 {
+        state.media.needs_sync = true
+    }
+    let scheme: vt.ColorScheme = match kind {
+        .Dark => vt.ColorScheme.Dark,
+        .Light => vt.ColorScheme.Light,
+    }
+    state.term.set_color_scheme(scheme)
+    if state.sync_hold_since_ns is .Some(_) {
+        state.snap_dirty = true
+    } else {
+        state.selection_bg_override = .None
+        state.selection_fg_override = .None
+        state.snap_palette = se_clone_palette(state.term.palette)
+        state.snap_theme = se_clone_theme(state.theme)
+        se_sync_published_selection_text(mut state)
+        state.dirty = true
+    }
+}
+
+/// Active theme variant configured on `state`.
+pub fn PaneState.theme_kind(state: PaneState) -> ThemeKind {
+    state.theme_kind
+}
+
+/// Published terminal window title (held frozen during DEC 2026 synchronized output).
+pub fn PaneState.published_title(state: PaneState) -> str {
+    state.snap_title.clone()
+}
+
+/// Published terminal working directory payload (raw OSC 7 URI or OSC 9;9 path, empty when unreported).
+pub fn PaneState.published_cwd(state: PaneState) -> str {
+    state.snap_cwd.clone()
+}
+
+/// Restores terminal `title` and `cwd` metadata directly (e.g. after reattaching a detached tab)
+/// without feeding escape sequences or emitting `TitleChanged`/`CwdChanged` actions.
+pub fn PaneState.restore_metadata(mut state: PaneState, title: str, cwd: str) {
+    state.term.sink.title_str = title.clone()
+    state.term.sink.cwd_str = cwd.clone()
+    if state.sync_hold_since_ns is .Some(_) {
+        state.snap_dirty = true
+    } else {
+        state.snap_title = title.clone()
+        state.snap_cwd = cwd.clone()
+        state.dirty = true
+    }
+}
+
+/// Updates measured cell metrics and marks the pane dirty.
+pub fn PaneState.set_metrics(mut state: PaneState, metrics: CellMetrics, font_size_pt: f32) {
+    state.metrics = metrics
+    if std.f32.is_finite(font_size_pt) && font_size_pt > 0.0 {
+        state.font_size_pt = font_size_pt
+    }
+    state.view_h_pt = se_default_view_h(metrics, state.term.rows())
+    let next_px: Option<vt.PixelSize> = se_pixel_size(metrics, state.term.size())
+    if next_px is .Some(_) {
+        state.term.pixel_size = next_px
+    }
+    if (state.sync_hold_since_ns is .Some(_)) || state.snap_dirty {
+        state.snap_dirty = true
+    } else {
+        se_refresh_media(mut state)
+    }
+    state.dirty = true
+}
+
+/// Overrides how `Option`/`Alt` modifiers are encoded for printable keys.
+pub fn PaneState.set_option_as_alt(mut state: PaneState, mode: vt.OptionAsAlt) {
+    state.option_as_alt = mode
+}
+
+/// Enables or disables password-input mode. While enabled, floating IME preedit compositions are
+/// cleared and ignored so composition overlays never appear over password prompts (committed text
+/// still flows normally).
+pub fn PaneState.set_password_input(mut state: PaneState, enabled: bool) {
+    state.password_input = enabled
+    if enabled && !(state.ime is ImeState.Inactive) {
+        state.ime = ImeState.Inactive
+        state.dirty = true
+    }
+}
+
+/// True when password-input IME preedit suppression is active.
+pub fn PaneState.is_password_input(state: PaneState) -> bool {
+    state.password_input
+}
+
+/// Current primary-screen scrollback residency and compression statistics.
+pub fn PaneState.scrollback_stats(state: PaneState) -> vt.ScrollbackStats {
+    state.term.scrollback_stats()
+}
+
+/// Incrementally compresses up to `max_pages` oldest eligible cold scrollback pages immediately.
+pub fn PaneState.compress_now(mut state: PaneState, max_pages: u64) -> vt.CompressReport {
+    let report: vt.CompressReport = state.term.compress_cold_scrollback(max_pages)
+    state.compress_pending = report.has_more
+    report
+}
+
+/// Number of cold scrollback pages compressed during the most recent `PaneState.tick` call.
+pub fn PaneState.last_tick_compressed_pages(state: PaneState) -> u64 {
+    state.last_tick_compressed
+}
+
+/// Clears scrollback history on the emulator, marks freed pages eligible for idle pruning, and
+/// schedules a snapshot refresh.
+pub fn PaneState.clear_scrollback(mut state: PaneState) {
+    if state.has_pending_snapshot() {
+        state.flush_snapshot()
+    }
+    let had_sb: bool = state.term.scrollback_len() > 0u64 || state.term.primary.pages.free.len() > 0u64
+    state.term.clear_scrollback()
+    if had_sb {
+        state.compress_pending = true
+    }
+    state.hover = .None
+    if state.sync_hold_since_ns is .None {
+        state.selection = state.term.selection()
+        se_sync_sel_line_range(mut state, false)
+        se_sync_published_selection_text(mut state)
+        se_reconcile_drag(mut state)
+    }
+    if state.overlay is Overlay.Find(_) {
+        state.find_dirty = true
+    }
+    se_request_snapshot(mut state)
+}
+
+priv fn se_pack_ri_key(row_idx: u64, col: u64) -> u64 {
+    (row_idx << 32u64) | (col & 0xFFFFFFFFu64)
+}
+
+priv fn se_text_has_byte(s: str, needle: u8) -> bool {
+    std.text.find_byte_in(s, 0u64, s.len, needle) < s.len
+}
+
+priv fn se_rebuild_snap_unmerged_ri(
+    term: vt.Terminal,
+    snap: vt.Snapshot,
+    mut out_ri: Vec<u64>,
+    mut out_wide_pua: Vec<u64>,
+) {
+    out_ri.clear()
+    out_wide_pua.clear()
+    // Zero extra scans when no custom glyph has ever been registered on this terminal.
+    let check_pua: bool = term.glyph_revision() != 0u64
+    let rows: u64 = snap.rows.len()
+    let cols: u64 = snap.size.cols
+    let r: u64 = 0u64
+    while r < rows {
+        let row: vt.RowSnapshot = snap.rows[r]
+        for run in row.runs {
+            if !run.pinned {
+                continue
+            }
+            let has_ri_lead: bool = se_text_has_byte(run.text, 0xF0u8)
+            let has_pua_lead: bool = check_pua
+                && (se_text_has_byte(run.text, 0xEEu8)
+                    || se_text_has_byte(run.text, 0xEFu8)
+                    || se_text_has_byte(run.text, 0xF3u8)
+                    || se_text_has_byte(run.text, 0xF4u8))
+            if !has_ri_lead && !has_pua_lead {
+                continue
+            }
+            let end_c: u64 = if run.end_col > cols { cols } else { run.end_col }
+            let c: u64 = run.start_col
+            while c < end_c {
+                let cell: vt.Cell = term.cell(r, c)
+                let tag: u64 = cell.tag_bits()
+                if tag == vt.TAG_CODEPOINT {
+                    let cp: u32 = cell.codepoint()
+                    if has_ri_lead && se_is_regional_indicator(cp) {
+                        out_ri.push(se_pack_ri_key(r, c))
+                    }
+                    if has_pua_lead && vt.glyph_is_pua(cp) && cell.width_bits() == vt.WIDE_PRIMARY {
+                        out_wide_pua.push(se_pack_ri_key(r, c))
+                    }
+                } else if has_pua_lead && tag == vt.TAG_GRAPHEME && cell.width_bits() == vt.WIDE_PRIMARY {
+                    // Combining marks on a width-2 custom PUA promote the cell to `TAG_GRAPHEME`
+                    // while preserving `WIDE_PRIMARY`; record it so layout keeps its stored 2-col span.
+                    out_wide_pua.push(se_pack_ri_key(r, c))
+                }
+                c += 1u64
+            }
+        }
+        r += 1u64
+    }
+}
+
+priv fn se_screen_row_wrapped(term: vt.Terminal, abs_row: u64) -> bool {
+    let total: u64 = term.total_rows()
+    if abs_row >= total { return false }
+    match term.modes.screen {
+        .Primary => term.primary.row_meta(abs_row).is_wrapped(),
+        .Alternate => term.alt.row_meta(abs_row).is_wrapped(),
+    }
+}
+
+priv fn se_compute_line_range_term(term: vt.Terminal, sel: vt.Selection) -> (u64, u64) {
+    let (sa, ea) = sel.ordered()
+    let total: u64 = term.total_rows()
+    if total == 0u64 { return (sa.abs_row, ea.abs_row) }
+    let max_r: u64 = total - 1u64
+    let sr: u64 = if sa.abs_row > max_r { max_r } else { sa.abs_row }
+    let er: u64 = if ea.abs_row > max_r { max_r } else { ea.abs_row }
+    while sr > 0u64 && se_screen_row_wrapped(term, sr - 1u64) {
+        sr -= 1u64
+    }
+    while er + 1u64 < total && se_screen_row_wrapped(term, er) {
+        er += 1u64
+    }
+    (sr, er)
+}
+
+priv fn se_sync_sel_line_range(mut state: PaneState, from_snap: bool) {
+    if state.media.glyph_entries.len() > 0u64 && (state.selection_fg_override is .Some(_)) {
+        state.media.needs_sync = true
+    }
+    state.sel_line_range = match state.selection {
+        .Some(sel) => {
+            if sel.kind is vt.SelectionKind.Line {
+                if from_snap {
+                    let (sa, ea) = sel.ordered()
+                    .Some(rn_line_sel_bounds(state.snap, state.snap_top_continued, sa.abs_row, ea.abs_row))
+                } else {
+                    .Some(se_compute_line_range_term(state.term, sel))
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn se_flush_deferred_find(mut state: PaneState) {
+    if state.find_dirty {
+        if state.overlay is Overlay.Find(_) {
+            se_refresh_find_if_open(mut state)
+            state.dirty = true
+        }
+        state.find_dirty = false
+    }
+    state.deferred_find_flush = false
+}
+
+priv fn se_extract_term_html(term: vt.Terminal, sel: vt.Selection, palette: vt.Palette) -> Option<str> {
+    let html: str = match term.modes.screen {
+        .Primary => vt.selection_extract_html(term.primary, sel, palette),
+        .Alternate => vt.selection_extract_html(term.alt, sel, palette),
+    }
+    if html.len() == 0u64 || html == "<pre></pre>" {
+        .None
+    } else {
+        .Some(html)
+    }
+}
+
+priv fn se_sync_published_selection_text(mut state: PaneState) {
+    state.published_selection_html = .None
+    state.held_anchor_row_id = .None
+    match state.selection {
+        .Some(_) => {
+            state.published_selection_text = .Some(state.term.selected_text())
+        }
+        .None => {
+            state.published_selection_text = .None
+        }
+    }
+}
+
+/// Snapshots pre-hold anchor identity and HTML once right before entering a DEC 2026 sync hold
+/// (so `PointerMove` never extracts HTML eagerly and Shift-click can extend offscreen anchors).
+priv fn se_snapshot_pre_hold_selection(mut state: PaneState) {
+    let .Some(sel) = state.selection else {
+        state.published_selection_html = .None
+        state.held_anchor_row_id = .None
+        return
+    }
+    state.held_anchor_row_id = se_abs_row_id(state.term, sel.anchor.abs_row)
+    let txt_len: u64 = match state.published_selection_text {
+        .Some(txt) => txt.len(),
+        .None => {
+            let txt: str = state.term.selected_text()
+            let n: u64 = txt.len()
+            state.published_selection_text = .Some(move txt)
+            n
+        }
+    }
+    state.published_selection_html = if txt_len > 0u64 && txt_len <= se_PUBLISHED_HTML_MAX_BYTES {
+        se_extract_term_html(state.term, sel, state.snap_palette)
+    } else {
+        .None
+    }
+}
+
+/// Conservative scan for whether feeding `data` from `pstate` (with `private_prefix` from
+/// `parser.csi`) could enable DEC mode 2026 (`CSI ? ... 2026 ... h`). Uses SIMD `find_byte` to
+/// skip ground/SGR text and only inspects an in-flight CSI up to its own final byte when its
+/// leading private marker is `?`, preventing split SGR sequences (such as `ESC[38;2;...m`) from
+/// forcing false-positive snapshot flushes on every chunk containing `'h'`.
+priv fn se_may_enable_sync_output(pstate: vt.ParserState, private_prefix: u8, data: [u8]) -> bool {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return false
+    }
+    let stage: u8 = 0u8
+    let i: u64 = 0u64
+    let in_priv_csi: bool = private_prefix == 0x3Fu8 && match pstate {
+        .CsiEntry | .CsiParam => true,
+        _ => false,
+    }
+    if in_priv_csi {
+        // Already inside `CSI ? ...` whose earlier bytes may already contain `2026`; only inspect
+        // up to this sequence's own final/cancel byte, then fall through to SIMD `?` scanning.
+        while i < n {
+            let b: u8 = data[i]
+            i += 1u64
+            if b == 0x68u8 {
+                return true
+            }
+            if (b >= 0x40u8 && b <= 0x7Eu8) || b == 0x1Bu8 || b == 0x18u8 || b == 0x1Au8 {
+                break
+            }
+        }
+    }
+    // Stage 0: outside `?` CSI params; 1..4: matching `2026` after `?`; 5: saw `2026`, awaiting `h`.
+    while i < n {
+        if stage == 0u8 {
+            let q: u64 = std.bytes.find_byte(data, i, n, 0x3Fu8)
+            if q == n {
+                return false
+            }
+            stage = 1u8
+            i = q + 1u64
+            continue
+        }
+        let b: u8 = data[i]
+        i += 1u64
+        if stage == 5u8 {
+            if b == 0x68u8 {
+                return true
+            }
+            if (b >= 0x40u8 && b <= 0x7Eu8) || b == 0x1Bu8 || b == 0x18u8 || b == 0x1Au8 {
+                stage = 0u8
+            }
+        } else if (b >= 0x40u8 && b <= 0x7Eu8) || b == 0x1Bu8 || b == 0x18u8 || b == 0x1Au8 {
+            stage = 0u8
+        } else if b == 0x32u8 {
+            stage = if stage == 3u8 { 4u8 } else { 2u8 }
+        } else if b == 0x30u8 {
+            stage = if stage == 2u8 { 3u8 } else { 1u8 }
+        } else if b == 0x36u8 {
+            stage = if stage == 4u8 { 5u8 } else { 1u8 }
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            // VT500 C0 controls and DEL are ignored without leaving CSI param state.
+        } else {
+            stage = 1u8
+        }
+    }
+    false
+}
+/// Returns the candidate selection string for `OpenFind` pre-fill, skipping huge or non-wrapped
+/// multi-row selections without extracting them.
+priv fn se_prefill_selected_text(state: PaneState) -> str {
+    let .Some(sel) = state.selection else { return "" }
+    if !state.selection_from_hold {
+        if state.published_selection_text is .Some(txt) {
+            if txt.len() <= se_FIND_PREFILL_MAX_BYTES {
+                return txt.clone()
+            }
+            return ""
+        }
+    }
+    let (sa, sb) = sel.ordered()
+    if sb.abs_row - sa.abs_row > 4u64 {
+        return ""
+    }
+    if sa.abs_row != sb.abs_row {
+        if sel.kind is vt.SelectionKind.Block {
+            return ""
+        }
+        if state.sync_hold_since_ns is .None {
+            let total: u64 = state.term.total_rows()
+            let r: u64 = sa.abs_row
+            while r < sb.abs_row {
+                if r >= total {
+                    return ""
+                }
+                let wrapped: bool = match state.term.modes.screen {
+                    .Primary => state.term.primary.row_meta(r).is_wrapped(),
+                    .Alternate => state.term.alt.row_meta(r).is_wrapped(),
+                }
+                if !wrapped {
+                    return ""
+                }
+                r += 1u64
+            }
+        }
+    }
+    se_current_selected_text(state)
+}
+
+/// Returns sanitized HTML (`<pre>` + inline-styled `<span>` runs, HTML-escaped, no hyperlinks)
+/// for the active non-empty selection resolved against `snap_palette`. While DEC 2026 synchronized
+/// output holds the snapshot, returns the cached pre-hold HTML (never reading live unpublished
+/// cells) or `.None` when the selection was created during the hold. Call `flush_snapshot` after
+/// `feed_deferred` / `feed_local_deferred` before calling this; while `snap_dirty` is true it
+/// returns `.None` rather than mixing stale selection bounds with live cells.
+pub fn PaneState.selected_html(state: PaneState) -> Option<str> {
+    let .Some(sel) = state.selection else { return .None }
+    if state.sync_hold_since_ns is .Some(_) {
+        if !state.selection_from_hold {
+            match state.published_selection_html {
+                .Some(html) => .Some(html.clone()),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    } else if state.snap_dirty {
+        .None
+    } else {
+        se_extract_term_html(state.term, sel, state.snap_palette)
+    }
+}
+
+priv fn se_current_selected_text(state: PaneState) -> str {
+    if state.sync_hold_since_ns is .Some(_) {
+        match state.selection {
+            .Some(sel) => if !state.selection_from_hold {
+                match state.published_selection_text {
+                    .Some(txt) => txt.clone(),
+                    .None => se_extract_snapshot_selection(state, sel),
+                }
+            } else {
+                se_extract_snapshot_selection(state, sel)
+            },
+            .None => "",
+        }
+    } else {
+        state.term.selected_text()
+    }
+}
+
+priv fn se_is_prefillable_find_query(text: str) -> bool {
+    let n: u64 = text.len()
+    n >= 1u64
+        && n <= se_FIND_PREFILL_MAX_BYTES
+        && !se_text_has_byte(text, 10u8)
+        && !se_text_has_byte(text, 13u8)
+}
+
+/// Strips trailing `\r` and `\n` bytes. Used when pasting without bracketed paste mode so a
+/// copied single line such as `"echo hi\n"` becomes `"echo hi"` instead of executing immediately.
+priv fn se_strip_trailing_newlines(text: str) -> str {
+    let end: u64 = text.len()
+    while end > 0u64 {
+        let b: u8 = text.byte(end - 1u64)
+        if b == 10u8 || b == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    text[0u64..end].clone()
+}
+
+priv fn se_snap_row_id(snap: vt.Snapshot, abs_row: u64) -> Option<vt.RowId> {
+    let rows: u64 = snap.rows.len()
+    if rows == 0u64 { return .None }
+    let top_abs: u64 = rn_viewport_abs_row(snap, 0u64)
+    if abs_row < top_abs || abs_row - top_abs >= rows {
+        return .None
+    }
+    .Some(snap.rows[abs_row - top_abs].key.id)
+}
+
+priv fn se_screen_has_scrollback(term: vt.Terminal) -> bool {
+    match term.modes.screen {
+        .Primary => term.primary.has_scrollback,
+        .Alternate => term.alt.has_scrollback,
+    }
+}
+
+priv fn se_screen_evicted_rows(term: vt.Terminal) -> u64 {
+    match term.modes.screen {
+        .Primary => term.primary.evicted_rows,
+        .Alternate => term.alt.evicted_rows,
+    }
+}
+
+priv fn se_find_row_by_id(term: vt.Terminal, hint_abs: u64, want_id: vt.RowId) -> Option<u64> {
+    if se_abs_row_id(term, hint_abs) is .Some(rid) && rid == want_id {
+        return .Some(hint_abs)
+    }
+    let total: u64 = term.total_rows()
+    let hi: u64 = if hint_abs < total { hint_abs } else { total }
+    let lo: u64 = 0u64
+    let want_raw: u64 = want_id.raw()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if se_abs_row_id(term, mid) is .Some(rid) {
+            let cur_raw: u64 = rid.raw()
+            if cur_raw == want_raw {
+                return .Some(mid)
+            }
+            if cur_raw < want_raw { lo = mid + 1u64 } else { hi = mid }
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+priv fn se_resolve_held_row(term: vt.Terminal, snap_evicted: u64, abs_row: u64, want_id: vt.RowId) -> Option<u64> {
+    let cur_evicted: u64 = se_screen_evicted_rows(term)
+    let delta: u64 = vt.wrap_sub_u64(cur_evicted, snap_evicted)
+    if se_screen_has_scrollback(term) {
+        if delta > 0u64 && abs_row >= delta {
+            let shifted: u64 = abs_row - delta
+            if se_abs_row_id(term, shifted) is .Some(rid) && rid == want_id {
+                return .Some(shifted)
+            }
+        }
+        return se_find_row_by_id(term, abs_row, want_id)
+    }
+    // Without scrollback (e.g. alternate screen), scroll-up shifts rows in place via
+    // `copy_row_within`, keeping slot `RowId`s while incrementing `evicted_rows`.
+    if cur_evicted < snap_evicted || abs_row < delta {
+        return .None
+    }
+    if !(se_abs_row_id(term, abs_row) is .Some(rid) && rid == want_id) {
+        return .None
+    }
+    .Some(abs_row - delta)
+}
+
+priv fn se_remap_held_selection(
+    term: vt.Terminal,
+    snap_evicted: u64,
+    sel: vt.Selection,
+    anchor_id: vt.RowId,
+    focus_id: vt.RowId,
+) -> Option<vt.Selection> {
+    let .Some(new_a) = se_resolve_held_row(term, snap_evicted, sel.anchor.abs_row, anchor_id) else {
+        return .None
+    }
+    let .Some(new_f) = se_resolve_held_row(term, snap_evicted, sel.focus.abs_row, focus_id) else {
+        return .None
+    }
+    .Some(vt.Selection {
+        anchor: vt.AbsPoint.new(new_a, sel.anchor.col),
+        focus: vt.AbsPoint.new(new_f, sel.focus.col),
+        kind: sel.kind,
+    })
+}
+
+priv fn se_refresh_snapshot(mut state: PaneState) {
+    let prev_screen: vt.ActiveScreen = state.snap.screen
+    if state.selection_from_hold {
+        match state.selection {
+            .Some(sel) => {
+                let remapped: Option<vt.Selection> = if state.term.modes.screen == prev_screen {
+                    match state.held_sel_row_ids {
+                        .Some((aid, fid)) => se_remap_held_selection(state.term, state.snap_evicted_rows, sel, aid, fid),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                match remapped {
+                    .Some(next_sel) => {
+                        state.selection = .Some(next_sel)
+                        state.term.set_selection(next_sel)
+                    }
+                    .None => {
+                        state.term.clear_selection()
+                        state.selection = .None
+                    }
+                }
+            }
+            .None => {
+                state.term.clear_selection()
+            }
+        }
+        state.selection_from_hold = false
+    } else {
+        state.selection = state.term.selection()
+    }
+    state.held_sel_row_ids = .None
+    state.held_anchor_row_id = .None
+    state.term.snapshot_into(mut state.snap)
+    state.term.clear_dirty()
+    let sel_fg_changed: bool = state.selection_fg_override != state.live_selection_fg_override
+    state.selection_bg_override = state.live_selection_bg_override
+    state.selection_fg_override = state.live_selection_fg_override
+    state.snap_palette = se_clone_palette(state.term.palette)
+    state.snap_theme = se_clone_theme(state.theme)
+    state.snap_reverse_video = state.term.modes().reverse_video
+    state.snap_width_method = state.term.width_method()
+    state.snap_evicted_rows = se_screen_evicted_rows(state.term)
+    state.snap_cwd = state.term.cwd()
+    state.snap_title = state.term.title()
+    let sb: u64 = state.snap.scroll.scrollback_len
+    let off: u64 = state.snap.scroll.viewport_offset
+    let top_abs: u64 = if off >= sb { 0u64 } else { sb - off }
+    state.snap_top_continued = if top_abs > 0u64 {
+        match state.term.modes.screen {
+            .Primary => state.term.primary.row_meta(top_abs - 1u64).is_wrapped(),
+            .Alternate => state.term.alt.row_meta(top_abs - 1u64).is_wrapped(),
+        }
+    } else {
+        false
+    }
+    se_rebuild_snap_unmerged_ri(state.term, state.snap, mut state.snap_unmerged_ri, mut state.snap_wide_pua)
+    se_sync_sel_line_range(mut state, false)
+    se_sync_published_selection_text(mut state)
+    se_reconcile_drag(mut state)
+    se_refresh_media(mut state)
+    if sel_fg_changed && state.media.glyph_entries.len() > 0u64 && (state.selection is .Some(_)) {
+        state.media.needs_sync = true
+    }
+    state.hover = .None
+    state.snap_dirty = false
+    state.dirty = true
+}
+
+priv fn se_refresh_media(mut state: PaneState) {
+    let k_rev: u64 = state.term.kitty_revision()
+    let g_rev: u64 = state.term.glyph_revision()
+    let need_kitty: bool = state.term.kitty_image_count() > 0u64
+        || state.media.draws.len() > 0u64
+        || state.media.kitty_rev != k_rev
+    let need_glyph: bool = state.term.glyph_count() > 0u64
+        || state.media.glyph_entries.len() > 0u64
+        || state.media.glyph_rev != g_rev
+    if !need_kitty && !need_glyph {
+        return
+    }
+    if need_kitty {
+        resolve_kitty_snapshot(
+            state.term,
+            state.snap.screen is vt.ActiveScreen.Alternate,
+            state.snap_evicted_rows,
+            state.snap.scroll.scrollback_len,
+            state.snap.scroll.viewport_offset,
+            state.snap.scroll.viewport_rows,
+            state.snap.size.cols,
+            state.metrics,
+            mut state.media,
+        )
+    }
+    if need_glyph {
+        MediaSnapshot.clone_glyph_entries(state.term, mut state.media)
+        if state.media.glyph_entries.len() > 0u64 {
+            state.media.needs_sync = true
+        }
+    }
+}
+
+/// Refreshes the published snapshot immediately unless DEC 2026 synchronized output is holding
+/// the frame, in which case `snap_dirty` is set so the refresh waits until sync ends or times out.
+priv fn se_request_snapshot(mut state: PaneState) {
+    if state.sync_hold_since_ns is .Some(_) {
+        state.snap_dirty = true
+        return
+    }
+    se_refresh_snapshot(mut state)
+}
+
+priv fn se_drain_vt_events(mut state: PaneState, mut actions: Vec<PaneAction>) {
+    let events: Vec<vt.Event> = Vec.new<vt.Event>()
+    state.term.drain_events(mut events)
+    for ev in move events {
+        match move ev {
+            .Bell => actions.push(PaneAction.Bell),
+            .Title(title) => {
+                state.snap_dirty = true
+                actions.push(PaneAction.TitleChanged(title))
+            }
+            .Cwd(cwd) => {
+                state.snap_dirty = true
+                actions.push(PaneAction.CwdChanged(cwd))
+            }
+            .Reply(bytes) => {
+                if bytes.len() > 0u64 {
+                    actions.push(PaneAction.SendBytes(move bytes))
+                }
+            }
+            .PaletteChanged { target, color } => {
+                // Track live foreground in wire order so `OSC 19;?` before `OSC 10` sees the earlier color.
+                if target is vt.ColorTarget.Foreground {
+                    state.live_fg_color = match color {
+                        .Some(rgb) => Srgb { r: rgb.r, g: rgb.g, b: rgb.b },
+                        .None => Srgb {
+                            r: state.term.palette.base_fg.r,
+                            g: state.term.palette.base_fg.g,
+                            b: state.term.palette.base_fg.b,
+                        },
+                    }
+                }
+                state.snap_dirty = true
+            }
+            .OscExt(ext) => {
+                se_handle_osc_ext(mut state, move ext, mut actions)
+            }
+            .TmuxControl(tm) => {
+                actions.push(PaneAction.TmuxControl(move tm))
+            }
+            .IconTitle(_) | .PromptMark(_) => {}
+        }
+    }
+    let cur_fg: vt.Rgb = state.term.palette.get(.Foreground)
+    state.live_fg_color = Srgb { r: cur_fg.r, g: cur_fg.g, b: cur_fg.b }
+}
+
+priv fn se_push_hex_nibble(mut b: std.bytes.Bytes, v: u8) {
+    let ch: u8 = if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+    b.push_byte(ch)
+}
+
+priv fn se_push_hex_u8_doubled(mut b: std.bytes.Bytes, v: u8) {
+    let hi: u8 = (v >> 4u8) & 0x0Fu8
+    let lo: u8 = v & 0x0Fu8
+    se_push_hex_nibble(mut b, hi)
+    se_push_hex_nibble(mut b, lo)
+    se_push_hex_nibble(mut b, hi)
+    se_push_hex_nibble(mut b, lo)
+}
+
+priv fn se_format_osc_color_reply(cmd: u64, c: Srgb, term: vt.OscTerminator) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
+    b.push_byte(0x1Bu8)
+    b.push_byte(']')
+    b.push_u64(cmd)
+    b.push_str(";rgb:")
+    se_push_hex_u8_doubled(mut b, c.r)
+    b.push_byte('/')
+    se_push_hex_u8_doubled(mut b, c.g)
+    b.push_byte('/')
+    se_push_hex_u8_doubled(mut b, c.b)
+    match term {
+        .Bel => { b.push_byte(0x07u8) }
+        .St => { b.push_byte(0x1Bu8); b.push_byte('\\') }
+    }
+    b
+}
+
+priv fn se_decode_b64_utf8_bounded(raw: str, max_b64: u64) -> Option<str> {
+    if raw.len() == 0u64 {
+        return .Some("")
+    }
+    if raw.len() > max_b64 {
+        return .None
+    }
+    try {
+        let bytes: Vec<u8> = std.enc.base64_decode_vec_with(
+            std.bytes.of_str(raw).view_of(),
+            std.enc.Base64.Standard,
+            std.enc.Base64Mode.Lenient,
+        )?
+        .Some(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut actions: Vec<PaneAction>) {
+    match move ext {
+        .SelectionColor { op, term: osc_term } => {
+            match op {
+                .Set { slot, color } => {
+                    let c: Srgb = Srgb { r: color.r, g: color.g, b: color.b }
+                    match slot {
+                        .Background => { state.live_selection_bg_override = .Some(c) }
+                        .Foreground => { state.live_selection_fg_override = .Some(c) }
+                    }
+                    state.snap_dirty = true
+                }
+                .Reset(slot) => {
+                    match slot {
+                        .Background => { state.live_selection_bg_override = .None }
+                        .Foreground => { state.live_selection_fg_override = .None }
+                    }
+                    state.snap_dirty = true
+                }
+                .Query(slot) => {
+                    let (cmd, c): (u64, Srgb) = match slot {
+                        .Background => (17u64, state.live_selection_bg_override ?? state.theme.selection_bg),
+                        .Foreground => (19u64, state.live_selection_fg_override ?? state.live_fg_color),
+                    }
+                    actions.push(PaneAction.SendBytes(se_format_osc_color_reply(cmd, c, osc_term)))
+                }
+            }
+        }
+        .KittyColor { ops, term: kt } => {
+            let replies: Vec<vt.KittyColorOp> = Vec.new<vt.KittyColorOp>()
+            let rest: Vec<vt.KittyColorOp> = Vec.new<vt.KittyColorOp>()
+            let i: u64 = 0u64
+            while i < ops.len() {
+                let op: vt.KittyColorOp = ops[i]
+                let handled: bool = false
+                match op {
+                    .Set { key: .Special(.SelectionBackground), color } => {
+                        state.live_selection_bg_override = .Some(Srgb { r: color.r, g: color.g, b: color.b })
+                        state.snap_dirty = true
+                        handled = true
+                    }
+                    .Set { key: .Special(.SelectionForeground), color } => {
+                        state.live_selection_fg_override = .Some(Srgb { r: color.r, g: color.g, b: color.b })
+                        state.snap_dirty = true
+                        handled = true
+                    }
+                    .Reset(.Special(.SelectionBackground)) => {
+                        state.live_selection_bg_override = .None
+                        state.snap_dirty = true
+                        handled = true
+                    }
+                    .Reset(.Special(.SelectionForeground)) => {
+                        state.live_selection_fg_override = .None
+                        state.snap_dirty = true
+                        handled = true
+                    }
+                    .Query(.Special(.SelectionBackground)) => {
+                        let bg: Srgb = state.live_selection_bg_override ?? state.theme.selection_bg
+                        replies.push(vt.KittyColorOp.Set {
+                            key: .Special(.SelectionBackground),
+                            color: se_srgb_to_rgb(bg),
+                        })
+                        handled = true
+                    }
+                    .Query(.Special(.SelectionForeground)) => {
+                        match state.live_selection_fg_override {
+                            .Some(fg) => replies.push(vt.KittyColorOp.Set {
+                                key: .Special(.SelectionForeground),
+                                color: se_srgb_to_rgb(fg),
+                            }),
+                            .None => replies.push(vt.KittyColorOp.Reset(.Special(.SelectionForeground))),
+                        }
+                        handled = true
+                    }
+                    _ => {}
+                }
+                if !handled {
+                    rest.push(op)
+                }
+                i += 1u64
+            }
+            if replies.len() > 0u64 {
+                let rep: std.bytes.Bytes = vt.osc_ext_format_kitty_color_reply(replies.view_of(), kt)
+                if rep.len() > 0u64 {
+                    actions.push(PaneAction.SendBytes(move rep))
+                }
+            }
+            if rest.len() > 0u64 {
+                actions.push(PaneAction.OscExt(vt.OscExtEvent.KittyColor { ops: move rest, term: kt }))
+            }
+        }
+        .Iterm2(ic) => {
+            match move ic {
+                .CurrentDir(dir) => {
+                    // `pkg/vt` already updated `sink.cwd_str` in wire order relative to OSC 7 / 9;9.
+                    state.snap_dirty = true
+                    actions.push(PaneAction.CwdChanged(dir))
+                }
+                .Copy(b64) => {
+                    if se_decode_b64_utf8_bounded(b64, se_MAX_ITERM2_COPY_B64_BYTES) is .Some(text) {
+                        actions.push(PaneAction.CopyText(move text))
+                    }
+                }
+            }
+        }
+        other => {
+            actions.push(PaneAction.OscExt(move other))
+        }
+    }
+}
+
+priv fn se_remap_col_for_size(cols: u64, sz: vt.LineSize, col: u64) -> u64 {
+    if sz is vt.LineSize.Single {
+        col
+    } else {
+        let eff: u64 = vt.line_size_effective_cols(cols, sz)
+        let mapped: u64 = col / 2u64
+        if eff == 0u64 { 0u64 } else if mapped >= eff { eff - 1u64 } else { mapped }
+    }
+}
+
+priv fn se_remap_ptr_col(state: PaneState, row: u64, col: u64) -> u64 {
+    if row < state.snap.rows.len() {
+        se_remap_col_for_size(state.snap.size.cols, state.snap.rows[row].line_size, col)
+    } else {
+        col
+    }
+}
+
+priv fn se_term_row_line_size(term: vt.Terminal, row: u64) -> vt.LineSize {
+    match term.modes.screen {
+        .Primary => {
+            let abs_r: u64 = term.primary.viewport_abs_row(row)
+            if abs_r < term.primary.pages.total_rows { term.primary.row_meta(abs_r).line_size() } else { .Single }
+        }
+        .Alternate => {
+            let abs_r: u64 = term.alt.viewport_abs_row(row)
+            if abs_r < term.alt.pages.total_rows { term.alt.row_meta(abs_r).line_size() } else { .Single }
+        }
+    }
+}
+
+priv fn se_viewport_abs_row(state: PaneState, row: u64) -> u64 {
+    let total: u64 = state.term.total_rows()
+    let rows: u64 = state.term.rows()
+    let base: u64 = if total > rows { total - rows } else { 0u64 }
+    let offset: u64 = state.term.viewport_offset()
+    let top: u64 = if offset >= base { 0u64 } else { base - offset }
+    let clamped_row: u64 = if rows == 0u64 { 0u64 } else if row >= rows { rows - 1u64 } else { row }
+    let abs_r: u64 = top + clamped_row
+    if total == 0u64 { 0u64 } else if abs_r >= total { total - 1u64 } else { abs_r }
+}
+
+priv fn se_scroll_to_top_abs_row(mut state: PaneState, target_abs_row: u64) {
+    if state.term.is_alt_screen() {
+        return
+    }
+    let sb: u64 = state.term.scrollback_len()
+    let want_offset: u64 = if target_abs_row >= sb { 0u64 } else { sb - target_abs_row }
+    let cur: u64 = state.term.viewport_offset()
+    if want_offset == cur {
+        return
+    }
+    let max_step: u64 = 1_000_000_000u64
+    let delta: i64 = if want_offset > cur {
+        let diff: u64 = want_offset - cur
+        if diff > max_step { max_step.to_i64() } else { diff.to_i64() }
+    } else {
+        let diff: u64 = cur - want_offset
+        if diff > max_step { 0i64 - max_step.to_i64() } else { 0i64 - diff.to_i64() }
+    }
+    let before: u64 = state.term.viewport_offset()
+    state.term.scroll(vt.ScrollTarget.Delta(delta))
+    if state.term.viewport_offset() != before {
+        state.compress_pending = true
+    }
+}
+
+priv fn se_ensure_abs_row_visible(mut state: PaneState, target_abs_row: u64) {
+    let top: u64 = se_viewport_abs_row(state, 0u64)
+    let rows: u64 = state.term.rows()
+    if target_abs_row >= top && target_abs_row < top + rows {
+        return
+    }
+    let margin: u64 = rows / 3u64
+    let desired_top: u64 = if target_abs_row > margin { target_abs_row - margin } else { 0u64 }
+    se_scroll_to_top_abs_row(mut state, desired_top)
+}
+
+priv fn se_mouse_forwarded(modes: vt.Modes, mods: vt.KeyMods) -> bool {
+    !(modes.mouse_tracking is vt.MouseTracking.None) && !mods.shift
+}
+
+priv fn se_to_u32_clamped(v: f32) -> u32 {
+    if !std.f32.is_finite(v) || !(v > 0.0) { return 0u32 }
+    if v >= 1_000_000.0 { 1_000_000u32 } else { v.to_u32() }
+}
+
+priv fn se_safe_scale(scale: f32) -> f32 {
+    if std.f32.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+}
+
+priv fn se_pixel_size(metrics: CellMetrics, size: vt.GridSize) -> Option<vt.PixelSize> {
+    if !std.f32.is_finite(metrics.cell_w) || !std.f32.is_finite(metrics.cell_h)
+        || !(metrics.cell_w > 0.0) || !(metrics.cell_h > 0.0)
+    {
+        return .None
+    }
+    let scale: f32 = se_safe_scale(metrics.scale_factor)
+    let w: u32 = se_to_u32_clamped(metrics.cell_w * size.cols.to_f32() * scale)
+    let h: u32 = se_to_u32_clamped(metrics.cell_h * size.rows.to_f32() * scale)
+    if w == 0u32 || h == 0u32 { .None } else { .Some(vt.PixelSize.new(w, h)) }
+}
+
+priv fn se_run_search(term: vt.Terminal, query: str, case_sensitive: bool) -> Vec<vt.SearchMatch> {
+    if query.len() == 0u64 {
+        return Vec.new<vt.SearchMatch>()
+    }
+    if case_sensitive {
+        match term.modes.screen {
+            .Primary => vt.search_find_all(term.primary, query),
+            .Alternate => vt.search_find_all(term.alt, query),
+        }
+    } else {
+        match term.modes.screen {
+            .Primary => vt.search_find_all_icase(term.primary, query),
+            .Alternate => vt.search_find_all_icase(term.alt, query),
+        }
+    }
+}
+
+priv fn se_pick_active_match(matches: [vt.SearchMatch], prev_pos: Option<(u64, u64)>) -> u64 {
+    let n: u64 = matches.len
+    if n == 0u64 {
+        return 0u64
+    }
+    let .Some((pr, pc)) = prev_pos else { return 0u64 }
+    let i: u64 = 0u64
+    while i < n {
+        let m: vt.SearchMatch = matches[i]
+        if m.abs_row > pr || (m.abs_row == pr && m.start_col >= pc) {
+            return i
+        }
+        i += 1u64
+    }
+    n - 1u64
+}
+
+priv fn se_refresh_find_if_open(mut state: PaneState) {
+    let prev: Overlay = std.mem.replace(mut state.overlay, Overlay.None)
+    match move prev {
+        .Find(fb) => {
+            let prev_pos: Option<(u64, u64)> = if fb.active < fb.matches.len() {
+                let m: vt.SearchMatch = fb.matches[fb.active]
+                .Some((m.abs_row, m.start_col))
+            } else {
+                .None
+            }
+            let matches: Vec<vt.SearchMatch> = se_run_search(state.term, fb.query, fb.case_sensitive)
+            let active: u64 = se_pick_active_match(matches.view_of(), prev_pos)
+            state.overlay = Overlay.Find(FindBar {
+                query: fb.query,
+                matches: move matches,
+                active,
+                case_sensitive: fb.case_sensitive,
+            })
+        }
+        other => {
+            state.overlay = move other
+        }
+    }
+}
+
+priv fn se_note_activity(mut state: PaneState, now_ns: u64) {
+    state.last_activity_ns = now_ns
+    state.blink_epoch_ns = now_ns
+    if !state.cursor_blink_on {
+        state.cursor_blink_on = true
+        state.dirty = true
+    }
+}
+
+priv fn se_count_lines(text: str) -> u64 {
+    let n: u64 = text.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let lines: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == 13u8 {
+            lines += 1u64
+            if i + 1u64 < n && text.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if b == 10u8 {
+            lines += 1u64
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    lines
+}
+
+priv fn se_pop_last_grapheme(text: str) -> str {
+    let n: u64 = text.len()
+    if n == 0u64 {
+        return ""
+    }
+    text[0u64..std.text.prev_grapheme(text, n)].clone()
+}
+
+priv fn se_push_scalar_str(base: str, cp: u32) -> str {
+    let out: str = std.text.with_capacity(base.len() + 4u64)
+    out.push(base)
+    std.text.push_scalar(mut out, cp)
+    out
+}
+
+priv fn se_link_target_safe(target: LinkTarget) -> bool {
+    match target {
+        .Url(uri) => is_safe_uri_scheme(uri),
+        .File { .. } => true,
+    }
+}
+
+/// Zero-allocation UTF-8 scalar decoder returning `(scalar, byte_len)` for `s[at..lim]`.
+priv fn se_decode_scalar(s: str, at: u64, lim: u64) -> (u32, u64) {
+    let d: std.text.Decoded = std.text.decode_char_bounded(s, at, lim)
+    let cp: u32 = d.c
+    (cp, d.len)
+}
+
+fn se_is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32
+}
+
+fn se_has_unmerged_ri(list: [u64], row_idx: u64, col: u64) -> bool {
+    let n: u64 = list.len
+    if n == 0u64 { return false }
+    let key: u64 = se_pack_ri_key(row_idx, col)
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let v: u64 = list[mid]
+        if v == key { return true }
+        if v < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+/// Returns the exclusive end byte offset of the next cell-level cluster in a pinned `CellRun`.
+/// Preserves separate adjacent regional indicators when grapheme clustering is off or when `vt`
+/// stored them in distinct `TAG_CODEPOINT` cells (`unmerged_ri`).
+fn se_next_pinned_cluster(
+    text: str,
+    at: u64,
+    lim: u64,
+    method: ui.tokens.WidthMethod,
+    row_idx: u64,
+    cur_col: u64,
+    unmerged_ri: [u64],
+) -> u64 {
+    let (cp, cp_len) = se_decode_scalar(text, at, lim)
+    let safe_len: u64 = if cp_len == 0u64 { 1u64 } else { cp_len }
+    let single_end: u64 = if at + safe_len <= lim { at + safe_len } else { lim }
+    if se_is_regional_indicator(cp) {
+        if !(method is ui.tokens.WidthMethod.Unicode) || se_has_unmerged_ri(unmerged_ri, row_idx, cur_col) {
+            return single_end
+        }
+    }
+    if method is ui.tokens.WidthMethod.Wcwidth {
+        let end: u64 = single_end
+        while end < lim {
+            let (cp2, len2) = se_decode_scalar(text, end, lim)
+            if len2 == 0u64 || se_is_regional_indicator(cp2) || cp2 == 0x200Du32 {
+                break
+            }
+            if ui.tokens.scalar_width(cp2) != 0u64 {
+                break
+            }
+            end += len2
+        }
+        return end
+    }
+    let next: u64 = std.text.cluster_bounded(text, at, lim).end
+    if next <= at { single_end } else { next }
+}
+
+/// Appends one `vt.RowSnapshot`'s text strictly from `row.runs` into `out_text`, recording for
+/// each emitted UTF-8 byte its half-open cell column span `[col_start, col_end)` and preserving
+/// trailing spaces up to `cols` when `row.wrapped` is true.
+pub fn snap_row_text_and_cols(
+    row: vt.RowSnapshot,
+    row_idx: u64,
+    cols: u64,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    mut out_text: str,
+    mut byte_row: Vec<u64>,
+    mut byte_col_start: Vec<u64>,
+    mut byte_col_end: Vec<u64>,
+) {
+    let cur_col: u64 = 0u64
+    for run in row.runs {
+        if run.end_col <= run.start_col {
+            continue
+        }
+        let r_start: u64 = if run.start_col > cols { cols } else { run.start_col }
+        let r_end: u64 = if run.end_col > cols { cols } else { run.end_col }
+        while cur_col < r_start {
+            out_text.push(" ")
+            byte_row.push(row_idx)
+            byte_col_start.push(cur_col)
+            byte_col_end.push(cur_col + 1u64)
+            cur_col += 1u64
+        }
+        let n: u64 = run.text.len()
+        if !run.pinned {
+            let at: u64 = 0u64
+            while at < n && cur_col < r_end {
+                out_text.push(run.text[at..(at + 1u64)])
+                byte_row.push(row_idx)
+                byte_col_start.push(cur_col)
+                byte_col_end.push(cur_col + 1u64)
+                cur_col += 1u64
+                at += 1u64
+            }
+        } else {
+            let at: u64 = 0u64
+            while at < n && cur_col < r_end {
+                let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+                let span_w: u64 = if wide_pua.len() > 0u64 && se_has_unmerged_ri(wide_pua, row_idx, cur_col) {
+                    2u64
+                } else {
+                    let w: u64 = ui.tokens.cluster_width_with(run.text, at, next, method)
+                    if w == 0u64 { 1u64 } else { w }
+                }
+                let c_end: u64 = if cur_col + span_w > r_end { r_end } else { cur_col + span_w }
+                let safe_end: u64 = if c_end <= cur_col { cur_col + 1u64 } else { c_end }
+                out_text.push(run.text[at..next])
+                let b: u64 = at
+                while b < next {
+                    byte_row.push(row_idx)
+                    byte_col_start.push(cur_col)
+                    byte_col_end.push(safe_end)
+                    b += 1u64
+                }
+                cur_col = safe_end
+                at = next
+            }
+        }
+    }
+    if row.wrapped {
+        while cur_col < cols {
+            out_text.push(" ")
+            byte_row.push(row_idx)
+            byte_col_start.push(cur_col)
+            byte_col_end.push(cur_col + 1u64)
+            cur_col += 1u64
+        }
+    }
+}
+
+priv fn se_detect_link_at_cell(state: PaneState, row: u64, col: u64) -> Option<HoverLink> {
+    if row >= state.snap.rows.len() {
+        return .None
+    }
+    // 1. Explicit OSC 8 hyperlinks on the published snapshot row take priority.
+    let rs: vt.RowSnapshot = state.snap.rows[row]
+    let li: u64 = 0u64
+    while li < rs.links.len() {
+        let link_span: vt.LinkSpan = rs.links[li]
+        if col >= link_span.start_col && col < link_span.end_col {
+            if is_safe_uri_scheme(link_span.uri) {
+                return .Some(HoverLink {
+                    row,
+                    start_col: link_span.start_col,
+                    end_col: link_span.end_col,
+                    target: LinkTarget.Url(link_span.uri.clone()),
+                })
+            }
+            return .None
+        }
+        li += 1u64
+    }
+
+    // 2. Scan the soft-wrap-joined visible logical line strictly from `state.snap` (never live
+    //    `state.term`), so DEC 2026 sync-output holds stay consistent.
+    let row_count: u64 = state.snap.rows.len()
+    let cols: u64 = state.snap.size.cols
+    let first_row: u64 = row
+    while first_row > 0u64 && state.snap.rows[first_row - 1u64].wrapped {
+        first_row -= 1u64
+    }
+    let last_row: u64 = row
+    while last_row + 1u64 < row_count && state.snap.rows[last_row].wrapped {
+        last_row += 1u64
+    }
+
+    let line: str = std.text.with_capacity(cols * (last_row - first_row + 1u64))
+    let byte_row: Vec<u64> = Vec.new<u64>()
+    let byte_col_start: Vec<u64> = Vec.new<u64>()
+    let byte_col_end: Vec<u64> = Vec.new<u64>()
+    let method: ui.tokens.WidthMethod = state.snap_width_method
+    let unmerged: [u64] = state.snap_unmerged_ri.view_of()
+
+    let r: u64 = first_row
+    while r <= last_row {
+        snap_row_text_and_cols(
+            state.snap.rows[r],
+            r,
+            cols,
+            method,
+            unmerged,
+            state.snap_wide_pua.view_of(),
+            mut line,
+            mut byte_row,
+            mut byte_col_start,
+            mut byte_col_end,
+        )
+        r += 1u64
+    }
+
+    let target_byte: Option<u64> = .None
+    let bi0: u64 = 0u64
+    let bn: u64 = byte_row.len()
+    while bi0 < bn {
+        if byte_row[bi0] == row && col >= byte_col_start[bi0] && col < byte_col_end[bi0] {
+            target_byte = .Some(bi0)
+            break
+        }
+        bi0 += 1u64
+    }
+
+    let .Some(hit_byte) = target_byte else { return .None }
+    let .Some(found) = detect_link_at(line, state.snap_cwd, hit_byte) else { return .None }
+    if !se_link_target_safe(found.target) {
+        return .None
+    }
+
+    let min_col: u64 = cols
+    let max_col: u64 = 0u64
+    let found_on_row: bool = false
+    let bi: u64 = found.start_byte
+    while bi < found.end_byte && bi < bn {
+        if byte_row[bi] == row {
+            let cs: u64 = byte_col_start[bi]
+            let ce: u64 = byte_col_end[bi]
+            if !found_on_row || cs < min_col { min_col = cs }
+            if !found_on_row || ce > max_col { max_col = ce }
+            found_on_row = true
+        }
+        bi += 1u64
+    }
+    if !found_on_row {
+        return .None
+    }
+    .Some(HoverLink {
+        row,
+        start_col: min_col,
+        end_col: max_col,
+        target: found.target,
+    })
+}
+
+priv fn se_extract_snapshot_selection(state: PaneState, sel: vt.Selection) -> str {
+    let rows: u64 = state.snap.rows.len()
+    let cols: u64 = state.snap.size.cols
+    if rows == 0u64 || cols == 0u64 {
+        return ""
+    }
+    let is_line: bool = sel.kind is vt.SelectionKind.Line
+    let is_block: bool = sel.kind is vt.SelectionKind.Block
+    let is_word: bool = sel.kind is vt.SelectionKind.Word
+    let (sa, ea) = sel.ordered()
+    let (line_sr, line_er) = if is_line {
+        match state.sel_line_range {
+            .Some(rng) => rng,
+            .None => rn_line_sel_bounds(state.snap, state.snap_top_continued, sa.abs_row, ea.abs_row),
+        }
+    } else {
+        (0u64, 0u64)
+    }
+    let last_selected_abs: u64 = if is_line { line_er } else { ea.abs_row }
+    let top_abs: u64 = rn_viewport_abs_row(state.snap, 0u64)
+    let method: ui.tokens.WidthMethod = state.snap_width_method
+    let unmerged: [u64] = state.snap_unmerged_ri.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_emitted: bool = false
+    let prev_wrapped: bool = false
+    let r: u64 = 0u64
+    while r < rows {
+        let abs_r: u64 = top_abs + r
+        if rn_selection_span(state, sel, r, abs_r, cols, line_sr, line_er) is .Some((c0, c1)) {
+            if has_emitted && (is_block || !prev_wrapped) {
+                out.push_byte(10u8)
+            }
+            let row_snap: vt.RowSnapshot = state.snap.rows[r]
+            let row_text: str = std.text.with_capacity(cols)
+            let byte_row: Vec<u64> = Vec.new<u64>()
+            let byte_cs: Vec<u64> = Vec.new<u64>()
+            let byte_ce: Vec<u64> = Vec.new<u64>()
+            snap_row_text_and_cols(row_snap, r, cols, method, unmerged, state.snap_wide_pua.view_of(), mut row_text, mut byte_row, mut byte_cs, mut byte_ce)
+            let row_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(row_text.len())
+            let bn: u64 = byte_cs.len()
+            let bi: u64 = 0u64
+            while bi < bn {
+                let cs: u64 = byte_cs[bi]
+                if cs >= c0 && cs < c1 {
+                    row_bytes.push_byte(row_text.byte(bi))
+                }
+                bi += 1u64
+            }
+            let keep_wrap_spaces: bool = !is_block && abs_r < last_selected_abs && row_snap.wrapped
+            if !keep_wrap_spaces && !is_word {
+                let keep: u64 = row_bytes.len()
+                while keep > 0u64 && row_bytes.view_of()[keep - 1u64] == 32u8 {
+                    keep -= 1u64
+                }
+                row_bytes.truncate(keep)
+            }
+            if row_bytes.len() > 0u64 {
+                out.push_bytes(row_bytes.view_of())
+            }
+            has_emitted = true
+            prev_wrapped = row_snap.wrapped
+        }
+        r += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn se_encode_and_send_key(state: PaneState, ev: vt.KeyEvent, kitty: vt.KittyFlags, mut actions: Vec<PaneAction>) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let encode_config: vt.KeyEncodeConfig = vt.KeyEncodeConfig {
+        modes: state.term.modes(),
+        kitty,
+        option_as_alt: state.option_as_alt,
+    }
+    vt.encode_key_into(ev, encode_config, mut out)
+    if out.len() > 0u64 {
+        actions.push(PaneAction.SendBytes(move out))
+    }
+}
+
+priv fn se_bytes_from_str(text: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str(text)
+    out
+}
+
+priv fn se_encode_mouse_action(
+    state: PaneState,
+    button: vt.MouseButton,
+    action: vt.MouseAction,
+    mods: vt.KeyMods,
+    col: u64,
+    row: u64,
+    x_pt: f32,
+    y_pt: f32,
+    mut out: std.bytes.Bytes,
+) {
+    let scale: f32 = se_safe_scale(state.metrics.scale_factor)
+    let pad_x: f32 = if std.f32.is_finite(state.metrics.pad_x) && state.metrics.pad_x > 0.0 { state.metrics.pad_x } else { 0.0 }
+    let pad_y: f32 = if std.f32.is_finite(state.metrics.pad_y) && state.metrics.pad_y > 0.0 { state.metrics.pad_y } else { 0.0 }
+    let px_x: u32 = if std.f32.is_finite(x_pt) { se_to_u32_clamped((x_pt - pad_x) * scale) } else { 0u32 }
+    let px_y: u32 = if std.f32.is_finite(y_pt) { se_to_u32_clamped((y_pt - pad_y) * scale) } else { 0u32 }
+    let mev: vt.MouseEvent = vt.MouseEvent {
+        button,
+        action,
+        mods,
+        col,
+        row,
+        px_x,
+        px_y,
+    }
+    vt.encode_mouse_into(mev, state.term.modes(), mut out)
+}
+
+priv fn se_handle_find_key(mut state: PaneState, ev: vt.KeyEvent) {
+    if ev.action is vt.KeyAction.Release {
+        return
+    }
+    if ev.key is vt.Key.Escape {
+        state.cancel_overlay()
+        return
+    }
+    if ev.key is vt.Key.Enter {
+        let dir: i64 = if ev.mods.shift { -1i64 } else { 1i64 }
+        state.find_next(dir)
+        return
+    }
+    let cur_query: str = match state.overlay {
+        .Find(fb) => fb.query.clone(),
+        _ => "",
+    }
+    if ev.key is vt.Key.Backspace {
+        state.set_find_query(se_pop_last_grapheme(cur_query))
+        return
+    }
+    if ev.key is vt.Key.Char(cp) {
+        if ev.mods.alt && !ev.mods.ctrl && !ev.mods.super_key && (cp == 99u32 || cp == 67u32) {
+            state.toggle_find_case()
+            return
+        }
+        if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.super_key {
+            let next: str = if ev.text.len() > 0u64 {
+                std.text.concat(cur_query, ev.text)
+            } else {
+                se_push_scalar_str(cur_query, cp)
+            }
+            state.set_find_query(next)
+        }
+    }
+}
+
+priv fn se_abs_row_id(term: vt.Terminal, abs_row: u64) -> Option<vt.RowId> {
+    let total: u64 = match term.modes.screen {
+        .Primary => term.primary.pages.total_rows,
+        .Alternate => term.alt.pages.total_rows,
+    }
+    if abs_row >= total {
+        return .None
+    }
+    let meta: vt.RowMeta = match term.modes.screen {
+        .Primary => term.primary.row_meta(abs_row),
+        .Alternate => term.alt.row_meta(abs_row),
+    }
+    .Some(meta.row_id())
+}
+
+priv fn se_reconcile_safepaste_modes(mut state: PaneState) {
+    if !state.term.modes().focus_events {
+        state.safepaste_focus_pending = false
+    }
+    if state.term.modes().mouse_tracking is vt.MouseTracking.None {
+        state.safepaste_mouse_release = .None
+        state.safepaste_held_mouse = .None
+        if state.drag is DragState.ForwardedMouse { .. } {
+            state.drag = DragState.None
+            state.last_mouse_cell = .None
+        }
+    }
+}
+
+priv fn se_has_pending_mode_invalidation(state: PaneState) -> bool {
+    state.safepaste_focus_pending
+        || (state.safepaste_mouse_release is .Some(_))
+        || (state.safepaste_held_mouse is .Some(_))
+        || (state.drag is DragState.ForwardedMouse { .. })
+}
+
+priv fn se_mode_term_byte(b: u8) -> bool {
+    // DEC mode resets: `l` (CSI ? ... l), RIS `c` (ESC c), and defensive mode/scroll finals
+    // `p` (soft reset CSI ! p) and `r` (DECSTBM / mode resets).
+    b == 0x6Cu8 || b == 0x63u8 || b == 0x70u8 || b == 0x72u8
+}
+
+priv fn se_mode_scan_bound(data: [u8], from: u64, n: u64, in_ground: bool) -> (u64, bool) {
+    // In Ground only 0x1B can leave Ground (pkg/vt/feed.blood has no 8-bit C1 CSI path), so one
+    // SIMD find_byte skips ordinary text without matching raw l/c/p/r bytes in output.
+    let start: u64 = if in_ground {
+        let esc: u64 = std.bytes.find_byte(data, from, n, 0x1Bu8)
+        if esc >= n {
+            n
+        } else {
+            esc + 1u64
+        }
+    } else {
+        from
+    }
+    if start >= n {
+        return (n, false)
+    }
+    let i: u64 = start
+    while i < n {
+        if se_mode_term_byte(data[i]) {
+            return (i + 1u64, true)
+        }
+        i += 1u64
+    }
+    (n, false)
+}
+
+priv fn se_feed_term(mut state: PaneState, data: [u8]) {
+    if !se_has_pending_mode_invalidation(state) {
+        state.term.feed(data)
+        return
+    }
+    let n: u64 = data.len()
+    let start: u64 = 0u64
+    while start < n {
+        let in_ground: bool = state.term.parser.state is vt.ParserState.Ground
+        let (end, hit) = se_mode_scan_bound(data, start, n, in_ground)
+        state.term.feed(data[start..end])
+        if hit {
+            se_reconcile_safepaste_modes(mut state)
+            if !se_has_pending_mode_invalidation(state) {
+                if end < n {
+                    state.term.feed(data[end..n])
+                }
+                return
+            }
+        }
+        start = end
+    }
+}
+
+priv fn se_feed_kitty_chunk(
+    mut state: PaneState,
+    data: [u8],
+    limits: KittyTransferLimits,
+) needs { KittyTransferSys } {
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let step: vt.KittyFeedStep = state.term.feed_until_kitty_transfer(data[pos..data.len()])
+        if step.consumed == 0u64 {
+            break
+        }
+        pos += step.consumed
+        if step.request is .Some(req) {
+            let res: Result<Vec<u8>, vt.KittyTransferError> = load_kitty_transfer(req, limits)
+            state.term.complete_kitty_transfer(move res)
+        }
+    }
+}
+
+priv fn se_feed_kitty_term(
+    mut state: PaneState,
+    data: [u8],
+    limits: KittyTransferLimits,
+) needs { KittyTransferSys } {
+    if !se_has_pending_mode_invalidation(state) {
+        se_feed_kitty_chunk(mut state, data, limits)
+        return
+    }
+    let n: u64 = data.len()
+    let start: u64 = 0u64
+    while start < n {
+        let in_ground: bool = state.term.parser.state is vt.ParserState.Ground
+        let (end, hit) = se_mode_scan_bound(data, start, n, in_ground)
+        se_feed_kitty_chunk(mut state, data[start..end], limits)
+        if hit {
+            se_reconcile_safepaste_modes(mut state)
+            if !se_has_pending_mode_invalidation(state) {
+                if end < n {
+                    se_feed_kitty_chunk(mut state, data[end..n], limits)
+                }
+                return
+            }
+        }
+        start = end
+    }
+}
+
+priv fn se_reconcile_drag(mut state: PaneState) {
+    se_reconcile_safepaste_modes(mut state)
+    match state.drag {
+        .None => {}
+        .ForwardedMouse { .. } => {}
+        .LocalSelecting { anchor, anchor_row_id, screen, kind, moved, drag_moved_ptr } => {
+            if state.term.modes().screen != screen {
+                state.drag = DragState.None
+                return
+            }
+            if moved {
+                match state.selection {
+                    .Some(sel) => {
+                        if se_abs_row_id(state.term, sel.anchor.abs_row) is .Some(rid) && rid == anchor_row_id {
+                            state.drag = DragState.LocalSelecting {
+                                anchor: sel.anchor,
+                                anchor_row_id,
+                                screen,
+                                kind,
+                                moved: true,
+                                drag_moved_ptr,
+                            }
+                        } else {
+                            state.drag = DragState.None
+                        }
+                    }
+                    .None => {
+                        state.drag = DragState.None
+                    }
+                }
+                return
+            }
+            // Pre-move anchor: fast-path same row index, otherwise binary search `0..anchor.abs_row`
+            // because scrollback eviction shifts `abs_row` downward while `RowId` increases.
+            if se_find_row_by_id(state.term, anchor.abs_row, anchor_row_id) is .Some(new_abs) {
+                if new_abs != anchor.abs_row {
+                    state.drag = DragState.LocalSelecting {
+                        anchor: vt.AbsPoint.new(new_abs, anchor.col),
+                        anchor_row_id,
+                        screen,
+                        kind,
+                        moved: false,
+                        drag_moved_ptr: false,
+                    }
+                }
+            } else {
+                state.drag = DragState.None
+            }
+        }
+    }
+}
+
+priv fn se_apply_resize(mut state: PaneState, next: vt.GridSize, mut actions: Vec<PaneAction>) {
+    let pixels: Option<vt.PixelSize> = se_pixel_size(state.metrics, next)
+    let grid_changed: bool = next != state.term.size()
+    let px_report_changed: bool = pixels != state.reported_pixel_size
+    if !grid_changed && !px_report_changed && pixels == state.term.pixel_size() {
+        return
+    }
+    // `set_metrics` keeps `term.pixel_size` up to date eagerly for Kitty placement sizing;
+    // rewind it briefly when only the reported pixel size changed so `resize_with_pixels` emits CSI 48.
+    if !grid_changed && px_report_changed && pixels == state.term.pixel_size() {
+        state.term.pixel_size = state.reported_pixel_size
+    }
+    state.term.resize_with_pixels(next, pixels)
+    state.reported_pixel_size = pixels
+    // `Terminal.resize_with_pixels` queues the CSI 48 in-band resize reply when mode 2048 is set.
+    se_drain_vt_events(mut state, mut actions)
+    if grid_changed {
+        state.selection_from_hold = false
+        state.held_sel_row_ids = .None
+        state.held_anchor_row_id = .None
+        state.compress_pending = true
+        if state.overlay is Overlay.SafePaste(_) {
+            if state.drag is DragState.ForwardedMouse { button: held } {
+                state.safepaste_held_mouse = .Some(held)
+            }
+        } else {
+            state.safepaste_held_mouse = .None
+        }
+        state.drag = DragState.None
+        state.last_mouse_cell = .None
+        state.hover = .None
+        if state.sync_hold_since_ns is .None {
+            state.selection = state.term.selection()
+            se_sync_sel_line_range(mut state, false)
+            se_refresh_find_if_open(mut state)
+            state.find_dirty = false
+            state.deferred_find_flush = false
+        } else if state.overlay is Overlay.Find(_) {
+            state.find_dirty = true
+        }
+        se_request_snapshot(mut state)
+    }
+    actions.push(PaneAction.ResizePty { size: next, pixels })
+}
+
+priv fn se_term_cursor_snapshot(term: vt.Terminal) -> vt.CursorSnapshot {
+    let c: vt.Cursor = term.cursor()
+    let modes: vt.Modes = term.modes()
+    if !c.visible || !modes.cursor_visible {
+        .Hidden
+    } else {
+        let off: u64 = if modes.screen is .Alternate { 0u64 } else { term.viewport_offset() }
+        let rows: u64 = term.rows()
+        if off > 0u64 && c.row + off >= rows {
+            .ScrolledAway
+        } else {
+            .Visible { row: c.row + off, col: c.col, shape: c.shape, blink: c.blink }
+        }
+    }
+}
+
+priv fn se_palette_eq(a: vt.Palette, b: vt.Palette) -> bool {
+    if a.base_fg != b.base_fg
+        || a.base_bg != b.base_bg
+        || a.base_cursor != b.base_cursor
+        || a.fg_override != b.fg_override
+        || a.bg_override != b.bg_override
+        || a.cursor_override != b.cursor_override
+        || a.overrides.len() != b.overrides.len()
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a.base_ansi[i] != b.base_ansi[i] {
+            return false
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    let n: u64 = a.overrides.len()
+    while j < n {
+        if a.overrides[j] != b.overrides[j] {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn se_term_visual_changed(state: PaneState) -> bool {
+    let modes: vt.Modes = state.term.modes()
+    let rows: u64 = state.term.rows()
+    let cols: u64 = state.term.cols()
+    if state.term.generation() != state.snap.generation
+        || modes.screen != state.snap.screen
+        || rows != state.snap.size.rows
+        || cols != state.snap.size.cols
+        || state.snap.rows.len() != rows
+        || modes.reverse_video != state.snap_reverse_video
+        || state.term.width_method() != state.snap_width_method
+        || se_screen_evicted_rows(state.term) != state.snap_evicted_rows
+        || state.selection_bg_override != state.live_selection_bg_override
+        || state.selection_fg_override != state.live_selection_fg_override
+        || se_term_cursor_snapshot(state.term) != state.snap.cursor
+        || state.selection != state.term.selection()
+        || state.term.sink.title_str != state.snap_title
+        || state.term.sink.cwd_str != state.snap_cwd
+        || !se_palette_eq(state.term.palette, state.snap_palette)
+    {
+        return true
+    }
+    let sb_len: u64 = if modes.screen is .Alternate { 0u64 } else { state.term.scrollback_len() }
+    let vp_offset: u64 = if modes.screen is .Alternate { 0u64 } else { state.term.viewport_offset() }
+    sb_len != state.snap.scroll.scrollback_len || vp_offset != state.snap.scroll.viewport_offset
+}
+
+priv fn se_finish_feed(
+    mut state: PaneState,
+    had_data: bool,
+    defer_snapshot: bool,
+    now_ns: u64,
+    sb_before: u64,
+    evicted_before: u64,
+    free_before: u64,
+    mut actions: Vec<PaneAction>,
+) {
+    if state.term.scrollback_len() != sb_before
+        || state.term.primary.evicted_rows != evicted_before
+        || state.term.primary.pages.free.len() != free_before
+    {
+        state.compress_pending = true
+    }
+    se_drain_vt_events(mut state, mut actions)
+    let media_dirty: bool = state.term.kitty_revision() != state.media.kitty_rev
+        || state.term.glyph_revision() != state.media.glyph_rev
+    let had_dirty: bool = state.term.has_dirty()
+    let visual_changed: bool = had_dirty || media_dirty || state.snap_dirty || (had_data && se_term_visual_changed(state))
+    if (had_dirty || (had_data && visual_changed)) && (state.overlay is Overlay.Find(_)) {
+        if !state.find_dirty {
+            state.find_dirty = true
+            state.find_dirty_since_ns = now_ns
+        }
+    }
+
+    se_reconcile_safepaste_modes(mut state)
+
+    if state.term.modes().sync_output {
+        if visual_changed {
+            state.snap_dirty = true
+        }
+        let since: u64 = match state.sync_hold_since_ns {
+            .Some(ts) => ts,
+            .None => {
+                state.sync_hold_since_ns = .Some(now_ns)
+                now_ns
+            }
+        }
+        if now_ns >= since && (now_ns - since) >= SYNC_HOLD_MAX_NS {
+            se_refresh_snapshot(mut state)
+            se_flush_deferred_find(mut state)
+            state.sync_hold_since_ns = .Some(now_ns)
+            se_snapshot_pre_hold_selection(mut state)
+        }
+    } else {
+        let was_held: bool = state.sync_hold_since_ns is .Some(_)
+        state.sync_hold_since_ns = .None
+        let need_snap: bool = visual_changed || state.snap.sync_output || state.selection_from_hold
+        let need_find: bool = was_held || state.deferred_find_flush
+        if need_snap {
+            if defer_snapshot {
+                state.snap_dirty = true
+                if was_held && state.find_dirty {
+                    state.deferred_find_flush = true
+                }
+            } else {
+                se_refresh_snapshot(mut state)
+                if need_find {
+                    se_flush_deferred_find(mut state)
+                }
+            }
+        } else {
+            if was_held {
+                state.held_sel_row_ids = .None
+                state.held_anchor_row_id = .None
+                state.published_selection_html = .None
+            }
+            if need_find {
+                if defer_snapshot {
+                    if was_held && state.find_dirty {
+                        state.deferred_find_flush = true
+                    }
+                } else {
+                    se_flush_deferred_find(mut state)
+                }
+            }
+            let next_sel: Option<vt.Selection> = state.term.selection()
+            if next_sel != state.selection {
+                state.selection = next_sel
+                se_sync_sel_line_range(mut state, false)
+                se_sync_published_selection_text(mut state)
+            }
+            se_reconcile_drag(mut state)
+        }
+    }
+}
+
+priv fn se_feed_impl(
+    mut state: PaneState,
+    data: [u8],
+    now_ns: u64,
+    defer_snapshot: bool,
+    mut actions: Vec<PaneAction>,
+) {
+    let sb_before: u64 = state.term.scrollback_len()
+    let evicted_before: u64 = state.term.primary.evicted_rows
+    let free_before: u64 = state.term.primary.pages.free.len()
+    let had_data: bool = data.len() > 0u64
+    if had_data {
+        if (state.sync_hold_since_ns is .None) && (state.snap_dirty || state.deferred_find_flush || (state.selection is .Some(_))) && se_may_enable_sync_output(state.term.parser.state, state.term.parser.csi.private_prefix, data) {
+            if state.snap_dirty || state.deferred_find_flush {
+                state.flush_snapshot()
+            }
+            if state.selection is .Some(_) {
+                se_snapshot_pre_hold_selection(mut state)
+            }
+        }
+        state.last_activity_ns = now_ns
+        se_feed_term(mut state, data)
+    }
+    se_finish_feed(mut state, had_data, defer_snapshot, now_ns, sb_before, evicted_before, free_before, mut actions)
+}
+
+priv fn se_feed_local_impl(
+    mut state: PaneState,
+    data: [u8],
+    now_ns: u64,
+    limits: KittyTransferLimits,
+    defer_snapshot: bool,
+    mut actions: Vec<PaneAction>,
+) needs { KittyTransferSys } {
+    let sb_before: u64 = state.term.scrollback_len()
+    let evicted_before: u64 = state.term.primary.evicted_rows
+    let free_before: u64 = state.term.primary.pages.free.len()
+    let had_data: bool = data.len() > 0u64
+    if had_data {
+        if (state.sync_hold_since_ns is .None) && (state.snap_dirty || state.deferred_find_flush || (state.selection is .Some(_))) && se_may_enable_sync_output(state.term.parser.state, state.term.parser.csi.private_prefix, data) {
+            if state.snap_dirty || state.deferred_find_flush {
+                state.flush_snapshot()
+            }
+            if state.selection is .Some(_) {
+                se_snapshot_pre_hold_selection(mut state)
+            }
+        }
+        state.last_activity_ns = now_ns
+        if !limits.allow_file && !limits.allow_temp_file && !limits.allow_shared_mem {
+            se_feed_term(mut state, data)
+        } else {
+            se_feed_kitty_term(mut state, data, limits)
+        }
+    }
+    se_finish_feed(mut state, had_data, defer_snapshot, now_ns, sb_before, evicted_before, free_before, mut actions)
+}
+
+/// Feeds incoming PTY or WebSocket bytes into the emulator, drains emulator replies/notifications,
+/// and refreshes the snapshot when visible state changed unless DEC 2026 synchronized output is
+/// holding the frame (capped at 1 second). No-op queries such as DSR/DA1/OSC 11 keep `dirty` clear.
+/// Open find-bar matches are marked dirty and coalesced into `tick` / `find_next`.
+pub fn PaneState.feed(
+    mut state: PaneState,
+    data: [u8],
+    now_ns: u64,
+    mut actions: Vec<PaneAction>,
+) {
+    se_feed_impl(mut state, data, now_ns, false, mut actions)
+}
+
+/// Like `PaneState.feed`, but defers rebuilding `snap` until `flush_snapshot` (or `tick`) when not
+/// inside a DEC 2026 hold. Emulator replies (`SendBytes`) still drain immediately into `actions`.
+pub fn PaneState.feed_deferred(
+    mut state: PaneState,
+    data: [u8],
+    now_ns: u64,
+    mut actions: Vec<PaneAction>,
+) {
+    se_feed_impl(mut state, data, now_ns, true, mut actions)
+}
+
+/// Like `PaneState.feed`, for trusted local PTY streams: resolves non-direct Kitty graphics
+/// transfers (`t=f`, `t=t`, `t=s`) in-order via `limits` before resuming subsequent bytes.
+pub fn PaneState.feed_local(
+    mut state: PaneState,
+    data: [u8],
+    now_ns: u64,
+    limits: KittyTransferLimits,
+    mut actions: Vec<PaneAction>,
+) needs { KittyTransferSys } {
+    se_feed_local_impl(mut state, data, now_ns, limits, false, mut actions)
+}
+
+/// Like `PaneState.feed_local`, but defers rebuilding `snap` until `flush_snapshot` (or `tick`).
+pub fn PaneState.feed_local_deferred(
+    mut state: PaneState,
+    data: [u8],
+    now_ns: u64,
+    limits: KittyTransferLimits,
+    mut actions: Vec<PaneAction>,
+) needs { KittyTransferSys } {
+    se_feed_local_impl(mut state, data, now_ns, limits, true, mut actions)
+}
+
+/// True when a deferred snapshot or post-hold find flush is ready to publish immediately.
+pub fn PaneState.has_pending_snapshot(state: PaneState) -> bool {
+    (state.snap_dirty || state.deferred_find_flush)
+        && (state.sync_hold_since_ns is .None)
+        && !state.term.modes().sync_output
+}
+
+/// Publishes any deferred snapshot and post-hold find refresh when DEC 2026 is not holding output.
+pub fn PaneState.flush_snapshot(mut state: PaneState) {
+    if (state.sync_hold_since_ns is .Some(_)) || state.term.modes().sync_output {
+        return
+    }
+    if state.snap_dirty {
+        se_refresh_snapshot(mut state)
+    }
+    if state.deferred_find_flush {
+        se_flush_deferred_find(mut state)
+    }
+}
+
+priv fn se_apply_focus_local(mut state: PaneState, focused: bool, now_ns: u64) {
+    if state.focused != focused {
+        state.focused = focused
+        if state.media.glyph_entries.len() > 0u64 {
+            state.media.needs_sync = true
+        }
+        if !focused {
+            state.drag = DragState.None
+            state.last_edge_scroll_ns = .None
+            state.last_mouse_cell = .None
+            state.ime = ImeState.Inactive
+        } else {
+            se_note_activity(mut state, now_ns)
+        }
+        state.dirty = true
+    }
+}
+
+priv fn se_handle_resize(mut state: PaneState, width_pt: f32, height_pt: f32, now_ns: u64) {
+    if std.f32.is_finite(height_pt) && height_pt > 0.0 {
+        state.view_h_pt = height_pt
+    } else {
+        state.view_h_pt = 0.0
+    }
+    let next: vt.GridSize = state.metrics.grid_for(width_pt, height_pt)
+    let next_pixels: Option<vt.PixelSize> = se_pixel_size(state.metrics, next)
+    if next == state.term.size() && next_pixels == state.reported_pixel_size && next_pixels == state.term.pixel_size() {
+        state.pending_resize = .None
+        state.pending_resize_at_ns = .None
+        return
+    }
+    state.pending_resize = .Some(next)
+    state.pending_resize_at_ns = .Some(now_ns)
+}
+
+/// Replaces `overlay` with a fresh `SafePaste` prompt for `text`, clearing pointer
+/// hover/IME/local drag state, and marking the pane dirty.
+priv fn se_open_safepaste(
+    mut state: PaneState,
+    text: str,
+    has_control: bool,
+    has_bracket_end: bool,
+) {
+    state.overlay = Overlay.SafePaste(SafePastePrompt {
+        text: text.clone(),
+        line_count: se_count_lines(text),
+        has_control,
+        has_bracket_end,
+        presented: false,
+    })
+    if !(state.ime is ImeState.Inactive) {
+        state.ime = ImeState.Inactive
+    }
+    state.hover = .None
+    if state.drag is DragState.LocalSelecting { .. } {
+        state.drag = DragState.None
+        state.last_edge_scroll_ns = .None
+        state.last_mouse_cell = .None
+    }
+    state.dirty = true
+}
+
+/// Replays any mouse release or DEC 1004 focus change deferred while `SafePaste` was open once
+/// the dialog has closed, emitting the mouse release before the focus change and before
+/// follow-up paste bytes.
+priv fn se_flush_safepaste_deferred(
+    mut state: PaneState,
+    mut actions: Vec<PaneAction>,
+    flush_focus: bool,
+) {
+    if state.overlay is Overlay.SafePaste(_) {
+        return
+    }
+    state.safepaste_held_mouse = .None
+    let pending_release: Option<PendingMouseRelease> = std.mem.replace(mut state.safepaste_mouse_release, .None)
+    if pending_release is .Some(rel) {
+        if !(state.term.modes().mouse_tracking is vt.MouseTracking.None) {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            se_encode_mouse_action(state, rel.button, vt.MouseAction.Release, rel.mods, rel.col, rel.row, rel.x_pt, rel.y_pt, mut out)
+            if out.len() > 0u64 {
+                actions.push(PaneAction.SendBytes(move out))
+            }
+        }
+    }
+    if flush_focus && state.safepaste_focus_pending {
+        state.safepaste_focus_pending = false
+        if state.focused != state.safepaste_entry_focused {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            vt.encode_focus_into(state.focused, state.term.modes(), mut out)
+            if out.len() > 0u64 {
+                actions.push(PaneAction.SendBytes(move out))
+            }
+        }
+    }
+}
+
+priv fn se_record_safepaste_mouse_release(
+    mut state: PaneState,
+    button: vt.MouseButton,
+    mods: vt.KeyMods,
+    raw_col: u64,
+    row: u64,
+    x_pt: f32,
+    y_pt: f32,
+) {
+    let col: u64 = se_remap_ptr_col(state, row, raw_col)
+    state.safepaste_mouse_release = .Some(PendingMouseRelease {
+        button,
+        mods,
+        col,
+        row,
+        x_pt,
+        y_pt,
+    })
+    state.safepaste_held_mouse = .None
+    state.dirty = true
+}
+
+/// Exhaustively handles every `PaneInput` while the modal `SafePaste` confirmation dialog is open.
+/// Only fresh `Enter` (when presented), `Escape`, replacement `Paste`, `CloseOverlay`, `Resize`,
+/// local `Focus`, IME `Commit`/empty `Preedit` cleanup, and local drag cleanup on `PointerUp`
+/// are admitted.
+priv fn se_handle_safepaste_input(
+    mut state: PaneState,
+    input: PaneInput,
+    now_ns: u64,
+    mut actions: Vec<PaneAction>,
+) {
+    match input {
+        .Key(ev) => {
+            se_note_activity(mut state, now_ns)
+            // Only fresh presses confirm or cancel: native desktop shells set UI_MOD_REPEAT on auto-repeated
+            // EV_KEY/EV_TEXT events, and translate_host_event maps them to KeyAction.Repeat.
+            if (ev.action is vt.KeyAction.Press) && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.super_key {
+                if ev.key is vt.Key.Enter {
+                    let presented: bool = match state.overlay {
+                        .SafePaste(prompt) => prompt.presented,
+                        _ => false,
+                    }
+                    if presented {
+                        state.confirm_paste(mut actions)
+                    }
+                } else if ev.key is vt.Key.Escape {
+                    state.cancel_overlay()
+                    se_flush_safepaste_deferred(mut state, mut actions, true)
+                }
+            }
+        }
+        .Paste(text) => {
+            se_note_activity(mut state, now_ns)
+            if text.len() == 0u64 {
+                actions.push(PaneAction.RequestPaste)
+                return
+            }
+            let (has_control, has_bracket_end) = match vt.check_paste(text) {
+                .Safe => (false, false),
+                .Unsafe { has_newline: _, has_control, has_bracket_end } => (has_control, has_bracket_end),
+            }
+            se_open_safepaste(mut state, text, has_control, has_bracket_end)
+        }
+        .CloseOverlay => {
+            state.cancel_overlay()
+            se_flush_safepaste_deferred(mut state, mut actions, true)
+        }
+        .Resize { width_pt, height_pt } => {
+            se_handle_resize(mut state, width_pt, height_pt, now_ns)
+        }
+        .Focus(focused) => {
+            let prev: bool = state.focused
+            if prev && !focused {
+                if state.drag is DragState.ForwardedMouse { button: held } {
+                    state.safepaste_held_mouse = .Some(held)
+                }
+            }
+            se_apply_focus_local(mut state, focused, now_ns)
+            if state.term.modes().focus_events && prev != focused {
+                if !state.safepaste_focus_pending {
+                    state.safepaste_entry_focused = prev
+                    state.safepaste_focus_pending = true
+                }
+            }
+        }
+        .Commit { text: _, composed: _, repeat: _ } => {
+            se_note_activity(mut state, now_ns)
+            if !(state.ime is ImeState.Inactive) {
+                state.ime = ImeState.Inactive
+                state.dirty = true
+            }
+        }
+        .PointerUp { button, col: raw_col, row, x_pt, y_pt, mods } => {
+            match state.drag {
+                .LocalSelecting { .. } => {
+                    if button is vt.MouseButton.Left {
+                        state.drag = DragState.None
+                        state.last_edge_scroll_ns = .None
+                        state.last_mouse_cell = .None
+                        state.dirty = true
+                    }
+                }
+                .ForwardedMouse { button: held } => {
+                    if button == held {
+                        state.drag = DragState.None
+                        state.last_mouse_cell = .None
+                        se_record_safepaste_mouse_release(mut state, button, mods, raw_col, row, x_pt, y_pt)
+                    }
+                }
+                .None => {
+                    if state.safepaste_held_mouse is .Some(held) && button == held {
+                        se_record_safepaste_mouse_release(mut state, button, mods, raw_col, row, x_pt, y_pt)
+                    }
+                }
+            }
+        }
+        .Preedit { text, cursor: _ } => {
+            if text.len() == 0u64 && !(state.ime is ImeState.Inactive) {
+                state.ime = ImeState.Inactive
+                state.dirty = true
+            }
+        }
+        .Mouse(_) => {}
+        .PointerDown { .. } => {}
+        .PointerMove { .. } => {}
+        .Scroll { .. } => {}
+        .Copy => {}
+        .OpenFind => {}
+        .JumpPrompt(_) => {}
+    }
+}
+
+/// Processes one translated `PaneInput`, mutating pane state and appending outbound `PaneAction`s.
+/// Automatically publishes any pending deferred snapshot first so hit-testing, selection, copy,
+/// and find see the live terminal state (still paused while DEC 2026 holds output).
+/// `SafePaste` is intercepted up front by `se_handle_safepaste_input`.
+pub fn PaneState.handle_input(
+    mut state: PaneState,
+    input: PaneInput,
+    now_ns: u64,
+    mut actions: Vec<PaneAction>,
+) {
+    if state.has_pending_snapshot() {
+        state.flush_snapshot()
+    }
+    if state.overlay is Overlay.SafePaste(_) {
+        se_handle_safepaste_input(mut state, input, now_ns, mut actions)
+        return
+    }
+    if input is .Focus(_) {
+        state.safepaste_focus_pending = false
+    }
+    se_flush_safepaste_deferred(mut state, mut actions, !(input is .Focus(_)))
+    match input {
+        .Key(ev) => {
+            se_note_activity(mut state, now_ns)
+            let kitty: vt.KittyFlags = state.term.kitty_flags()
+            // Drop unbound Super/Cmd chords unless the Kitty keyboard protocol is active.
+            if ev.mods.super_key && kitty.is_empty() {
+                return
+            }
+            if state.overlay is Overlay.Find(_) {
+                se_handle_find_key(mut state, ev)
+                return
+            }
+            if !(ev.action is vt.KeyAction.Release) && state.term.viewport_offset() > 0u64 {
+                state.term.scroll(vt.ScrollTarget.Bottom)
+                state.compress_pending = true
+                se_request_snapshot(mut state)
+            }
+            se_encode_and_send_key(state, ev, kitty, mut actions)
+        }
+        .Commit { text, composed, repeat } => {
+            se_note_activity(mut state, now_ns)
+            if !(state.ime is ImeState.Inactive) {
+                state.ime = ImeState.Inactive
+                state.dirty = true
+            }
+            if state.overlay is Overlay.Find(_) {
+                if text.len() > 0u64 {
+                    let cur: str = match state.overlay {
+                        .Find(fb) => fb.query.clone(),
+                        _ => "",
+                    }
+                    state.set_find_query(std.text.concat(cur, text))
+                }
+                return
+            }
+            if text.len() > 0u64 {
+                if state.term.viewport_offset() > 0u64 {
+                    state.term.scroll(vt.ScrollTarget.Bottom)
+                    state.compress_pending = true
+                    se_request_snapshot(mut state)
+                }
+                if !composed {
+                    let (cp, step) = se_decode_scalar(text, 0u64, text.len())
+                    if step == text.len() && !(cp == 0xFFFDu32 && step == 1u64) && cp >= 32u32 && cp != 127u32 {
+                        let shift: bool = cp >= 65u32 && cp <= 90u32
+                        let ke: vt.KeyEvent = vt.KeyEvent {
+                            key: vt.Key.Char(cp),
+                            mods: vt.KeyMods { shift, ..vt.KeyMods.none() },
+                            action: if repeat { vt.KeyAction.Repeat } else { vt.KeyAction.Press },
+                            text: text.clone(),
+                            shifted_key: .None,
+                            base_layout_key: .None,
+                        }
+                        se_encode_and_send_key(state, ke, state.term.kitty_flags(), mut actions)
+                        return
+                    }
+                }
+                actions.push(PaneAction.SendBytes(se_bytes_from_str(text)))
+            }
+        }
+        .Preedit { text, cursor } => {
+            se_note_activity(mut state, now_ns)
+            if state.password_input {
+                if !(state.ime is ImeState.Inactive) {
+                    state.ime = ImeState.Inactive
+                    state.dirty = true
+                }
+                return
+            }
+            let next: ImeState = if text.len() == 0u64 {
+                ImeState.Inactive
+            } else {
+                ImeState.Preedit { text: text.clone(), cursor }
+            }
+            if state.ime != next {
+                state.ime = next
+                state.dirty = true
+            }
+        }
+        .Focus(focused) => {
+            se_apply_focus_local(mut state, focused, now_ns)
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            vt.encode_focus_into(focused, state.term.modes(), mut out)
+            if out.len() > 0u64 {
+                actions.push(PaneAction.SendBytes(move out))
+            }
+        }
+        .Mouse(mev) => {
+            if se_mouse_forwarded(state.term.modes(), mev.mods) {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                vt.encode_mouse_into(mev, state.term.modes(), mut out)
+                if out.len() > 0u64 {
+                    actions.push(PaneAction.SendBytes(move out))
+                }
+            }
+        }
+        .PointerDown { button, col: raw_col, row, x_pt, y_pt, clicks, mods } => {
+            let col: u64 = se_remap_ptr_col(state, row, raw_col)
+            se_note_activity(mut state, now_ns)
+            let modes: vt.Modes = state.term.modes()
+            let wants_open: bool = (button is vt.MouseButton.Left)
+                && (mods.super_key || (mods.ctrl && (modes.mouse_tracking is vt.MouseTracking.None)))
+            if wants_open {
+                if se_detect_link_at_cell(state, row, col) is .Some(found) {
+                    actions.push(PaneAction.OpenLink(found.target))
+                    return
+                }
+            }
+            if se_mouse_forwarded(modes, mods) {
+                state.drag = DragState.ForwardedMouse { button }
+                state.last_mouse_cell = .Some((col, row))
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                se_encode_mouse_action(state, button, vt.MouseAction.Press, mods, col, row, x_pt, y_pt, mut out)
+                if out.len() > 0u64 {
+                    actions.push(PaneAction.SendBytes(move out))
+                }
+                return
+            }
+            if button is vt.MouseButton.Left {
+                let held: bool = state.sync_hold_since_ns is .Some(_)
+                let (abs_row, anchor_row_id, screen) = if held {
+                    let rows: u64 = state.snap.rows.len()
+                    if rows == 0u64 { return }
+                    let cr: u64 = if row >= rows { rows - 1u64 } else { row }
+                    (rn_viewport_abs_row(state.snap, cr), state.snap.rows[cr].key.id, state.snap.screen)
+                } else {
+                    let rows: u64 = state.term.rows()
+                    let cr: u64 = if rows == 0u64 { 0u64 } else if row >= rows { rows - 1u64 } else { row }
+                    (se_viewport_abs_row(state, cr), state.term.row_id(cr), modes.screen)
+                }
+                let kind: vt.SelectionKind = match clicks {
+                    .Single => if mods.alt { vt.SelectionKind.Block } else { vt.SelectionKind.Char },
+                    .Double => vt.SelectionKind.Word,
+                    .Triple => vt.SelectionKind.Line,
+                }
+                let anchor: vt.AbsPoint = vt.AbsPoint.new(abs_row, col)
+                state.drag_last_x_pt = x_pt
+                state.drag_last_y_pt = y_pt
+                state.last_edge_scroll_ns = .None
+                if (clicks is ClickKind.Single) && mods.shift {
+                    if state.selection is .Some(prev) {
+                        let ext_anchor_rid: Option<vt.RowId> = if held {
+                            match state.held_sel_row_ids {
+                                .Some((aid, _)) => .Some(aid),
+                                .None => match state.held_anchor_row_id {
+                                    .Some(aid) => .Some(aid),
+                                    .None => se_snap_row_id(state.snap, prev.anchor.abs_row),
+                                },
+                            }
+                        } else {
+                            se_abs_row_id(state.term, prev.anchor.abs_row)
+                        }
+                        if ext_anchor_rid is .Some(aid) {
+                            let ext_kind: vt.SelectionKind = prev.kind
+                            let sel: vt.Selection = vt.Selection { anchor: prev.anchor, focus: anchor, kind: ext_kind }
+                            state.drag = DragState.LocalSelecting {
+                                anchor: prev.anchor,
+                                anchor_row_id: aid,
+                                screen,
+                                kind: ext_kind,
+                                moved: true,
+                                drag_moved_ptr: false,
+                            }
+                            state.selection = .Some(sel)
+                            state.held_anchor_row_id = .None
+                            if held {
+                                state.selection_from_hold = true
+                                state.held_sel_row_ids = .Some((aid, anchor_row_id))
+                                state.published_selection_text = .None
+                                state.published_selection_html = .None
+                                se_sync_sel_line_range(mut state, true)
+                            } else {
+                                state.selection_from_hold = false
+                                state.held_sel_row_ids = .None
+                                state.term.set_selection(sel)
+                                se_sync_sel_line_range(mut state, false)
+                                se_sync_published_selection_text(mut state)
+                            }
+                            state.dirty = true
+                            return
+                        }
+                    }
+                }
+                state.held_anchor_row_id = .None
+                if clicks is ClickKind.Single {
+                    state.drag = DragState.LocalSelecting {
+                        anchor,
+                        anchor_row_id,
+                        screen,
+                        kind,
+                        moved: false,
+                        drag_moved_ptr: false,
+                    }
+                    if (state.selection is .Some(_)) && state.media.glyph_entries.len() > 0u64 && (state.selection_fg_override is .Some(_)) {
+                        state.media.needs_sync = true
+                    }
+                    state.selection = .None
+                    state.sel_line_range = .None
+                    state.held_sel_row_ids = .None
+                    state.published_selection_text = .None
+                    state.published_selection_html = .None
+                    if held {
+                        state.selection_from_hold = true
+                    } else {
+                        state.selection_from_hold = false
+                        state.term.clear_selection()
+                    }
+                } else {
+                    state.drag = DragState.LocalSelecting {
+                        anchor,
+                        anchor_row_id,
+                        screen,
+                        kind,
+                        moved: true,
+                        drag_moved_ptr: false,
+                    }
+                    let sel: vt.Selection = vt.Selection { anchor, focus: anchor, kind }
+                    state.selection = .Some(sel)
+                    if held {
+                        state.selection_from_hold = true
+                        state.held_sel_row_ids = .Some((anchor_row_id, anchor_row_id))
+                        state.published_selection_text = .None
+                        state.published_selection_html = .None
+                        se_sync_sel_line_range(mut state, true)
+                    } else {
+                        state.selection_from_hold = false
+                        state.held_sel_row_ids = .None
+                        state.term.set_selection(sel)
+                        se_sync_sel_line_range(mut state, false)
+                        se_sync_published_selection_text(mut state)
+                    }
+                }
+                state.dirty = true
+            }
+        }
+        .PointerMove { col: raw_col, row, x_pt, y_pt, mods } => {
+            let col: u64 = se_remap_ptr_col(state, row, raw_col)
+            let modes: vt.Modes = state.term.modes()
+            match state.drag {
+                .LocalSelecting { anchor, anchor_row_id, screen, kind, moved, drag_moved_ptr: _ } => {
+                    state.drag_last_x_pt = x_pt
+                    state.drag_last_y_pt = y_pt
+                    let held: bool = state.sync_hold_since_ns is .Some(_)
+                    let (focus_abs, focus_row_id) = if held {
+                        let rows: u64 = state.snap.rows.len()
+                        if rows == 0u64 { return }
+                        let cr: u64 = if row >= rows { rows - 1u64 } else { row }
+                        (rn_viewport_abs_row(state.snap, cr), state.snap.rows[cr].key.id)
+                    } else {
+                        (se_viewport_abs_row(state, row), anchor_row_id)
+                    }
+                    let focus: vt.AbsPoint = vt.AbsPoint.new(focus_abs, col)
+                    if !moved && focus == anchor {
+                        return
+                    }
+                    state.drag = DragState.LocalSelecting {
+                        anchor,
+                        anchor_row_id,
+                        screen,
+                        kind,
+                        moved: true,
+                        drag_moved_ptr: true,
+                    }
+                    let sel: vt.Selection = vt.Selection { anchor, focus, kind }
+                    state.selection = .Some(sel)
+                    state.held_anchor_row_id = .None
+                    if held {
+                        state.selection_from_hold = true
+                        state.held_sel_row_ids = .Some((anchor_row_id, focus_row_id))
+                        state.published_selection_text = .None
+                        state.published_selection_html = .None
+                        se_sync_sel_line_range(mut state, true)
+                    } else {
+                        state.selection_from_hold = false
+                        state.held_sel_row_ids = .None
+                        state.term.set_selection(sel)
+                        se_sync_sel_line_range(mut state, false)
+                        se_sync_published_selection_text(mut state)
+                    }
+                    state.dirty = true
+                    return
+                }
+                .ForwardedMouse { button } => {
+                    let is_pixel: bool = modes.mouse_encoding is vt.MouseEncoding.SgrPixel
+                    if !is_pixel && state.last_mouse_cell == .Some((col, row)) {
+                        return
+                    }
+                    state.last_mouse_cell = .Some((col, row))
+                    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                    se_encode_mouse_action(state, button, vt.MouseAction.Move, mods, col, row, x_pt, y_pt, mut out)
+                    if out.len() > 0u64 {
+                        actions.push(PaneAction.SendBytes(move out))
+                    }
+                    return
+                }
+                .None => {}
+            }
+            if se_mouse_forwarded(modes, mods) {
+                let is_pixel: bool = modes.mouse_encoding is vt.MouseEncoding.SgrPixel
+                if is_pixel || state.last_mouse_cell != .Some((col, row)) {
+                    state.last_mouse_cell = .Some((col, row))
+                    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                    se_encode_mouse_action(state, vt.MouseButton.None, vt.MouseAction.Move, mods, col, row, x_pt, y_pt, mut out)
+                    if out.len() > 0u64 {
+                        actions.push(PaneAction.SendBytes(move out))
+                    }
+                }
+            }
+            let next_hover: Option<HoverLink> = se_detect_link_at_cell(state, row, col)
+            if state.hover != next_hover {
+                state.hover = move next_hover
+                state.dirty = true
+            }
+        }
+        .PointerUp { button, col: raw_col, row, x_pt, y_pt, mods } => {
+            let col: u64 = se_remap_ptr_col(state, row, raw_col)
+            match state.drag {
+                .LocalSelecting { .. } => {
+                    if button is vt.MouseButton.Left {
+                        state.drag = DragState.None
+                        state.last_edge_scroll_ns = .None
+                        if state.copy_on_select {
+                            let selected: str = se_current_selected_text(state)
+                            if selected.len() > 0u64 {
+                                actions.push(PaneAction.CopyText(selected))
+                            }
+                        }
+                        state.dirty = true
+                    }
+                    return
+                }
+                .ForwardedMouse { button: held } => {
+                    if button == held {
+                        state.drag = DragState.None
+                        state.last_mouse_cell = .None
+                        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                        se_encode_mouse_action(state, held, vt.MouseAction.Release, mods, col, row, x_pt, y_pt, mut out)
+                        if out.len() > 0u64 {
+                            actions.push(PaneAction.SendBytes(move out))
+                        }
+                    } else if se_mouse_forwarded(state.term.modes(), mods) {
+                        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                        se_encode_mouse_action(state, button, vt.MouseAction.Release, mods, col, row, x_pt, y_pt, mut out)
+                        if out.len() > 0u64 {
+                            actions.push(PaneAction.SendBytes(move out))
+                        }
+                    }
+                    return
+                }
+                .None => {}
+            }
+            if se_mouse_forwarded(state.term.modes(), mods) {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                se_encode_mouse_action(state, button, vt.MouseAction.Release, mods, col, row, x_pt, y_pt, mut out)
+                if out.len() > 0u64 {
+                    actions.push(PaneAction.SendBytes(move out))
+                }
+            }
+        }
+        .Scroll { delta_lines, mods, col: raw_col, row, x_pt, y_pt } => {
+            let col: u64 = se_remap_ptr_col(state, row, raw_col)
+            let clamped: i64 = if delta_lines > se_MAX_LOCAL_SCROLL {
+                se_MAX_LOCAL_SCROLL
+            } else if delta_lines < -se_MAX_LOCAL_SCROLL {
+                -se_MAX_LOCAL_SCROLL
+            } else {
+                delta_lines
+            }
+            if clamped == 0i64 {
+                return
+            }
+            let modes: vt.Modes = state.term.modes()
+            let wheel_btn: vt.MouseButton = if clamped > 0i64 {
+                vt.MouseButton.WheelUp
+            } else {
+                vt.MouseButton.WheelDown
+            }
+            let mag: u64 = if clamped > 0i64 { clamped.to_u64() } else { (0i64 - clamped).to_u64() }
+            if se_mouse_forwarded(modes, mods) {
+                let steps: u64 = if mag > se_MAX_SCROLL_STEPS { se_MAX_SCROLL_STEPS } else { mag }
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                let i: u64 = 0u64
+                while i < steps {
+                    se_encode_mouse_action(state, wheel_btn, vt.MouseAction.Press, mods, col, row, x_pt, y_pt, mut out)
+                    i += 1u64
+                }
+                if out.len() > 0u64 {
+                    actions.push(PaneAction.SendBytes(move out))
+                }
+                return
+            }
+            if (modes.screen is vt.ActiveScreen.Alternate) && modes.alt_scroll && !mods.shift {
+                let count: u64 = if mag > se_MAX_ALT_SCROLL_ARROWS { se_MAX_ALT_SCROLL_ARROWS } else { mag }
+                let seq: str = if clamped > 0i64 {
+                    if modes.app_cursor { "\x1bOA" } else { "\x1b[A" }
+                } else {
+                    if modes.app_cursor { "\x1bOB" } else { "\x1b[B" }
+                }
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * 3u64)
+                let i: u64 = 0u64
+                while i < count {
+                    out.push_str(seq)
+                    i += 1u64
+                }
+                if out.len() > 0u64 {
+                    actions.push(PaneAction.SendBytes(move out))
+                }
+                return
+            }
+            let before: u64 = state.term.viewport_offset()
+            state.term.scroll(vt.ScrollTarget.Delta(clamped))
+            if state.term.viewport_offset() != before {
+                state.hover = .None
+                state.compress_pending = true
+                se_request_snapshot(mut state)
+            }
+        }
+        .Resize { width_pt, height_pt } => {
+            se_handle_resize(mut state, width_pt, height_pt, now_ns)
+        }
+        .Paste(text) => {
+            se_note_activity(mut state, now_ns)
+            if text.len() == 0u64 {
+                actions.push(PaneAction.RequestPaste)
+                return
+            }
+            if state.overlay is Overlay.Find(_) {
+                let cur: str = match state.overlay {
+                    .Find(fb) => fb.query.clone(),
+                    _ => "",
+                }
+                state.set_find_query(std.text.concat(cur, text))
+                return
+            }
+            // When bracketed paste is off, strip trailing `\r`/`\n` before safety inspection so a
+            // copied single line like `"echo hi\n"` becomes `"echo hi"` without immediately executing
+            // or popping a confirmation dialog. Internal newlines, C0/C1 control bytes, and
+            // embedded `ESC[201~` still open `SafePaste`, and `confirm_paste` strips trailing
+            // `\r`/`\n` again when `!bracketed_paste`.
+            let bracketed: bool = state.term.modes().bracketed_paste
+            let candidate: str = if bracketed { text.clone() } else { se_strip_trailing_newlines(text) }
+            match vt.check_paste(candidate) {
+                .Safe => {
+                    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                    vt.encode_paste_into(candidate, bracketed, mut out)
+                    if out.len() > 0u64 {
+                        actions.push(PaneAction.SendBytes(move out))
+                    }
+                }
+                .Unsafe { has_newline: _, has_control, has_bracket_end } => {
+                    se_open_safepaste(mut state, text, has_control, has_bracket_end)
+                }
+            }
+        }
+        .Copy => {
+            let selected: str = se_current_selected_text(state)
+            if selected.len() > 0u64 {
+                actions.push(PaneAction.CopyText(selected))
+            }
+        }
+        .OpenFind => {
+            se_note_activity(mut state, now_ns)
+            let case_sensitive: bool = match state.overlay {
+                .Find(fb) => fb.case_sensitive,
+                _ => false,
+            }
+            let selected: str = se_prefill_selected_text(state)
+            if se_is_prefillable_find_query(selected) {
+                if state.sync_hold_since_ns is .Some(_) {
+                    state.find_dirty = true
+                    state.find_dirty_since_ns = now_ns
+                    state.overlay = Overlay.Find(FindBar {
+                        query: move selected,
+                        matches: Vec.new<vt.SearchMatch>(),
+                        active: 0u64,
+                        case_sensitive,
+                    })
+                } else {
+                    let matches: Vec<vt.SearchMatch> = se_run_search(state.term, selected, case_sensitive)
+                    let anchor_pos: Option<(u64, u64)> = match state.selection {
+                        .Some(sel) => {
+                            let (sa, _) = sel.ordered()
+                            .Some((sa.abs_row, sa.col))
+                        }
+                        .None => .None,
+                    }
+                    let active: u64 = se_pick_active_match(matches.view_of(), anchor_pos)
+                    state.find_dirty = false
+                    state.deferred_find_flush = false
+                    state.overlay = Overlay.Find(FindBar {
+                        query: move selected,
+                        matches: move matches,
+                        active,
+                        case_sensitive,
+                    })
+                }
+            } else {
+                state.find_dirty = false
+                state.deferred_find_flush = false
+                state.overlay = Overlay.Find(FindBar {
+                    query: "",
+                    matches: Vec.new<vt.SearchMatch>(),
+                    active: 0u64,
+                    case_sensitive,
+                })
+            }
+            state.dirty = true
+        }
+        .CloseOverlay => {
+            state.cancel_overlay()
+        }
+        .JumpPrompt(dir) => {
+            let cur_top: u64 = se_viewport_abs_row(state, 0u64)
+            let target: Option<u64> = if dir < 0i64 {
+                state.term.prev_prompt_row(cur_top)
+            } else {
+                state.term.next_prompt_row(cur_top)
+            }
+            if target is .Some(abs_r) {
+                se_scroll_to_top_abs_row(mut state, abs_r)
+                state.compress_pending = true
+                se_request_snapshot(mut state)
+            }
+        }
+    }
+}
+
+/// Marks an active `SafePaste` overlay as presented so a subsequent `Enter` can confirm it.
+/// Call right after submitting a frame containing the current pane state.
+pub fn PaneState.mark_presented(mut state: PaneState) {
+    let needs_mark: bool = match state.overlay {
+        .SafePaste(prompt) => !prompt.presented,
+        _ => false,
+    }
+    if !needs_mark {
+        return
+    }
+    let prev: Overlay = std.mem.replace(mut state.overlay, Overlay.None)
+    match move prev {
+        .SafePaste(prompt) => {
+            state.overlay = Overlay.SafePaste(SafePastePrompt {
+                text: prompt.text,
+                line_count: prompt.line_count,
+                has_control: prompt.has_control,
+                has_bracket_end: prompt.has_bracket_end,
+                presented: true,
+            })
+        }
+        other => {
+            state.overlay = move other
+        }
+    }
+}
+
+/// Approves the active `SafePaste` overlay, sending encoded bytes to the transport.
+pub fn PaneState.confirm_paste(mut state: PaneState, mut actions: Vec<PaneAction>) {
+    let prev: Overlay = std.mem.replace(mut state.overlay, Overlay.None)
+    match move prev {
+        .SafePaste(prompt) => {
+            se_flush_safepaste_deferred(mut state, mut actions, true)
+            let bracketed: bool = state.term.modes().bracketed_paste
+            let payload: str = if bracketed { prompt.text } else { se_strip_trailing_newlines(prompt.text) }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            vt.encode_paste_into(payload, bracketed, mut out)
+            if out.len() > 0u64 {
+                actions.push(PaneAction.SendBytes(move out))
+            }
+            state.dirty = true
+        }
+        other => {
+            state.overlay = move other
+        }
+    }
+}
+
+/// Dismisses any active overlay without sending bytes immediately. Any deferred `SafePaste`
+/// focus/mouse reconciliation is emitted by the next `handle_input` or `tick`; closing via
+/// `confirm_paste`, `Escape`, or `CloseOverlay` flushes immediately.
+pub fn PaneState.cancel_overlay(mut state: PaneState) {
+    state.find_dirty = false
+    state.deferred_find_flush = false
+    state.safepaste_held_mouse = .None
+    if !(state.overlay is Overlay.None) {
+        state.overlay = Overlay.None
+        state.dirty = true
+    }
+}
+
+/// Replaces the active find query (opening the find bar if closed) and scrolls to the first match.
+/// While DEC 2026 synchronized output is holding the snapshot, the search and scroll are deferred
+/// until the snapshot publishes so live unpublished text is neither matched nor scrolled to.
+/// A no-op while `Overlay.SafePaste(_)` is open: leaves the find query and `dirty` unchanged.
+pub fn PaneState.set_find_query(mut state: PaneState, query: str) {
+    if state.overlay is Overlay.SafePaste(_) {
+        return
+    }
+    let case_sensitive: bool = match state.overlay {
+        .Find(fb) => fb.case_sensitive,
+        _ => false,
+    }
+    if state.sync_hold_since_ns is .Some(_) {
+        state.find_dirty = true
+        state.overlay = Overlay.Find(FindBar {
+            query: query.clone(),
+            matches: Vec.new<vt.SearchMatch>(),
+            active: 0u64,
+            case_sensitive,
+        })
+        state.dirty = true
+        return
+    }
+    let matches: Vec<vt.SearchMatch> = se_run_search(state.term, query, case_sensitive)
+    let first_row: Option<u64> = if matches.len() > 0u64 { .Some(matches[0u64].abs_row) } else { .None }
+    state.find_dirty = false
+    state.deferred_find_flush = false
+    state.overlay = Overlay.Find(FindBar {
+        query: query.clone(),
+        matches: move matches,
+        active: 0u64,
+        case_sensitive,
+    })
+    if first_row is .Some(abs_r) {
+        se_ensure_abs_row_visible(mut state, abs_r)
+        se_request_snapshot(mut state)
+    } else {
+        state.dirty = true
+    }
+}
+
+/// Toggles case sensitivity on the active find bar and refreshes its match list (deferred while
+/// DEC 2026 synchronized output is holding the snapshot).
+pub fn PaneState.toggle_find_case(mut state: PaneState) {
+    let prev: Overlay = std.mem.replace(mut state.overlay, Overlay.None)
+    match move prev {
+        .Find(fb) => {
+            let next_cs: bool = !fb.case_sensitive
+            if state.sync_hold_since_ns is .Some(_) {
+                state.find_dirty = true
+                state.overlay = Overlay.Find(FindBar {
+                    query: fb.query,
+                    matches: Vec.new<vt.SearchMatch>(),
+                    active: 0u64,
+                    case_sensitive: next_cs,
+                })
+                state.dirty = true
+                return
+            }
+            let matches: Vec<vt.SearchMatch> = se_run_search(state.term, fb.query, next_cs)
+            let first_row: Option<u64> = if matches.len() > 0u64 { .Some(matches[0u64].abs_row) } else { .None }
+            state.find_dirty = false
+            state.deferred_find_flush = false
+            state.overlay = Overlay.Find(FindBar {
+                query: fb.query,
+                matches: move matches,
+                active: 0u64,
+                case_sensitive: next_cs,
+            })
+            if first_row is .Some(abs_r) {
+                se_ensure_abs_row_visible(mut state, abs_r)
+                se_request_snapshot(mut state)
+            } else {
+                state.dirty = true
+            }
+        }
+        other => {
+            state.find_dirty = false
+            state.deferred_find_flush = false
+            state.overlay = move other
+        }
+    }
+}
+
+/// Advances (`dir >= 0`) or rewinds (`dir < 0`) the active find match with wrap-around.
+pub fn PaneState.find_next(mut state: PaneState, dir: i64) {
+    if state.find_dirty && (state.sync_hold_since_ns is .None) {
+        se_refresh_find_if_open(mut state)
+        state.find_dirty = false
+        state.deferred_find_flush = false
+    }
+    let prev: Overlay = std.mem.replace(mut state.overlay, Overlay.None)
+    match move prev {
+        .Find(fb) => {
+            let n: u64 = fb.matches.len()
+            if n == 0u64 {
+                state.overlay = Overlay.Find(FindBar {
+                    query: fb.query,
+                    matches: fb.matches,
+                    active: 0u64,
+                    case_sensitive: fb.case_sensitive,
+                })
+                return
+            }
+            let cur: u64 = if fb.active >= n { 0u64 } else { fb.active }
+            let next_active: u64 = if dir < 0i64 {
+                (cur + n - 1u64) % n
+            } else {
+                (cur + 1u64) % n
+            }
+            let target_row: u64 = fb.matches[next_active].abs_row
+            state.overlay = Overlay.Find(FindBar {
+                query: fb.query,
+                matches: fb.matches,
+                active: next_active,
+                case_sensitive: fb.case_sensitive,
+            })
+            se_ensure_abs_row_visible(mut state, target_row)
+            se_request_snapshot(mut state)
+        }
+        other => {
+            state.overlay = move other
+        }
+    }
+}
+
+priv fn se_edge_scroll_lines(depth: f32) -> u64 {
+    let scaled: u64 = if depth >= 0.67 {
+        3u64
+    } else if depth >= 0.33 {
+        2u64
+    } else {
+        1u64
+    }
+    if scaled > EDGE_SCROLL_MAX_LINES { EDGE_SCROLL_MAX_LINES } else { scaled }
+}
+
+priv fn se_step_edge_scroll(mut state: PaneState, now_ns: u64) {
+    if state.sync_hold_since_ns is .Some(_) || state.term.is_alt_screen() || (state.overlay is Overlay.SafePaste(_)) {
+        return
+    }
+    let DragState.LocalSelecting { anchor, anchor_row_id, screen, kind, moved, drag_moved_ptr } = state.drag else {
+        return
+    }
+    if !moved || !drag_moved_ptr {
+        return
+    }
+    if state.term.modes().screen != screen {
+        return
+    }
+    let y: f32 = state.drag_last_y_pt
+    let vh: f32 = state.view_h_pt
+    if !std.f32.is_finite(y) || !std.f32.is_finite(vh) || !(vh > 0.0) {
+        return
+    }
+    let half_h: f32 = vh * 0.5
+    let margin: f32 = if half_h < EDGE_SCROLL_MARGIN_PT { half_h } else { EDGE_SCROLL_MARGIN_PT }
+    if !(margin > 0.0) {
+        return
+    }
+    let scroll_up: bool = y < margin
+    let scroll_down: bool = !scroll_up && y > vh - margin
+    if !scroll_up && !scroll_down {
+        return
+    }
+    let due: bool = match state.last_edge_scroll_ns {
+        .None => true,
+        .Some(prev) => now_ns >= prev && (now_ns - prev) >= EDGE_SCROLL_INTERVAL_NS,
+    }
+    if !due {
+        return
+    }
+    let depth: f32 = if scroll_up {
+        if y <= 0.0 { 1.0 } else { (margin - y) / margin }
+    } else {
+        if y >= vh { 1.0 } else { (y - (vh - margin)) / margin }
+    }
+    let lines: u64 = se_edge_scroll_lines(depth)
+    let delta: i64 = if scroll_up { lines.to_i64() } else { 0i64 - lines.to_i64() }
+    let before: u64 = state.term.viewport_offset()
+    state.term.scroll(vt.ScrollTarget.Delta(delta))
+    if state.term.viewport_offset() == before {
+        return
+    }
+    let rows: u64 = state.term.rows()
+    let edge_row: u64 = if scroll_up || rows == 0u64 { 0u64 } else { rows - 1u64 }
+    let edge_y: f32 = if scroll_up { 0.0 } else { vh }
+    let (raw_col, _) = state.metrics.hit_cell(state.drag_last_x_pt, edge_y, state.term.size())
+    let col: u64 = se_remap_col_for_size(state.term.cols(), se_term_row_line_size(state.term, edge_row), raw_col)
+    let focus_abs: u64 = se_viewport_abs_row(state, edge_row)
+    let sel: vt.Selection = vt.Selection { anchor, focus: vt.AbsPoint.new(focus_abs, col), kind }
+    state.drag = DragState.LocalSelecting {
+        anchor,
+        anchor_row_id,
+        screen,
+        kind,
+        moved: true,
+        drag_moved_ptr: true,
+    }
+    state.selection = .Some(sel)
+    state.selection_from_hold = false
+    state.held_sel_row_ids = .None
+    state.held_anchor_row_id = .None
+    state.term.set_selection(sel)
+    se_sync_sel_line_range(mut state, false)
+    se_sync_published_selection_text(mut state)
+    state.last_edge_scroll_ns = .Some(now_ns)
+    state.compress_pending = true
+    se_request_snapshot(mut state)
+}
+
+priv fn se_blink_active(state: PaneState, now_ns: u64) -> bool {
+    if !state.cursor_blink_enabled || !state.focused {
+        return false
+    }
+    let idle_elapsed: u64 = if now_ns >= state.last_activity_ns { now_ns - state.last_activity_ns } else { 0u64 }
+    idle_elapsed < se_BLINK_IDLE_STOP_NS
+}
+
+/// Advances timers: 530 ms cursor blink (stopping solid after 60 s idle), 1 s DEC 2026
+/// synchronized-output safety release, 50 ms coalesced find-bar refresh, debounced resize,
+/// drag-selection edge auto-scroll, and incremental idle scrollback compression.
+pub fn PaneState.tick(mut state: PaneState, now_ns: u64, mut actions: Vec<PaneAction>) {
+    state.last_tick_compressed = 0u64
+    se_flush_safepaste_deferred(mut state, mut actions, true)
+
+    // 1. Cursor blink.
+    let want_on: bool = if !se_blink_active(state, now_ns) {
+        true
+    } else {
+        let phase_elapsed: u64 = if now_ns >= state.blink_epoch_ns { now_ns - state.blink_epoch_ns } else { 0u64 }
+        ((phase_elapsed / se_BLINK_PERIOD_NS) % 2u64) == 0u64
+    }
+    if state.cursor_blink_on != want_on {
+        state.cursor_blink_on = want_on
+        if state.media.glyph_entries.len() > 0u64 {
+            state.media.needs_sync = true
+        }
+        state.dirty = true
+    }
+
+    // 2. DEC 2026 sync_output safety release after 1 s (or deferred dirty flush once released).
+    if state.sync_hold_since_ns is .Some(since) {
+        if now_ns >= since && (now_ns - since) >= SYNC_HOLD_MAX_NS {
+            se_refresh_snapshot(mut state)
+            se_flush_deferred_find(mut state)
+            if state.term.modes().sync_output {
+                state.sync_hold_since_ns = .Some(now_ns)
+                se_snapshot_pre_hold_selection(mut state)
+            } else {
+                state.sync_hold_since_ns = .None
+            }
+        }
+    } else if state.snap_dirty || state.deferred_find_flush {
+        state.flush_snapshot()
+    }
+
+    // 2b. Kitty animation frame advancement (only for visible animations, and paused while a
+    // DEC 2026 safety-timeout snapshot is awaiting its first GPU media sync so a due frame cannot
+    // re-dirty `snap_dirty` before the host uploads the published frame).
+    if state.media.draws.len() > 0u64 {
+        if !((state.sync_hold_since_ns is .Some(_)) && state.media.needs_sync && se_media_sync_allowed(state)) {
+            let (anim_changed, _) = state.kitty_anim.step_visible(mut state.term, state.media.draws.view_of(), now_ns)
+            if anim_changed {
+                se_request_snapshot(mut state)
+            }
+        }
+    } else if state.kitty_anim.next_deadline_ns() is .Some(_) {
+        state.kitty_anim.clear()
+    }
+
+    // 3. Coalesced find-bar re-search.
+    if state.find_dirty {
+        if !(state.overlay is Overlay.Find(_)) {
+            state.find_dirty = false
+            state.deferred_find_flush = false
+        } else if (state.sync_hold_since_ns is .None) && now_ns >= state.find_dirty_since_ns && (now_ns - state.find_dirty_since_ns) >= se_FIND_DEBOUNCE_NS {
+            se_refresh_find_if_open(mut state)
+            state.find_dirty = false
+            state.deferred_find_flush = false
+            state.dirty = true
+        }
+    }
+
+    // 4. Debounced resize.
+    if state.pending_resize is .Some(next) {
+        if state.pending_resize_at_ns is .Some(at) {
+            if now_ns >= at && (now_ns - at) >= se_RESIZE_DEBOUNCE_NS {
+                state.pending_resize = .None
+                state.pending_resize_at_ns = .None
+                se_apply_resize(mut state, next, mut actions)
+            }
+        }
+    }
+
+    // 5. Edge auto-scroll during local drag selection.
+    se_step_edge_scroll(mut state, now_ns)
+
+    // 6. Incremental idle scrollback compression (2 pages per 20 ms after 3 s idle).
+    if state.compress_pending && now_ns >= state.last_activity_ns && (now_ns - state.last_activity_ns) >= IDLE_COMPRESS_NS {
+        let can_run: bool = match state.last_compress_ns {
+            .None => true,
+            .Some(prev) => now_ns >= prev && (now_ns - prev) >= se_COMPRESS_INTERVAL_NS,
+        }
+        if can_run {
+            let report: vt.CompressReport = state.term.compress_cold_scrollback(se_COMPRESS_BATCH_PAGES)
+            state.last_compress_ns = .Some(now_ns)
+            state.compress_pending = report.has_more
+            state.last_tick_compressed = report.pages_compressed
+            if report.pages_compressed > 0u64 {
+                state.compressed_since_trim = true
+            }
+            if !report.has_more && state.compressed_since_trim {
+                state.compressed_since_trim = false
+                let _ = std.mem.trim_heap()
+            }
+        }
+    }
+}
+
+/// Allows GPU media sync when DEC 2026 is inactive, or while the live Kitty and glyph stores still
+/// match the published `MediaSnapshot` (e.g. after a DEC 2026 1 s safety-timeout publish even if
+/// plain text later arrived and set `snap_dirty`), so syncing never tears against held media state.
+priv fn se_media_sync_allowed(state: PaneState) -> bool {
+    if (state.sync_hold_since_ns is .None) && !state.snap_dirty {
+        return true
+    }
+    state.term.kitty_revision() == state.media.kitty_rev
+        && state.term.glyph_revision() == state.media.glyph_rev
+}
+
+/// Returns `true` when `state` has unresolved Kitty or custom-glyph GPU texture changes ready to sync
+/// (paused while DEC 2026 synchronized output holds an unpublished snapshot).
+pub fn PaneState.has_pending_media_sync(state: PaneState) -> bool {
+    state.media.needs_sync && se_media_sync_allowed(state)
+}
+
+priv fn se_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn se_min_opt_u64(a: Option<u64>, b: u64) -> Option<u64> {
+    match a {
+        .None => .Some(b),
+        .Some(cur) => .Some(if b < cur { b } else { cur }),
+    }
+}
+
+/// Returns the earliest monotonic deadline (in nanoseconds) at which [[PaneState.tick]] has work
+/// to perform, or `None` when no timer is active. Covers cursor blink (and its 60 s solid-on stop),
+/// DEC 2026 sync-hold safety release, deferred snapshot/find flushes, visible Kitty animations,
+/// debounced find-bar refresh (ignored while sync-held), debounced resize, drag-selection edge
+/// auto-scroll, and incremental idle scrollback compression. Reports an immediate deadline for
+/// unflushed `SafePaste` mouse/focus reconciliation once the dialog has closed. Pure: performs
+/// no I/O or `WindowHost` calls.
+pub fn PaneState.next_tick_deadline_ns(state: PaneState, now_ns: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+
+    // 1. Cursor blink (and returning to solid-on after blur, disable, or idle stop).
+    if !se_blink_active(state, now_ns) {
+        if !state.cursor_blink_on {
+            best = se_min_opt_u64(best, now_ns)
+        }
+    } else {
+        let phase_elapsed: u64 = if now_ns >= state.blink_epoch_ns { now_ns - state.blink_epoch_ns } else { 0u64 }
+        let want_on: bool = ((phase_elapsed / se_BLINK_PERIOD_NS) % 2u64) == 0u64
+        if state.cursor_blink_on != want_on {
+            best = se_min_opt_u64(best, now_ns)
+        } else {
+            let step_ns: u64 = se_BLINK_PERIOD_NS - (phase_elapsed % se_BLINK_PERIOD_NS)
+            let base_ns: u64 = if now_ns >= state.blink_epoch_ns { now_ns } else { state.blink_epoch_ns }
+            let next_phase: u64 = se_sat_add_u64(base_ns, step_ns)
+            let idle_stop: u64 = se_sat_add_u64(state.last_activity_ns, se_BLINK_IDLE_STOP_NS)
+            best = se_min_opt_u64(best, if idle_stop < next_phase { idle_stop } else { next_phase })
+        }
+    }
+
+    // 2. DEC 2026 sync-hold safety release or pending deferred snapshot/find flush.
+    if state.sync_hold_since_ns is .Some(since) {
+        best = se_min_opt_u64(best, se_sat_add_u64(since, SYNC_HOLD_MAX_NS))
+    } else if state.has_pending_snapshot() {
+        best = se_min_opt_u64(best, now_ns)
+    }
+
+    // 2a. Unflushed SafePaste mouse/focus reconciliation once the dialog has closed.
+    if !(state.overlay is Overlay.SafePaste(_))
+        && (state.safepaste_focus_pending || (state.safepaste_mouse_release is .Some(_)))
+    {
+        best = se_min_opt_u64(best, now_ns)
+    }
+
+    // 2b. Visible Kitty animations (paused while a held snapshot awaits its first GPU media sync).
+    if state.media.draws.len() > 0u64 {
+        if !((state.sync_hold_since_ns is .Some(_)) && state.media.needs_sync && se_media_sync_allowed(state)) {
+            if state.kitty_anim.next_deadline_ns() is .Some(anim_dl) {
+                best = se_min_opt_u64(best, anim_dl)
+            }
+        }
+    } else if state.kitty_anim.next_deadline_ns() is .Some(_) {
+        best = se_min_opt_u64(best, now_ns)
+    }
+
+    // 3. Coalesced find-bar re-search (skipped while sync-held; stale flag cleared immediately).
+    if state.find_dirty {
+        if !(state.overlay is Overlay.Find(_)) {
+            best = se_min_opt_u64(best, now_ns)
+        } else if state.sync_hold_since_ns is .None {
+            best = se_min_opt_u64(best, se_sat_add_u64(state.find_dirty_since_ns, se_FIND_DEBOUNCE_NS))
+        }
+    }
+
+    // 4. Debounced resize.
+    if (state.pending_resize is .Some(_)) && (state.pending_resize_at_ns is .Some(at)) {
+        best = se_min_opt_u64(best, se_sat_add_u64(at, se_RESIZE_DEBOUNCE_NS))
+    }
+
+    // 5. Drag-selection edge auto-scroll.
+    if (state.sync_hold_since_ns is .None) && !state.term.is_alt_screen() && !(state.overlay is Overlay.SafePaste(_)) {
+        if state.drag is DragState.LocalSelecting { screen, moved: true, drag_moved_ptr: true, .. } {
+            if state.term.modes().screen == screen {
+                let y: f32 = state.drag_last_y_pt
+                let vh: f32 = state.view_h_pt
+                if std.f32.is_finite(y) && std.f32.is_finite(vh) && vh > 0.0 {
+                    let half_h: f32 = vh * 0.5
+                    let margin: f32 = if half_h < EDGE_SCROLL_MARGIN_PT { half_h } else { EDGE_SCROLL_MARGIN_PT }
+                    let scroll_up: bool = margin > 0.0 && y < margin
+                    let scroll_down: bool = margin > 0.0 && !scroll_up && y > vh - margin
+                    let cur_off: u64 = state.term.viewport_offset()
+                    let can_scroll: bool = (scroll_up && cur_off < state.term.scrollback_len()) || (scroll_down && cur_off > 0u64)
+                    if can_scroll {
+                        let scroll_dl: u64 = match state.last_edge_scroll_ns {
+                            .None => now_ns,
+                            .Some(prev) => se_sat_add_u64(prev, EDGE_SCROLL_INTERVAL_NS),
+                        }
+                        best = se_min_opt_u64(best, scroll_dl)
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Incremental idle scrollback compression.
+    if state.compress_pending {
+        let idle_at: u64 = se_sat_add_u64(state.last_activity_ns, IDLE_COMPRESS_NS)
+        let cadence_at: u64 = match state.last_compress_ns {
+            .None => 0u64,
+            .Some(prev) => se_sat_add_u64(prev, se_COMPRESS_INTERVAL_NS),
+        }
+        best = se_min_opt_u64(best, if idle_at > cadence_at { idle_at } else { cadence_at })
+    }
+
+    best
+}
+/// Returns the earliest scheduled Kitty animation deadline in nanoseconds, if any.
+pub fn PaneState.next_animation_deadline_ns(state: PaneState) -> Option<u64> {
+    state.kitty_anim.next_deadline_ns()
+}
+
+/// Purely plans `Release`, `Replace`, and `Upload` GPU texture ops for the published snapshot.
+/// Deferred (no-op) while DEC 2026 synchronized output holds an unpublished snapshot.
+pub fn PaneState.plan_media_sync(mut state: PaneState, mut ops: Vec<MediaGpuOp>) {
+    if !se_media_sync_allowed(state) {
+        return
+    }
+    let before: u64 = ops.len()
+    let fb_rev_before: u64 = state.media_cache.fallback_revision()
+    let want_glyphs: Vec<WantGlyphTex> = Vec.new<WantGlyphTex>()
+    rn_collect_want_glyphs(state, mut want_glyphs)
+    ui.terminal.plan_media_sync(mut state.media_cache, state.term, state.media, want_glyphs.view_of(), mut ops)
+    if state.media_cache.fallback_revision() != fb_rev_before {
+        state.dirty = true
+    }
+    if ops.len() == before {
+        state.media.needs_sync = state.media_cache.has_deferred_pending()
+    }
+}
+
+/// Purely records host upload/replace results returned after executing `plan_media_sync` ops.
+pub fn PaneState.commit_media_sync(mut state: PaneState, results: [MediaUploadResult]) {
+    ui.terminal.commit_media_sync(mut state.media_cache, results)
+    state.media.needs_sync = state.media_cache.has_deferred_pending()
+        && (results.len() > 0u64 || state.media_cache.has_progress_deferred())
+    if results.len() > 0u64 {
+        state.dirty = true
+    }
+}
+
+/// Purely plans `Release` ops for every cached GPU texture held by `state`.
+pub fn PaneState.plan_release_media(mut state: PaneState, mut ops: Vec<MediaGpuOp>) {
+    plan_release_all(mut state.media_cache, mut ops)
+    state.media.needs_sync = state.media.draws.len() > 0u64 || state.media.glyph_entries.len() > 0u64
+}
+
+/// Synchronizes cached Kitty graphics and custom-glyph textures against `sh`.
+/// Deferred while DEC 2026 synchronized output holds the snapshot so held frames never tear.
+pub fn PaneState.sync_gpu_media(mut state: PaneState, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !state.has_pending_media_sync() {
+        return
+    }
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    state.plan_media_sync(mut ops)
+    if ops.len() == 0u64 {
+        return
+    }
+    let results: Vec<MediaUploadResult> = Vec.new<MediaUploadResult>()
+    execute_media_ops(move ops, mut sh, mut results)
+    state.commit_media_sync(results.view_of())
+    state.dirty = true
+}
+
+/// Releases every GPU texture owned by `state` from `sh` and resets cached failures/PNGs/fallbacks
+/// (call before closing or switching windows).
+pub fn PaneState.release_gpu_media(mut state: PaneState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    state.plan_release_media(mut ops)
+    if ops.len() == 0u64 {
+        return
+    }
+    let results: Vec<MediaUploadResult> = Vec.new<MediaUploadResult>()
+    execute_media_ops(move ops, mut sh, mut results)
+}

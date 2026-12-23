@@ -1,0 +1,632 @@
+namespace ui.terminal
+
+/// A link target resolved from terminal text: either a URL or a file location.
+@derive(Eq, Show)
+pub enum LinkTarget {
+    Url(str),
+    File { path: str, line: Option<u64>, col: Option<u64> },
+}
+
+/// One clickable span in a logical (soft-wrap-joined) line. Offsets are byte offsets into that
+/// logical line, so a caller maps them back to (row, col) through its wrap map.
+@derive(Eq, Show)
+pub struct DetectedLink {
+    start_byte: u64,
+    end_byte: u64,
+    target: LinkTarget,
+}
+
+/// Whether a URI scheme is safe to hand to the desktop opener. Only http, https, file and mailto
+/// are allowed, case-insensitively. Unknown schemes, shell-like schemes and control characters
+/// are rejected.
+pub fn is_safe_uri_scheme(uri: str) -> bool {
+    let n: u64 = uri.len()
+    if n == 0u64 {
+        return false
+    }
+    let scan: u64 = 0u64
+    while scan < n {
+        let b: u8 = uri.byte(scan)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        scan = scan + 1u64
+    }
+    let colon: u64 = n
+    let at: u64 = 0u64
+    while at < n {
+        if uri.byte(at) == 58u8 {
+            colon = at
+            break
+        }
+        at = at + 1u64
+    }
+    if colon == n || colon == 0u64 {
+        return false
+    }
+    let first: u8 = uri.byte(0u64)
+    if !std.text.is_ascii_alpha(first) {
+        return false
+    }
+    let k: u64 = 1u64
+    while k < colon {
+        let b: u8 = uri.byte(k)
+        if !(std.text.is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8) {
+            return false
+        }
+        k = k + 1u64
+    }
+    let scheme: view str = uri[0u64..colon]
+    std.text.eq_ignore_ascii_case(scheme, "http")
+        || std.text.eq_ignore_ascii_case(scheme, "https")
+        || std.text.eq_ignore_ascii_case(scheme, "file")
+        || std.text.eq_ignore_ascii_case(scheme, "mailto")
+}
+
+priv fn lt_hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+/// Convert an OSC 7 cwd or file URI into a plain path: file://hostname/home/alice/proj becomes
+/// /home/alice/proj, decoding all valid `%XX` UTF-8 escapes and returning `""` if the decoded bytes
+/// contain NUL, ASCII control characters, or invalid UTF-8. Plain paths pass through unchanged
+/// (returning `""` if they contain ASCII control characters).
+pub fn strip_file_uri_cwd(cwd: str) -> str {
+    let n: u64 = cwd.len()
+    if !lt_matches_at_ci(cwd, 0u64, "file://") {
+        let k: u64 = 0u64
+        while k < n {
+            let b: u8 = cwd.byte(k)
+            if b < 32u8 || b == 127u8 {
+                return ""
+            }
+            k += 1u64
+        }
+        return cwd.clone()
+    }
+    let rest: u64 = 7u64
+    let slash: u64 = n
+    let i: u64 = rest
+    while i < n {
+        if cwd.byte(i) == 47u8 {
+            slash = i
+            break
+        }
+        i = i + 1u64
+    }
+    if slash >= n {
+        return "/"
+    }
+    let rn: u64 = n - slash
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rn)
+    let j: u64 = slash
+    while j < n {
+        let b: u8 = cwd.byte(j)
+        if b < 32u8 || b == 127u8 {
+            return ""
+        }
+        if b == 37u8 && j + 2u64 < n {
+            if lt_hex_val(cwd.byte(j + 1u64)) is .Some(hi) {
+                if lt_hex_val(cwd.byte(j + 2u64)) is .Some(lo) {
+                    let decoded: u8 = (hi << 4u8) | lo
+                    if decoded < 32u8 || decoded == 127u8 {
+                        return ""
+                    }
+                    buf.push_byte(decoded)
+                    j = j + 3u64
+                    continue
+                }
+            }
+        }
+        buf.push_byte(b)
+        j = j + 1u64
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn lt_next_link(
+    line: str,
+    from: u64,
+    start_limit: u64,
+    raw_cwd: str,
+    mut cwd_cache: str,
+    mut cwd_ready: bool,
+) -> Option<DetectedLink> {
+    let n: u64 = line.len()
+    let lim: u64 = if start_limit < n { start_limit } else { n }
+    let i: u64 = from
+    while i < lim {
+        let plen: u64 = lt_url_prefix_len(line, i)
+        if plen > 0u64 && lt_url_start_ok(line, i) {
+            let end: u64 = lt_scan_url(line, i, plen)
+            if end > i {
+                let url: str = line[i..end].clone()
+                return .Some(DetectedLink {
+                    start_byte: i,
+                    end_byte: end,
+                    target: LinkTarget.Url(url),
+                })
+            }
+        } else if lt_path_char(line.byte(i)) && lt_token_start(line, i) {
+            if lt_try_file(line, i, raw_cwd, mut cwd_cache, mut cwd_ready) is .Some(link) {
+                return .Some(link)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Detect every clickable URL or file location on one logical line, appending them to out in
+/// ascending byte order with no overlaps. Relative file paths resolve against cwd.
+pub fn detect_links(line: str, cwd: str, mut out: Vec<DetectedLink>) {
+    let cwd_cache: str = ""
+    let cwd_ready: bool = false
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(link) = lt_next_link(line, i, n, cwd, mut cwd_cache, mut cwd_ready) else {
+            break
+        }
+        let end: u64 = link.end_byte
+        out.push(link)
+        i = end
+    }
+}
+
+/// The link covering byte_offset on this logical line, or None.
+pub fn detect_link_at(line: str, cwd: str, byte_offset: u64) -> Option<DetectedLink> {
+    let n: u64 = line.len()
+    if byte_offset >= n {
+        return .None
+    }
+    let cwd_cache: str = ""
+    let cwd_ready: bool = false
+    let start_limit: u64 = byte_offset + 1u64
+    let i: u64 = 0u64
+    while i < start_limit {
+        let .Some(link) = lt_next_link(line, i, start_limit, cwd, mut cwd_cache, mut cwd_ready) else {
+            return .None
+        }
+        if byte_offset < link.end_byte {
+            return .Some(link)
+        }
+        i = link.end_byte
+    }
+    .None
+}
+
+priv fn lt_matches_at_ci(s: str, at: u64, needle: str) -> bool {
+    let m: u64 = needle.len()
+    let n: u64 = s.len()
+    if at > n || m > n - at {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < m {
+        if std.text.ascii_lower(s.byte(at + k)) != std.text.ascii_lower(needle.byte(k)) {
+            return false
+        }
+        k = k + 1u64
+    }
+    true
+}
+
+priv const lt_KNOWN_EXTS: [str; 84] = [
+    "blood", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "pyi",
+    "go", "zig", "c", "h", "cc", "hh", "cpp", "hpp", "cxx", "hxx",
+    "m", "mm", "swift", "java", "kt", "kts", "scala", "cs", "fs", "rb",
+    "php", "lua", "pl", "sh", "bash", "zsh", "fish", "sql", "html", "htm",
+    "css", "scss", "less", "xml", "svg", "json", "jsonc", "yaml", "yml", "toml",
+    "ini", "cfg", "conf", "env", "md", "markdown", "txt", "rst", "adoc", "tex",
+    "csv", "tsv", "log", "lock", "diff", "patch", "nix", "ex", "exs", "erl",
+    "hs", "ml", "mli", "clj", "el", "vim", "proto", "graphql", "wgsl", "glsl",
+    "metal", "cmake", "vue", "svelte",
+]
+
+priv fn lt_has_sep_or_known_ext(raw: str) -> bool {
+    let n: u64 = raw.len()
+    let last_dot: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == 47u8 || b == 92u8 {
+            return true
+        }
+        if b == 46u8 {
+            last_dot = i
+        }
+        i += 1u64
+    }
+    if last_dot == 0u64 || last_dot + 1u64 >= n {
+        return false
+    }
+    let ext: view str = raw[(last_dot + 1u64)..n]
+    let k: u64 = 0u64
+    while k < 84u64 {
+        if std.text.eq_ignore_ascii_case(ext, lt_KNOWN_EXTS[k]) {
+            return true
+        }
+        k += 1u64
+    }
+    false
+}
+
+priv fn lt_path_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+        || b == 47u8
+        || b == 92u8
+        || b == 126u8
+        || b == 64u8
+        || b == 43u8
+        || b == 37u8
+}
+
+priv fn lt_token_start(line: str, at: u64) -> bool {
+    if at == 0u64 {
+        return true
+    }
+    let p: u8 = line.byte(at - 1u64)
+    !lt_path_char(p) && p != 58u8
+}
+
+priv fn lt_url_prefix_len(line: str, at: u64) -> u64 {
+    if lt_matches_at_ci(line, at, "https://") {
+        8u64
+    } else if lt_matches_at_ci(line, at, "http://") {
+        7u64
+    } else if lt_matches_at_ci(line, at, "file://") {
+        7u64
+    } else {
+        0u64
+    }
+}
+
+priv fn lt_url_start_ok(line: str, at: u64) -> bool {
+    if at == 0u64 {
+        return true
+    }
+    let p: u8 = line.byte(at - 1u64)
+    !(std.text.is_ascii_alnum(p) || p == 95u8 || p == 43u8)
+}
+
+priv fn lt_scan_url(line: str, start: u64, prefix_len: u64) -> u64 {
+    let n: u64 = line.len()
+    let scan_start: u64 = start + prefix_len
+    if scan_start >= n {
+        return 0u64
+    }
+    let end: u64 = n
+    let paren: u64 = 0u64
+    let brack: u64 = 0u64
+    let i: u64 = scan_start
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 96u8 || b == 124u8 {
+            end = i
+            break
+        }
+        if b == 40u8 {
+            paren = paren + 1u64
+        } else if b == 41u8 {
+            if paren == 0u64 {
+                end = i
+                break
+            }
+            paren = paren - 1u64
+        } else if b == 91u8 {
+            brack = brack + 1u64
+        } else if b == 93u8 {
+            if brack == 0u64 {
+                end = i
+                break
+            }
+            brack = brack - 1u64
+        }
+        i = i + 1u64
+    }
+    let trim_floor: u64 = start + prefix_len
+    let trimming: bool = true
+    while trimming && end > trim_floor {
+        let b: u8 = line.byte(end - 1u64)
+        if b == 46u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 33u8 || b == 63u8 || b == 39u8 || b == 34u8 || b == 62u8 {
+            end = end - 1u64
+        } else {
+            trimming = false
+        }
+    }
+    if end <= trim_floor {
+        return 0u64
+    }
+    end
+}
+
+priv fn lt_try_file(line: str, start: u64, raw_cwd: str, mut cwd_cache: str, mut cwd_ready: bool) -> Option<DetectedLink> {
+    if std.text.matches_at(line, start, "File \"") {
+        match lt_parse_traceback(line, start, raw_cwd, mut cwd_cache, mut cwd_ready) {
+            .Some(link) => {
+                return .Some(link)
+            }
+            .None => {}
+        }
+    }
+    let j: u64 = lt_path_end(line, start)
+    if j <= start {
+        return .None
+    }
+    let n: u64 = line.len()
+    if j >= n {
+        return .None
+    }
+    let sep: u8 = line.byte(j)
+    if sep != 40u8 && sep != 58u8 {
+        return .None
+    }
+    let raw: view str = line[start..j]
+    if !lt_path_ok(raw) {
+        return .None
+    }
+    if sep == 40u8 {
+        return lt_parse_paren_suffix(line, start, j, line[start..j].clone(), raw_cwd, mut cwd_cache, mut cwd_ready)
+    }
+    lt_parse_colon_suffix(line, start, j, line[start..j].clone(), raw_cwd, mut cwd_cache, mut cwd_ready)
+}
+
+priv fn lt_path_end(line: str, start: u64) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = start
+    let scanning: bool = true
+    while i < n && scanning {
+        let b: u8 = line.byte(i)
+        if lt_path_char(b) {
+            i = i + 1u64
+        } else if b == 58u8 && i == start + 1u64 && std.text.is_ascii_alpha(line.byte(start)) && i + 1u64 < n && (line.byte(i + 1u64) == 92u8 || line.byte(i + 1u64) == 47u8) {
+            i = i + 1u64
+        } else {
+            scanning = false
+        }
+    }
+    i
+}
+
+priv fn lt_path_ok(raw: str) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    let last: u8 = raw.byte(n - 1u64)
+    if last == 47u8 || last == 92u8 {
+        return false
+    }
+    let all_digits: bool = true
+    let has_anchor: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        if !std.text.is_ascii_digit(b) {
+            all_digits = false
+        }
+        if std.text.is_ascii_alpha(b) || b == 47u8 || b == 92u8 || b == 95u8 || b == 126u8 || b == 46u8 {
+            has_anchor = true
+        }
+        i = i + 1u64
+    }
+    if all_digits || !has_anchor {
+        return false
+    }
+    if raw.len() == 1u64 && raw.byte(0u64) == 46u8 {
+        return false
+    }
+    if raw.len() == 2u64 && raw.byte(0u64) == 46u8 && raw.byte(1u64) == 46u8 {
+        return false
+    }
+    true
+}
+
+priv fn lt_read_number(s: str, at: u64) -> Option<(u64, u64)> {
+    let n: u64 = s.len()
+    if at >= n || !std.text.is_ascii_digit(s.byte(at)) {
+        return .None
+    }
+    let v: u64 = 0u64
+    let count: u64 = 0u64
+    let i: u64 = at
+    while i < n && std.text.is_ascii_digit(s.byte(i)) {
+        count = count + 1u64
+        if count > 18u64 {
+            return .None
+        }
+        v = v * 10u64 + (s.byte(i) - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some((v, i))
+}
+
+priv fn lt_parse_colon_suffix(line: str, start: u64, j: u64, raw: str, raw_cwd: str, mut cwd_cache: str, mut cwd_ready: bool) -> Option<DetectedLink> {
+    let n: u64 = line.len()
+    if j >= n || line.byte(j) != 58u8 {
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(raw, "http") || std.text.eq_ignore_ascii_case(raw, "https") || std.text.eq_ignore_ascii_case(raw, "file") {
+        return .None
+    }
+    if !lt_has_sep_or_known_ext(raw) {
+        return .None
+    }
+    let after_colon: u64 = j + 1u64
+    let .Some((line_no, k1)) = lt_read_number(line, after_colon) else {
+        return .None
+    }
+    let end: u64 = k1
+    let col: Option<u64> = .None
+    if end < n && line.byte(end) == 58u8 {
+        match lt_read_number(line, end + 1u64) {
+            .Some((col_no, k2)) => {
+                col = .Some(col_no)
+                end = k2
+            }
+            .None => {
+                // Allow a trailing diagnostic colon like `src/a.c:12: error` or end-of-line `src/a.c:12:`.
+                if end + 1u64 < n && line.byte(end + 1u64) > 32u8 {
+                    return .None
+                }
+            }
+        }
+    }
+    if end < n {
+        let b: u8 = line.byte(end)
+        if lt_path_char(b) {
+            return .None
+        }
+        if b == 58u8 && end + 1u64 < n && line.byte(end + 1u64) > 32u8 {
+            return .None
+        }
+    }
+    let resolved: str = lt_resolve(raw_cwd, mut cwd_cache, mut cwd_ready, raw)
+    .Some(DetectedLink {
+        start_byte: start,
+        end_byte: end,
+        target: LinkTarget.File { path: resolved, line: .Some(line_no), col },
+    })
+}
+
+priv fn lt_parse_paren_suffix(line: str, start: u64, j: u64, raw: str, raw_cwd: str, mut cwd_cache: str, mut cwd_ready: bool) -> Option<DetectedLink> {
+    if !lt_has_sep_or_known_ext(raw) {
+        return .None
+    }
+    let n: u64 = line.len()
+    let k: u64 = j + 1u64
+    let .Some((line_no, k1)) = lt_read_number(line, k) else {
+        return .None
+    }
+    let end: u64 = lt_skip_spaces(line, k1)
+    let col: Option<u64> = .None
+    if end < n && line.byte(end) == 44u8 {
+        let after_comma: u64 = lt_skip_spaces(line, end + 1u64)
+        let .Some((col_no, k2)) = lt_read_number(line, after_comma) else {
+            return .None
+        }
+        col = .Some(col_no)
+        end = lt_skip_spaces(line, k2)
+    }
+    if end >= n || line.byte(end) != 41u8 {
+        return .None
+    }
+    end = end + 1u64
+    if end < n && std.text.is_ascii_alnum(line.byte(end)) {
+        return .None
+    }
+    let resolved: str = lt_resolve(raw_cwd, mut cwd_cache, mut cwd_ready, raw)
+    .Some(DetectedLink {
+        start_byte: start,
+        end_byte: end,
+        target: LinkTarget.File { path: resolved, line: .Some(line_no), col },
+    })
+}
+
+priv fn lt_parse_traceback(line: str, start: u64, raw_cwd: str, mut cwd_cache: str, mut cwd_ready: bool) -> Option<DetectedLink> {
+    let n: u64 = line.len()
+    let q_start: u64 = start + 6u64
+    let q_end: u64 = q_start
+    while q_end < n && line.byte(q_end) != 34u8 {
+        let b: u8 = line.byte(q_end)
+        if b < 32u8 || b == 127u8 {
+            return .None
+        }
+        q_end = q_end + 1u64
+    }
+    if q_end >= n || q_end <= q_start {
+        return .None
+    }
+    let raw: view str = line[q_start..q_end]
+    if !lt_path_ok(raw) {
+        return .None
+    }
+    let after_quote: u64 = q_end + 1u64
+    if !std.text.matches_at(line, after_quote, ", line ") {
+        return .None
+    }
+    let digits_at: u64 = after_quote + 7u64
+    let .Some((line_no, k1)) = lt_read_number(line, digits_at) else {
+        return .None
+    }
+    let resolved: str = lt_resolve(raw_cwd, mut cwd_cache, mut cwd_ready, line[q_start..q_end].clone())
+    .Some(DetectedLink {
+        start_byte: start,
+        end_byte: k1,
+        target: LinkTarget.File { path: resolved, line: .Some(line_no), col: .None },
+    })
+}
+
+priv fn lt_skip_spaces(line: str, at: u64) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = at
+    while i < n && line.byte(i) == 32u8 {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn lt_dot_slash_prefix(raw: str) -> u64 {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while n - i > 2u64 && raw.byte(i) == 46u8 && raw.byte(i + 1u64) == 47u8 {
+        i = i + 2u64
+    }
+    i
+}
+
+priv fn lt_normalize_cwd(cwd: str) -> str {
+    let stripped: str = strip_file_uri_cwd(cwd)
+    let start: u64 = lt_dot_slash_prefix(stripped)
+    let end: u64 = stripped.len()
+    while end > start + 1u64 && stripped.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    stripped[start..end].clone()
+}
+
+priv fn lt_resolve(raw_cwd: str, mut cwd_cache: str, mut cwd_ready: bool, raw: str) -> str {
+    let n: u64 = raw.len()
+    let start: u64 = lt_dot_slash_prefix(raw)
+    let clean: view str = raw[start..n]
+    if clean.len() == 0u64 {
+        return raw.clone()
+    }
+    if clean.byte(0u64) == 47u8 || clean.byte(0u64) == 92u8 || clean.byte(0u64) == 126u8 {
+        return raw[start..n].clone()
+    }
+    if clean.len() >= 3u64 && std.text.is_ascii_alpha(clean.byte(0u64)) && clean.byte(1u64) == 58u8 && (clean.byte(2u64) == 92u8 || clean.byte(2u64) == 47u8) {
+        return raw[start..n].clone()
+    }
+    if !cwd_ready {
+        cwd_cache = lt_normalize_cwd(raw_cwd)
+        cwd_ready = true
+    }
+    let end: u64 = cwd_cache.len()
+    if end == 0u64 {
+        return raw[start..n].clone()
+    }
+    if end == 1u64 && cwd_cache.byte(0u64) == 47u8 {
+        return std.text.concat("/", clean)
+    }
+    let out: str = std.text.with_capacity(end + 1u64 + clean.len())
+    out.push(cwd_cache)
+    out.push("/")
+    out.push(clean)
+    out
+}

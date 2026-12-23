@@ -1,0 +1,15 @@
+/// `ui.inbox.darwin`: pure-Blood Darwin main-queue completion adapter over `ui.inbox` and `objc`.
+/// Stages POD `(Ticket, Outcome)` completions in a bounded mutex-guarded ring and schedules a
+/// single coalesced wakeup on Darwin's main dispatch queue via `objc.dispatch_async_main_f`.
+Package {
+    name: "ui.inbox.darwin"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "ui.inbox" }
+        Dep { name: "objc", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["blood_ui_inbox_darwin_*"]
+    }
+}

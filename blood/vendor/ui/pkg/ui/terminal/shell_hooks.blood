@@ -1,0 +1,329 @@
+/// Opt-in, idempotent shell integration scripts emitting `OSC 133` prompt/command marks and
+/// `OSC 7` / `OSC 9;9` current-working-directory updates (`namespace ui.terminal`).
+namespace ui.terminal
+
+/// Target interactive shell for `shell_integration_script`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ShellKind {
+    Zsh,
+    Bash,
+    Fish,
+    PowerShell,
+    Cmd,
+}
+
+priv fn sh_zsh_script() -> str {
+    r##"# Blood terminal shell integration (Zsh)
+[[ -n "${__BLOOD_TERM_INTEGRATION:-}" ]] && return 0
+__BLOOD_TERM_INTEGRATION=1
+__blood_term_cmd_ran=0
+
+__blood_term_urlencode() {
+    emulate -L zsh
+    setopt no_multibyte
+    local s="$1" i=1 len=${#1} ch hex out=""
+    while (( i <= len )); do
+        ch="${s[$i]}"
+        case "$ch" in
+            [a-zA-Z0-9./_~:-]) out+="$ch" ;;
+            *) printf -v hex '%%%02X' "'$ch"; out+="$hex" ;;
+        esac
+        (( i++ ))
+    done
+    printf '%s' "$out"
+}
+
+__blood_term_precmd() {
+    local bt_status=$?
+    if (( __blood_term_cmd_ran )); then
+        printf '\033]133;D;%d\007' "$bt_status"
+        __blood_term_cmd_ran=0
+    fi
+    local bt_host="${HOST:-localhost}"
+    local bt_pwd
+    bt_pwd="$(__blood_term_urlencode "$PWD")"
+    printf '\033]7;file://%s%s\007' "$bt_host" "$bt_pwd"
+    printf '\033]133;A\007'
+    case "$PROMPT" in
+        *'133;B'*) ;;
+        *) PROMPT="${PROMPT}%{"$'\033]133;B\007'"%}" ;;
+    esac
+}
+
+__blood_term_preexec() {
+    __blood_term_cmd_ran=1
+    printf '\033]133;C\007'
+}
+
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd __blood_term_precmd
+add-zsh-hook preexec __blood_term_preexec
+"##
+}
+
+priv fn sh_bash_script() -> str {
+    r##"# Blood terminal shell integration (Bash)
+[ -n "${__BLOOD_TERM_INTEGRATION:-}" ] && return 0
+__BLOOD_TERM_INTEGRATION=1
+__blood_term_in_cmd=0
+__blood_term_ready=0
+__blood_term_in_preexec=0
+__blood_term_prev_debug=""
+
+__blood_term_ret() {
+    return "$1"
+}
+
+__blood_term_urlencode() {
+    local LC_ALL=C
+    local s="$1" len i __bt_c __bt_b __bt_hex out=""
+    len=${#s}
+    for (( i = 0; i < len; i++ )); do
+        __bt_c="${s:i:1}"
+        case "$__bt_c" in
+            [a-zA-Z0-9./_~:-]) out+="$__bt_c" ;;
+            *)
+                printf -v __bt_b '%d' "'$__bt_c"
+                if (( __bt_b < 0 )); then __bt_b=$(( __bt_b + 256 )); fi
+                printf -v __bt_hex '%%%02X' "$__bt_b"
+                out+="$__bt_hex"
+                ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+__blood_term_precmd() {
+    local __bt_st=$?
+    __blood_term_in_preexec=1
+    unset __bt_ps
+    __blood_term_ready=0
+    if [ "${__blood_term_in_cmd:-0}" -eq 1 ]; then
+        printf '\033]133;D;%d\007' "$__bt_st"
+        __blood_term_in_cmd=0
+    fi
+    local bt_host="${HOSTNAME:-localhost}"
+    local bt_pwd
+    bt_pwd="$(__blood_term_urlencode "$PWD")"
+    printf '\033]7;file://%s%s\007' "$bt_host" "$bt_pwd"
+    printf '\033]133;A\007'
+    case "${PS1:-}" in
+        *'133;B'*) ;;
+        *) PS1="${PS1:-}\[\033]133;B\007\]" ;;
+    esac
+    __blood_term_in_preexec=0
+    return "$__bt_st"
+}
+
+__blood_term_arm() {
+    local __bt_st=$?
+    __blood_term_in_preexec=1
+    __blood_term_ready=1
+    __blood_term_in_preexec=0
+    return "$__bt_st"
+}
+
+__blood_term_record_prev() {
+    local __bt_raw="$1"
+    local __bt_cur=""
+    __blood_term_in_preexec=1
+    if [ -n "$__bt_raw" ]; then
+        __bt_extract_trap() {
+            if [ "${1:-}" = "--" ]; then
+                __bt_cur="${2:-}"
+            else
+                __bt_cur="${1:-}"
+            fi
+        }
+        eval "__bt_extract_trap ${__bt_raw#trap }"
+        unset -f __bt_extract_trap
+    fi
+    case "$__bt_cur" in
+        __blood_term_preexec) __blood_term_need_trap=0 ;;
+        "") __blood_term_prev_debug=""; __blood_term_need_trap=1 ;;
+        *) __blood_term_prev_debug="$__bt_cur"; __blood_term_need_trap=1 ;;
+    esac
+    __blood_term_in_preexec=0
+}
+
+__blood_term_run_prev() {
+    local __bt_r="$1"
+    __blood_term_ret "$__bt_r"
+    eval -- "$__blood_term_prev_debug"
+}
+
+__blood_term_preexec() {
+    local __bt_st=$?
+    local __bt_rc=0
+    if [ "${__blood_term_in_preexec:-0}" -eq 1 ]; then
+        return 0
+    fi
+    case "${BASH_COMMAND:-}" in
+        __blood_term_precmd|__blood_term_precmd\ *|__blood_term_arm|__blood_term_arm\ *|__blood_term_ret\ *|__blood_term_record_prev\ *|__blood_term_trap_sync=*|__bt_ps=*|__bt_rt=*|unset\ __bt_rt|unset\ __blood_term_need_trap|'trap '\''__blood_term_preexec'\'' DEBUG'|'['\ '"${__blood_term_trap_sync:-0}"'*|'['\ '"${__blood_term_need_trap:-0}"'*) return 0 ;;
+    esac
+    __blood_term_in_preexec=1
+    if [ -n "${__blood_term_prev_debug:-}" ]; then
+        __blood_term_run_prev "$__bt_st"
+        __bt_rc=$?
+    fi
+    if [ "${__blood_term_ready:-0}" -eq 1 ] && [ "${__blood_term_in_cmd:-0}" -eq 0 ]; then
+        __blood_term_ready=0
+        __blood_term_in_cmd=1
+        printf '\033]133;C\007'
+    fi
+    __blood_term_in_preexec=0
+    return "$__bt_rc"
+}
+
+# Defer DEBUG trap capture/install to the first top-level PROMPT_COMMAND entry: inside `. file`
+# without `functrace`, Bash 3.2 and 5.x both hide an existing top-level DEBUG trap from `trap -p`
+# (and 3.2 restores it on return while 5.x overwrites it). Running before user PROMPT_COMMAND hooks
+# also lets lazy installers like bash-preexec chain us instead of being overwritten afterward.
+__blood_term_trap_sync=1
+__bt_pre_cmd='__bt_ps=$?; if [ "${__blood_term_trap_sync:-0}" -eq 1 ]; then __blood_term_trap_sync=0; __bt_rt="$(trap -p DEBUG)"; __blood_term_record_prev "$__bt_rt"; unset __bt_rt; if [ "${__blood_term_need_trap:-0}" -eq 1 ]; then trap '\''__blood_term_preexec'\'' DEBUG; fi; unset __blood_term_need_trap; fi; __blood_term_ret "$__bt_ps"; __blood_term_precmd'
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    case " ${PROMPT_COMMAND[*]} " in
+        *" __blood_term_precmd "*) ;;
+        *) PROMPT_COMMAND=("$__bt_pre_cmd" "${PROMPT_COMMAND[@]}" __blood_term_arm) ;;
+    esac
+else
+    case "${PROMPT_COMMAND:-}" in
+        *__blood_term_precmd*) ;;
+        "") PROMPT_COMMAND="$__bt_pre_cmd"$'\n'"__blood_term_arm" ;;
+        *) PROMPT_COMMAND="$__bt_pre_cmd"$'\n'"${PROMPT_COMMAND}"$'\n'"__blood_term_arm" ;;
+    esac
+fi
+unset __bt_pre_cmd
+"##
+}
+
+priv fn sh_fish_script() -> str {
+    r##"# Blood terminal shell integration (Fish)
+if set -q __BLOOD_TERM_INTEGRATION
+    return 0
+end
+set -g __BLOOD_TERM_INTEGRATION 1
+
+function __blood_term_emit_cwd --on-variable PWD
+    set -l bt_pwd (string replace -a '%2F' '/' -- (string escape --style=url -- "$PWD"))
+    printf '\033]7;file://%s%s\007' "$hostname" "$bt_pwd"
+end
+
+function __blood_term_preexec --on-event fish_preexec
+    printf '\033]133;C\007'
+end
+
+function __blood_term_postexec --on-event fish_postexec
+    set -l bt_status $status
+    printf '\033]133;D;%d\007' "$bt_status"
+end
+
+function __blood_term_restore_status
+    return $argv[1]
+end
+
+if functions -q fish_prompt; and not functions -q __blood_term_orig_fish_prompt
+    functions -c fish_prompt __blood_term_orig_fish_prompt
+    function fish_prompt
+        set -l bt_status $status
+        __blood_term_emit_cwd
+        printf '\033]133;A\007'
+        __blood_term_restore_status $bt_status
+        __blood_term_orig_fish_prompt
+        printf '\033]133;B\007'
+    end
+end
+"##
+}
+
+priv fn sh_powershell_script() -> str {
+    r##"# Blood terminal shell integration (PowerShell)
+if ($script:__BLOOD_TERM_INTEGRATION) { return }
+$script:__BLOOD_TERM_INTEGRATION = $true
+$script:__blood_term_cmd_ran = $false
+$script:__blood_term_esc = [char]27
+$script:__blood_term_bel = [char]7
+$script:__blood_term_prev_enter = $null
+$script:__blood_term_prev_enter_fn = $null
+
+if ((Test-Path function:global:prompt) -and -not (Test-Path function:global:__blood_term_orig_prompt)) {
+    Copy-Item function:global:prompt function:global:__blood_term_orig_prompt
+}
+
+if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
+    $btPrevEnter = Get-PSReadLineKeyHandler -Key Enter -ErrorAction SilentlyContinue | Select-Object -First 1
+    $btWrapEnter = $true
+    if ($null -ne $btPrevEnter) {
+        if ($null -ne $btPrevEnter.PSObject.Properties['ScriptBlock'] -and $null -ne $btPrevEnter.ScriptBlock) {
+            $script:__blood_term_prev_enter = $btPrevEnter.ScriptBlock
+        } elseif ([string]::IsNullOrEmpty($btPrevEnter.Function) -or $btPrevEnter.Function -eq 'AcceptLine') {
+            $script:__blood_term_prev_enter_fn = 'AcceptLine'
+        } elseif ($btPrevEnter.Function -eq 'ValidateAndAcceptLine') {
+            $script:__blood_term_prev_enter_fn = 'ValidateAndAcceptLine'
+        } else {
+            $btWrapEnter = $false
+        }
+    }
+    if ($btWrapEnter) {
+        Set-PSReadLineKeyHandler -Key Enter -ScriptBlock {
+            param($key, $arg)
+            $script:__blood_term_cmd_ran = $true
+            [Console]::Write("$($script:__blood_term_esc)]133;C$($script:__blood_term_bel)")
+            if ($null -ne $script:__blood_term_prev_enter) {
+                & $script:__blood_term_prev_enter $key $arg
+            } elseif ($script:__blood_term_prev_enter_fn -eq 'ValidateAndAcceptLine') {
+                [Microsoft.PowerShell.PSConsoleReadLine]::ValidateAndAcceptLine($key, $arg)
+            } else {
+                [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine($key, $arg)
+            }
+        }
+    }
+}
+
+function global:prompt {
+    $btOk = $?
+    $btCode = $LASTEXITCODE
+    $btExit = if ($btOk) { 0 } elseif ($null -ne $btCode) { $btCode } else { 1 }
+    $esc = $script:__blood_term_esc
+    $bel = $script:__blood_term_bel
+    $out = ""
+    if ($script:__blood_term_cmd_ran) {
+        $out += "${esc}]133;D;${btExit}${bel}"
+        $script:__blood_term_cmd_ran = $false
+    }
+    if ($PWD.Provider.Name -eq "FileSystem") {
+        $out += "${esc}]9;9;$($PWD.ProviderPath)${bel}"
+    }
+    $out += "${esc}]133;A${bel}"
+    if (Test-Path function:global:__blood_term_orig_prompt) {
+        $global:LASTEXITCODE = $btCode
+        $out += (& __blood_term_orig_prompt)
+    } else {
+        $out += "PS $($PWD.ProviderPath)> "
+    }
+    $out += "${esc}]133;B${bel}"
+    $out
+}
+"##
+}
+
+priv fn sh_cmd_script() -> str {
+    r##"@rem Blood terminal shell integration (cmd.exe)
+@if defined __BLOOD_TERM_INTEGRATION goto :eof
+@set "__BLOOD_TERM_INTEGRATION=1"
+@if not defined PROMPT set "PROMPT=$P$G"
+@rem cmd.exe has no native preexec hook or prompt exit-code token, so emit 133;D, 9;9, 133;A, 133;B, and 133;C via PROMPT.
+@set "PROMPT=$E]133;D$E\$E]9;9;$P$E\$E]133;A$E\%PROMPT%$E]133;B$E\$E]133;C$E\"
+"##
+}
+
+/// Returns the opt-in, double-source-safe integration script for `shell`.
+pub fn shell_integration_script(shell: ShellKind) -> str {
+    match shell {
+        .Zsh => sh_zsh_script(),
+        .Bash => sh_bash_script(),
+        .Fish => sh_fish_script(),
+        .PowerShell => sh_powershell_script(),
+        .Cmd => sh_cmd_script(),
+    }
+}

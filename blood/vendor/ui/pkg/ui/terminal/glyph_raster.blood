@@ -1,0 +1,758 @@
+/// Pure-Blood TrueType simple-`glyf` outline rasterizer for custom terminal glyphs (`ESC _ 25a1`).
+///
+/// Decodes `vt.GlyphEntry` quadratic Bezier contours (including implicit midpoints and all-off-curve
+/// contours), maps Y-up `upm` coordinates into the requested logical glyph box and `vt.LineSize`
+/// slice, and rasterizes into straight (non-premultiplied) RGBA8 using 4x4 supersampled non-zero
+/// winding scanline coverage. Also provides horizontal RLE span extraction for fallback paths.
+namespace ui.terminal
+
+/// Maximum device-pixel width or height produced by `glyph_raster_dims` and `rasterize_custom_glyph`.
+pub const GLYPH_RASTER_MAX_DIM_PX: u32 = 512u32
+
+priv const gr_MAX_SEGMENTS: u64 = 16_384u64
+priv const gr_QUAD_MAX_DEPTH: u8 = 8u8
+priv const gr_QUAD_STACK_CAP: u64 = 16u64
+priv const gr_QUAD_FLATNESS: f32 = 0.6
+priv const gr_DEFAULT_UPM: f32 = 1000.0
+priv const gr_SUBPIXELS: u32 = 4u32
+priv const gr_INIT_CROSSINGS_CAP: u64 = 32u64
+priv const gr_INIT_SPANS_CAP: u64 = 64u64
+priv const gr_MAX_RASTER_WORK: u64 = 4_000_000u64
+
+/// Rasterized custom glyph bitmap stored as straight (non-premultiplied) RGBA8 pixels,
+/// row-major top-to-bottom (`rgba.len() == width * height * 4`).
+pub struct RasterizedGlyph {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// One horizontal run of identically quantized glyph coverage in logical points relative to the
+/// glyph box origin (`x_pt`, `y_pt` top-left).
+@derive(Copy, Eq, Show)
+pub struct GlyphAlphaSpan {
+    x_pt: f32,
+    y_pt: f32,
+    w_pt: f32,
+    h_pt: f32,
+    alpha: f32,
+}
+
+@derive(Copy)
+priv struct GrPt {
+    x: f32,
+    y: f32,
+}
+
+@derive(Copy)
+priv struct GrBounds {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+@derive(Copy)
+priv struct GrScale {
+    sx: f32,
+    sy: f32,
+    rx0: f32,
+    rw: f32,
+}
+
+@derive(Copy)
+priv struct GrTransform {
+    sx: f32,
+    sy: f32,
+    ox: f32,
+    oy: f32,
+}
+
+@derive(Copy)
+priv struct GrQuad {
+    x0: f32,
+    y0: f32,
+    cx: f32,
+    cy: f32,
+    x1: f32,
+    y1: f32,
+    depth: u8,
+}
+
+@derive(Copy)
+priv struct GrEdge {
+    ey0: f32,
+    ey1: f32,
+    x_at_y0: f32,
+    inv_slope: f32,
+    dir: i32,
+}
+
+@derive(Copy)
+priv struct GrEdgeState {
+    seg_count: u64,
+    min_ey: f32,
+    max_ey: f32,
+    max_y_f: f32,
+}
+
+@derive(Copy)
+priv struct GrDirtyRange {
+    lo: u64,
+    hi: u64,
+}
+
+@inline(always)
+priv fn gr_pos_finite(v: f32) -> bool {
+    std.f32.is_finite(v) && v > 0.0
+}
+
+@inline(always)
+priv fn gr_clamp01(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0 {
+        0.0
+    } else if v >= 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+priv fn gr_dim_px(pt: f32, scale: f32) -> u32 {
+    let raw: f32 = pt * scale
+    let max_f: f32 = GLYPH_RASTER_MAX_DIM_PX.to_f32()
+    if !std.f32.is_finite(raw) || raw >= max_f {
+        return GLYPH_RASTER_MAX_DIM_PX
+    }
+    let rounded: u32 = std.f32.round(raw).to_u32()
+    if rounded < 1u32 {
+        1u32
+    } else if rounded > GLYPH_RASTER_MAX_DIM_PX {
+        GLYPH_RASTER_MAX_DIM_PX
+    } else {
+        rounded
+    }
+}
+
+/// Compute clamped device-pixel dimensions `(w, h)` in `1..=GLYPH_RASTER_MAX_DIM_PX` for a glyph box.
+/// Returns `(0, 0)` when `box_w_pt`, `box_h_pt`, or `scale_factor` is non-positive or non-finite.
+pub fn glyph_raster_dims(box_w_pt: f32, box_h_pt: f32, scale_factor: f32) -> (u32, u32) {
+    if !gr_pos_finite(box_w_pt) || !gr_pos_finite(box_h_pt) || !gr_pos_finite(scale_factor) {
+        return (0u32, 0u32)
+    }
+    (gr_dim_px(box_w_pt, scale_factor), gr_dim_px(box_h_pt, scale_factor))
+}
+
+@inline(always)
+priv fn gr_mid(a: GrPt, b: GrPt) -> GrPt {
+    GrPt { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+}
+
+@inline(always)
+priv fn gr_map_pt(xf: GrTransform, p: vt.GlyphPoint) -> GrPt {
+    GrPt {
+        x: xf.ox + p.x.to_f32() * xf.sx,
+        y: xf.oy - p.y.to_f32() * xf.sy,
+    }
+}
+
+@inline(always)
+priv fn gr_zero_quad() -> GrQuad {
+    GrQuad { x0: 0.0, y0: 0.0, cx: 0.0, cy: 0.0, x1: 0.0, y1: 0.0, depth: 0u8 }
+}
+
+priv fn gr_compute_bbox(outline: vt.GlyphOutline) -> GrBounds {
+    let hx0: i32 = outline.x_min.to_i32()
+    let hy0: i32 = outline.y_min.to_i32()
+    let hx1: i32 = outline.x_max.to_i32()
+    let hy1: i32 = outline.y_max.to_i32()
+    if hx1 > hx0 && hy1 > hy0 {
+        return GrBounds {
+            min_x: hx0.to_f32(),
+            min_y: hy0.to_f32(),
+            max_x: hx1.to_f32(),
+            max_y: hy1.to_f32(),
+        }
+    }
+    let n: u64 = outline.points.len()
+    if n == 0u64 {
+        return GrBounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+    }
+    let p0: vt.GlyphPoint = outline.points[0u64]
+    let min_x: i32 = p0.x
+    let min_y: i32 = p0.y
+    let max_x: i32 = p0.x
+    let max_y: i32 = p0.y
+    let i: u64 = 1u64
+    while i < n {
+        let p: vt.GlyphPoint = outline.points[i]
+        min_x = std.num.min<i32>(min_x, p.x)
+        min_y = std.num.min<i32>(min_y, p.y)
+        max_x = std.num.max<i32>(max_x, p.x)
+        max_y = std.num.max<i32>(max_y, p.y)
+        i += 1u64
+    }
+    GrBounds {
+        min_x: min_x.to_f32(),
+        min_y: min_y.to_f32(),
+        max_x: max_x.to_f32(),
+        max_y: max_y.to_f32(),
+    }
+}
+
+priv fn gr_compute_scale(
+    mode: vt.GlyphSizeMode,
+    inner_w: f32,
+    inner_h: f32,
+    upm: f32,
+    adv: f32,
+    lh: f32,
+    bb: GrBounds,
+) -> GrScale {
+    let bw: f32 = bb.max_x - bb.min_x
+    let bh: f32 = bb.max_y - bb.min_y
+    match mode {
+        .Height => {
+            let s: f32 = inner_h / lh
+            GrScale { sx: s, sy: s, rx0: bb.min_x, rw: bw * s }
+        },
+        .Advance => {
+            let s: f32 = inner_w / adv
+            GrScale { sx: s, sy: s, rx0: 0.0, rw: adv * s }
+        },
+        .Contain => {
+            let s: f32 = if bw > 0.0 && bh > 0.0 {
+                std.f32.min(inner_w / bw, inner_h / bh)
+            } else {
+                inner_h / upm
+            }
+            GrScale { sx: s, sy: s, rx0: bb.min_x, rw: bw * s }
+        },
+        .Cover => {
+            let s: f32 = if bw > 0.0 && bh > 0.0 {
+                std.f32.max(inner_w / bw, inner_h / bh)
+            } else {
+                inner_h / upm
+            }
+            GrScale { sx: s, sy: s, rx0: bb.min_x, rw: bw * s }
+        },
+        .Stretch => {
+            let sx: f32 = if bw > 0.0 { inner_w / bw } else { inner_w / upm }
+            let sy: f32 = if bh > 0.0 { inner_h / bh } else { inner_h / upm }
+            GrScale { sx: sx, sy: sy, rx0: bb.min_x, rw: bw * sx }
+        },
+    }
+}
+
+priv fn gr_build_transform(
+    entry: vt.GlyphEntry,
+    w_px: u32,
+    h_px: u32,
+    box_h_pt: f32,
+    ascent_pt: f32,
+    line_size: vt.LineSize,
+) -> Option<GrTransform> {
+    let w_f: f32 = w_px.to_f32()
+    let h_f: f32 = h_px.to_f32()
+    let (virt_h_px, slice_y_px): (f32, f32) = match line_size {
+        .Single | .DoubleWidth => (h_f, 0.0f32),
+        .DoubleHeightTop => ((h_px * 2u32).to_f32(), 0.0f32),
+        .DoubleHeightBottom => ((h_px * 2u32).to_f32(), h_f),
+    }
+    let pad_l: f32 = gr_clamp01(entry.pad.left) * w_f
+    let pad_r: f32 = gr_clamp01(entry.pad.right) * w_f
+    let pad_t: f32 = gr_clamp01(entry.pad.top) * virt_h_px
+    let pad_b: f32 = gr_clamp01(entry.pad.bottom) * virt_h_px
+    let inner_w: f32 = w_f - pad_l - pad_r
+    let inner_h: f32 = virt_h_px - pad_t - pad_b
+    if !(inner_w > 0.0) || !(inner_h > 0.0) {
+        return .None
+    }
+    let upm: f32 = if entry.upm > 0u32 { entry.upm.to_f32() } else { gr_DEFAULT_UPM }
+    let adv: f32 = if entry.advance_width > 0u32 { entry.advance_width.to_f32() } else { upm }
+    let lh: f32 = if entry.line_height > 0u32 { entry.line_height.to_f32() } else { upm }
+    let bb: GrBounds = gr_compute_bbox(entry.outline)
+    let sc: GrScale = gr_compute_scale(entry.size, inner_w, inner_h, upm, adv, lh, bb)
+    if !gr_pos_finite(sc.sx) || !gr_pos_finite(sc.sy) || !std.f32.is_finite(sc.rw) {
+        return .None
+    }
+    let ox: f32 = match entry.align_x {
+        .Start => pad_l - sc.rx0 * sc.sx,
+        .Center => pad_l + (inner_w - sc.rw) * 0.5 - sc.rx0 * sc.sx,
+        .End => pad_l + (inner_w - sc.rw) - sc.rx0 * sc.sx,
+    }
+    let oy_virt: f32 = match entry.align_y {
+        // `virt_ascent_pt / virt_h_pt` simplifies to `ascent_pt / box_h_pt` and avoids overflow.
+        .Baseline => pad_t + gr_clamp01(ascent_pt / box_h_pt) * inner_h,
+        .Start => pad_t + bb.max_y * sc.sy,
+        .Center => pad_t + (inner_h + (bb.min_y + bb.max_y) * sc.sy) * 0.5,
+        .End => pad_t + inner_h + bb.min_y * sc.sy,
+    }
+    let oy: f32 = oy_virt - slice_y_px
+    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) {
+        return .None
+    }
+    .Some(GrTransform { sx: sc.sx, sy: sc.sy, ox: ox, oy: oy })
+}
+
+priv fn gr_push_segment(a: GrPt, b: GrPt, mut edges: Vec<GrEdge>, mut state: GrEdgeState) {
+    if state.seg_count >= gr_MAX_SEGMENTS {
+        return
+    }
+    state.seg_count += 1u64
+    if !std.f32.is_finite(a.x) || !std.f32.is_finite(a.y)
+        || !std.f32.is_finite(b.x) || !std.f32.is_finite(b.y)
+    {
+        return
+    }
+    if a.y == b.y {
+        return
+    }
+    let edge: GrEdge = if b.y > a.y {
+        GrEdge {
+            ey0: a.y,
+            ey1: b.y,
+            x_at_y0: a.x,
+            inv_slope: (b.x - a.x) / (b.y - a.y),
+            dir: 1i32,
+        }
+    } else {
+        GrEdge {
+            ey0: b.y,
+            ey1: a.y,
+            x_at_y0: b.x,
+            inv_slope: (a.x - b.x) / (a.y - b.y),
+            dir: -1i32,
+        }
+    }
+    if edge.ey1 <= 0.0 || edge.ey0 >= state.max_y_f || !std.f32.is_finite(edge.inv_slope) {
+        return
+    }
+    if edge.ey0 < state.min_ey {
+        state.min_ey = edge.ey0
+    }
+    if edge.ey1 > state.max_ey {
+        state.max_ey = edge.ey1
+    }
+    edges.push(edge)
+}
+
+priv fn gr_flatten_quad(a: GrPt, c: GrPt, b: GrPt, mut edges: Vec<GrEdge>, mut state: GrEdgeState) {
+    if state.seg_count >= gr_MAX_SEGMENTS {
+        return
+    }
+    // Depth-bounded DFS on a binary subdivision tree holds at most `gr_QUAD_MAX_DEPTH + 1` (9) nodes.
+    let stack: [GrQuad; 16] = [gr_zero_quad(); 16]
+    stack[0u64] = GrQuad { x0: a.x, y0: a.y, cx: c.x, cy: c.y, x1: b.x, y1: b.y, depth: 0u8 }
+    let top: u64 = 1u64
+    while top > 0u64 && state.seg_count < gr_MAX_SEGMENTS {
+        top -= 1u64
+        let q: GrQuad = stack[top]
+        let dx: f32 = q.x0 - 2.0 * q.cx + q.x1
+        let dy: f32 = q.y0 - 2.0 * q.cy + q.y1
+        let flat: f32 = std.f32.abs(dx) + std.f32.abs(dy)
+        if q.depth >= gr_QUAD_MAX_DEPTH || !std.f32.is_finite(flat)
+            || flat <= gr_QUAD_FLATNESS || top + 2u64 > gr_QUAD_STACK_CAP
+        {
+            gr_push_segment(
+                GrPt { x: q.x0, y: q.y0 },
+                GrPt { x: q.x1, y: q.y1 },
+                mut edges,
+                mut state,
+            )
+        } else {
+            let m01x: f32 = (q.x0 + q.cx) * 0.5
+            let m01y: f32 = (q.y0 + q.cy) * 0.5
+            let m12x: f32 = (q.cx + q.x1) * 0.5
+            let m12y: f32 = (q.cy + q.y1) * 0.5
+            let mx: f32 = (m01x + m12x) * 0.5
+            let my: f32 = (m01y + m12y) * 0.5
+            let next_depth: u8 = q.depth + 1u8
+            stack[top] = GrQuad {
+                x0: mx,
+                y0: my,
+                cx: m12x,
+                cy: m12y,
+                x1: q.x1,
+                y1: q.y1,
+                depth: next_depth,
+            }
+            stack[top + 1u64] = GrQuad {
+                x0: q.x0,
+                y0: q.y0,
+                cx: m01x,
+                cy: m01y,
+                x1: mx,
+                y1: my,
+                depth: next_depth,
+            }
+            top += 2u64
+        }
+    }
+}
+
+priv fn gr_decode_contour(
+    points: [vt.GlyphPoint],
+    start: u64,
+    end: u64,
+    xf: GrTransform,
+    mut edges: Vec<GrEdge>,
+    mut state: GrEdgeState,
+) {
+    let first: vt.GlyphPoint = points[start]
+    let last: vt.GlyphPoint = points[end]
+    let p_first: GrPt = gr_map_pt(xf, first)
+    let p_last: GrPt = gr_map_pt(xf, last)
+    let start_pt: GrPt = p_first
+    let iter_start: u64 = start + 1u64
+    let iter_end: u64 = end
+    if !first.on_curve {
+        if last.on_curve {
+            start_pt = p_last
+            iter_start = start
+            iter_end = end - 1u64
+        } else {
+            start_pt = gr_mid(p_last, p_first)
+            iter_start = start
+            iter_end = end
+        }
+    }
+    let cur: GrPt = start_pt
+    let ctrl: GrPt = start_pt
+    let has_ctrl: bool = false
+    let i: u64 = iter_start
+    while i <= iter_end && state.seg_count < gr_MAX_SEGMENTS {
+        let raw: vt.GlyphPoint = points[i]
+        let pt: GrPt = gr_map_pt(xf, raw)
+        if raw.on_curve {
+            if has_ctrl {
+                gr_flatten_quad(cur, ctrl, pt, mut edges, mut state)
+                has_ctrl = false
+            } else {
+                gr_push_segment(cur, pt, mut edges, mut state)
+            }
+            cur = pt
+        } else if has_ctrl {
+            let m: GrPt = gr_mid(ctrl, pt)
+            gr_flatten_quad(cur, ctrl, m, mut edges, mut state)
+            cur = m
+            ctrl = pt
+        } else {
+            ctrl = pt
+            has_ctrl = true
+        }
+        i += 1u64
+    }
+    if state.seg_count < gr_MAX_SEGMENTS {
+        if has_ctrl {
+            gr_flatten_quad(cur, ctrl, start_pt, mut edges, mut state)
+        } else {
+            gr_push_segment(cur, start_pt, mut edges, mut state)
+        }
+    }
+}
+
+priv fn gr_sift_down(mut xs: Vec<f32>, mut dirs: Vec<i32>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let pick: u64 = if xs[root] < xs[child] { child } else { root }
+        if child + 1u64 < end && xs[pick] < xs[child + 1u64] {
+            pick = child + 1u64
+        }
+        if pick == root {
+            return
+        }
+        xs.swap(root, pick)
+        dirs.swap(root, pick)
+        root = pick
+    }
+}
+
+/// In-place O(n log n) heapsort over `(xs, dirs)` so reversed zigzag outlines cannot stall.
+priv fn gr_sort_crossings(mut xs: Vec<f32>, mut dirs: Vec<i32>) {
+    let n: u64 = xs.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        gr_sift_down(mut xs, mut dirs, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        xs.swap(0u64, end)
+        dirs.swap(0u64, end)
+        gr_sift_down(mut xs, mut dirs, 0u64, end)
+    }
+}
+
+@inline(always)
+priv fn gr_subpixel_ceil(v: f32, max_k: u64) -> u64 {
+    if !std.f32.is_finite(v) || v <= 0.0 {
+        return 0u64
+    }
+    let c: u64 = std.f32.ceil(v).to_u64()
+    if c > max_k { max_k } else { c }
+}
+
+priv fn gr_fill_subrow_span(
+    mut cov: Vec<u8>,
+    w_u64: u64,
+    x_lo: f32,
+    x_hi: f32,
+    mut dirty: GrDirtyRange,
+) {
+    let w_f: f32 = w_u64.to_f32()
+    if x_hi <= 0.0 || x_lo >= w_f || x_hi <= x_lo {
+        return
+    }
+    let cl: f32 = if x_lo < 0.0 { 0.0 } else { x_lo }
+    let cr: f32 = if x_hi > w_f { w_f } else { x_hi }
+    let max_k: u64 = w_u64 * gr_SUBPIXELS.to_u64()
+    // Subpixel `k` center is `(k + 0.5) * 0.25`; half-open `[cl, cr)` holds iff `4*cl - 0.5 <= k < 4*cr - 0.5`.
+    let k_start: u64 = gr_subpixel_ceil(cl * 4.0 - 0.5, max_k)
+    let k_end: u64 = gr_subpixel_ceil(cr * 4.0 - 0.5, max_k)
+    if k_start >= k_end {
+        return
+    }
+    let p0: u64 = k_start >> 2u64
+    let r0: u64 = k_start & 3u64
+    let p1: u64 = k_end >> 2u64
+    let r1: u64 = k_end & 3u64
+    if p0 == p1 {
+        cov[p0] = cov[p0] + (k_end - k_start).to_u8()
+    } else {
+        let mid: u64 = if r0 > 0u64 {
+            cov[p0] = cov[p0] + (4u64 - r0).to_u8()
+            p0 + 1u64
+        } else {
+            p0
+        }
+        let px: u64 = mid
+        while px < p1 {
+            cov[px] = cov[px] + 4u8
+            px += 1u64
+        }
+        if r1 > 0u64 {
+            cov[p1] = cov[p1] + r1.to_u8()
+        }
+    }
+    if p0 < dirty.lo {
+        dirty.lo = p0
+    }
+    let span_hi: u64 = if r1 > 0u64 { p1 + 1u64 } else { p1 }
+    if span_hi > dirty.hi {
+        dirty.hi = span_hi
+    }
+}
+
+/// Rasterize a TrueType simple-glyph `vt.GlyphEntry` into straight (non-premultiplied) RGBA8
+/// `(fg.r, fg.g, fg.b, alpha_u8)` using 4x4 supersampled non-zero winding scanline rasterization.
+/// Returns `.None` when dimensions are invalid, the outline has no segments, or no pixel has alpha > 0.
+pub fn rasterize_custom_glyph(
+    entry: vt.GlyphEntry,
+    fg: Srgb,
+    box_w_pt: f32,
+    box_h_pt: f32,
+    ascent_pt: f32,
+    scale_factor: f32,
+    line_size: vt.LineSize,
+) -> Option<RasterizedGlyph> {
+    let (w_px, h_px): (u32, u32) = glyph_raster_dims(box_w_pt, box_h_pt, scale_factor)
+    if w_px == 0u32 || h_px == 0u32 {
+        return .None
+    }
+    let n_pts: u64 = entry.outline.points.len()
+    let n_contours: u64 = entry.outline.contour_ends.len()
+    if n_pts < 2u64 || n_contours == 0u64 {
+        return .None
+    }
+    let xf: GrTransform = if gr_build_transform(entry, w_px, h_px, box_h_pt, ascent_pt, line_size) is .Some(t) {
+        t
+    } else {
+        return .None
+    }
+    let h_f: f32 = h_px.to_f32()
+    let est_pts: u64 = if n_pts > gr_MAX_SEGMENTS { gr_MAX_SEGMENTS } else { n_pts }
+    let edge_cap: u64 = std.num.min<u64>(est_pts * 2u64, gr_MAX_SEGMENTS)
+    let edges: Vec<GrEdge> = Vec.with_capacity<GrEdge>(edge_cap)
+    let state: GrEdgeState = GrEdgeState { seg_count: 0u64, min_ey: h_f, max_ey: 0.0, max_y_f: h_f }
+    let pts_view: [vt.GlyphPoint] = entry.outline.points.view_of()
+    let start: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < n_contours && state.seg_count < gr_MAX_SEGMENTS {
+        let end: u64 = entry.outline.contour_ends[ci].to_u64()
+        if end >= start && end < n_pts {
+            let count: u64 = end - start + 1u64
+            if count >= 2u64 {
+                gr_decode_contour(pts_view, start, end, xf, mut edges, mut state)
+            }
+            start = end + 1u64
+        }
+        ci += 1u64
+    }
+    let n_edges: u64 = edges.len()
+    if n_edges == 0u64 {
+        return .None
+    }
+    let row_start: u32 = if state.min_ey <= 0.0 {
+        0u32
+    } else {
+        std.num.min<u32>(std.f32.floor(state.min_ey).to_u32(), h_px)
+    }
+    let row_end: u32 = if state.max_ey >= h_f {
+        h_px
+    } else {
+        std.num.min<u32>(std.f32.ceil(state.max_ey).to_u32(), h_px)
+    }
+    if row_start >= row_end {
+        return .None
+    }
+    let subrows: u64 = (row_end - row_start).to_u64().saturating_mul(gr_SUBPIXELS.to_u64())
+    if n_edges.saturating_mul(subrows) > gr_MAX_RASTER_WORK {
+        return .None
+    }
+    let w_u64: u64 = w_px.to_u64()
+    let rgba: Vec<u8> = Vec.filled<u8>(w_u64 * h_px.to_u64() * 4u64, 0u8)
+    let cov: Vec<u8> = Vec.filled<u8>(w_u64, 0u8)
+    let cross_x: Vec<f32> = Vec.with_capacity<f32>(gr_INIT_CROSSINGS_CAP)
+    let cross_dir: Vec<i32> = Vec.with_capacity<i32>(gr_INIT_CROSSINGS_CAP)
+    let any_lit: bool = false
+    let py: u32 = row_start
+    while py < row_end {
+        let dirty: GrDirtyRange = GrDirtyRange { lo: w_u64, hi: 0u64 }
+        let sy: u32 = 0u32
+        while sy < gr_SUBPIXELS {
+            let sample_y: f32 = py.to_f32() + (sy.to_f32() + 0.5) * 0.25
+            cross_x.clear()
+            cross_dir.clear()
+            let ei: u64 = 0u64
+            while ei < n_edges {
+                let e: GrEdge = edges[ei]
+                if e.ey0 <= sample_y && sample_y < e.ey1 {
+                    let ix: f32 = e.x_at_y0 + (sample_y - e.ey0) * e.inv_slope
+                    if std.f32.is_finite(ix) {
+                        cross_x.push(ix)
+                        cross_dir.push(e.dir)
+                    }
+                }
+                ei += 1u64
+            }
+            let nc: u64 = cross_x.len()
+            if nc >= 2u64 {
+                gr_sort_crossings(mut cross_x, mut cross_dir)
+                let winding: i32 = 0i32
+                let span_start: f32 = 0.0
+                let xi: u64 = 0u64
+                while xi < nc {
+                    let prev_w: i32 = winding
+                    winding += cross_dir[xi]
+                    if prev_w == 0i32 && winding != 0i32 {
+                        span_start = cross_x[xi]
+                    } else if prev_w != 0i32 && winding == 0i32 {
+                        gr_fill_subrow_span(mut cov, w_u64, span_start, cross_x[xi], mut dirty)
+                    }
+                    xi += 1u64
+                }
+            }
+            sy += 1u32
+        }
+        if dirty.lo < dirty.hi {
+            let row_base: u64 = py.to_u64() * w_u64 * 4u64
+            let px: u64 = dirty.lo
+            while px < dirty.hi {
+                let c: u8 = cov[px]
+                if c > 0u8 {
+                    cov[px] = 0u8
+                    let alpha: u8 = ((c.to_u32() * 255u32 + 8u32) / 16u32).to_u8()
+                    if alpha > 0u8 {
+                        let off: u64 = row_base + px * 4u64
+                        rgba[off] = fg.r
+                        rgba[off + 1u64] = fg.g
+                        rgba[off + 2u64] = fg.b
+                        rgba[off + 3u64] = alpha
+                        any_lit = true
+                    }
+                }
+                px += 1u64
+            }
+        }
+        py += 1u32
+    }
+    if !any_lit {
+        return .None
+    }
+    .Some(RasterizedGlyph { width: w_px, height: h_px, rgba: move rgba })
+}
+
+@inline(always)
+priv fn gr_quantize_alpha(alpha: u8) -> u32 {
+    let q: u32 = (alpha.to_u32() + 8u32) / 17u32
+    if q < 1u32 { 1u32 } else if q > 15u32 { 15u32 } else { q }
+}
+
+/// Collapse `rg`'s alpha channel into horizontal RLE rectangles in logical points (merging adjacent
+/// pixels with identical quantized coverage `(alpha + 8) / 17` when `alpha > 0`), capped at `max_spans`.
+/// Used as a pure fallback when GPU image slots are exhausted or before `sync_gpu_media` runs.
+pub fn rasterized_glyph_spans(
+    rg: RasterizedGlyph,
+    box_w_pt: f32,
+    box_h_pt: f32,
+    max_spans: u64,
+) -> Vec<GlyphAlphaSpan> {
+    if max_spans == 0u64 || rg.width == 0u32 || rg.height == 0u32 {
+        return Vec.new<GlyphAlphaSpan>()
+    }
+    if !gr_pos_finite(box_w_pt) || !gr_pos_finite(box_h_pt) {
+        return Vec.new<GlyphAlphaSpan>()
+    }
+    let w_u64: u64 = rg.width.to_u64()
+    let h_u64: u64 = rg.height.to_u64()
+    let px_count: u64 = w_u64 * h_u64
+    if px_count > rg.rgba.len() / 4u64 {
+        return Vec.new<GlyphAlphaSpan>()
+    }
+    let cell_px_w: f32 = box_w_pt / rg.width.to_f32()
+    let cell_px_h: f32 = box_h_pt / rg.height.to_f32()
+    if !gr_pos_finite(cell_px_w) || !gr_pos_finite(cell_px_h) {
+        return Vec.new<GlyphAlphaSpan>()
+    }
+    let cap: u64 = std.num.min<u64>(max_spans, gr_INIT_SPANS_CAP)
+    let out: Vec<GlyphAlphaSpan> = Vec.with_capacity<GlyphAlphaSpan>(cap)
+    let py: u64 = 0u64
+    while py < h_u64 && out.len() < max_spans {
+        let row_base: u64 = py * w_u64 * 4u64
+        let y_pt: f32 = py.to_f32() * cell_px_h
+        let px: u64 = 0u64
+        while px < w_u64 && out.len() < max_spans {
+            let a0: u8 = rg.rgba[row_base + px * 4u64 + 3u64]
+            if a0 == 0u8 {
+                px += 1u64
+            } else {
+                let q0: u32 = gr_quantize_alpha(a0)
+                let run_x: u64 = px
+                px += 1u64
+                while px < w_u64 {
+                    let a: u8 = rg.rgba[row_base + px * 4u64 + 3u64]
+                    if a == 0u8 || gr_quantize_alpha(a) != q0 {
+                        break
+                    }
+                    px += 1u64
+                }
+                let run_len: u64 = px - run_x
+                out.push(GlyphAlphaSpan {
+                    x_pt: run_x.to_f32() * cell_px_w,
+                    y_pt: y_pt,
+                    w_pt: run_len.to_f32() * cell_px_w,
+                    h_pt: cell_px_h,
+                    alpha: (q0.to_f32() * 17.0) / 255.0,
+                })
+            }
+        }
+        py += 1u64
+    }
+    out
+}

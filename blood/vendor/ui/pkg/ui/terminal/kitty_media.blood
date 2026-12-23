@@ -1,0 +1,3313 @@
+/// Pure Kitty graphics placement resolver, GPU texture sync planner, PNG decode cache, and
+/// animation deadline tracker (`namespace ui.terminal`).
+///
+/// All planning and snapshot helpers are pure (zero `unsafe`, zero FFI, zero `ui.WindowHost`).
+/// Only `execute_media_ops` interacts with `ui.Window` / `ui.WindowHost` to upload, replace, or
+/// release textures on the host window.
+namespace ui.terminal
+
+/// Default maximum concurrent Kitty graphics GPU textures tracked in one pane's `MediaCache`.
+pub const KM_MAX_KITTY_SLOTS: u64 = 176u64
+
+/// Default maximum concurrent custom-glyph GPU textures tracked in one pane's `MediaCache`.
+pub const KM_MAX_GLYPH_SLOTS: u64 = 48u64
+
+/// Default maximum aggregate resident RGBA8 bytes tracked across all slots in `MediaCache` (128 MiB).
+pub const KM_MAX_RESIDENT_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+
+/// Default maximum aggregate staged upload/replace RGBA8 bytes emitted in one `plan_media_sync` (64 MiB).
+pub const KM_MAX_PENDING_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Maximum total decoded RGBA8 bytes retained in the in-memory PNG frame cache (16 MiB).
+pub const KM_MAX_PNG_CACHE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Maximum pixel count (`width * height`) accepted for a single decoded Kitty frame or glyph.
+pub const KM_MAX_IMAGE_PIXELS: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Unicode scalar used for Kitty virtual placement placeholders (`U+10EEEE`).
+pub const KITTY_PLACEHOLDER_CP: u32 = 0x10EEEEu32
+
+priv const km_NS_PER_MS: u64 = 1_000_000u64
+priv const km_VIRTUAL_SEQ_BASE: u32 = 0x8000_0000u32
+priv const km_SEQ_INDEX_MASK: u32 = 0x7FFF_FFFFu32
+priv const km_MAX_FAILED_KEYS: u64 = 256u64
+priv const km_MAX_FAILED_DECODE: u64 = 2048u64
+priv const km_MAX_FALLBACK_GLYPHS: u64 = 32u64
+priv const km_MAX_FALLBACK_SPANS: u64 = 256u64
+priv const km_MAX_GLYPH_RASTERS_PER_SYNC: u64 = 96u64
+priv const km_MAX_PNG_DECODE_BYTES_PER_SYNC: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq)
+priv struct KmVirtSpan {
+    row: u64,
+    col_start: u64,
+    col_end: u64,
+}
+
+@derive(Copy, Eq)
+priv struct KmIdxEntry {
+    k1: u32,
+    k2: u32,
+    idx: u64,
+}
+
+/// Kind of texture slot managed by `MediaCache`.
+@derive(Copy, Eq, Hash, Show)
+pub enum MediaTexKind {
+    Kitty,
+    Glyph,
+}
+
+/// Content-addressed key identifying one uploaded Kitty crop or rasterized custom glyph.
+@derive(Copy, Eq, Hash, Show)
+pub struct MediaTexKey {
+    kind: MediaTexKind,
+    id: u32,
+    frame: u32,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+    rev: u64,
+}
+
+/// Host GPU texture mutation planned by `plan_media_sync` or `plan_release_all`.
+pub enum MediaGpuOp {
+    Upload { slot_key: MediaTexKey, width: u32, height: u32, rgba: Vec<u8> },
+    Replace { slot_key: MediaTexKey, image_id: ui.ImageId, width: u32, height: u32, rgba: Vec<u8> },
+    Release { image_id: ui.ImageId },
+}
+
+/// Host-assigned texture handle returned by `execute_media_ops` for one `Upload` or `Replace`.
+@derive(Copy, Eq, Show)
+pub struct MediaUploadResult {
+    slot_key: MediaTexKey,
+    image_id: ui.ImageId,
+}
+
+/// One visible, viewport-clipped Kitty graphics draw sorted by `(z_index, key_a, key_b, seq)`.
+@derive(Eq, Show)
+pub struct ResolvedKittyDraw {
+    key_a: u32,
+    key_b: u32,
+    seq: u32,
+    z_index: i32,
+    x_pt: f32,
+    y_pt: f32,
+    w_pt: f32,
+    h_pt: f32,
+    tex_key: MediaTexKey,
+}
+
+/// One custom glyph texture requested by the renderer for the current frame.
+@derive(Eq, Show)
+pub struct WantGlyphTex {
+    cp: u32,
+    fg: Srgb,
+    box_w_pt: f32,
+    box_h_pt: f32,
+    ascent_pt: f32,
+    scale_factor: f32,
+    line_size: vt.LineSize,
+    tex_key: MediaTexKey,
+}
+
+/// Immutable-to-renderer snapshot of visible Kitty placements, placeholder runs, and glyph defs.
+pub struct MediaSnapshot {
+    kitty_rev: u64,
+    glyph_rev: u64,
+    draws: Vec<ResolvedKittyDraw>,
+    glyph_entries: Vec<vt.GlyphEntry>,
+    virtual_runs: Vec<vt.KittyVirtualRun>,
+    priv virtual_spans: Vec<KmVirtSpan>,
+    needs_sync: bool,
+}
+
+@derive(Copy, Eq)
+priv struct KmSlot {
+    key: MediaTexKey,
+    image_id: ui.ImageId,
+    last_used: u64,
+}
+
+priv struct KmPngEntry {
+    image_id: u32,
+    frame: u32,
+    rev: u64,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    last_used: u64,
+}
+
+priv struct KmFallbackGlyph {
+    key: MediaTexKey,
+    spans: Vec<GlyphAlphaSpan>,
+    last_used: u64,
+}
+
+/// Pure LRU cache of uploaded Kitty/glyph GPU texture handles, decoded PNG full frames,
+/// failed upload keys (suppressed until revision changes), and memoized overflow glyph spans.
+/// Allocates zero heap memory when created via `MediaCache.new()` or `MediaCache.with_budget(...)`.
+pub struct MediaCache {
+    priv slots: Vec<KmSlot>,
+    priv png_frames: Vec<KmPngEntry>,
+    priv png_bytes: u64,
+    priv failed_keys: Vec<MediaTexKey>,
+    priv failed_decode: Vec<MediaTexKey>,
+    priv fallback_glyphs: Vec<KmFallbackGlyph>,
+    priv fallback_rev: u64,
+    priv tick: u64,
+    priv last_kitty_rev: u64,
+    priv last_kitty_count: u64,
+    priv last_glyph_rev: u64,
+    priv last_kitty_sig: u64,
+    priv last_draws_len: u64,
+    priv last_glyph_sig: u64,
+    priv last_glyphs_len: u64,
+    priv last_reserved_kitty_bytes: u64,
+    priv last_reserved_glyph_bytes: u64,
+    priv kitty_cursor: u64,
+    priv glyph_cursor: u64,
+    priv glyph_fb_cursor: u64,
+    priv max_kitty_slots: u64,
+    priv max_glyph_slots: u64,
+    priv max_resident_bytes: u64,
+    priv max_pending_bytes: u64,
+    priv deferred_pending: bool,
+    priv deferred_from_progress: bool,
+    priv replaced_kitty_keys: Vec<MediaTexKey>,
+    priv retry_on_upload_fail: bool,
+    priv fb_blocked_full: bool,
+}
+
+@derive(Copy, Eq)
+priv struct KmAnimEntry {
+    image_id: u32,
+    anim_gen: u64,
+    frame: u32,
+    frame_count: u32,
+    gap_ms: i32,
+    is_loading: bool,
+    parked: bool,
+    deadline_ns: u64,
+}
+
+/// Per-pane Kitty animation frame deadline tracker (zero heap allocations when empty).
+pub struct KittyAnimTracker {
+    priv entries: Vec<KmAnimEntry>,
+    priv next_ns: Option<u64>,
+}
+
+@derive(Copy, Eq)
+priv struct KmRelPos {
+    known: bool,
+    col: i64,
+    row: i64,
+}
+
+priv struct KmDecodedRgba {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+priv enum KmCropRes {
+    Hit(KmDecodedRgba),
+    Failed,
+    Deferred,
+}
+
+@derive(Copy, Eq)
+priv struct KmClipped {
+    x_pt: f32,
+    y_pt: f32,
+    w_pt: f32,
+    h_pt: f32,
+    cx: u32,
+    cy: u32,
+    cw_px: u32,
+    ch_px: u32,
+}
+
+/// Construct an empty `MediaSnapshot` with zero heap allocations.
+pub fn MediaSnapshot.empty() -> MediaSnapshot {
+    MediaSnapshot {
+        kitty_rev: 0u64,
+        glyph_rev: 0u64,
+        draws: Vec.new<ResolvedKittyDraw>(),
+        glyph_entries: Vec.new<vt.GlyphEntry>(),
+        virtual_runs: Vec.new<vt.KittyVirtualRun>(),
+        virtual_spans: Vec.new<KmVirtSpan>(),
+        needs_sync: false,
+    }
+}
+
+/// Return the index of custom glyph `cp` in `snap.glyph_entries` (sorted by `cp`), or `.None`.
+pub fn MediaSnapshot.find_glyph(snap: MediaSnapshot, cp: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = snap.glyph_entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let mid_cp: u32 = snap.glyph_entries[mid].cp
+        if mid_cp == cp {
+            return .Some(mid)
+        } else if mid_cp < cp {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Return `true` when viewport cell `(row, col)` falls inside any `U+10EEEE` virtual run (O(log V)).
+pub fn MediaSnapshot.has_virtual_placeholder(snap: MediaSnapshot, row: u64, col: u64) -> bool {
+    let spans: [KmVirtSpan] = snap.virtual_spans.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = spans.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let s: KmVirtSpan = spans[mid]
+        if s.row < row || (s.row == row && s.col_start <= col) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return false
+    }
+    let cand: KmVirtSpan = spans[lo - 1u64]
+    cand.row == row && col < cand.col_end
+}
+
+/// Copy all registered custom-glyph definitions from `term` into `out.glyph_entries` and update
+/// `out.glyph_rev`. Zero heap allocations when the terminal has no registered custom glyphs.
+pub fn MediaSnapshot.clone_glyph_entries(term: vt.Terminal, mut out: MediaSnapshot) {
+    let rev: u64 = term.glyph_revision()
+    if out.glyph_rev == rev {
+        return
+    }
+    out.glyph_rev = rev
+    out.glyph_entries.clear()
+    let n: u64 = term.sink.glyphs.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.glyph_entries.push(km_clone_glyph_entry(term.sink.glyphs.entries[i]))
+        i += 1u64
+    }
+    km_sort_glyph_entries(mut out.glyph_entries)
+    out.needs_sync = true
+}
+
+/// Create an empty `MediaCache` with default per-pane slot and byte budgets (zero heap allocations).
+pub fn MediaCache.new() -> MediaCache {
+    MediaCache.with_budget(KM_MAX_KITTY_SLOTS, KM_MAX_GLYPH_SLOTS, KM_MAX_RESIDENT_BYTES, KM_MAX_PENDING_BYTES)
+}
+
+/// Create an empty `MediaCache` with explicit per-pane slot and aggregate RGBA8 byte budgets.
+/// Multi-pane hosts sharing one `ui.Window` (`MAX_IMAGES = 256`) can divide the window budget here.
+pub fn MediaCache.with_budget(
+    max_kitty_slots: u64,
+    max_glyph_slots: u64,
+    max_resident_bytes: u64,
+    max_pending_bytes: u64,
+) -> MediaCache {
+    MediaCache {
+        slots: Vec.new<KmSlot>(),
+        png_frames: Vec.new<KmPngEntry>(),
+        png_bytes: 0u64,
+        failed_keys: Vec.new<MediaTexKey>(),
+        failed_decode: Vec.new<MediaTexKey>(),
+        fallback_glyphs: Vec.new<KmFallbackGlyph>(),
+        fallback_rev: 0u64,
+        tick: 0u64,
+        last_kitty_rev: 0u64,
+        last_kitty_count: 0u64,
+        last_glyph_rev: 0u64,
+        last_kitty_sig: 0u64,
+        last_draws_len: 0u64,
+        last_glyph_sig: 0u64,
+        last_glyphs_len: 0u64,
+        last_reserved_kitty_bytes: 0u64,
+        last_reserved_glyph_bytes: 0u64,
+        kitty_cursor: 0u64,
+        glyph_cursor: 0u64,
+        glyph_fb_cursor: 0u64,
+        max_kitty_slots,
+        max_glyph_slots,
+        max_resident_bytes,
+        max_pending_bytes,
+        deferred_pending: false,
+        deferred_from_progress: false,
+        replaced_kitty_keys: Vec.new<MediaTexKey>(),
+        retry_on_upload_fail: false,
+        fb_blocked_full: false,
+    }
+}
+
+/// Return the number of currently tracked GPU texture slots (Kitty plus glyph).
+pub fn MediaCache.len(cache: MediaCache) -> u64 {
+    cache.slots.len()
+}
+
+/// Return the total resident RGBA8 byte footprint of currently cached GPU texture slots.
+pub fn MediaCache.resident_bytes(cache: MediaCache) -> u64 {
+    km_total_resident_bytes(cache.slots.view_of())
+}
+
+/// Return `true` when the last `plan_media_sync` or `commit_media_sync` deferred additional work.
+pub fn MediaCache.has_deferred_pending(cache: MediaCache) -> bool {
+    cache.deferred_pending
+}
+
+/// Return `true` when the last `plan_media_sync` deferred remaining glyphs after making monotonic
+/// local progress (recording new raster failures or inserting fallback spans) independent of uploads.
+pub fn MediaCache.has_progress_deferred(cache: MediaCache) -> bool {
+    cache.deferred_from_progress
+}
+
+/// Monotonic revision incremented whenever `fallback_glyphs` entries are inserted, pruned, or cleared.
+pub fn MediaCache.fallback_revision(cache: MediaCache) -> u64 {
+    cache.fallback_rev
+}
+
+/// Return `true` when custom-glyph rasterization already returned `.None` for this glyph geometry
+/// (independent of foreground RGB) since the glyph entry's current generation.
+pub fn MediaCache.is_glyph_raster_failed(cache: MediaCache, key: MediaTexKey) -> bool {
+    if cache.failed_decode.len() == 0u64 {
+        return false
+    }
+    km_contains_key(cache.failed_decode.view_of(), km_glyph_raster_key(key))
+}
+
+/// Return the index of a memoized overflow custom-glyph span list for `key`, if cached.
+pub fn MediaCache.find_fallback_glyph(cache: MediaCache, key: MediaTexKey) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = cache.fallback_glyphs.len()
+    while i < n {
+        if cache.fallback_glyphs[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return the cached alpha spans at `idx` (obtained from `MediaCache.find_fallback_glyph`).
+pub fn MediaCache.fallback_spans_at(cache: MediaCache, idx: u64) -> [GlyphAlphaSpan] {
+    cache.fallback_glyphs[idx].spans.view_of()
+}
+
+/// Look up the host `ui.ImageId` uploaded for `key`, or `.None` if not cached.
+pub fn MediaCache.lookup(cache: MediaCache, key: MediaTexKey) -> Option<ui.ImageId> {
+    let i: u64 = 0u64
+    let n: u64 = cache.slots.len()
+    while i < n {
+        let slot: KmSlot = cache.slots[i]
+        if slot.key == key && !slot.image_id.is_none() {
+            return .Some(slot.image_id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return `true` when every draw in `snap.draws` already has an uploaded texture in `cache`.
+pub fn MediaCache.has_all_kitty(cache: MediaCache, snap: MediaSnapshot) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = snap.draws.len()
+    while i < n {
+        if cache.lookup(snap.draws[i].tex_key) is .None {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Build the texture cache key for a cropped Kitty graphics frame.
+pub fn kitty_tex_key(image_id: u32, frame: u32, sx: u32, sy: u32, sw: u32, sh: u32, rev: u64) -> MediaTexKey {
+    MediaTexKey {
+        kind: .Kitty,
+        id: image_id,
+        frame,
+        sx,
+        sy,
+        sw,
+        sh,
+        rev,
+    }
+}
+
+priv fn km_quantize_ascent(ascent_pt: f32) -> u32 {
+    if !std.f32.is_finite(ascent_pt) || !(ascent_pt > 0.0) {
+        return 0u32
+    }
+    let scaled: f32 = std.f32.round(ascent_pt * 16.0)
+    if !(scaled > 0.0) {
+        0u32
+    } else if scaled >= 65535.0 {
+        65535u32
+    } else {
+        scaled.to_u32()
+    }
+}
+
+/// Build the texture cache key for one rasterized custom glyph bitmap (including quantized ascent).
+pub fn glyph_tex_key(
+    cp: u32,
+    fg: Srgb,
+    width_px: u32,
+    height_px: u32,
+    ascent_pt: f32,
+    line_size: vt.LineSize,
+    glyph_rev: u64,
+) -> MediaTexKey {
+    let fg_packed: u32 = (fg.r.to_u32() << 16u32) | (fg.g.to_u32() << 8u32) | fg.b.to_u32()
+    MediaTexKey {
+        kind: .Glyph,
+        id: cp,
+        frame: fg_packed,
+        sx: line_size.to_bits().to_u32(),
+        sy: km_quantize_ascent(ascent_pt),
+        sw: width_px,
+        sh: height_px,
+        rev: glyph_rev,
+    }
+}
+
+/// Convert a Kitty image frame (1 = root, >= 2 = extra frame) into straight (non-premultiplied) RGBA8.
+pub fn decode_kitty_frame_rgba(term: vt.Terminal, image_id: u32, frame_num: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if frame_num == 0u32 {
+        return .None
+    }
+    let idx: u64 = match term.sink.kitty.get_image(image_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let dec: Option<KmDecodedRgba> = km_decode_image_frame(term.sink.kitty.images[idx], frame_num)
+    match move dec {
+        .Some(d) => {
+            let KmDecodedRgba { width, height, rgba } = move d
+            .Some((width, height, move rgba))
+        },
+        .None => .None,
+    }
+}
+
+/// Crop `[sx..sx+sw, sy..sy+sh)` from a tightly packed `img_w * img_h * 4` RGBA8 buffer.
+pub fn crop_rgba_rect(rgba: [u8], img_w: u32, img_h: u32, sx: u32, sy: u32, sw: u32, sh: u32) -> Option<Vec<u8>> {
+    if img_w == 0u32 || img_h == 0u32 || sw == 0u32 || sh == 0u32 {
+        return .None
+    }
+    let total_pixels: u64 = img_w.to_u64() * img_h.to_u64()
+    if total_pixels > KM_MAX_IMAGE_PIXELS {
+        return .None
+    }
+    if rgba.len() != total_pixels * 4u64 {
+        return .None
+    }
+    if sx >= img_w || sy >= img_h {
+        return .None
+    }
+    let cw: u64 = km_min_u32(sw, img_w - sx).to_u64()
+    let ch: u64 = km_min_u32(sh, img_h - sy).to_u64()
+    if cw == 0u64 || ch == 0u64 {
+        return .None
+    }
+    if sx == 0u32 && sy == 0u32 && cw == img_w.to_u64() && ch == img_h.to_u64() {
+        return .Some(km_copy_bytes_to_vec(rgba))
+    }
+    let stride: u64 = img_w.to_u64() * 4u64
+    let row_bytes: u64 = cw * 4u64
+    let x_off: u64 = sx.to_u64() * 4u64
+    let out: Vec<u8> = Vec.with_capacity_u8(row_bytes * ch)
+    let y: u64 = 0u64
+    while y < ch {
+        let start: u64 = (sy.to_u64() + y) * stride + x_off
+        out.push_bytes(rgba[start..(start + row_bytes)])
+        y += 1u64
+    }
+    .Some(move out)
+}
+
+/// Resolve all visible Kitty graphics placements (`.Absolute`, `.Relative`, and `.Virtual` +
+/// `U+10EEEE` Unicode placeholder runs) into `out.draws`, clipped to `[0, grid_w] x [0, grid_h]`
+/// and sorted by `(z_index, key_a, key_b, seq)`. Zero heap allocs when `term` has no images/placements.
+pub fn resolve_kitty_snapshot(
+    term: vt.Terminal,
+    alt_screen: bool,
+    snap_evicted_rows: u64,
+    sb_len: u64,
+    vp_offset: u64,
+    vp_rows: u64,
+    vp_cols: u64,
+    metrics: CellMetrics,
+    mut out: MediaSnapshot,
+) {
+    let rev: u64 = term.kitty_revision()
+    let rev_changed: bool = out.kitty_rev != rev
+    let had_draws: bool = out.draws.len() > 0u64
+    out.kitty_rev = rev
+    out.draws.clear()
+    out.virtual_runs.clear()
+    out.virtual_spans.clear()
+
+    if term.kitty_image_count() == 0u64 || term.kitty_placement_count() == 0u64 {
+        if rev_changed || had_draws {
+            out.needs_sync = true
+        }
+        return
+    }
+    let cw: f32 = metrics.cell_w
+    let ch: f32 = metrics.cell_h
+    if !std.f32.is_finite(cw) || !std.f32.is_finite(ch) || !(cw > 0.0) || !(ch > 0.0) || vp_rows == 0u64 || vp_cols == 0u64 {
+        if rev_changed || had_draws {
+            out.needs_sync = true
+        }
+        return
+    }
+    let scale: f32 = if std.f32.is_finite(metrics.scale_factor) && metrics.scale_factor > 0.0 {
+        metrics.scale_factor
+    } else {
+        1.0
+    }
+    let grid_w: f32 = vp_cols.to_f32() * cw
+    let grid_h: f32 = vp_rows.to_f32() * ch
+    if !std.f32.is_finite(grid_w) || !std.f32.is_finite(grid_h) || !(grid_w > 0.0) || !(grid_h > 0.0) {
+        if rev_changed || had_draws {
+            out.needs_sync = true
+        }
+        return
+    }
+
+    let n_pl: u64 = term.sink.kitty.placements.len()
+    let screen_count: u64 = 0u64
+    let has_virtual: bool = false
+    let has_relative: bool = false
+    let scan_i: u64 = 0u64
+    while scan_i < n_pl {
+        if term.sink.kitty.placements[scan_i].alt_screen == alt_screen {
+            screen_count += 1u64
+            match term.sink.kitty.placements[scan_i].anchor {
+                .Virtual => { has_virtual = true },
+                .Relative { .. } => { has_relative = true },
+                .Absolute { .. } => {},
+            }
+        }
+        scan_i += 1u64
+    }
+    if screen_count == 0u64 {
+        if rev_changed || had_draws {
+            out.needs_sync = true
+        }
+        return
+    }
+
+    if has_virtual {
+        out.virtual_runs = if alt_screen == term.is_alt_screen() {
+            term.kitty_viewport_placeholders()
+        } else if alt_screen {
+            vt.kitty_scan_screen_placeholders(term.alt, term.palette)
+        } else {
+            vt.kitty_scan_screen_placeholders(term.primary, term.palette)
+        }
+        if out.virtual_runs.len() > 0u64 {
+            km_build_virtual_spans(out.virtual_runs.view_of(), vp_rows, mut out.virtual_spans)
+        }
+    }
+
+    let vp_top_life: u64 = if alt_screen {
+        0u64
+    } else {
+        let top_in_buf: u64 = if vp_offset >= sb_len { 0u64 } else { sb_len - vp_offset }
+        vt.wrap_add_u64(snap_evicted_rows, top_in_buf)
+    }
+
+    let positions: Vec<KmRelPos> = if has_relative {
+        km_resolve_positions(
+            term.sink.kitty.placements.view_of(),
+            out.virtual_runs.view_of(),
+            alt_screen,
+            vp_top_life,
+        )
+    } else {
+        Vec.new<KmRelPos>()
+    }
+
+    let img_idx_tbl: Vec<KmIdxEntry> = km_index_images(term.sink.kitty.images.view_of())
+    let pi: u64 = 0u64
+    while pi < n_pl {
+        if term.sink.kitty.placements[pi].alt_screen == alt_screen {
+            let anchor: vt.KittyPlacementAnchor = term.sink.kitty.placements[pi].anchor
+            let has_pos: bool = false
+            let rel_col: i64 = 0i64
+            let rel_row: i64 = 0i64
+            match anchor {
+                .Absolute { abs_row, col, .. } => {
+                    rel_col = col.to_i64()
+                    rel_row = if alt_screen {
+                        abs_row.to_i64()
+                    } else {
+                        vt.wrap_sub_u64(abs_row, vp_top_life).to_i64()
+                    }
+                    has_pos = true
+                },
+                .Relative { .. } => {
+                    if pi < positions.len() && positions[pi].known {
+                        rel_col = positions[pi].col
+                        rel_row = positions[pi].row
+                        has_pos = true
+                    }
+                },
+                .Virtual => {},
+            }
+            if has_pos {
+                km_emit_direct_placement(
+                    term.sink.kitty,
+                    img_idx_tbl.view_of(),
+                    pi,
+                    rel_col,
+                    rel_row,
+                    cw,
+                    ch,
+                    scale,
+                    grid_w,
+                    grid_h,
+                    mut out.draws,
+                )
+            }
+        }
+        pi += 1u64
+    }
+
+    let n_runs: u64 = out.virtual_runs.len()
+    if n_runs > 0u64 {
+        let vp_exact: Vec<KmIdxEntry> = Vec.new<KmIdxEntry>()
+        let vp_zero: Vec<KmIdxEntry> = Vec.new<KmIdxEntry>()
+        let vp_any: Vec<KmIdxEntry> = Vec.new<KmIdxEntry>()
+        km_index_virtual_placements(term.sink.kitty.placements.view_of(), alt_screen, mut vp_exact, mut vp_zero, mut vp_any)
+        let ri: u64 = 0u64
+        while ri < n_runs {
+            let run: vt.KittyVirtualRun = out.virtual_runs[ri]
+            km_emit_virtual_run(
+                term.sink.kitty,
+                img_idx_tbl.view_of(),
+                vp_exact.view_of(),
+                vp_zero.view_of(),
+                vp_any.view_of(),
+                run,
+                ri,
+                cw,
+                ch,
+                grid_w,
+                grid_h,
+                mut out.draws,
+            )
+            ri += 1u64
+        }
+    }
+
+    km_sort_draws(mut out.draws)
+    if rev_changed || had_draws || out.draws.len() > 0u64 {
+        out.needs_sync = true
+    }
+}
+
+/// Diff `cache` against `media.draws` and `want_glyphs`, appending `Release`, `Replace`, and `Upload`
+/// GPU operations to `ops`. Enforces `KM_MAX_KITTY_SLOTS` and `KM_MAX_GLYPH_SLOTS` with LRU eviction,
+/// reuses an existing `ui.ImageId` via `Replace` for same `(kind=.Kitty, id, sx, sy, sw, sh)` when
+/// only `frame` or `rev` changed (so Metal reuses its GPU ring texture), and immediately releases
+/// textures whose `id` is no longer present in `term.sink.kitty` or whose `rev` is stale.
+/// Also caches decoded PNG full frames inside `cache` up to `KM_MAX_PNG_CACHE_BYTES`.
+pub fn plan_media_sync(
+    mut cache: MediaCache,
+    term: vt.Terminal,
+    media: MediaSnapshot,
+    want_glyphs: [WantGlyphTex],
+    mut ops: Vec<MediaGpuOp>,
+) {
+    let cur_term_rev: u64 = term.kitty_revision()
+    let kitty_rev_changed: bool = cache.last_kitty_rev != cur_term_rev || cache.last_kitty_rev != media.kitty_rev
+    cache.tick = cache.tick.wrapping_add(1u64)
+    if cache.tick == 0u64 {
+        // Rebase on wrap so `last_used < cache.tick` stays exact.
+        let ri: u64 = 0u64
+        while ri < cache.slots.len() {
+            cache.slots[ri].last_used = 0u64
+            ri += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < cache.png_frames.len() {
+            cache.png_frames[pi].last_used = 0u64
+            pi += 1u64
+        }
+        let fbi: u64 = 0u64
+        while fbi < cache.fallback_glyphs.len() {
+            cache.fallback_glyphs[fbi].last_used = 0u64
+            fbi += 1u64
+        }
+        cache.tick = 1u64
+    }
+
+    let cur_kitty_count: u64 = term.kitty_image_count()
+    let glyph_rev_changed: bool = cache.last_glyph_rev != media.glyph_rev
+    cache.deferred_pending = false
+    cache.deferred_from_progress = false
+    cache.retry_on_upload_fail = false
+    cache.replaced_kitty_keys.clear()
+    cache.fb_blocked_full = false
+
+    if media.draws.len() == 0u64
+        && want_glyphs.len() == 0u64
+        && cache.slots.len() == 0u64
+        && cache.png_frames.len() == 0u64
+        && cache.failed_keys.len() == 0u64
+        && cache.failed_decode.len() == 0u64
+        && cache.fallback_glyphs.len() == 0u64
+    {
+        cache.last_kitty_rev = cur_term_rev
+        cache.last_kitty_count = cur_kitty_count
+        cache.last_glyph_rev = media.glyph_rev
+        cache.last_kitty_sig = 0u64
+        cache.last_draws_len = 0u64
+        cache.last_glyph_sig = 0u64
+        cache.last_glyphs_len = 0u64
+        cache.last_reserved_kitty_bytes = 0u64
+        cache.last_reserved_glyph_bytes = 0u64
+        cache.kitty_cursor = 0u64
+        cache.glyph_cursor = 0u64
+        cache.glyph_fb_cursor = 0u64
+        return
+    }
+
+    let img_idx_tbl: Vec<KmIdxEntry> = if cur_kitty_count > 0u64 {
+        km_index_images(term.sink.kitty.images.view_of())
+    } else {
+        Vec.new<KmIdxEntry>()
+    }
+    let now_tick: u64 = cache.tick
+    let released_any_slot: bool = false
+
+    // 1. Prune Kitty slots whose image ID was deleted, and glyph slots whose entry or generation changed.
+    let si: u64 = cache.slots.len()
+    while si > 0u64 {
+        si -= 1u64
+        let slot: KmSlot = cache.slots[si]
+        let drop_it: bool = match slot.key.kind {
+            .Kitty => km_idx_find_k1(img_idx_tbl.view_of(), slot.key.id) is .None,
+            .Glyph => km_is_glyph_key_stale(media, slot.key),
+        }
+        if drop_it {
+            let _ = cache.slots.try_remove(si)
+            if !slot.image_id.is_none() {
+                ops.push(MediaGpuOp.Release { image_id: slot.image_id })
+                released_any_slot = true
+            }
+        }
+    }
+
+    // Prune PNG cache entries whose image ID was deleted.
+    let pni: u64 = cache.png_frames.len()
+    while pni > 0u64 {
+        pni -= 1u64
+        if km_idx_find_k1(img_idx_tbl.view_of(), cache.png_frames[pni].image_id) is .None {
+            let sz: u64 = cache.png_frames[pni].rgba.len()
+            cache.png_bytes = cache.png_bytes.saturating_sub(sz)
+            let _ = cache.png_frames.try_remove(pni)
+        }
+    }
+
+    // 2. Touch every exact cache hit required by this frame and fingerprint the requested key lists
+    // so monotone scan cursors reset only when the requested snapshot (or headroom) actually changes.
+    let kitty_sig: u64 = 14695981039346656037u64
+    let di: u64 = 0u64
+    let n_draws: u64 = media.draws.len()
+    while di < n_draws {
+        let key: MediaTexKey = media.draws[di].tex_key
+        kitty_sig = km_mix_tex_key(kitty_sig, key)
+        if key.kind is .Kitty {
+            km_touch_slot(mut cache, key, now_tick)
+        }
+        di += 1u64
+    }
+    let glyph_sig: u64 = 14695981039346656037u64
+    let gi: u64 = 0u64
+    let n_glyphs: u64 = want_glyphs.len()
+    while gi < n_glyphs {
+        let key: MediaTexKey = want_glyphs[gi].tex_key
+        glyph_sig = km_mix_tex_key(glyph_sig, key)
+        if key.kind is .Glyph {
+            km_touch_slot(mut cache, key, now_tick)
+            km_touch_fallback(mut cache, key, now_tick)
+        }
+        gi += 1u64
+    }
+
+    // 3. When the Kitty store mutated, release stale untouched slots that no draw can reuse via Replace.
+    if kitty_rev_changed {
+        let ci: u64 = cache.slots.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            let slot: KmSlot = cache.slots[ci]
+            if slot.key.kind is .Kitty && slot.last_used != now_tick {
+                if !km_draws_want_kitty_rect(media.draws.view_of(), slot.key) {
+                    if km_is_kitty_slot_stale_idx(term.sink.kitty, img_idx_tbl.view_of(), slot.key) {
+                        let _ = cache.slots.try_remove(ci)
+                        if !slot.image_id.is_none() {
+                            ops.push(MediaGpuOp.Release { image_id: slot.image_id })
+                            released_any_slot = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3b. Prune stale decode/raster failures and retryable upload failures (avoid retrying on unrelated anim ticks).
+    let kitty_headroom_freed: bool = released_any_slot || cur_kitty_count < cache.last_kitty_count
+    let pruned_kitty_upload: bool = false
+    let pruned_glyph_upload: bool = false
+    if kitty_rev_changed {
+        let _ = km_prune_kitty_failed(term.sink.kitty, img_idx_tbl.view_of(), mut cache.failed_decode, false)
+        if km_prune_kitty_failed(term.sink.kitty, img_idx_tbl.view_of(), mut cache.failed_keys, kitty_headroom_freed) {
+            pruned_kitty_upload = true
+        }
+    } else if released_any_slot {
+        km_prune_failed_kind(mut cache.failed_keys, .Kitty)
+    }
+    if glyph_rev_changed {
+        let _ = km_prune_glyph_failed(media, mut cache.failed_decode, false)
+        if km_prune_glyph_failed(media, mut cache.failed_keys, released_any_slot) {
+            pruned_glyph_upload = true
+        }
+        if km_prune_stale_fallbacks(media, mut cache.fallback_glyphs) {
+            cache.fallback_rev = cache.fallback_rev.wrapping_add(1u64)
+        }
+        cache.last_glyph_rev = media.glyph_rev
+    } else if released_any_slot {
+        km_prune_failed_kind(mut cache.failed_keys, .Glyph)
+    }
+
+    // Track pinned (and same-rect Replace-eligible Kitty) resident bytes so unpinning one kind
+    // reopens shared resident-byte headroom for the other without tripping on same-size animations.
+    let (res_kitty_bytes, res_glyph_bytes): (u64, u64) = km_reserved_bytes(
+        cache.slots.view_of(),
+        media.draws.view_of(),
+        now_tick,
+    )
+    let kitty_unpinned: bool = res_kitty_bytes < cache.last_reserved_kitty_bytes
+    let glyph_unpinned: bool = res_glyph_bytes < cache.last_reserved_glyph_bytes
+    cache.last_reserved_kitty_bytes = res_kitty_bytes
+    cache.last_reserved_glyph_bytes = res_glyph_bytes
+
+    // Reset each monotone continuation cursor only when its own key list or available headroom changed.
+    let kitty_want_changed: bool = kitty_sig != cache.last_kitty_sig || n_draws != cache.last_draws_len
+    if kitty_want_changed
+        || kitty_headroom_freed
+        || cur_kitty_count != cache.last_kitty_count
+        || pruned_kitty_upload
+        || kitty_unpinned
+        || glyph_unpinned
+    {
+        cache.kitty_cursor = 0u64
+        cache.last_kitty_sig = kitty_sig
+        cache.last_draws_len = n_draws
+    }
+    if cache.kitty_cursor > n_draws {
+        cache.kitty_cursor = n_draws
+    }
+    let glyph_want_changed: bool = glyph_sig != cache.last_glyph_sig || n_glyphs != cache.last_glyphs_len
+    if glyph_want_changed
+        || released_any_slot
+        || glyph_rev_changed
+        || pruned_glyph_upload
+        || kitty_unpinned
+        || glyph_unpinned
+    {
+        cache.glyph_cursor = 0u64
+        cache.glyph_fb_cursor = 0u64
+        cache.last_glyph_sig = glyph_sig
+        cache.last_glyphs_len = n_glyphs
+    }
+    if cache.glyph_cursor > n_glyphs {
+        cache.glyph_cursor = n_glyphs
+    }
+    if cache.glyph_fb_cursor > cache.glyph_cursor {
+        cache.glyph_fb_cursor = cache.glyph_cursor
+    }
+    let old_kitty_cursor: u64 = cache.kitty_cursor
+    let old_glyph_cursor: u64 = cache.glyph_cursor
+    let old_glyph_fb_cursor: u64 = cache.glyph_fb_cursor
+
+    // 4. Plan Replace / Upload for missing Kitty draws (deduplicated, slot-, byte-, and decode-budgeted).
+    let planned_keys: Vec<MediaTexKey> = Vec.new<MediaTexKey>()
+    let planned_kitty_ops: u64 = 0u64
+    let cur_kitty_slots: u64 = km_count_slots(cache.slots.view_of(), .Kitty)
+    let cur_glyph_slots: u64 = km_count_slots(cache.slots.view_of(), .Glyph)
+    let resident_bytes: u64 = km_total_resident_bytes(cache.slots.view_of())
+    let pending_bytes: u64 = 0u64
+    let transient_png: Option<KmPngEntry> = .None
+    let png_decode_bytes: u64 = 0u64
+    let first_deferred_kitty: Option<u64> = .None
+
+    di = old_kitty_cursor
+    while di < n_draws {
+        let key: MediaTexKey = media.draws[di].tex_key
+        let fkey: MediaTexKey = km_kitty_frame_key(key)
+        if key.kind is .Kitty
+            && cache.lookup(key) is .None
+            && !km_contains_key(planned_keys.view_of(), key)
+            && !km_contains_key(cache.failed_keys.view_of(), key)
+            && !km_contains_key(cache.failed_decode.view_of(), key)
+            && !km_contains_key(cache.failed_decode.view_of(), fkey)
+        {
+            let need_bytes: u64 = km_slot_bytes(key)
+            let rep_idx: Option<u64> = km_find_kitty_replace_candidate(cache.slots.view_of(), key, now_tick)
+            let slot_ok: bool = if cache.max_kitty_slots == 0u64 {
+                false
+            } else if rep_idx is .Some(_) {
+                cur_kitty_slots + planned_kitty_ops <= cache.max_kitty_slots
+                    || km_find_lru_victim(cache.slots.view_of(), .Kitty, now_tick) is .Some(_)
+            } else if cur_kitty_slots + planned_kitty_ops < cache.max_kitty_slots {
+                true
+            } else {
+                km_find_lru_victim(cache.slots.view_of(), .Kitty, now_tick) is .Some(_)
+            }
+            let single_fits: bool = need_bytes > 0u64
+                && need_bytes <= cache.max_resident_bytes
+                && need_bytes <= cache.max_pending_bytes
+            let evictable: u64 = km_evictable_bytes(cache.slots.view_of(), now_tick)
+            let pinned: u64 = resident_bytes.saturating_sub(evictable)
+            let resident_ok: bool = pinned <= cache.max_resident_bytes && need_bytes <= cache.max_resident_bytes - pinned
+            let pending_ok: bool = pending_bytes <= cache.max_pending_bytes && need_bytes <= cache.max_pending_bytes - pending_bytes
+            if single_fits {
+                if slot_ok && resident_ok && !pending_ok && pending_bytes > 0u64 {
+                    if first_deferred_kitty is .None {
+                        first_deferred_kitty = .Some(di)
+                    }
+                    cache.deferred_pending = true
+                } else if (!slot_ok && planned_kitty_ops > 0u64) || (!resident_ok && pending_bytes > 0u64) {
+                    if first_deferred_kitty is .None {
+                        first_deferred_kitty = .Some(di)
+                    }
+                    cache.retry_on_upload_fail = true
+                }
+            }
+            if slot_ok && single_fits && resident_ok && pending_ok {
+                let crop_res: KmCropRes = km_get_kitty_crop(
+                    mut cache,
+                    term,
+                    img_idx_tbl.view_of(),
+                    key,
+                    mut transient_png,
+                    mut png_decode_bytes,
+                )
+                match move crop_res {
+                    .Hit(d) => {
+                        let KmDecodedRgba { width, height, rgba } = move d
+                        let actual_bytes: u64 = rgba.len()
+                        if rep_idx is .Some(r_idx) {
+                            let old_id: ui.ImageId = cache.slots[r_idx].image_id
+                            let old_bytes: u64 = km_slot_bytes(cache.slots[r_idx].key)
+                            let _ = cache.slots.try_remove(r_idx)
+                            cur_kitty_slots -= 1u64
+                            resident_bytes = resident_bytes.saturating_sub(old_bytes)
+                            resident_bytes = km_evict_bytes_until(
+                                mut cache,
+                                resident_bytes,
+                                actual_bytes,
+                                now_tick,
+                                mut ops,
+                                mut cur_kitty_slots,
+                                mut cur_glyph_slots,
+                            )
+                            planned_kitty_ops += 1u64
+                            resident_bytes = resident_bytes.saturating_add(actual_bytes)
+                            pending_bytes = pending_bytes.saturating_add(actual_bytes)
+                            cache.replaced_kitty_keys.push(key)
+                            ops.push(MediaGpuOp.Replace { slot_key: key, image_id: old_id, width, height, rgba: move rgba })
+                            planned_keys.push(key)
+                        } else {
+                            let ev2: u64 = km_evictable_bytes(cache.slots.view_of(), now_tick)
+                            let pin2: u64 = resident_bytes.saturating_sub(ev2)
+                            let actual_fits: bool = actual_bytes > 0u64
+                                && actual_bytes <= cache.max_resident_bytes
+                                && pin2 <= cache.max_resident_bytes
+                                && actual_bytes <= cache.max_resident_bytes - pin2
+                                && (cur_kitty_slots + planned_kitty_ops < cache.max_kitty_slots
+                                    || km_find_lru_victim(cache.slots.view_of(), .Kitty, now_tick) is .Some(_))
+                            if actual_fits {
+                                while cur_kitty_slots + planned_kitty_ops >= cache.max_kitty_slots {
+                                    match km_find_lru_victim(cache.slots.view_of(), .Kitty, now_tick) {
+                                        .Some(vi) => {
+                                            let victim_id: ui.ImageId = cache.slots[vi].image_id
+                                            let victim_bytes: u64 = km_slot_bytes(cache.slots[vi].key)
+                                            let _ = cache.slots.try_remove(vi)
+                                            cur_kitty_slots -= 1u64
+                                            resident_bytes = resident_bytes.saturating_sub(victim_bytes)
+                                            if !victim_id.is_none() {
+                                                ops.push(MediaGpuOp.Release { image_id: victim_id })
+                                            }
+                                        },
+                                        .None => break,
+                                    }
+                                }
+                                resident_bytes = km_evict_bytes_until(
+                                    mut cache,
+                                    resident_bytes,
+                                    actual_bytes,
+                                    now_tick,
+                                    mut ops,
+                                    mut cur_kitty_slots,
+                                    mut cur_glyph_slots,
+                                )
+                                if cur_kitty_slots + planned_kitty_ops < cache.max_kitty_slots
+                                    && resident_bytes <= cache.max_resident_bytes
+                                    && actual_bytes <= cache.max_resident_bytes - resident_bytes
+                                {
+                                    planned_kitty_ops += 1u64
+                                    resident_bytes = resident_bytes.saturating_add(actual_bytes)
+                                    pending_bytes = pending_bytes.saturating_add(actual_bytes)
+                                    ops.push(MediaGpuOp.Upload { slot_key: key, width, height, rgba: move rgba })
+                                    planned_keys.push(key)
+                                }
+                            }
+                        }
+                    },
+                    .Failed => {
+                        if !km_contains_key(cache.failed_decode.view_of(), fkey) {
+                            km_record_failed_cap(mut cache.failed_decode, key, km_MAX_FAILED_DECODE)
+                        }
+                    },
+                    .Deferred => {
+                        if first_deferred_kitty is .None {
+                            first_deferred_kitty = .Some(di)
+                        }
+                        cache.deferred_pending = true
+                        cache.deferred_from_progress = true
+                    },
+                }
+            }
+        }
+        di += 1u64
+    }
+    cache.kitty_cursor = match first_deferred_kitty {
+        .Some(idx) => idx,
+        .None => n_draws,
+    }
+
+    // 5. Release any remaining stale untouched Kitty slots (e.g. a Replace candidate that failed to decode)
+    // and stale cached PNG frames whose frame or content revision changed.
+    let released_in_step5: bool = false
+    if kitty_rev_changed {
+        let ri: u64 = cache.slots.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let slot: KmSlot = cache.slots[ri]
+            if slot.key.kind is .Kitty && slot.last_used != now_tick {
+                if km_is_kitty_slot_stale_idx(term.sink.kitty, img_idx_tbl.view_of(), slot.key) {
+                    let sz: u64 = km_slot_bytes(slot.key)
+                    let _ = cache.slots.try_remove(ri)
+                    cur_kitty_slots -= 1u64
+                    resident_bytes = resident_bytes.saturating_sub(sz)
+                    cache.last_reserved_kitty_bytes = cache.last_reserved_kitty_bytes.saturating_sub(sz)
+                    if !slot.image_id.is_none() {
+                        ops.push(MediaGpuOp.Release { image_id: slot.image_id })
+                    }
+                    released_in_step5 = true
+                }
+            }
+        }
+        let pi: u64 = cache.png_frames.len()
+        while pi > 0u64 {
+            pi -= 1u64
+            let pkey: MediaTexKey = kitty_tex_key(
+                cache.png_frames[pi].image_id,
+                cache.png_frames[pi].frame,
+                0u32,
+                0u32,
+                1u32,
+                1u32,
+                cache.png_frames[pi].rev,
+            )
+            if km_is_kitty_slot_stale_idx(term.sink.kitty, img_idx_tbl.view_of(), pkey) {
+                let sz: u64 = cache.png_frames[pi].rgba.len()
+                cache.png_bytes = cache.png_bytes.saturating_sub(sz)
+                let _ = cache.png_frames.try_remove(pi)
+            }
+        }
+    }
+    if released_in_step5 {
+        // A stale same-rect Replace candidate failed to decode and was released; reopen cursors
+        // and retryable upload failures so skipped glyphs (now) and Kitty draws (next sync) can
+        // claim the freed slot and resident bytes.
+        km_prune_failed_kind(mut cache.failed_keys, .Kitty)
+        km_prune_failed_kind(mut cache.failed_keys, .Glyph)
+        cache.glyph_cursor = 0u64
+        cache.glyph_fb_cursor = 0u64
+        old_glyph_cursor = 0u64
+        old_glyph_fb_cursor = 0u64
+        if n_draws > 0u64 && cache.kitty_cursor > 0u64 {
+            cache.kitty_cursor = 0u64
+            cache.deferred_pending = true
+            cache.deferred_from_progress = true
+        }
+    }
+
+    // 6. Plan Upload for missing custom glyphs (deduplicated, slot- and byte-budgeted).
+    // Glyphs that cannot obtain a GPU slot (including prior upload failures) are memoized as alpha
+    // spans in `cache.fallback_glyphs`; raster failures are cached color-independently in `failed_decode`.
+    let planned_glyph_ops: u64 = 0u64
+    let fb_checked: u64 = 0u64
+    let raster_count: u64 = 0u64
+
+    // 6a. Memoize fallback spans for previously attempted glyphs (`glyph_fb_cursor..glyph_cursor`)
+    // whose host upload was rejected in a prior commit.
+    let fgi: u64 = old_glyph_fb_cursor
+    while fgi < old_glyph_cursor && fgi < n_glyphs {
+        let key: MediaTexKey = want_glyphs[fgi].tex_key
+        let rkey: MediaTexKey = km_glyph_raster_key(key)
+        if key.kind is .Glyph
+            && cache.lookup(key) is .None
+            && !km_contains_key(planned_keys.view_of(), key)
+            && !km_contains_key(cache.failed_decode.view_of(), rkey)
+            && cache.find_fallback_glyph(key) is .None
+        {
+            if fb_checked >= km_MAX_FALLBACK_GLYPHS || !km_has_fallback_room(cache, now_tick) {
+                cache.fb_blocked_full = true
+                break
+            }
+            if raster_count >= km_MAX_GLYPH_RASTERS_PER_SYNC {
+                cache.deferred_pending = true
+                cache.deferred_from_progress = true
+                break
+            }
+            if media.find_glyph(want_glyphs[fgi].cp) is .Some(ei) {
+                raster_count += 1u64
+                match rasterize_custom_glyph(
+                    media.glyph_entries[ei],
+                    want_glyphs[fgi].fg,
+                    want_glyphs[fgi].box_w_pt,
+                    want_glyphs[fgi].box_h_pt,
+                    want_glyphs[fgi].ascent_pt,
+                    want_glyphs[fgi].scale_factor,
+                    want_glyphs[fgi].line_size,
+                ) {
+                    .Some(rg) => {
+                        let spans: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(
+                            rg,
+                            want_glyphs[fgi].box_w_pt,
+                            want_glyphs[fgi].box_h_pt,
+                            km_MAX_FALLBACK_SPANS,
+                        )
+                        km_insert_fallback(mut cache, key, move spans, now_tick)
+                        fb_checked += 1u64
+                    },
+                    .None => {
+                        km_record_failed_cap(mut cache.failed_decode, rkey, km_MAX_FAILED_DECODE)
+                    },
+                }
+            }
+        }
+        fgi += 1u64
+    }
+    cache.glyph_fb_cursor = if fgi > n_glyphs { n_glyphs } else { fgi }
+
+    // 6b. Scan remaining glyphs starting from `old_glyph_cursor`.
+    let first_deferred_glyph: Option<u64> = .None
+    gi = old_glyph_cursor
+    while gi < n_glyphs {
+        let key: MediaTexKey = want_glyphs[gi].tex_key
+        let rkey: MediaTexKey = km_glyph_raster_key(key)
+        if key.kind is .Glyph
+            && cache.lookup(key) is .None
+            && !km_contains_key(planned_keys.view_of(), key)
+            && !km_contains_key(cache.failed_decode.view_of(), rkey)
+        {
+            let upload_allowed: bool = !km_contains_key(cache.failed_keys.view_of(), key)
+            let need_bytes: u64 = km_slot_bytes(key)
+            let slot_ok: bool = cache.max_glyph_slots > 0u64
+                && (cur_glyph_slots + planned_glyph_ops < cache.max_glyph_slots
+                    || km_find_lru_victim(cache.slots.view_of(), .Glyph, now_tick) is .Some(_))
+            let evictable: u64 = km_evictable_bytes(cache.slots.view_of(), now_tick)
+            let pinned: u64 = resident_bytes.saturating_sub(evictable)
+            let single_fits: bool = need_bytes > 0u64
+                && need_bytes <= cache.max_resident_bytes
+                && need_bytes <= cache.max_pending_bytes
+            let resident_ok: bool = pinned <= cache.max_resident_bytes
+                && need_bytes <= cache.max_resident_bytes - pinned
+            let pending_ok: bool = pending_bytes <= cache.max_pending_bytes
+                && need_bytes <= cache.max_pending_bytes - pending_bytes
+            if upload_allowed && single_fits {
+                if slot_ok && resident_ok && !pending_ok && pending_bytes > 0u64 {
+                    if first_deferred_glyph is .None {
+                        first_deferred_glyph = .Some(gi)
+                    }
+                    cache.deferred_pending = true
+                } else if (!slot_ok && planned_glyph_ops > 0u64) || (!resident_ok && pending_bytes > 0u64) {
+                    if first_deferred_glyph is .None {
+                        first_deferred_glyph = .Some(gi)
+                    }
+                    cache.retry_on_upload_fail = true
+                }
+            }
+            let can_upload: bool = upload_allowed && slot_ok && single_fits && resident_ok && pending_ok
+            let missing_fb: bool = cache.find_fallback_glyph(key) is .None
+            let has_fb_cap: bool = fb_checked < km_MAX_FALLBACK_GLYPHS && km_has_fallback_room(cache, now_tick)
+            let fb_room: bool = missing_fb && has_fb_cap
+            let want_fallback: bool = !can_upload && fb_room
+            if !can_upload && missing_fb && !has_fb_cap {
+                cache.fb_blocked_full = true
+            }
+            if (can_upload || want_fallback) && raster_count >= km_MAX_GLYPH_RASTERS_PER_SYNC {
+                if first_deferred_glyph is .None {
+                    first_deferred_glyph = .Some(gi)
+                }
+                cache.deferred_pending = true
+                cache.deferred_from_progress = true
+                break
+            }
+            if can_upload || want_fallback {
+                if media.find_glyph(want_glyphs[gi].cp) is .Some(ei) {
+                    raster_count += 1u64
+                    let rast: Option<RasterizedGlyph> = rasterize_custom_glyph(
+                        media.glyph_entries[ei],
+                        want_glyphs[gi].fg,
+                        want_glyphs[gi].box_w_pt,
+                        want_glyphs[gi].box_h_pt,
+                        want_glyphs[gi].ascent_pt,
+                        want_glyphs[gi].scale_factor,
+                        want_glyphs[gi].line_size,
+                    )
+                    match move rast {
+                        .Some(rg) => {
+                            if can_upload {
+                                let px_count: u64 = rg.width.to_u64() * rg.height.to_u64()
+                                let actual_bytes: u64 = rg.rgba.len()
+                                let ev2: u64 = km_evictable_bytes(cache.slots.view_of(), now_tick)
+                                let pin2: u64 = resident_bytes.saturating_sub(ev2)
+                                let actual_fits: bool = rg.width > 0u32
+                                    && rg.height > 0u32
+                                    && px_count <= KM_MAX_IMAGE_PIXELS
+                                    && actual_bytes == px_count * 4u64
+                                    && actual_bytes <= cache.max_resident_bytes
+                                    && pin2 <= cache.max_resident_bytes
+                                    && actual_bytes <= cache.max_resident_bytes - pin2
+                                    && (cur_glyph_slots + planned_glyph_ops < cache.max_glyph_slots
+                                        || km_find_lru_victim(cache.slots.view_of(), .Glyph, now_tick) is .Some(_))
+                                if actual_fits {
+                                    while cur_glyph_slots + planned_glyph_ops >= cache.max_glyph_slots {
+                                        match km_find_lru_victim(cache.slots.view_of(), .Glyph, now_tick) {
+                                            .Some(vi) => {
+                                                let victim_id: ui.ImageId = cache.slots[vi].image_id
+                                                let victim_bytes: u64 = km_slot_bytes(cache.slots[vi].key)
+                                                let _ = cache.slots.try_remove(vi)
+                                                cur_glyph_slots -= 1u64
+                                                resident_bytes = resident_bytes.saturating_sub(victim_bytes)
+                                                if !victim_id.is_none() {
+                                                    ops.push(MediaGpuOp.Release { image_id: victim_id })
+                                                }
+                                            },
+                                            .None => break,
+                                        }
+                                    }
+                                    resident_bytes = km_evict_bytes_until(
+                                        mut cache,
+                                        resident_bytes,
+                                        actual_bytes,
+                                        now_tick,
+                                        mut ops,
+                                        mut cur_kitty_slots,
+                                        mut cur_glyph_slots,
+                                    )
+                                    if cur_glyph_slots + planned_glyph_ops < cache.max_glyph_slots
+                                        && resident_bytes <= cache.max_resident_bytes
+                                        && actual_bytes <= cache.max_resident_bytes - resident_bytes
+                                    {
+                                        let RasterizedGlyph { width, height, rgba } = move rg
+                                        planned_glyph_ops += 1u64
+                                        resident_bytes = resident_bytes.saturating_add(actual_bytes)
+                                        pending_bytes = pending_bytes.saturating_add(actual_bytes)
+                                        // Keep any existing fallback spans until `commit_media_sync` confirms success.
+                                        ops.push(MediaGpuOp.Upload { slot_key: key, width, height, rgba: move rgba })
+                                        planned_keys.push(key)
+                                    } else if fb_room {
+                                        let spans: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(
+                                            rg,
+                                            want_glyphs[gi].box_w_pt,
+                                            want_glyphs[gi].box_h_pt,
+                                            km_MAX_FALLBACK_SPANS,
+                                        )
+                                        km_insert_fallback(mut cache, key, move spans, now_tick)
+                                        fb_checked += 1u64
+                                    }
+                                } else if fb_room {
+                                    let spans: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(
+                                        rg,
+                                        want_glyphs[gi].box_w_pt,
+                                        want_glyphs[gi].box_h_pt,
+                                        km_MAX_FALLBACK_SPANS,
+                                    )
+                                    km_insert_fallback(mut cache, key, move spans, now_tick)
+                                    fb_checked += 1u64
+                                }
+                            } else {
+                                let spans: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(
+                                    rg,
+                                    want_glyphs[gi].box_w_pt,
+                                    want_glyphs[gi].box_h_pt,
+                                    km_MAX_FALLBACK_SPANS,
+                                )
+                                km_insert_fallback(mut cache, key, move spans, now_tick)
+                                fb_checked += 1u64
+                            }
+                        },
+                        .None => {
+                            km_record_failed_cap(mut cache.failed_decode, rkey, km_MAX_FAILED_DECODE)
+                        },
+                    }
+                }
+            }
+        }
+        gi += 1u64
+    }
+    cache.glyph_cursor = match first_deferred_glyph {
+        .Some(idx) => idx,
+        .None => n_glyphs,
+    }
+    // Guarantee strict monotonic termination on an unchanged snapshot: only continue when at least
+    // one cursor strictly advanced during this pass.
+    let cursor_advanced: bool = cache.kitty_cursor > old_kitty_cursor
+        || cache.glyph_cursor > old_glyph_cursor
+        || cache.glyph_fb_cursor > old_glyph_fb_cursor
+    if !cursor_advanced && !released_in_step5 {
+        cache.deferred_pending = false
+        cache.deferred_from_progress = false
+        cache.retry_on_upload_fail = false
+        cache.replaced_kitty_keys.clear()
+    }
+
+    cache.last_kitty_rev = cur_term_rev
+    cache.last_kitty_count = cur_kitty_count
+}
+
+/// Apply upload/replace results returned by the host window into `cache`.
+/// `Release` and `Replace` removals happen eagerly inside `plan_media_sync` so repeated planning
+/// without calling `commit_media_sync` never double-releases a `ui.ImageId`.
+pub fn commit_media_sync(mut cache: MediaCache, results: [MediaUploadResult]) {
+    let n: u64 = results.len()
+    let has_failed_replace: bool = false
+    let last_failed_replace_idx: u64 = 0u64
+    if cache.replaced_kitty_keys.len() > 0u64 {
+        let ri: u64 = 0u64
+        while ri < n {
+            if results[ri].image_id.is_none()
+                && km_contains_key(cache.replaced_kitty_keys.view_of(), results[ri].slot_key)
+            {
+                has_failed_replace = true
+                last_failed_replace_idx = ri
+            }
+            ri += 1u64
+        }
+    }
+    if has_failed_replace {
+        // A failed Replace released the previous host texture in `execute_media_ops`; drop older
+        // suppressed upload failures and rewind cursors before recording this commit's rejections.
+        cache.failed_keys.clear()
+        cache.kitty_cursor = 0u64
+        cache.glyph_cursor = 0u64
+        cache.glyph_fb_cursor = 0u64
+    }
+    let i: u64 = 0u64
+    let any_failed: bool = false
+    let want_glyph_fallback: bool = false
+    let any_fallback_freed: bool = false
+    while i < n {
+        let res: MediaUploadResult = results[i]
+        let j: u64 = cache.slots.len()
+        while j > 0u64 {
+            j -= 1u64
+            let same_key: bool = cache.slots[j].key == res.slot_key
+            let same_id: bool = !res.image_id.is_none() && cache.slots[j].image_id == res.image_id
+            if same_key || same_id {
+                let _ = cache.slots.try_remove(j)
+            }
+        }
+        if !res.image_id.is_none() {
+            cache.slots.push(KmSlot {
+                key: res.slot_key,
+                image_id: res.image_id,
+                last_used: cache.tick,
+            })
+            if res.slot_key.kind is .Glyph {
+                if cache.find_fallback_glyph(res.slot_key) is .Some(fi) {
+                    let _ = cache.fallback_glyphs.try_remove(fi)
+                    cache.fallback_rev = cache.fallback_rev.wrapping_add(1u64)
+                    any_fallback_freed = true
+                }
+            }
+        } else {
+            any_failed = true
+            let is_replace: bool = km_contains_key(cache.replaced_kitty_keys.view_of(), res.slot_key)
+            let retry_before_replace_free: bool = !is_replace && has_failed_replace && i < last_failed_replace_idx
+            if !retry_before_replace_free {
+                km_record_failed_cap(mut cache.failed_keys, res.slot_key, km_MAX_FAILED_KEYS)
+                if (res.slot_key.kind is .Glyph) && (cache.find_fallback_glyph(res.slot_key) is .None) {
+                    want_glyph_fallback = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    cache.replaced_kitty_keys.clear()
+    // If an in-flight upload failed, continue past the monotone cursor for unattempted keys that
+    // were blocked on the assumed slot/resident reservation; if a Replace actually failed, resume
+    // from cursor 0 to reclaim the released host slot; and memoize fallback spans when room remains.
+    if (any_failed && cache.retry_on_upload_fail) || has_failed_replace {
+        cache.deferred_pending = true
+    }
+    let resume_fb_freed: bool = any_fallback_freed && cache.fb_blocked_full
+    let resume_fb_new: bool = want_glyph_fallback && cache.glyph_fb_cursor < cache.glyph_cursor
+    if (resume_fb_freed || resume_fb_new) && km_has_fallback_room(cache, cache.tick) {
+        cache.deferred_pending = true
+    }
+}
+
+/// Plan `Release` ops for every uploaded GPU texture in `cache` and clear it.
+pub fn plan_release_all(mut cache: MediaCache, mut ops: Vec<MediaGpuOp>) {
+    let i: u64 = 0u64
+    let n: u64 = cache.slots.len()
+    while i < n {
+        let id: ui.ImageId = cache.slots[i].image_id
+        if !id.is_none() {
+            ops.push(MediaGpuOp.Release { image_id: id })
+        }
+        i += 1u64
+    }
+    cache.slots.clear()
+    cache.png_frames.clear()
+    cache.png_bytes = 0u64
+    if cache.fallback_glyphs.len() > 0u64 {
+        cache.fallback_rev = cache.fallback_rev.wrapping_add(1u64)
+    }
+    cache.failed_keys.clear()
+    cache.failed_decode.clear()
+    cache.fallback_glyphs.clear()
+    cache.last_kitty_sig = 0u64
+    cache.last_draws_len = 0u64
+    cache.last_glyph_sig = 0u64
+    cache.last_glyphs_len = 0u64
+    cache.last_reserved_kitty_bytes = 0u64
+    cache.last_reserved_glyph_bytes = 0u64
+    cache.kitty_cursor = 0u64
+    cache.glyph_cursor = 0u64
+    cache.glyph_fb_cursor = 0u64
+    cache.deferred_pending = false
+    cache.deferred_from_progress = false
+    cache.retry_on_upload_fail = false
+    cache.replaced_kitty_keys.clear()
+    cache.fb_blocked_full = false
+}
+
+/// Execute `ops` against `sh` (the only function requiring `ui.WindowHost`).
+pub fn execute_media_ops(
+    move ops: Vec<MediaGpuOp>,
+    mut sh: ui.Window,
+    mut results: Vec<MediaUploadResult>,
+) needs { ui.WindowHost } {
+    for op in move ops {
+        match move op {
+            .Upload { slot_key, width, height, rgba } => {
+                let id: ui.ImageId = sh.upload_image(rgba.view_of(), width.to_u64(), height.to_u64())
+                results.push(MediaUploadResult { slot_key, image_id: id })
+            },
+            .Replace { slot_key, image_id, width, height, rgba } => {
+                let id: ui.ImageId = sh.replace_image(image_id, rgba.view_of(), width.to_u64(), height.to_u64())
+                if id.is_none() && !image_id.is_none() {
+                    // Host backends leave the prior texture intact on failed replace; release it so the slot never leaks.
+                    sh.release_image(image_id)
+                }
+                results.push(MediaUploadResult { slot_key, image_id: id })
+            },
+            .Release { image_id } => {
+                sh.release_image(image_id)
+            },
+        }
+    }
+}
+
+/// Create an empty `KittyAnimTracker` with zero heap allocations.
+pub fn KittyAnimTracker.new() -> KittyAnimTracker {
+    KittyAnimTracker {
+        entries: Vec.new<KmAnimEntry>(),
+        next_ns: .None,
+    }
+}
+
+/// Return the earliest scheduled Kitty animation deadline in nanoseconds, if any.
+pub fn KittyAnimTracker.next_deadline_ns(tr: KittyAnimTracker) -> Option<u64> {
+    tr.next_ns
+}
+
+/// Clear all tracked animation deadlines (e.g. when no Kitty image is currently visible).
+pub fn KittyAnimTracker.clear(mut tr: KittyAnimTracker) {
+    if tr.entries.len() > 0u64 {
+        tr.entries.clear()
+    }
+    tr.next_ns = .None
+}
+
+/// Advance any `.Running` or `.Loading` Kitty animations whose current frame gap has elapsed.
+/// Returns `(any_frame_changed, earliest_next_deadline_ns)`. Zero work when `kitty_image_count() == 0`.
+pub fn KittyAnimTracker.step(
+    mut tr: KittyAnimTracker,
+    mut term: vt.Terminal,
+    now_ns: u64,
+) -> (bool, Option<u64>) {
+    let empty: Vec<ResolvedKittyDraw> = Vec.new<ResolvedKittyDraw>()
+    km_anim_step(mut tr, mut term, false, empty.view_of(), now_ns)
+}
+
+/// Advance only `.Running` or `.Loading` Kitty animations whose image ID appears in `draws`.
+/// Hidden and inactive-screen animations are pruned and neither advance nor schedule wakeups.
+pub fn KittyAnimTracker.step_visible(
+    mut tr: KittyAnimTracker,
+    mut term: vt.Terminal,
+    draws: [ResolvedKittyDraw],
+    now_ns: u64,
+) -> (bool, Option<u64>) {
+    if draws.len() == 0u64 {
+        tr.clear()
+        return (false, .None)
+    }
+    km_anim_step(mut tr, mut term, true, draws, now_ns)
+}
+
+priv fn km_anim_step(
+    mut tr: KittyAnimTracker,
+    mut term: vt.Terminal,
+    filter_visible: bool,
+    draws: [ResolvedKittyDraw],
+    now_ns: u64,
+) -> (bool, Option<u64>) {
+    let n_imgs: u64 = term.kitty_image_count()
+    if n_imgs == 0u64 {
+        if tr.entries.len() > 0u64 {
+            tr.entries.clear()
+        }
+        tr.next_ns = .None
+        return (false, .None)
+    }
+
+    let any_active: bool = false
+    let si: u64 = 0u64
+    while si < n_imgs {
+        let st: vt.KittyAnimState = term.sink.kitty.images[si].anim_state
+        if !(st is .Stopped) && term.sink.kitty.images[si].frames.len() > 0u64 {
+            any_active = true
+            break
+        }
+        si += 1u64
+    }
+    if !any_active {
+        if tr.entries.len() > 0u64 {
+            tr.entries.clear()
+        }
+        tr.next_ns = .None
+        return (false, .None)
+    }
+
+    let img_idx_tbl: Vec<KmIdxEntry> = km_index_images(term.sink.kitty.images.view_of())
+    let n_prev_entries: u64 = tr.entries.len()
+    let entry_idx_tbl: Vec<KmIdxEntry> = Vec.with_capacity<KmIdxEntry>(n_prev_entries)
+    let ei_init: u64 = 0u64
+    while ei_init < n_prev_entries {
+        entry_idx_tbl.push(KmIdxEntry { k1: tr.entries[ei_init].image_id, k2: 0u32, idx: ei_init })
+        ei_init += 1u64
+    }
+    km_sort_idx(mut entry_idx_tbl)
+    let vis_ids: Vec<KmIdxEntry> = Vec.new<KmIdxEntry>()
+    if filter_visible {
+        let di: u64 = 0u64
+        while di < draws.len() {
+            vis_ids.push(KmIdxEntry { k1: draws[di].key_a, k2: 0u32, idx: 0u64 })
+            di += 1u64
+        }
+        km_sort_idx(mut vis_ids)
+    }
+
+    let changed: bool = false
+    let earliest: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < term.sink.kitty.images.len() {
+        let id: u32 = term.sink.kitty.images[i].id
+        let is_vis: bool = !filter_visible || km_idx_has_k1(vis_ids.view_of(), id)
+        let state: vt.KittyAnimState = term.sink.kitty.images[i].anim_state
+        let extra: u64 = term.sink.kitty.images[i].frames.len()
+        if is_vis && !(state is .Stopped) && extra > 0u64 {
+            let is_loading: bool = state is .Loading
+            let total: u32 = (1u64 + extra).to_u32()
+            let cur_gen: u64 = term.sink.kitty.images[i].anim_gen
+            let cur: u32 = km_active_frame(term.sink.kitty.images[i])
+            let gap_ms: i32 = km_frame_gap_ms(term.sink.kitty.images[i], cur)
+            let existing: Option<u64> = km_idx_find_k1(entry_idx_tbl.view_of(), id)
+            let entry: KmAnimEntry = match existing {
+                .Some(ei) => {
+                    let prev: KmAnimEntry = tr.entries[ei]
+                    if prev.anim_gen == cur_gen
+                        && prev.frame == cur
+                        && prev.frame_count == total
+                        && prev.gap_ms == gap_ms
+                        && prev.is_loading == is_loading
+                    {
+                        prev
+                    } else {
+                        KmAnimEntry {
+                            image_id: id,
+                            anim_gen: cur_gen,
+                            frame: cur,
+                            frame_count: total,
+                            gap_ms,
+                            is_loading,
+                            parked: false,
+                            deadline_ns: km_anim_deadline(now_ns, gap_ms),
+                        }
+                    }
+                },
+                .None => KmAnimEntry {
+                    image_id: id,
+                    anim_gen: cur_gen,
+                    frame: cur,
+                    frame_count: total,
+                    gap_ms,
+                    is_loading,
+                    parked: false,
+                    deadline_ns: km_anim_deadline(now_ns, gap_ms),
+                },
+            }
+
+            if !entry.parked && now_ns >= entry.deadline_ns {
+                match term.sink.kitty.advance_frame_at(i) {
+                    .Some(nf) => {
+                        changed = true
+                        entry.frame = nf
+                        let total_now: u32 = (1u64 + term.sink.kitty.images[i].frames.len()).to_u32()
+                        let next_gap: i32 = if nf >= 1u32 && nf <= total_now {
+                            km_frame_gap_ms(term.sink.kitty.images[i], nf)
+                        } else {
+                            0i32
+                        }
+                        entry.gap_ms = next_gap
+                        if next_gap > 0i32 {
+                            entry.deadline_ns = km_anim_deadline(now_ns, next_gap)
+                            entry.parked = false
+                        } else {
+                            entry.parked = true
+                        }
+                    },
+                    .None => {
+                        entry.parked = true
+                    },
+                }
+            }
+
+            if existing is .Some(ei) {
+                tr.entries[ei] = entry
+            } else {
+                tr.entries.push(entry)
+            }
+
+            if !entry.parked
+                && !(term.sink.kitty.images[i].anim_state is .Stopped)
+                && term.sink.kitty.images[i].frames.len() > 0u64
+            {
+                earliest = match earliest {
+                    .Some(prev_dl) => if entry.deadline_ns < prev_dl { .Some(entry.deadline_ns) } else { .Some(prev_dl) },
+                    .None => .Some(entry.deadline_ns),
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Compact surviving tracker entries in one O(N) pass (preserving order) after removing deleted,
+    // hidden, stopped, or single-frame images.
+    let read_i: u64 = 0u64
+    let write_i: u64 = 0u64
+    let n_ent: u64 = tr.entries.len()
+    while read_i < n_ent {
+        let ent: KmAnimEntry = tr.entries[read_i]
+        let keep: bool = (!filter_visible || km_idx_has_k1(vis_ids.view_of(), ent.image_id))
+            && km_image_is_animating(term.sink.kitty, img_idx_tbl.view_of(), ent.image_id)
+        if keep {
+            if write_i != read_i {
+                tr.entries[write_i] = ent
+            }
+            write_i += 1u64
+        }
+        read_i += 1u64
+    }
+    tr.entries.truncate(write_i)
+
+    tr.next_ns = earliest
+    (changed, earliest)
+}
+
+@inline(always)
+priv fn km_min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn km_slot_bytes(key: MediaTexKey) -> u64 {
+    key.sw.to_u64().saturating_mul(key.sh.to_u64()).saturating_mul(4u64)
+}
+
+@inline(always)
+priv fn km_fnv_mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(1099511628211u64)
+}
+
+@inline(always)
+priv fn km_mix_tex_key(h: u64, k: MediaTexKey) -> u64 {
+    let tag: u64 = match k.kind { .Kitty => 1u64, .Glyph => 2u64 }
+    let a: u64 = km_fnv_mix_u64(km_fnv_mix_u64(h, tag), (k.id.to_u64() << 32u64) | k.frame.to_u64())
+    let b: u64 = km_fnv_mix_u64(a, (k.sx.to_u64() << 32u64) | k.sy.to_u64())
+    let c: u64 = km_fnv_mix_u64(b, (k.sw.to_u64() << 32u64) | k.sh.to_u64())
+    km_fnv_mix_u64(c, k.rev)
+}
+
+@inline(always)
+priv fn km_has_fallback_room(cache: MediaCache, now_tick: u64) -> bool {
+    cache.fallback_glyphs.len() < km_MAX_FALLBACK_GLYPHS
+        || km_find_fallback_victim(cache.fallback_glyphs.view_of(), now_tick) is .Some(_)
+}
+
+priv fn km_reserved_bytes(slots: [KmSlot], draws: [ResolvedKittyDraw], now_tick: u64) -> (u64, u64) {
+    let kitty: u64 = 0u64
+    let glyph: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = slots.len()
+    while i < n {
+        let slot: KmSlot = slots[i]
+        let sz: u64 = km_slot_bytes(slot.key)
+        match slot.key.kind {
+            .Kitty => {
+                if slot.last_used == now_tick || km_draws_want_kitty_rect(draws, slot.key) {
+                    kitty = kitty.saturating_add(sz)
+                }
+            },
+            .Glyph => {
+                if slot.last_used == now_tick {
+                    glyph = glyph.saturating_add(sz)
+                }
+            },
+        }
+        i += 1u64
+    }
+    (kitty, glyph)
+}
+
+priv fn km_total_resident_bytes(slots: [KmSlot]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slots.len() {
+        total = total.saturating_add(km_slot_bytes(slots[i].key))
+        i += 1u64
+    }
+    total
+}
+
+priv fn km_evictable_bytes(slots: [KmSlot], now_tick: u64) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].last_used != now_tick {
+            total = total.saturating_add(km_slot_bytes(slots[i].key))
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn km_find_lru_victim_any(slots: [KmSlot], now_tick: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_tick: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let s: KmSlot = slots[i]
+        if s.last_used != now_tick {
+            if best is .None || s.last_used < best_tick {
+                best = .Some(i)
+                best_tick = s.last_used
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn km_evict_bytes_until(
+    mut cache: MediaCache,
+    resident_in: u64,
+    need_bytes: u64,
+    now_tick: u64,
+    mut ops: Vec<MediaGpuOp>,
+    mut cur_kitty_slots: u64,
+    mut cur_glyph_slots: u64,
+) -> u64 {
+    let resident: u64 = resident_in
+    while resident > cache.max_resident_bytes || need_bytes > cache.max_resident_bytes - resident {
+        match km_find_lru_victim_any(cache.slots.view_of(), now_tick) {
+            .Some(vi) => {
+                let victim: KmSlot = cache.slots[vi]
+                let _ = cache.slots.try_remove(vi)
+                if victim.key.kind is .Kitty {
+                    cur_kitty_slots -= 1u64
+                } else {
+                    cur_glyph_slots -= 1u64
+                }
+                resident = resident.saturating_sub(km_slot_bytes(victim.key))
+                if !victim.image_id.is_none() {
+                    ops.push(MediaGpuOp.Release { image_id: victim.image_id })
+                }
+            },
+            .None => break,
+        }
+    }
+    resident
+}
+
+@inline(always)
+priv fn km_glyph_raster_key(key: MediaTexKey) -> MediaTexKey {
+    MediaTexKey { frame: 0u32, ..key }
+}
+
+@inline(always)
+priv fn km_kitty_frame_key(key: MediaTexKey) -> MediaTexKey {
+    MediaTexKey { sx: 0u32, sy: 0u32, sw: 0u32, sh: 0u32, ..key }
+}
+
+priv fn km_is_glyph_key_stale(media: MediaSnapshot, key: MediaTexKey) -> bool {
+    match media.find_glyph(key.id) {
+        .Some(ei) => media.glyph_entries[ei].gen != key.rev,
+        .None => true,
+    }
+}
+
+priv fn km_record_failed_cap(mut failed: Vec<MediaTexKey>, key: MediaTexKey, cap: u64) {
+    if km_contains_key(failed.view_of(), key) {
+        return
+    }
+    if failed.len() >= cap {
+        failed.drop_front(failed.len() - cap + 1u64)
+    }
+    failed.push(key)
+}
+
+priv fn km_prune_kitty_failed(
+    st: vt.KittyGraphicsStore,
+    img_idx_tbl: [KmIdxEntry],
+    mut failed: Vec<MediaTexKey>,
+    clear_all: bool,
+) -> bool {
+    let removed: bool = false
+    let i: u64 = failed.len()
+    while i > 0u64 {
+        i -= 1u64
+        if (failed[i].kind is .Kitty) && (clear_all || km_is_kitty_slot_stale_idx(st, img_idx_tbl, failed[i])) {
+            let _ = failed.try_remove(i)
+            removed = true
+        }
+    }
+    removed
+}
+
+priv fn km_prune_glyph_failed(media: MediaSnapshot, mut failed: Vec<MediaTexKey>, clear_all: bool) -> bool {
+    let removed: bool = false
+    let i: u64 = failed.len()
+    while i > 0u64 {
+        i -= 1u64
+        if (failed[i].kind is .Glyph) && (clear_all || km_is_glyph_key_stale(media, failed[i])) {
+            let _ = failed.try_remove(i)
+            removed = true
+        }
+    }
+    removed
+}
+
+priv fn km_prune_stale_fallbacks(media: MediaSnapshot, mut entries: Vec<KmFallbackGlyph>) -> bool {
+    let removed: bool = false
+    let i: u64 = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if km_is_glyph_key_stale(media, entries[i].key) {
+            let _ = entries.try_remove(i)
+            removed = true
+        }
+    }
+    removed
+}
+
+priv fn km_prune_failed_kind(mut failed: Vec<MediaTexKey>, kind: MediaTexKind) {
+    let i: u64 = failed.len()
+    while i > 0u64 {
+        i -= 1u64
+        if failed[i].kind == kind {
+            let _ = failed.try_remove(i)
+        }
+    }
+}
+
+priv fn km_touch_fallback(mut cache: MediaCache, key: MediaTexKey, tick: u64) {
+    let i: u64 = 0u64
+    while i < cache.fallback_glyphs.len() {
+        if cache.fallback_glyphs[i].key == key {
+            cache.fallback_glyphs[i].last_used = tick
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn km_find_fallback_victim(entries: [KmFallbackGlyph], now_tick: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_tick: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].last_used != now_tick {
+            if best is .None || entries[i].last_used < best_tick {
+                best = .Some(i)
+                best_tick = entries[i].last_used
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn km_insert_fallback(mut cache: MediaCache, key: MediaTexKey, move spans: Vec<GlyphAlphaSpan>, now_tick: u64) {
+    if cache.find_fallback_glyph(key) is .Some(ei) {
+        cache.fallback_glyphs[ei].spans = move spans
+        cache.fallback_glyphs[ei].last_used = now_tick
+        cache.fallback_rev = cache.fallback_rev.wrapping_add(1u64)
+        return
+    }
+    if cache.fallback_glyphs.len() >= km_MAX_FALLBACK_GLYPHS {
+        match km_find_fallback_victim(cache.fallback_glyphs.view_of(), now_tick) {
+            .Some(vi) => {
+                let _ = cache.fallback_glyphs.try_remove(vi)
+            },
+            .None => return,
+        }
+    }
+    cache.fallback_glyphs.push(KmFallbackGlyph { key, spans: move spans, last_used: now_tick })
+    cache.fallback_rev = cache.fallback_rev.wrapping_add(1u64)
+}
+
+priv fn km_copy_bytes_to_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn km_clone_glyph_entry(e: vt.GlyphEntry) -> vt.GlyphEntry {
+    let n_ends: u64 = e.outline.contour_ends.len()
+    let ends: Vec<u16> = if n_ends > 0u64 { Vec.with_capacity<u16>(n_ends) } else { Vec.new<u16>() }
+    let i: u64 = 0u64
+    while i < n_ends {
+        ends.push(e.outline.contour_ends[i])
+        i += 1u64
+    }
+    let n_pts: u64 = e.outline.points.len()
+    let pts: Vec<vt.GlyphPoint> = if n_pts > 0u64 { Vec.with_capacity<vt.GlyphPoint>(n_pts) } else { Vec.new<vt.GlyphPoint>() }
+    let j: u64 = 0u64
+    while j < n_pts {
+        pts.push(e.outline.points[j])
+        j += 1u64
+    }
+    vt.GlyphEntry {
+        cp: e.cp,
+        format: e.format,
+        upm: e.upm,
+        advance_width: e.advance_width,
+        line_height: e.line_height,
+        cell_width: e.cell_width,
+        size: e.size,
+        align_x: e.align_x,
+        align_y: e.align_y,
+        pad: e.pad,
+        outline: vt.GlyphOutline {
+            x_min: e.outline.x_min,
+            y_min: e.outline.y_min,
+            x_max: e.outline.x_max,
+            y_max: e.outline.y_max,
+            contour_ends: move ends,
+            points: move pts,
+        },
+        gen: e.gen,
+    }
+}
+
+priv fn km_active_frame(img: vt.KittyImage) -> u32 {
+    let total: u32 = (1u64 + img.frames.len()).to_u32()
+    if img.current_frame >= 1u32 && img.current_frame <= total {
+        img.current_frame
+    } else {
+        1u32
+    }
+}
+
+priv fn km_frame_dims(img: vt.KittyImage, frame_num: u32) -> (u32, u32) {
+    if frame_num == 1u32 {
+        (img.width, img.height)
+    } else {
+        let fi: u64 = (frame_num - 2u32).to_u64()
+        (img.frames[fi].width, img.frames[fi].height)
+    }
+}
+
+priv fn km_frame_gap_ms(img: vt.KittyImage, frame_num: u32) -> i32 {
+    if frame_num == 1u32 {
+        img.root_gap_ms
+    } else {
+        img.frames[(frame_num - 2u32).to_u64()].gap_ms
+    }
+}
+
+priv fn km_image_is_animating(st: vt.KittyGraphicsStore, img_idx_tbl: [KmIdxEntry], image_id: u32) -> bool {
+    if km_idx_find_k1(img_idx_tbl, image_id) is .Some(idx) {
+        return !(st.images[idx].anim_state is .Stopped) && st.images[idx].frames.len() > 0u64
+    }
+    false
+}
+
+priv fn km_anim_deadline(now_ns: u64, gap_ms: i32) -> u64 {
+    if gap_ms > 0i32 {
+        now_ns.saturating_add(gap_ms.to_u64().saturating_mul(km_NS_PER_MS))
+    } else {
+        now_ns
+    }
+}
+
+/// Return the O(1) monotonic per-frame content generation stored by `pkg/vt`.
+@inline(always)
+priv fn km_frame_fingerprint(img: vt.KittyImage, frame_num: u32) -> u64 {
+    if frame_num == 1u32 {
+        img.root_gen
+    } else {
+        img.frames[(frame_num - 2u32).to_u64()].data_gen
+    }
+}
+
+priv fn km_decode_png_bytes(src: [u8]) -> Option<KmDecodedRgba> {
+    let caps: image.Caps = image.Caps {
+        max_pixels: KM_MAX_IMAGE_PIXELS,
+        max_chunks: image.DEFAULT_MAX_CHUNKS,
+    }
+    let dec: Option<image.Image> = try {
+        .Some(image.png_decode(src, caps, .Libpng)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+    match move dec {
+        .Some(img) => {
+            if img.w == 0u32 || img.h == 0u32 {
+                return .None
+            }
+            let pixels: u64 = img.w.to_u64() * img.h.to_u64()
+            if pixels > KM_MAX_IMAGE_PIXELS || img.pixels.len() != pixels * 4u64 {
+                return .None
+            }
+            .Some(KmDecodedRgba { width: img.w, height: img.h, rgba: move img.pixels })
+        },
+        .None => .None,
+    }
+}
+
+priv fn km_decode_image_data(data: vt.KittyImageData, w: u32, h: u32) -> Option<KmDecodedRgba> {
+    match data {
+        .Rgba(b) => {
+            if w == 0u32 || h == 0u32 {
+                return .None
+            }
+            let pixels: u64 = w.to_u64() * h.to_u64()
+            if pixels > KM_MAX_IMAGE_PIXELS {
+                return .None
+            }
+            let raw: [u8] = b.view_of()
+            if raw.len() != pixels * 4u64 {
+                return .None
+            }
+            .Some(KmDecodedRgba { width: w, height: h, rgba: km_copy_bytes_to_vec(raw) })
+        },
+        .Rgb(b) => km_crop_rgb_to_rgba(b.view_of(), w, h, 0u32, 0u32, w, h),
+        .Png { bytes, .. } => km_decode_png_bytes(bytes.view_of()),
+    }
+}
+
+priv fn km_decode_image_frame(img: vt.KittyImage, frame_num: u32) -> Option<KmDecodedRgba> {
+    if frame_num == 1u32 {
+        km_decode_image_data(img.root, img.width, img.height)
+    } else {
+        let fi: u64 = (frame_num - 2u32).to_u64()
+        if fi >= img.frames.len() {
+            return .None
+        }
+        km_decode_image_data(img.frames[fi].data, img.frames[fi].width, img.frames[fi].height)
+    }
+}
+
+priv fn km_crop_with_dims(rgba: [u8], img_w: u32, img_h: u32, sx: u32, sy: u32, sw: u32, sh: u32) -> Option<KmDecodedRgba> {
+    if img_w == 0u32 || img_h == 0u32 || sw == 0u32 || sh == 0u32 || sx >= img_w || sy >= img_h {
+        return .None
+    }
+    let cw: u32 = km_min_u32(sw, img_w - sx)
+    let ch: u32 = km_min_u32(sh, img_h - sy)
+    let res: Option<Vec<u8>> = crop_rgba_rect(rgba, img_w, img_h, sx, sy, cw, ch)
+    match move res {
+        .Some(px) => .Some(KmDecodedRgba { width: cw, height: ch, rgba: move px }),
+        .None => .None,
+    }
+}
+
+priv fn km_crop_rgb_to_rgba(
+    rgb: [u8],
+    img_w: u32,
+    img_h: u32,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+) -> Option<KmDecodedRgba> {
+    if img_w == 0u32 || img_h == 0u32 || sw == 0u32 || sh == 0u32 {
+        return .None
+    }
+    let total_pixels: u64 = img_w.to_u64() * img_h.to_u64()
+    if total_pixels > KM_MAX_IMAGE_PIXELS || rgb.len() != total_pixels * 3u64 {
+        return .None
+    }
+    if sx >= img_w || sy >= img_h {
+        return .None
+    }
+    let cw: u32 = km_min_u32(sw, img_w - sx)
+    let ch: u32 = km_min_u32(sh, img_h - sy)
+    if cw == 0u32 || ch == 0u32 {
+        return .None
+    }
+    let cw64: u64 = cw.to_u64()
+    let ch64: u64 = ch.to_u64()
+    let stride: u64 = img_w.to_u64() * 3u64
+    let x_off: u64 = sx.to_u64() * 3u64
+    let out: Vec<u8> = Vec.with_capacity_u8(cw64 * ch64 * 4u64)
+    let y: u64 = 0u64
+    while y < ch64 {
+        let row_start: u64 = (sy.to_u64() + y) * stride + x_off
+        let x: u64 = 0u64
+        while x < cw64 {
+            let s: u64 = row_start + x * 3u64
+            out.push_byte(rgb[s])
+            out.push_byte(rgb[s + 1u64])
+            out.push_byte(rgb[s + 2u64])
+            out.push_byte(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    .Some(KmDecodedRgba { width: cw, height: ch, rgba: move out })
+}
+
+priv fn km_png_cache_insert(
+    mut cache: MediaCache,
+    image_id: u32,
+    frame: u32,
+    rev: u64,
+    width: u32,
+    height: u32,
+    move rgba: Vec<u8>,
+) {
+    let byte_len: u64 = rgba.len()
+    if byte_len > KM_MAX_PNG_CACHE_BYTES {
+        return
+    }
+    let i: u64 = cache.png_frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cache.png_frames[i].image_id == image_id
+            && cache.png_frames[i].frame == frame
+            && cache.png_frames[i].rev == rev
+        {
+            let old_len: u64 = cache.png_frames[i].rgba.len()
+            cache.png_bytes = cache.png_bytes.saturating_sub(old_len)
+            let _ = cache.png_frames.try_remove(i)
+        }
+    }
+    while cache.png_bytes > KM_MAX_PNG_CACHE_BYTES - byte_len && cache.png_frames.len() > 0u64 {
+        let vi: u64 = 0u64
+        let best_tick: u64 = cache.png_frames[0u64].last_used
+        let k: u64 = 1u64
+        let n: u64 = cache.png_frames.len()
+        while k < n {
+            if cache.png_frames[k].last_used < best_tick {
+                best_tick = cache.png_frames[k].last_used
+                vi = k
+            }
+            k += 1u64
+        }
+        let old_len: u64 = cache.png_frames[vi].rgba.len()
+        cache.png_bytes = cache.png_bytes.saturating_sub(old_len)
+        let _ = cache.png_frames.try_remove(vi)
+    }
+    cache.png_bytes += byte_len
+    cache.png_frames.push(KmPngEntry {
+        image_id,
+        frame,
+        rev,
+        width,
+        height,
+        rgba: move rgba,
+        last_used: cache.tick,
+    })
+}
+
+@inline(always)
+priv fn km_opt_to_crop_res(move opt: Option<KmDecodedRgba>) -> KmCropRes {
+    match move opt {
+        .Some(d) => KmCropRes.Hit(move d),
+        .None => KmCropRes.Failed,
+    }
+}
+
+priv fn km_get_png_crop(
+    mut cache: MediaCache,
+    key: MediaTexKey,
+    png_bytes: [u8],
+    frame_w: u32,
+    frame_h: u32,
+    mut transient_png: Option<KmPngEntry>,
+    mut png_decode_bytes: u64,
+) -> KmCropRes {
+    let i: u64 = 0u64
+    let n: u64 = cache.png_frames.len()
+    while i < n {
+        if cache.png_frames[i].image_id == key.id
+            && cache.png_frames[i].frame == key.frame
+            && cache.png_frames[i].rev == key.rev
+        {
+            cache.png_frames[i].last_used = cache.tick
+            let pw: u32 = cache.png_frames[i].width
+            let ph: u32 = cache.png_frames[i].height
+            return km_opt_to_crop_res(km_crop_with_dims(cache.png_frames[i].rgba.view_of(), pw, ph, key.sx, key.sy, key.sw, key.sh))
+        }
+        i += 1u64
+    }
+    if transient_png is .Some(tp) {
+        if tp.image_id == key.id && tp.frame == key.frame && tp.rev == key.rev {
+            return km_opt_to_crop_res(km_crop_with_dims(tp.rgba.view_of(), tp.width, tp.height, key.sx, key.sy, key.sw, key.sh))
+        }
+    }
+    let est_bytes: u64 = frame_w.to_u64().saturating_mul(frame_h.to_u64()).saturating_mul(4u64)
+    if png_decode_bytes > 0u64
+        && (png_decode_bytes >= km_MAX_PNG_DECODE_BYTES_PER_SYNC
+            || est_bytes > km_MAX_PNG_DECODE_BYTES_PER_SYNC - png_decode_bytes)
+    {
+        return KmCropRes.Deferred
+    }
+    let dec: Option<KmDecodedRgba> = km_decode_png_bytes(png_bytes)
+    match move dec {
+        .Some(d) => {
+            let KmDecodedRgba { width: dw, height: dh, rgba } = move d
+            png_decode_bytes = png_decode_bytes.saturating_add(rgba.len())
+            let cropped: Option<KmDecodedRgba> = km_crop_with_dims(rgba.view_of(), dw, dh, key.sx, key.sy, key.sw, key.sh)
+            if rgba.len() <= KM_MAX_PNG_CACHE_BYTES {
+                km_png_cache_insert(mut cache, key.id, key.frame, key.rev, dw, dh, move rgba)
+            } else {
+                // Retain the most recently decoded oversized PNG for the remainder of this sync so
+                // multiple crops of one >16 MiB frame decode once without pinning heap across frames.
+                transient_png = .Some(KmPngEntry {
+                    image_id: key.id,
+                    frame: key.frame,
+                    rev: key.rev,
+                    width: dw,
+                    height: dh,
+                    rgba: move rgba,
+                    last_used: cache.tick,
+                })
+            }
+            km_opt_to_crop_res(move cropped)
+        },
+        .None => {
+            // Cache PNG decode failures per (image, frame, gen) so distinct crops do not re-decode.
+            km_record_failed_cap(mut cache.failed_decode, km_kitty_frame_key(key), km_MAX_FAILED_DECODE)
+            KmCropRes.Failed
+        },
+    }
+}
+
+priv fn km_decode_data_crop(
+    mut cache: MediaCache,
+    key: MediaTexKey,
+    data: vt.KittyImageData,
+    w: u32,
+    h: u32,
+    mut transient_png: Option<KmPngEntry>,
+    mut png_decode_bytes: u64,
+) -> KmCropRes {
+    match data {
+        .Rgba(b) => km_opt_to_crop_res(km_crop_with_dims(b.view_of(), w, h, key.sx, key.sy, key.sw, key.sh)),
+        .Rgb(b) => km_opt_to_crop_res(km_crop_rgb_to_rgba(b.view_of(), w, h, key.sx, key.sy, key.sw, key.sh)),
+        .Png { bytes, .. } => km_get_png_crop(mut cache, key, bytes.view_of(), w, h, mut transient_png, mut png_decode_bytes),
+    }
+}
+
+priv fn km_get_kitty_crop(
+    mut cache: MediaCache,
+    term: vt.Terminal,
+    img_idx_tbl: [KmIdxEntry],
+    key: MediaTexKey,
+    mut transient_png: Option<KmPngEntry>,
+    mut png_decode_bytes: u64,
+) -> KmCropRes {
+    if key.frame == 0u32 {
+        return KmCropRes.Failed
+    }
+    let idx: u64 = match km_idx_find_k1(img_idx_tbl, key.id) {
+        .Some(i) => i,
+        .None => return KmCropRes.Failed,
+    }
+    if key.frame == 1u32 {
+        if term.sink.kitty.images[idx].root_gen != key.rev {
+            return KmCropRes.Failed
+        }
+        km_decode_data_crop(
+            mut cache,
+            key,
+            term.sink.kitty.images[idx].root,
+            term.sink.kitty.images[idx].width,
+            term.sink.kitty.images[idx].height,
+            mut transient_png,
+            mut png_decode_bytes,
+        )
+    } else {
+        let fi: u64 = (key.frame - 2u32).to_u64()
+        if fi >= term.sink.kitty.images[idx].frames.len() {
+            return KmCropRes.Failed
+        }
+        if term.sink.kitty.images[idx].frames[fi].data_gen != key.rev {
+            return KmCropRes.Failed
+        }
+        km_decode_data_crop(
+            mut cache,
+            key,
+            term.sink.kitty.images[idx].frames[fi].data,
+            term.sink.kitty.images[idx].frames[fi].width,
+            term.sink.kitty.images[idx].frames[fi].height,
+            mut transient_png,
+            mut png_decode_bytes,
+        )
+    }
+}
+
+priv fn km_crop_floor(u: f64, span: u32) -> u32 {
+    if !std.f64.is_finite(u) || !(u > 0.0) || span <= 1u32 {
+        return 0u32
+    }
+    if u >= 1.0 {
+        return span - 1u32
+    }
+    let v: f64 = std.f64.floor(u * span.to_f64())
+    let n: u32 = v.to_u32()
+    if n >= span { span - 1u32 } else { n }
+}
+
+priv fn km_crop_ceil(u: f64, span: u32) -> u32 {
+    if !std.f64.is_finite(u) || !(u > 0.0) {
+        return 0u32
+    }
+    if u >= 1.0 {
+        return span
+    }
+    let v: f64 = std.f64.ceil(u * span.to_f64())
+    let n: u32 = v.to_u32()
+    if n > span { span } else { n }
+}
+
+priv fn km_clip_axis(raw0: f32, raw1: f32, dst_span: f32, c0: f32, c1: f32, src0: u32, src_span: u32) -> (u32, u32) {
+    if c0 == raw0 && c1 == raw1 {
+        return (src0, src_span)
+    }
+    let u0: f64 = (c0 - raw0).to_f64() / dst_span.to_f64()
+    let u1: f64 = (c1 - raw0).to_f64() / dst_span.to_f64()
+    let lo: u32 = km_crop_floor(u0, src_span)
+    let hi_raw: u32 = km_crop_ceil(u1, src_span)
+    let hi: u32 = if hi_raw > lo { hi_raw } else { lo + 1u32 }
+    let hi_clamped: u32 = if hi > src_span { src_span } else { hi }
+    let lo_clamped: u32 = if lo < hi_clamped { lo } else { hi_clamped - 1u32 }
+    (src0 + lo_clamped, hi_clamped - lo_clamped)
+}
+
+priv fn km_clip_draw(
+    raw_x: f32,
+    raw_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    grid_w: f32,
+    grid_h: f32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+) -> Option<KmClipped> {
+    if src_w == 0u32 || src_h == 0u32 {
+        return .None
+    }
+    if !std.f32.is_finite(raw_x) || !std.f32.is_finite(raw_y) || !std.f32.is_finite(dst_w) || !std.f32.is_finite(dst_h) {
+        return .None
+    }
+    if !(dst_w > 0.0) || !(dst_h > 0.0) {
+        return .None
+    }
+    let rx1: f32 = raw_x + dst_w
+    let ry1: f32 = raw_y + dst_h
+    if !std.f32.is_finite(rx1) || !std.f32.is_finite(ry1) {
+        return .None
+    }
+    let x0: f32 = if raw_x > 0.0 { raw_x } else { 0.0 }
+    let y0: f32 = if raw_y > 0.0 { raw_y } else { 0.0 }
+    let x1: f32 = if rx1 < grid_w { rx1 } else { grid_w }
+    let y1: f32 = if ry1 < grid_h { ry1 } else { grid_h }
+    if !(x1 > x0) || !(y1 > y0) {
+        return .None
+    }
+    let (cx, cw_px): (u32, u32) = km_clip_axis(raw_x, rx1, dst_w, x0, x1, src_x, src_w)
+    let (cy, ch_px): (u32, u32) = km_clip_axis(raw_y, ry1, dst_h, y0, y1, src_y, src_h)
+    .Some(KmClipped {
+        x_pt: x0,
+        y_pt: y0,
+        w_pt: x1 - x0,
+        h_pt: y1 - y0,
+        cx,
+        cy,
+        cw_px,
+        ch_px,
+    })
+}
+
+@inline(always)
+priv fn km_idx_before(a: KmIdxEntry, b: KmIdxEntry) -> bool {
+    if a.k1 != b.k1 { return a.k1 < b.k1 }
+    if a.k2 != b.k2 { return a.k2 < b.k2 }
+    a.idx < b.idx
+}
+
+priv fn km_idx_sift_down(mut entries: Vec<KmIdxEntry>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let pick: u64 = if km_idx_before(entries[root], entries[child]) { child } else { root }
+        if child + 1u64 < end && km_idx_before(entries[pick], entries[child + 1u64]) {
+            pick = child + 1u64
+        }
+        if pick == root {
+            return
+        }
+        entries.swap(root, pick)
+        root = pick
+    }
+}
+
+priv fn km_sort_idx(mut entries: Vec<KmIdxEntry>) {
+    let n: u64 = entries.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        km_idx_sift_down(mut entries, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        entries.swap(0u64, end)
+        km_idx_sift_down(mut entries, 0u64, end)
+    }
+}
+
+priv fn km_idx_lower_bound(entries: [KmIdxEntry], k1: u32, k2: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let e: KmIdxEntry = entries[mid]
+        if e.k1 < k1 || (e.k1 == k1 && e.k2 < k2) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn km_idx_has_k1(entries: [KmIdxEntry], k1: u32) -> bool {
+    let i: u64 = km_idx_lower_bound(entries, k1, 0u32)
+    i < entries.len() && entries[i].k1 == k1
+}
+
+priv fn km_idx_find_k1(entries: [KmIdxEntry], k1: u32) -> Option<u64> {
+    let i: u64 = km_idx_lower_bound(entries, k1, 0u32)
+    if i < entries.len() && entries[i].k1 == k1 {
+        .Some(entries[i].idx)
+    } else {
+        .None
+    }
+}
+
+priv fn km_index_images(images: [vt.KittyImage]) -> Vec<KmIdxEntry> {
+    let n: u64 = images.len()
+    let out: Vec<KmIdxEntry> = Vec.with_capacity<KmIdxEntry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(KmIdxEntry { k1: images[i].id, k2: 0u32, idx: i })
+        i += 1u64
+    }
+    km_sort_idx(mut out)
+    out
+}
+
+priv fn km_find_virtual_indexed(
+    exact: [KmIdxEntry],
+    zero_pid: [KmIdxEntry],
+    any: [KmIdxEntry],
+    image_id: u32,
+    placement_id: u32,
+) -> Option<u64> {
+    let i: u64 = km_idx_lower_bound(exact, image_id, placement_id)
+    if i < exact.len() && exact[i].k1 == image_id && exact[i].k2 == placement_id {
+        return .Some(exact[i].idx)
+    }
+    if placement_id == 0u32 {
+        let j: u64 = km_idx_lower_bound(any, image_id, 0u32)
+        if j < any.len() && any[j].k1 == image_id {
+            return .Some(any[j].idx)
+        }
+    } else {
+        // Omitted placeholder/placement ID (`0`) matches symmetrically with explicit IDs.
+        let j: u64 = km_idx_lower_bound(zero_pid, image_id, 0u32)
+        if j < zero_pid.len() && zero_pid[j].k1 == image_id {
+            return .Some(zero_pid[j].idx)
+        }
+    }
+    .None
+}
+
+priv fn km_find_parent_indexed(
+    exact: [KmIdxEntry],
+    any: [KmIdxEntry],
+    parent_image_id: u32,
+    parent_placement_id: u32,
+    self_idx: u64,
+) -> Option<u64> {
+    if parent_placement_id != 0u32 {
+        let i: u64 = km_idx_lower_bound(exact, parent_image_id, parent_placement_id)
+        while i < exact.len() && exact[i].k1 == parent_image_id && exact[i].k2 == parent_placement_id {
+            if exact[i].idx != self_idx {
+                return .Some(exact[i].idx)
+            }
+            i += 1u64
+        }
+        .None
+    } else {
+        let i: u64 = km_idx_lower_bound(any, parent_image_id, 0u32)
+        while i < any.len() && any[i].k1 == parent_image_id {
+            if any[i].idx != self_idx {
+                return .Some(any[i].idx)
+            }
+            i += 1u64
+        }
+        .None
+    }
+}
+
+priv fn km_index_virtual_runs(
+    runs: [vt.KittyVirtualRun],
+    mut exact: Vec<KmIdxEntry>,
+    mut zero_pid: Vec<KmIdxEntry>,
+    mut any: Vec<KmIdxEntry>,
+) {
+    let i: u64 = 0u64
+    let n: u64 = runs.len()
+    while i < n {
+        let r: vt.KittyVirtualRun = runs[i]
+        exact.push(KmIdxEntry { k1: r.image_id, k2: r.placement_id, idx: i })
+        if r.placement_id == 0u32 {
+            zero_pid.push(KmIdxEntry { k1: r.image_id, k2: 0u32, idx: i })
+        }
+        any.push(KmIdxEntry { k1: r.image_id, k2: 0u32, idx: i })
+        i += 1u64
+    }
+    km_sort_idx(mut exact)
+    km_sort_idx(mut zero_pid)
+    km_sort_idx(mut any)
+}
+
+priv fn km_index_virtual_placements(
+    placements: [vt.KittyPlacement],
+    alt_screen: bool,
+    mut exact: Vec<KmIdxEntry>,
+    mut zero_pid: Vec<KmIdxEntry>,
+    mut any: Vec<KmIdxEntry>,
+) {
+    let i: u64 = 0u64
+    let n: u64 = placements.len()
+    while i < n {
+        if placements[i].alt_screen == alt_screen && (placements[i].anchor is .Virtual) {
+            let iid: u32 = placements[i].image_id
+            let pid: u32 = placements[i].placement_id
+            exact.push(KmIdxEntry { k1: iid, k2: pid, idx: i })
+            if pid == 0u32 {
+                zero_pid.push(KmIdxEntry { k1: iid, k2: 0u32, idx: i })
+            }
+            any.push(KmIdxEntry { k1: iid, k2: 0u32, idx: i })
+        }
+        i += 1u64
+    }
+    km_sort_idx(mut exact)
+    km_sort_idx(mut zero_pid)
+    km_sort_idx(mut any)
+}
+
+/// Resolves all placement positions in strict O((P + R) log (P + R)) via indexed parent lookup and
+/// iterative memoized DFS (breaking cycles without recursion or quadratic fixed-point passes).
+priv fn km_resolve_positions(
+    placements: [vt.KittyPlacement],
+    virtual_runs: [vt.KittyVirtualRun],
+    alt_screen: bool,
+    vp_top_life: u64,
+) -> Vec<KmRelPos> {
+    let n: u64 = placements.len()
+    let pos: Vec<KmRelPos> = Vec.filled<KmRelPos>(n, KmRelPos { known: false, col: 0i64, row: 0i64 })
+    let state: Vec<u8> = Vec.filled<u8>(n, 2u8)
+    let p_exact: Vec<KmIdxEntry> = Vec.new<KmIdxEntry>()
+    let p_any: Vec<KmIdxEntry> = Vec.new<KmIdxEntry>()
+    let vr_exact: Vec<KmIdxEntry> = Vec.new<KmIdxEntry>()
+    let vr_zero: Vec<KmIdxEntry> = Vec.new<KmIdxEntry>()
+    let vr_any: Vec<KmIdxEntry> = Vec.new<KmIdxEntry>()
+    if virtual_runs.len() > 0u64 {
+        km_index_virtual_runs(virtual_runs, mut vr_exact, mut vr_zero, mut vr_any)
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        if placements[i].alt_screen == alt_screen {
+            let iid: u32 = placements[i].image_id
+            let pid: u32 = placements[i].placement_id
+            p_exact.push(KmIdxEntry { k1: iid, k2: pid, idx: i })
+            p_any.push(KmIdxEntry { k1: iid, k2: 0u32, idx: i })
+            match placements[i].anchor {
+                .Absolute { abs_row, col, .. } => {
+                    let rr: i64 = if alt_screen {
+                        abs_row.to_i64()
+                    } else {
+                        vt.wrap_sub_u64(abs_row, vp_top_life).to_i64()
+                    }
+                    pos[i] = KmRelPos { known: true, col: col.to_i64(), row: rr }
+                },
+                .Virtual => {
+                    if km_find_virtual_indexed(vr_exact.view_of(), vr_zero.view_of(), vr_any.view_of(), iid, pid) is .Some(ri) {
+                        let r: vt.KittyVirtualRun = virtual_runs[ri]
+                        pos[i] = KmRelPos {
+                            known: true,
+                            col: r.col.to_i64().wrapping_sub(r.src_col.to_i64()),
+                            row: r.row.to_i64().wrapping_sub(r.src_row.to_i64()),
+                        }
+                    }
+                },
+                .Relative { .. } => {
+                    state[i] = 0u8
+                },
+            }
+        }
+        i += 1u64
+    }
+    km_sort_idx(mut p_exact)
+    km_sort_idx(mut p_any)
+
+    let stack: Vec<u64> = Vec.new<u64>()
+    let k: u64 = 0u64
+    while k < n {
+        if state[k] == 0u8 {
+            stack.clear()
+            let cur: u64 = k
+            while state[cur] == 0u8 {
+                state[cur] = 1u8
+                stack.push(cur)
+                if placements[cur].anchor is .Relative { parent_image_id, parent_placement_id, .. } {
+                    if km_find_parent_indexed(p_exact.view_of(), p_any.view_of(), parent_image_id, parent_placement_id, cur) is .Some(pi) {
+                        cur = pi
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            let base_known: bool = state[cur] == 2u8 && pos[cur].known
+            let base_col: i64 = if base_known { pos[cur].col } else { 0i64 }
+            let base_row: i64 = if base_known { pos[cur].row } else { 0i64 }
+            while stack.len() > 0u64 {
+                let node: u64 = stack[stack.len() - 1u64]
+                let _ = stack.try_pop()
+                state[node] = 2u8
+                if base_known {
+                    if placements[node].anchor is .Relative { offset_col, offset_row, .. } {
+                        base_col = base_col.wrapping_add(offset_col.to_i64())
+                        base_row = base_row.wrapping_add(offset_row.to_i64())
+                        pos[node] = KmRelPos { known: true, col: base_col, row: base_row }
+                    }
+                }
+            }
+        }
+        k += 1u64
+    }
+    pos
+}
+
+priv fn km_emit_direct_placement(
+    st: vt.KittyGraphicsStore,
+    img_idx_tbl: [KmIdxEntry],
+    pl_idx: u64,
+    rel_col: i64,
+    rel_row: i64,
+    cw: f32,
+    ch: f32,
+    scale: f32,
+    grid_w: f32,
+    grid_h: f32,
+    mut out_draws: Vec<ResolvedKittyDraw>,
+) {
+    let image_id: u32 = st.placements[pl_idx].image_id
+    let placement_id: u32 = st.placements[pl_idx].placement_id
+    let p_src_x: u32 = st.placements[pl_idx].src_x
+    let p_src_y: u32 = st.placements[pl_idx].src_y
+    let p_src_w: u32 = st.placements[pl_idx].src_w
+    let p_src_h: u32 = st.placements[pl_idx].src_h
+    // Use pre-inferred requested dimensions so natural pixel size and aspect ratio are preserved
+    // even after `Terminal.resize_with_pixels` fills rounded-up cursor-coverage `cols`/`rows`.
+    let p_cols: u32 = st.placements[pl_idx].req_cols
+    let p_rows: u32 = st.placements[pl_idx].req_rows
+    let p_x_off: u32 = st.placements[pl_idx].cell_x_off
+    let p_y_off: u32 = st.placements[pl_idx].cell_y_off
+    let z_index: i32 = st.placements[pl_idx].z_index
+
+    let img_idx: u64 = match km_idx_find_k1(img_idx_tbl, image_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let cur_frame: u32 = km_active_frame(st.images[img_idx])
+    let (fw, fh): (u32, u32) = km_frame_dims(st.images[img_idx], cur_frame)
+    if fw == 0u32 || fh == 0u32 {
+        return
+    }
+    let src_x: u32 = km_min_u32(p_src_x, fw)
+    let src_y: u32 = km_min_u32(p_src_y, fh)
+    let avail_w: u32 = fw - src_x
+    let avail_h: u32 = fh - src_y
+    let src_w: u32 = if p_src_w > 0u32 && p_src_w < avail_w { p_src_w } else { avail_w }
+    let src_h: u32 = if p_src_h > 0u32 && p_src_h < avail_h { p_src_h } else { avail_h }
+    if src_w == 0u32 || src_h == 0u32 {
+        return
+    }
+
+    let dst_w: f32 = if p_cols > 0u32 {
+        p_cols.to_f32() * cw
+    } else if p_rows > 0u32 {
+        (p_rows.to_f32() * ch) * (src_w.to_f32() / src_h.to_f32())
+    } else {
+        src_w.to_f32() / scale
+    }
+    let dst_h: f32 = if p_rows > 0u32 {
+        p_rows.to_f32() * ch
+    } else if p_cols > 0u32 {
+        (p_cols.to_f32() * cw) * (src_h.to_f32() / src_w.to_f32())
+    } else {
+        src_h.to_f32() / scale
+    }
+    let raw_x: f32 = rel_col.to_f32() * cw + p_x_off.to_f32() / scale
+    let raw_y: f32 = rel_row.to_f32() * ch + p_y_off.to_f32() / scale
+
+    let clipped: KmClipped = match km_clip_draw(raw_x, raw_y, dst_w, dst_h, grid_w, grid_h, src_x, src_y, src_w, src_h) {
+        .Some(c) => c,
+        .None => return,
+    }
+    let fp: u64 = km_frame_fingerprint(st.images[img_idx], cur_frame)
+    out_draws.push(ResolvedKittyDraw {
+        key_a: image_id,
+        key_b: placement_id,
+        seq: pl_idx.to_u32() & km_SEQ_INDEX_MASK,
+        z_index,
+        x_pt: clipped.x_pt,
+        y_pt: clipped.y_pt,
+        w_pt: clipped.w_pt,
+        h_pt: clipped.h_pt,
+        tex_key: kitty_tex_key(image_id, cur_frame, clipped.cx, clipped.cy, clipped.cw_px, clipped.ch_px, fp),
+    })
+}
+
+priv fn km_emit_virtual_run(
+    st: vt.KittyGraphicsStore,
+    img_idx_tbl: [KmIdxEntry],
+    vp_exact: [KmIdxEntry],
+    vp_zero: [KmIdxEntry],
+    vp_any: [KmIdxEntry],
+    run: vt.KittyVirtualRun,
+    run_idx: u64,
+    cw: f32,
+    ch: f32,
+    grid_w: f32,
+    grid_h: f32,
+    mut out_draws: Vec<ResolvedKittyDraw>,
+) {
+    let pl_idx: u64 = match km_find_virtual_indexed(vp_exact, vp_zero, vp_any, run.image_id, run.placement_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let p_src_x: u32 = st.placements[pl_idx].src_x
+    let p_src_y: u32 = st.placements[pl_idx].src_y
+    let p_src_w: u32 = st.placements[pl_idx].src_w
+    let p_src_h: u32 = st.placements[pl_idx].src_h
+    let total_cols: u32 = if st.placements[pl_idx].cols > 0u32 { st.placements[pl_idx].cols } else { 1u32 }
+    let total_rows: u32 = if st.placements[pl_idx].rows > 0u32 { st.placements[pl_idx].rows } else { 1u32 }
+    let z_index: i32 = st.placements[pl_idx].z_index
+
+    if run.src_col >= total_cols || run.src_row >= total_rows {
+        return
+    }
+    let vis_cols: u32 = km_min_u32(run.width_cols, total_cols - run.src_col)
+    let vis_rows: u32 = km_min_u32(run.height_rows, total_rows - run.src_row)
+    if vis_cols == 0u32 || vis_rows == 0u32 {
+        return
+    }
+
+    let img_idx: u64 = match km_idx_find_k1(img_idx_tbl, run.image_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let cur_frame: u32 = km_active_frame(st.images[img_idx])
+    let (fw, fh): (u32, u32) = km_frame_dims(st.images[img_idx], cur_frame)
+    if fw == 0u32 || fh == 0u32 {
+        return
+    }
+    let src_x: u32 = km_min_u32(p_src_x, fw)
+    let src_y: u32 = km_min_u32(p_src_y, fh)
+    let avail_w: u32 = fw - src_x
+    let avail_h: u32 = fh - src_y
+    let src_w: u32 = if p_src_w > 0u32 && p_src_w < avail_w { p_src_w } else { avail_w }
+    let src_h: u32 = if p_src_h > 0u32 && p_src_h < avail_h { p_src_h } else { avail_h }
+    if src_w == 0u32 || src_h == 0u32 {
+        return
+    }
+
+    let sw64: u64 = src_w.to_u64()
+    let sh64: u64 = src_h.to_u64()
+    let tc64: u64 = total_cols.to_u64()
+    let tr64: u64 = total_rows.to_u64()
+
+    let ox0: u32 = (run.src_col.to_u64() * sw64 / tc64).to_u32()
+    let ox1_raw: u32 = (((run.src_col.to_u64() + vis_cols.to_u64()) * sw64 + tc64 - 1u64) / tc64).to_u32()
+    let ox0_c: u32 = km_min_u32(ox0, src_w - 1u32)
+    let ox1_c: u32 = km_min_u32(if ox1_raw > ox0_c { ox1_raw } else { ox0_c + 1u32 }, src_w)
+
+    let oy0: u32 = (run.src_row.to_u64() * sh64 / tr64).to_u32()
+    let oy1_raw: u32 = (((run.src_row.to_u64() + vis_rows.to_u64()) * sh64 + tr64 - 1u64) / tr64).to_u32()
+    let oy0_c: u32 = km_min_u32(oy0, src_h - 1u32)
+    let oy1_c: u32 = km_min_u32(if oy1_raw > oy0_c { oy1_raw } else { oy0_c + 1u32 }, src_h)
+
+    let raw_x: f32 = run.col.to_f32() * cw
+    let raw_y: f32 = run.row.to_f32() * ch
+    let dst_w: f32 = vis_cols.to_f32() * cw
+    let dst_h: f32 = vis_rows.to_f32() * ch
+
+    let clipped: KmClipped = match km_clip_draw(
+        raw_x,
+        raw_y,
+        dst_w,
+        dst_h,
+        grid_w,
+        grid_h,
+        src_x + ox0_c,
+        src_y + oy0_c,
+        ox1_c - ox0_c,
+        oy1_c - oy0_c,
+    ) {
+        .Some(c) => c,
+        .None => return,
+    }
+    let fp: u64 = km_frame_fingerprint(st.images[img_idx], cur_frame)
+    out_draws.push(ResolvedKittyDraw {
+        key_a: run.image_id,
+        key_b: run.placement_id,
+        seq: km_VIRTUAL_SEQ_BASE | (run_idx.to_u32() & km_SEQ_INDEX_MASK),
+        z_index,
+        x_pt: clipped.x_pt,
+        y_pt: clipped.y_pt,
+        w_pt: clipped.w_pt,
+        h_pt: clipped.h_pt,
+        tex_key: kitty_tex_key(run.image_id, cur_frame, clipped.cx, clipped.cy, clipped.cw_px, clipped.ch_px, fp),
+    })
+}
+
+priv fn km_draw_before(a: ResolvedKittyDraw, b: ResolvedKittyDraw) -> bool {
+    if a.z_index != b.z_index { return a.z_index < b.z_index }
+    if a.key_a != b.key_a { return a.key_a < b.key_a }
+    if a.key_b != b.key_b { return a.key_b < b.key_b }
+    a.seq < b.seq
+}
+
+priv fn km_draw_sift_down(mut draws: Vec<ResolvedKittyDraw>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let pick: u64 = if km_draw_before(draws[root], draws[child]) { child } else { root }
+        if child + 1u64 < end && km_draw_before(draws[pick], draws[child + 1u64]) {
+            pick = child + 1u64
+        }
+        if pick == root {
+            return
+        }
+        draws.swap(root, pick)
+        root = pick
+    }
+}
+
+/// In-place O(D log D) heapsort over `draws` (total order via `(z_index, key_a, key_b, seq)`).
+priv fn km_sort_draws(mut draws: Vec<ResolvedKittyDraw>) {
+    let n: u64 = draws.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        km_draw_sift_down(mut draws, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        draws.swap(0u64, end)
+        km_draw_sift_down(mut draws, 0u64, end)
+    }
+}
+
+@inline(always)
+priv fn km_span_before(a: KmVirtSpan, b: KmVirtSpan) -> bool {
+    if a.row != b.row { return a.row < b.row }
+    if a.col_start != b.col_start { return a.col_start < b.col_start }
+    a.col_end < b.col_end
+}
+
+priv fn km_span_sift_down(mut spans: Vec<KmVirtSpan>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let pick: u64 = if km_span_before(spans[root], spans[child]) { child } else { root }
+        if child + 1u64 < end && km_span_before(spans[pick], spans[child + 1u64]) {
+            pick = child + 1u64
+        }
+        if pick == root {
+            return
+        }
+        spans.swap(root, pick)
+        root = pick
+    }
+}
+
+priv fn km_build_virtual_spans(runs: [vt.KittyVirtualRun], vp_rows: u64, mut out: Vec<KmVirtSpan>) {
+    out.clear()
+    let i: u64 = 0u64
+    while i < runs.len() {
+        let r: vt.KittyVirtualRun = runs[i]
+        let w: u64 = r.width_cols.to_u64()
+        if w > 0u64 {
+            let h: u64 = r.height_rows.to_u64()
+            let dr: u64 = 0u64
+            while dr < h && r.row + dr < vp_rows {
+                out.push(KmVirtSpan { row: r.row + dr, col_start: r.col, col_end: r.col.saturating_add(w) })
+                dr += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let n: u64 = out.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        km_span_sift_down(mut out, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        out.swap(0u64, end)
+        km_span_sift_down(mut out, 0u64, end)
+    }
+    // Coalesce overlapping or adjacent spans on the same row so binary search needs one check.
+    let w: u64 = 0u64
+    let r: u64 = 1u64
+    while r < n {
+        if out[r].row == out[w].row && out[r].col_start <= out[w].col_end {
+            if out[r].col_end > out[w].col_end {
+                out[w].col_end = out[r].col_end
+            }
+        } else {
+            w += 1u64
+            out[w] = out[r]
+        }
+        r += 1u64
+    }
+    let keep_len: u64 = w + 1u64
+    while out.len() > keep_len {
+        let _ = out.try_pop()
+    }
+}
+
+priv fn km_glyph_sift_down(mut entries: Vec<vt.GlyphEntry>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let pick: u64 = if entries[root].cp < entries[child].cp { child } else { root }
+        if child + 1u64 < end && entries[pick].cp < entries[child + 1u64].cp {
+            pick = child + 1u64
+        }
+        if pick == root {
+            return
+        }
+        entries.swap(root, pick)
+        root = pick
+    }
+}
+
+priv fn km_sort_glyph_entries(mut entries: Vec<vt.GlyphEntry>) {
+    let n: u64 = entries.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        km_glyph_sift_down(mut entries, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        entries.swap(0u64, end)
+        km_glyph_sift_down(mut entries, 0u64, end)
+    }
+}
+
+@inline(always)
+priv fn km_key_before(a: MediaTexKey, b: MediaTexKey) -> bool {
+    let ka: u8 = if a.kind is .Kitty { 0u8 } else { 1u8 }
+    let kb: u8 = if b.kind is .Kitty { 0u8 } else { 1u8 }
+    if ka != kb { return ka < kb }
+    if a.id != b.id { return a.id < b.id }
+    if a.frame != b.frame { return a.frame < b.frame }
+    if a.sx != b.sx { return a.sx < b.sx }
+    if a.sy != b.sy { return a.sy < b.sy }
+    if a.sw != b.sw { return a.sw < b.sw }
+    if a.sh != b.sh { return a.sh < b.sh }
+    a.rev < b.rev
+}
+
+@inline(always)
+priv fn km_want_order_before(want: [WantGlyphTex], ia: u64, ib: u64) -> bool {
+    if want[ia].tex_key != want[ib].tex_key {
+        km_key_before(want[ia].tex_key, want[ib].tex_key)
+    } else {
+        ia < ib
+    }
+}
+
+priv fn km_want_sift_down(want: [WantGlyphTex], mut order: Vec<u64>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let pick: u64 = if km_want_order_before(want, order[root], order[child]) { child } else { root }
+        if child + 1u64 < end && km_want_order_before(want, order[pick], order[child + 1u64]) {
+            pick = child + 1u64
+        }
+        if pick == root {
+            return
+        }
+        order.swap(root, pick)
+        root = pick
+    }
+}
+
+/// Deduplicates `out` by `tex_key` in O(W log W), preserving first-seen order.
+pub fn km_dedup_want_glyphs(mut out: Vec<WantGlyphTex>) {
+    let n: u64 = out.len()
+    if n < 2u64 {
+        return
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        km_want_sift_down(out.view_of(), mut order, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        order.swap(0u64, end)
+        km_want_sift_down(out.view_of(), mut order, 0u64, end)
+    }
+    let keep: Vec<bool> = Vec.filled<bool>(n, false)
+    keep[order[0u64]] = true
+    let k: u64 = 1u64
+    while k < n {
+        if out[order[k]].tex_key != out[order[k - 1u64]].tex_key {
+            keep[order[k]] = true
+        }
+        k += 1u64
+    }
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    while r < n {
+        if keep[r] {
+            if w != r {
+                out.swap(w, r)
+            }
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while out.len() > w {
+        let _ = out.try_pop()
+    }
+}
+
+priv fn km_touch_slot(mut cache: MediaCache, key: MediaTexKey, tick: u64) {
+    let i: u64 = 0u64
+    let n: u64 = cache.slots.len()
+    while i < n {
+        if cache.slots[i].key == key {
+            cache.slots[i].last_used = tick
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn km_contains_key(keys: [MediaTexKey], target: MediaTexKey) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = keys.len()
+    while i < n {
+        if keys[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn km_count_slots(slots: [KmSlot], kind: MediaTexKind) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = slots.len()
+    while i < n {
+        if slots[i].key.kind == kind {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn km_draws_want_kitty_rect(draws: [ResolvedKittyDraw], slot_key: MediaTexKey) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = draws.len()
+    while i < n {
+        let dk: MediaTexKey = draws[i].tex_key
+        if dk.kind is .Kitty
+            && dk.id == slot_key.id
+            && dk.sx == slot_key.sx
+            && dk.sy == slot_key.sy
+            && dk.sw == slot_key.sw
+            && dk.sh == slot_key.sh
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn km_find_kitty_replace_candidate(slots: [KmSlot], want: MediaTexKey, now_tick: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_tick: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    let n: u64 = slots.len()
+    while i < n {
+        let s: KmSlot = slots[i]
+        if s.last_used != now_tick
+            && !s.image_id.is_none()
+            && s.key.kind is .Kitty
+            && s.key.id == want.id
+            && s.key.sx == want.sx
+            && s.key.sy == want.sy
+            && s.key.sw == want.sw
+            && s.key.sh == want.sh
+        {
+            if best is .None || s.last_used < best_tick {
+                best = .Some(i)
+                best_tick = s.last_used
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn km_find_lru_victim(slots: [KmSlot], kind: MediaTexKind, now_tick: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_tick: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    let n: u64 = slots.len()
+    while i < n {
+        let s: KmSlot = slots[i]
+        if s.key.kind == kind && s.last_used != now_tick {
+            if best is .None || s.last_used < best_tick {
+                best = .Some(i)
+                best_tick = s.last_used
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn km_is_kitty_slot_stale_idx(st: vt.KittyGraphicsStore, img_idx_tbl: [KmIdxEntry], key: MediaTexKey) -> bool {
+    if key.frame == 0u32 {
+        return true
+    }
+    let idx: u64 = match km_idx_find_k1(img_idx_tbl, key.id) {
+        .Some(i) => i,
+        .None => return true,
+    }
+    let total: u32 = (1u64 + st.images[idx].frames.len()).to_u32()
+    if key.frame > total {
+        return true
+    }
+    km_frame_fingerprint(st.images[idx], key.frame) != key.rev
+}

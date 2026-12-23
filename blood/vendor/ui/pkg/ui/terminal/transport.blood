@@ -1,0 +1,1051 @@
+/// Terminal transport wrappers for local PTYs (`pkg/pty`) and remote OpenCode `/api/pty`
+/// WebSockets (`pkg/http`), plus the showcase ANSI stream for `--demo` (`namespace ui.terminal`).
+///
+/// Legacy `/api/pty` wire contract (`packages/core/src/pty/protocol.ts`, `WsFraming.LegacyPty`):
+/// - Outbound WebSocket frames are raw UTF-8 terminal chunks (`WsIncoming.Output`).
+/// - A single binary control frame starts with byte `0x00` followed by UTF-8 JSON `{"cursor":N}`
+///   carrying the absolute output cursor after replay (`WsIncoming.Cursor(u64)`; any other `0x00`
+///   binary frame yields `WsIncoming.ControlIgnored` and is never fed to the terminal).
+/// - Inbound WebSocket frames are raw UTF-8 text or binary PTY stdin (`WsSession.send_input`);
+///   invalid UTF-8 input is dropped by OpenCode. There is no JSON resize frame on the WebSocket.
+/// - Remote resize uses HTTP `PUT /api/pty/:ptyID` with body `{"size":{"rows":R,"cols":C}}`
+///   (`encode_pty_resize_json`, `pty_update_url_from_ws`, `send_pty_resize_http`).
+///
+/// Persistent `/api/experimental/persistent-pty` wire contract (`WsFraming.PersistentPty`):
+/// - All binary frames are raw PTY output, including those with a leading `0x00` byte.
+/// - All text frames are JSON control messages: `{"type":"replay_complete","endOffset":N}` maps
+///   to `WsIncoming.Cursor(N)`; all other or malformed text frames map to
+///   `WsIncoming.ControlIgnored` and are never fed to the terminal.
+/// - Outbound `send_input` remains raw unframed bytes, so persistent callers should omit
+///   `input_protocol=1`.
+namespace ui.terminal
+
+/// Maximum buffered outbound bytes kept per `LocalSession` before `enqueue_write` fails `WouldBlock`.
+pub const TX_QUEUE_CAP_BYTES: u64 = 4_194_304u64
+/// Per-send deadline (in milliseconds) for `WsSession.send_input` and `send_pty_resize_http`.
+pub const WS_SEND_TIMEOUT_MS: u64 = 250u64
+priv const tr_WRITE_CHUNK_BYTES: u64 = 65_536u64
+priv const tr_CLOSE_TIMEOUT_MS: u64 = 500u64
+
+/// Bounded FIFO byte buffer with amortized O(1) prefix compaction used for non-blocking PTY writes.
+pub struct TxQueue {
+    buf: std.bytes.Bytes,
+    off: u64,
+    cap: u64,
+}
+
+/// Creates an empty `TxQueue` capped at `TX_QUEUE_CAP_BYTES` (4 MiB).
+pub fn TxQueue.new() -> TxQueue {
+    TxQueue.with_cap(TX_QUEUE_CAP_BYTES)
+}
+
+/// Creates an empty `TxQueue` with an explicit byte cap.
+pub fn TxQueue.with_cap(cap: u64) -> TxQueue {
+    TxQueue { buf: std.bytes.Bytes.new(), off: 0u64, cap }
+}
+
+/// Number of unread outbound bytes currently queued.
+pub fn TxQueue.pending_len(q: TxQueue) -> u64 {
+    let len: u64 = q.buf.len()
+    if q.off >= len { 0u64 } else { len - q.off }
+}
+
+/// True when no outbound bytes are queued.
+pub fn TxQueue.is_empty(q: TxQueue) -> bool {
+    q.pending_len() == 0u64
+}
+
+/// Contiguous view of all queued outbound bytes.
+pub fn TxQueue.pending_view(q: TxQueue) -> [u8] {
+    let len: u64 = q.buf.len()
+    let view: [u8] = q.buf.view_of()
+    if q.off >= len { view[0u64..0u64] } else { view[q.off..len] }
+}
+
+priv fn tr_tx_compact_now(mut q: TxQueue) {
+    let len: u64 = q.buf.len()
+    if q.off == 0u64 { return }
+    if q.off >= len {
+        q.buf.clear()
+        q.off = 0u64
+        return
+    }
+    let rem: u64 = len - q.off
+    q.buf.copy_within(0u64, q.off, rem)
+    q.buf.truncate(rem)
+    q.off = 0u64
+}
+
+/// Appends `data` if `pending_len() + data.len <= cap`, compacting consumed prefix bytes when
+/// needed so the backing buffer stays bounded. Returns `false` without mutating `q` on overflow.
+pub fn TxQueue.enqueue(mut q: TxQueue, data: [u8]) -> bool {
+    let pending: u64 = q.pending_len()
+    if pending > q.cap || data.len > q.cap - pending {
+        return false
+    }
+    if data.len == 0u64 {
+        return true
+    }
+    let total_len: u64 = q.buf.len()
+    if q.off > 0u64 && (q.off >= pending || total_len > q.cap || data.len > q.cap - total_len) {
+        tr_tx_compact_now(mut q)
+    }
+    q.buf.push_bytes(data)
+    true
+}
+
+/// Advances the read cursor by up to `n` bytes, compacting when drained or at least half consumed.
+pub fn TxQueue.consume(mut q: TxQueue, n: u64) {
+    let pending: u64 = q.pending_len()
+    let take: u64 = if n >= pending { pending } else { n }
+    q.off += take
+    let len: u64 = q.buf.len()
+    if q.off >= len || (len - q.off) <= q.off {
+        tr_tx_compact_now(mut q)
+    }
+}
+
+/// Clamps `timeout_ms` to at least `1 ms` because `http.read_deadline(now, 0) == now` expires
+/// immediately before reading in `pkg/http/socket.blood`.
+pub fn ws_effective_poll_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+}
+
+/// Target backing a terminal pane: either a local child process or a remote WebSocket PTY.
+@derive(Eq, Show)
+pub enum Endpoint {
+    Local { program: str, args: Vec<str>, cwd: str },
+    WebSocket { url: str, allow_insecure: bool, allow_private_ips: bool },
+}
+
+/// Result of one non-blocking read poll from a `LocalSession`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PollRead {
+    Ready(u64),
+    Pending,
+    Eof,
+}
+
+/// Decoded event received from a remote PTY WebSocket.
+pub enum WsIncoming {
+    Output(std.bytes.Bytes),
+    Cursor(u64),
+    ControlIgnored,
+    Closed(http.WsClosed),
+    Ignored,
+}
+
+/// Wire framing used by a remote PTY WebSocket connection.
+@derive(Copy, Eq, Hash, Show)
+pub enum WsFraming {
+    /// Legacy `/api/pty/:id/connect`: binary frames starting with `0x00` carry JSON
+    /// `{"cursor":N}` metadata; all other binary and text frames are raw PTY output.
+    LegacyPty,
+    /// Persistent `/api/experimental/persistent-pty/:id/connect`: all binary frames are raw
+    /// PTY output (including leading `0x00`); all text frames are JSON control messages.
+    PersistentPty,
+}
+
+priv fn tr_clamp_u16(v: u64, min_val: u16) -> u16 {
+    if v <= min_val.to_u64() { min_val }
+    else if v >= 65_535u64 { 65_535u16 }
+    else { v.to_u16() }
+}
+
+priv fn tr_win_size(size: vt.GridSize, pixels: Option<vt.PixelSize>) -> pty.WinSize {
+    let (xp, yp) = match pixels {
+        .Some(px) => (tr_clamp_u16(px.width.to_u64(), 0u16), tr_clamp_u16(px.height.to_u64(), 0u16)),
+        .None => (0u16, 0u16),
+    }
+    pty.WinSize {
+        rows: tr_clamp_u16(size.rows, 1u16),
+        cols: tr_clamp_u16(size.cols, 1u16),
+        xpixel: xp,
+        ypixel: yp,
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct TrPtyMeta {
+    cursor: u64,
+}
+
+/// Encodes the JSON request body for OpenCode's `PUT /api/pty/:ptyID` resize endpoint:
+/// `{"size":{"rows":<rows>,"cols":<cols>}}`, clamping zero dimensions to `1` (`PositiveInt`).
+pub fn encode_pty_resize_json(size: vt.GridSize) -> str {
+    let rows: u64 = if size.rows == 0u64 { 1u64 } else { size.rows }
+    let cols: u64 = if size.cols == 0u64 { 1u64 } else { size.cols }
+    let out: str = std.text.with_capacity(48u64)
+    out.push("{\"size\":{\"rows\":")
+    std.text.push_u64(mut out, rows)
+    out.push(",\"cols\":")
+    std.text.push_u64(mut out, cols)
+    out.push("}}")
+    out
+}
+
+priv fn tr_is_connect_param_key(key: str) -> bool {
+    let n: u64 = key.len()
+    let decoded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = key.byte(i)
+        let raw: u8 = if b == 37u8 && i + 2u64 < n {
+            if std.enc.hex_nibble(key.byte(i + 1u64)) is .Some(hi) {
+                if std.enc.hex_nibble(key.byte(i + 2u64)) is .Some(lo) {
+                    i += 3u64
+                    (hi << 4u8) | lo
+                } else {
+                    i += 1u64
+                    b
+                }
+            } else {
+                i += 1u64
+                b
+            }
+        } else {
+            i += 1u64
+            b
+        }
+        decoded.push_byte(std.text.ascii_lower(raw))
+    }
+    let view: [u8] = decoded.view_of()
+    std.bytes.eq(view, b"cursor") || std.bytes.eq(view, b"ticket") || std.bytes.eq(view, b"token")
+}
+
+priv fn tr_strip_connect_query(query: str) -> str {
+    let out: str = std.text.with_capacity(query.len())
+    let n: u64 = query.len()
+    let start: u64 = 0u64
+    while start < n {
+        let end: u64 = start
+        while end < n && query.byte(end) != 38u8 {
+            end += 1u64
+        }
+        if end > start {
+            let eq: u64 = start
+            while eq < end && query.byte(eq) != 61u8 {
+                eq += 1u64
+            }
+            if !tr_is_connect_param_key(query[start..eq]) {
+                if out.len() > 0u64 {
+                    out.push("&")
+                }
+                out.push(query[start..end])
+            }
+        }
+        start = if end < n { end + 1u64 } else { n }
+    }
+    out
+}
+
+priv struct TrPtyWsUrl {
+    scheme: http.Scheme,
+    host: str,
+    port: u16,
+    base: str,
+    query: str,
+    framing: WsFraming,
+}
+
+priv fn tr_parse_pty_ws_url(ws_url: str) -> Option<TrPtyWsUrl> {
+    let u: http.Url = http.ws_parse_url(ws_url) ?? return .None
+    let target_len: u64 = u.target.len()
+    let q_idx: u64 = 0u64
+    while q_idx < target_len && u.target.byte(q_idx) != 63u8 {
+        q_idx += 1u64
+    }
+    let path: str = u.target[0u64..q_idx]
+    let query: str = if q_idx < target_len { u.target[(q_idx + 1u64)..target_len] } else { "" }
+    if !path.ends_with("/connect") {
+        return .None
+    }
+    let base_len: u64 = path.len() - 8u64
+    if base_len == 0u64 {
+        return .None
+    }
+    let base: str = path[0u64..base_len]
+    let slash: u64 = base_len
+    while slash > 0u64 && base.byte(slash - 1u64) != 47u8 {
+        slash -= 1u64
+    }
+    if slash == 0u64 || slash >= base_len {
+        return .None
+    }
+    let prefix: str = base[0u64..slash]
+    let framing: WsFraming = if prefix.ends_with("/persistent-pty/") {
+        WsFraming.PersistentPty
+    } else if prefix.ends_with("/pty/") {
+        WsFraming.LegacyPty
+    } else {
+        return .None
+    }
+    .Some(TrPtyWsUrl {
+        scheme: u.scheme,
+        host: u.host.clone(),
+        port: u.port,
+        base: base.clone(),
+        query: query.clone(),
+        framing: framing,
+    })
+}
+
+/// Infers the wire framing for a remote PTY WebSocket URL from its path
+/// (`/persistent-pty/:id/connect` -> `PersistentPty`; all other URLs default to `LegacyPty`).
+pub fn ws_framing_for_url(ws_url: str) -> WsFraming {
+    match tr_parse_pty_ws_url(ws_url) {
+        .Some(parsed) => parsed.framing,
+        .None => WsFraming.LegacyPty,
+    }
+}
+
+/// Maps an OpenCode PTY WebSocket connect URL (`ws(s)://.../pty/<id>/connect...` or
+/// `ws(s)://.../persistent-pty/<id>/connect...`) to its HTTP `PUT` update URL
+/// (`http(s)://.../pty/<id>`), stripping WebSocket-only `cursor`, `ticket`, and `token` query
+/// parameters while preserving routing parameters such as `location[directory]`.
+pub fn pty_update_url_from_ws(ws_url: str) -> Option<str> {
+    let parsed: TrPtyWsUrl = tr_parse_pty_ws_url(ws_url) ?? return .None
+    let filtered_q: str = tr_strip_connect_query(parsed.query)
+    let out: str = std.text.with_capacity(ws_url.len())
+    match parsed.scheme {
+        .Http => out.push("http://"),
+        .Https => out.push("https://"),
+    }
+    out.push(parsed.host)
+    if parsed.port != http.default_port(parsed.scheme) {
+        out.push(":")
+        std.text.push_u64(mut out, parsed.port.to_u64())
+    }
+    out.push(parsed.base)
+    if filtered_q.len() > 0u64 {
+        out.push("?")
+        out.push(filtered_q)
+    }
+    .Some(out)
+}
+
+/// Validates an outbound `Authorization` header value before any request hits the wire,
+/// rejecting empty values, leading or trailing ASCII space (`0x20`) or HTAB (`0x09`)
+/// (including whitespace-only values), and any control byte rejected by
+/// `http.validate_header_value` (`0x00..=0x08`, `0x0A..=0x1F`, `0x7F`, including CR/LF/NUL).
+/// Never echoes the secret value or offending byte/offset.
+pub fn validate_auth_header(value: str) fails { std.sys.IoError } {
+    let n: u64 = value.len()
+    if n == 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "authorization header")
+    }
+    let first: u8 = value.byte(0u64)
+    let last: u8 = value.byte(n - 1u64)
+    if first == 0x20u8 || first == 0x09u8 || last == 0x20u8 || last == 0x09u8 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "authorization header")
+    }
+    try {
+        http.validate_header_value("Authorization", value)?
+    } catch {
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, "authorization header"),
+    }
+}
+
+/// Sends a best-effort HTTP `PUT` resize request to `update_url` using the given `config`
+/// (matching the WebSocket's cleartext/private-IP trust policy), an optional `Authorization`
+/// header value, and a bounded `timeout_ms` deadline (defaulting `0` to `WS_SEND_TIMEOUT_MS`).
+/// Returns without poisoning the WebSocket.
+pub fn send_pty_resize_http(
+    update_url: str,
+    size: vt.GridSize,
+    config: http.ClientFetchConfig,
+    timeout_ms: u64,
+    auth_header: Option<str>,
+) -> u16 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.ClientError, std.sys.IoError } {
+    let eff_ms: u64 = if timeout_ms == 0u64 { WS_SEND_TIMEOUT_MS } else { timeout_ms }
+    let cfg: http.ClientFetchConfig = config
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: eff_ms,
+        headers_ms: eff_ms,
+        total_ms: eff_ms,
+        idle_ms: eff_ms,
+    }
+    let req0: http.ClientRequest = http.ClientRequest.put(update_url)
+        .with_json_body(encode_pty_resize_json(size))
+        .with_timeout(timeout)
+        .with_max_response_bytes(65_536u64)
+    let req: http.ClientRequest = match auth_header {
+        .Some(auth) => {
+            validate_auth_header(auth)?
+            try {
+                http.ClientRequest.with_header(move req0, "Authorization", auth)?
+            } catch {
+                err => fail http.ClientError.Request {
+                    method: http.Method.Put,
+                    url: update_url.clone(),
+                    kind: http.RequestError.InvalidHeader { err },
+                },
+            }
+        }
+        .None => move req0,
+    }
+    provide { http.ClientFetch(cfg) } {
+        let opened: http.OpenedResponse = http.Client.open(req)?
+        let status: u16 = opened.status
+        opened.close_quiet()
+        status
+    }
+}
+
+priv fn tr_decode_meta_frame(payload: [u8]) -> WsIncoming {
+    let parsed: Option<u64> = try {
+        let meta: TrPtyMeta = std.json.decode_bytes<TrPtyMeta>(payload)?
+        .Some(meta.cursor)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(cursor) => WsIncoming.Cursor(cursor),
+        .None => WsIncoming.ControlIgnored,
+    }
+}
+
+priv fn tr_decode_persistent_control(payload: [u8]) -> WsIncoming {
+    let parsed: Option<u64> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(payload)
+        let check: std.json.Cursor = root
+        let kind: std.json.Kind = check.kind()?
+        if !(kind is .Object) {
+            .None
+        } else {
+            check.skip_value()?
+            let complete: bool = check.at_end()
+            if !complete {
+                .None
+            } else {
+                let ty: Option<str> = root.opt_str("type")?
+                match ty {
+                    .Some(name) => {
+                        if name == "replay_complete" {
+                            root.opt_u64("endOffset")?
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None,
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(cursor) => WsIncoming.Cursor(cursor),
+        .None => WsIncoming.ControlIgnored,
+    }
+}
+
+/// Decodes one WebSocket data message using `framing`. `LegacyPty` treats `0x00` binary frames as
+/// JSON `{"cursor":N}` metadata; `PersistentPty` treats all binary frames as raw PTY output and
+/// text frames as JSON control messages.
+pub fn decode_ws_message_framed(framing: WsFraming, move msg: http.WsMessage) -> WsIncoming {
+    match framing {
+        .LegacyPty => match move msg {
+            .Binary(data) => {
+                if data.len() >= 1u64 && data[0u64] == 0u8 {
+                    let view: [u8] = data.view_of()
+                    tr_decode_meta_frame(view[1u64..data.len()])
+                } else {
+                    WsIncoming.Output(std.bytes.Bytes.from_vec(move data))
+                }
+            }
+            .Text(text) => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+                out.push_str(text)
+                WsIncoming.Output(move out)
+            }
+        },
+        .PersistentPty => match move msg {
+            .Binary(data) => WsIncoming.Output(std.bytes.Bytes.from_vec(move data)),
+            .Text(text) => {
+                let view: [u8] = text
+                tr_decode_persistent_control(view)
+            }
+        },
+    }
+}
+
+/// Decodes one `http.WsEvent` using `framing` into `WsIncoming`.
+pub fn decode_ws_event_framed(framing: WsFraming, move ev: http.WsEvent) -> WsIncoming {
+    match move ev {
+        .Message(msg) => decode_ws_message_framed(framing, move msg),
+        .Closed(closed) => WsIncoming.Closed(move closed),
+        .Opened { .. } | .Ping(_) | .Pong(_) => WsIncoming.Ignored,
+    }
+}
+
+/// Decodes one WebSocket data message using legacy `/api/pty` framing (see
+/// `decode_ws_message_framed`).
+pub fn decode_ws_message(move msg: http.WsMessage) -> WsIncoming {
+    decode_ws_message_framed(WsFraming.LegacyPty, move msg)
+}
+
+/// Decodes one `http.WsEvent` from a PTY WebSocket using legacy `/api/pty` framing (see
+/// `decode_ws_event_framed`).
+pub fn decode_ws_event(move ev: http.WsEvent) -> WsIncoming {
+    decode_ws_event_framed(WsFraming.LegacyPty, move ev)
+}
+
+/// Owning linear wrapper around `pty.Pty` with non-blocking POSIX reads (`O_NONBLOCK`, handled
+/// in `poll_read` with a reusable 64 KiB scratch buffer on POSIX) and a bounded 4 MiB
+/// outbound write queue (`TxQueue`) so the UI thread never blocks on a full PTY input buffer.
+priv const tr_LOCAL_READ_BUF_BYTES: u64 = 65_536u64
+
+pub struct LocalSession {
+    priv handle: pty.Pty,
+    priv tx: TxQueue,
+    priv eof: bool,
+    priv read_scratch: buf<u8>,
+    priv read_scratch_len: u64,
+}
+
+/// Spawns `program` with `args` inside a new pseudo-terminal sized `size`, optionally forwarding
+/// `raw_win_args` verbatim on Windows (matching `std.sys.Command.raw_win_args`). On POSIX,
+/// configures the master descriptor with `O_NONBLOCK` so `flush_tx` never stalls on backpressure.
+pub fn LocalSession.spawn(
+    program: str,
+    args: [str],
+    cwd: str,
+    size: vt.GridSize,
+    raw_win_args: Option<str> = .None,
+) -> LocalSession needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    LocalSession.spawn_with_env(program, args, cwd, size, [], raw_win_args)?
+}
+
+/// Like `LocalSession.spawn`, overlaying `extra_env` pairs on top of the inherited environment
+/// and the default `TERM`/`COLORTERM` entries (later duplicates win).
+pub fn LocalSession.spawn_with_env(
+    program: str,
+    args: [str],
+    cwd: str,
+    size: vt.GridSize,
+    extra_env: [(str, str)],
+    raw_win_args: Option<str> = .None,
+) -> LocalSession needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let overlay: Vec<(str, str)> = [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+    ]
+    for pair in extra_env {
+        overlay.push((pair.0.clone(), pair.1.clone()))
+    }
+    let options: pty.SpawnOptions = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        env: pty.EnvPolicy.Overlay(move overlay),
+        size: tr_win_size(size, .None),
+        raw_win_args: raw_win_args.clone(),
+    }
+    let handle: pty.Pty = pty.Pty.spawn(program, args, options)?
+    if std.os.target_os() < 2u8 {
+        if handle.wait_handle().as_raw_fd() is .Some(fd) {
+            if fd >= 0i32 {
+                let nb_err: Option<std.sys.IoError> = try {
+                    std.os.fcntl_nonblocking(fd, true)?
+                    .None
+                } catch {
+                    std.os.Errno { code } => .Some(std.sys.io_of(code, program)),
+                }
+                if nb_err is .Some(err) {
+                    let _ = handle.kill_and_close()
+                    fail err
+                }
+            }
+        }
+    }
+    LocalSession {
+        handle: move handle,
+        tx: TxQueue.new(),
+        eof: false,
+        read_scratch: std.buf.filled<u8>(0u64, 0u8),
+        read_scratch_len: 0u64,
+    }
+}
+
+/// Polls once without blocking, appending up to 64 KiB of available bytes into `out`.
+/// On POSIX the master fd is already `O_NONBLOCK`, so this reads straight into a reusable scratch
+/// buffer without per-read `poll(2)`, blocking-bracket churn, or 4 KiB chunking.
+pub fn LocalSession.poll_read(
+    mut session: LocalSession,
+    mut out: std.bytes.Bytes,
+) -> PollRead needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if session.eof || session.handle.is_eof() {
+        session.eof = true
+        return PollRead.Eof
+    }
+    if std.os.target_os() < 2u8 {
+        if session.handle.wait_handle().as_raw_fd() is .Some(fd) {
+            if fd < 0i32 {
+                session.eof = true
+                return PollRead.Eof
+            }
+            if session.read_scratch_len == 0u64 {
+                session.read_scratch = std.buf.filled<u8>(tr_LOCAL_READ_BUF_BYTES, 0u8)
+                session.read_scratch_len = tr_LOCAL_READ_BUF_BYTES
+            }
+            let cap: u64 = session.read_scratch_len
+            loop {
+                let res: Result<u64, i32> = try {
+                    let raw_n: i64 = {
+                        let dst: [u8] = std.buf.slice_mut<u8>(mut session.read_scratch, 0u64, cap)
+                        std.os.Libc.read(fd, mut dst)?
+                    }
+                    .Ok(if raw_n <= 0i64 { 0u64 } else { raw_n.to_u64() })
+                } catch {
+                    std.os.Errno { code } => .Err(code),
+                }
+                match res {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            session.eof = true
+                            return PollRead.Eof
+                        }
+                        let view: [u8] = std.buf.slice<u8>(session.read_scratch, 0u64, n)
+                        out.push_bytes(view)
+                        return PollRead.Ready(n)
+                    }
+                    .Err(code) => {
+                        if code == std.os.EINTR {
+                            continue
+                        } else if code == std.os.EAGAIN {
+                            return PollRead.Pending
+                        } else if code == std.os.EIO {
+                            session.eof = true
+                            return PollRead.Eof
+                        } else {
+                            fail std.sys.io_of(code, "pty")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    try {
+        let count: u64 = session.handle.read_within(mut out, std.time.millis(0i64))?
+        if count == 0u64 {
+            session.eof = true
+            PollRead.Eof
+        } else {
+            PollRead.Ready(count)
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if (kind is std.sys.IoKind.TimedOut) || (kind is std.sys.IoKind.WouldBlock) {
+                PollRead.Pending
+            } else {
+                fail std.sys.IoError { kind, path }
+            }
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` milliseconds for the POSIX PTY master descriptor to become readable
+/// (or report hangup/error). Returns `false` on timeout, `EINTR`, EOF, or non-POSIX targets.
+/// Calls `std.os.Libc.poll` directly without a `std.rt` blocking bracket; intended for short
+/// interactive UI-thread waits (not long sleeps on `PoolTasks` workers).
+pub fn LocalSession.wait_readable(
+    session: LocalSession,
+    timeout_ms: i32,
+) -> bool needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 {
+        return false
+    }
+    if session.eof || session.handle.is_eof() {
+        return false
+    }
+    let .Some(fd) = session.handle.wait_handle().as_raw_fd() else {
+        return false
+    }
+    if fd < 0i32 {
+        return false
+    }
+    let ms: i32 = if timeout_ms < 0i32 { 0i32 } else { timeout_ms }
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    try {
+        std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), ms)? > 0i32
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// Returns the borrowed platform-native wait handle for the PTY master descriptor.
+pub fn LocalSession.wait_handle(session: LocalSession) -> pty.WaitHandle {
+    session.handle.wait_handle()
+}
+
+/// True while outbound bytes are waiting to drain to the PTY master.
+pub fn LocalSession.has_pending_tx(session: LocalSession) -> bool {
+    !session.tx.is_empty()
+}
+
+/// Number of outbound bytes waiting to drain to the PTY master.
+pub fn LocalSession.pending_tx_len(session: LocalSession) -> u64 {
+    session.tx.pending_len()
+}
+
+/// Discards any queued outbound bytes (used after an unrecoverable PTY write error so callers stop
+/// polling for write readiness and can drain remaining reads to EOF).
+pub fn LocalSession.clear_tx(mut session: LocalSession) {
+    session.tx = TxQueue.new()
+}
+
+/// Appends `data` to the bounded 4 MiB outbound queue, failing `IoKind.WouldBlock` without
+/// mutating the queue if it would exceed capacity.
+pub fn LocalSession.enqueue_write(
+    mut session: LocalSession,
+    data: [u8],
+) fails { std.sys.IoError } {
+    if !session.tx.enqueue(data) {
+        fail std.sys.io(std.sys.IoKind.WouldBlock, "pty")
+    }
+}
+
+priv fn tr_commit_write_some(
+    mut tx: TxQueue,
+    chunk_len: u64,
+    move res: Result<u64, std.sys.IoError>,
+) -> (u64, bool) fails { std.sys.IoError } {
+    match move res {
+        .Ok(wrote) => {
+            if wrote == 0u64 {
+                return (0u64, false)
+            }
+            let consumed: u64 = if wrote > chunk_len { chunk_len } else { wrote }
+            tx.consume(consumed)
+            (consumed, consumed == chunk_len)
+        }
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.WouldBlock {
+                (0u64, false)
+            } else {
+                fail move err
+            }
+        }
+    }
+}
+
+/// Drains as many queued outbound bytes as the PTY accepts without blocking (in chunks up to
+/// 64 KiB), returning the total bytes accepted and leaving any remainder queued on backpressure.
+/// Delegates to `pty.Pty.write_some` on all platforms (POSIX stays non-blocking because
+/// `LocalSession.spawn` sets `O_NONBLOCK` on the master descriptor; Windows uses overlapped I/O).
+pub fn LocalSession.flush_tx(
+    mut session: LocalSession,
+) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let written_total: u64 = 0u64
+    while !session.tx.is_empty() {
+        let pending_len: u64 = session.tx.pending_len()
+        let chunk_len: u64 = if pending_len > tr_WRITE_CHUNK_BYTES { tr_WRITE_CHUNK_BYTES } else { pending_len }
+        let res: Result<u64, std.sys.IoError> = {
+            let chunk: [u8] = session.tx.pending_view()[0u64..chunk_len]
+            try {
+                .Ok(session.handle.write_some(chunk)?)
+            } catch {
+                std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+            }
+        }
+        let (consumed, keep_going): (u64, bool) = tr_commit_write_some(mut session.tx, chunk_len, move res)?
+        written_total += consumed
+        if !keep_going {
+            break
+        }
+    }
+    written_total
+}
+
+/// Enqueues `bytes` (bounded to 4 MiB) and immediately attempts a non-blocking flush, returning
+/// the number of bytes written now. Call `flush_tx` on subsequent loop turns while `has_pending_tx`.
+pub fn LocalSession.send(
+    mut session: LocalSession,
+    bytes: [u8],
+) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if bytes.len > 0u64 {
+        session.enqueue_write(bytes)?
+    }
+    session.flush_tx()?
+}
+
+/// Resizes the PTY window.
+pub fn LocalSession.resize(
+    session: LocalSession,
+    size: vt.GridSize,
+    pixels: Option<vt.PixelSize>,
+) needs { pty.PtySys } fails { std.sys.IoError } {
+    session.handle.resize(tr_win_size(size, pixels))?
+}
+
+/// Checks whether the child process has exited without blocking.
+pub fn LocalSession.try_wait(mut session: LocalSession) -> Option<pty.ExitStatus> needs { pty.PtySys } {
+    session.handle.try_wait()
+}
+
+/// Queries the PTY slave line-discipline canonical + echo mode (`Unknown` after EOF/exit, on
+/// `tcgetattr` failure, on Windows ConPTY, or on Wasm).
+pub fn LocalSession.line_mode(session: LocalSession) -> pty.LineMode needs { pty.PtySys } {
+    if session.eof { return pty.LineMode.Unknown }
+    session.handle.line_mode()
+}
+
+/// Queries the PTY slave line-discipline echo state (`Unknown` after EOF/exit, on `tcgetattr`
+/// failure, on Windows ConPTY, or on Wasm).
+pub fn LocalSession.echo_state(session: LocalSession) -> pty.EchoState needs { pty.PtySys } {
+    if session.eof { return pty.EchoState.Unknown }
+    session.handle.echo_state()
+}
+
+/// True once the PTY master has reached EOF.
+pub fn LocalSession.is_eof(session: LocalSession) -> bool {
+    session.eof || session.handle.is_eof()
+}
+
+/// Closes the PTY gracefully and returns the child's exit status.
+pub fn LocalSession.close(move session: LocalSession) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    session.handle.close()
+}
+
+/// Kills the child process group if still running, closes the PTY, and returns its exit status.
+pub fn LocalSession.kill_and_close(move session: LocalSession) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    session.handle.kill_and_close()
+}
+
+/// Owning linear wrapper around `http.WsConn` for remote PTY streaming.
+pub struct WsSession {
+    priv conn: http.WsConn,
+    priv closed: bool,
+    priv last_cursor: Option<u64>,
+    priv framing: WsFraming,
+}
+
+priv fn tr_zeroize_headers(mut headers: Vec<(str, str)>) {
+    for h in mut headers {
+        std.text.zeroize(mut h.1)
+    }
+    headers.clear()
+}
+
+/// Connects to a remote `ws://` or `wss://` PTY endpoint using `dial_config` and an optional
+/// `Authorization` header value forwarded on the HTTP/1.1 upgrade handshake, inferring wire
+/// framing from the URL path (see `ws_framing_for_url`).
+pub fn WsSession.connect(
+    url: str,
+    dial_config: http.WsDialConfig,
+    auth_header: Option<str>,
+) -> WsSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError, std.sys.IoError } {
+    let framing: WsFraming = ws_framing_for_url(url)
+    WsSession.connect_with_framing(url, dial_config, auth_header, framing)?
+}
+
+/// Connects to a remote `ws://` or `wss://` PTY endpoint with explicit `framing`, using
+/// `dial_config` and an optional `Authorization` header value forwarded on the HTTP/1.1 upgrade
+/// handshake. Outbound `send_input` remains raw unframed bytes, so persistent callers should omit
+/// `input_protocol=1`.
+pub fn WsSession.connect_with_framing(
+    url: str,
+    dial_config: http.WsDialConfig,
+    auth_header: Option<str>,
+    framing: WsFraming,
+) -> WsSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError, std.sys.IoError } {
+    let conn: http.WsConn = match auth_header {
+        .Some(auth) => {
+            validate_auth_header(auth)?
+            // hand: clone until tuple element slices accept borrowed `str` views
+            let headers: Vec<(str, str)> = [("Authorization", auth.clone())]
+            defer tr_zeroize_headers(mut headers)
+            http.WsConn.connect(url, headers.view_of(), .None, dial_config)?
+        }
+        .None => http.WsConn.connect(url, [], .None, dial_config)?,
+    }
+    WsSession { conn: move conn, closed: false, last_cursor: .None, framing: framing }
+}
+
+/// Polls for the next WebSocket event up to `timeout_ms` milliseconds (clamped up to at least
+/// `1 ms` because `http.read_deadline(now, 0) == now` expires before reading in `pkg/http`).
+/// Returns `None` when no event arrives before the deadline or after the stream is already closed.
+///
+/// Note: `http.WsConn.next_event` gives automatic Pong/Close reply flushes a 5 s floor from when
+/// the read completes (or the caller deadline if longer), so short 1 ms polls never poison on an
+/// incoming Ping or Close; however, a stalled reply write can extend a poll by up to ~5 s. If a
+/// reply flush still times out and poisons the underlying `WsConn`, `session` is marked closed.
+pub fn WsSession.poll_event(
+    mut session: WsSession,
+    timeout_ms: u64,
+) -> Option<WsIncoming> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    if session.closed {
+        return .None
+    }
+    let wait_ms: u64 = ws_effective_poll_ms(timeout_ms)
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), wait_ms)
+    try {
+        match session.conn.next_event(deadline)? {
+            .Some(ev) => {
+                let decoded: WsIncoming = decode_ws_event_framed(session.framing, move ev)
+                if decoded is WsIncoming.Closed(_) {
+                    session.closed = true
+                } else if decoded is WsIncoming.Cursor(cursor) {
+                    session.last_cursor = .Some(cursor)
+                }
+                .Some(move decoded)
+            }
+            .None => {
+                session.closed = true
+                .Some(WsIncoming.Closed(http.WsClosed.Abnormal))
+            }
+        }
+    } catch {
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => {
+            if session.conn.phase() is http.WsPhase.Closed {
+                session.closed = true
+                .Some(WsIncoming.Closed(http.WsClosed.Abnormal))
+            } else {
+                .None
+            }
+        }
+        other => {
+            session.closed = true
+            fail move other
+        }
+    }
+}
+
+/// Sends raw PTY stdin bytes over the WebSocket using a `WS_SEND_TIMEOUT_MS` (250 ms) deadline.
+/// Valid UTF-8 is sent as a text frame and non-UTF-8 as a binary frame (matching OpenCode's
+/// `decodeInput`, which accepts UTF-8 text or binary and drops invalid UTF-8 input). Because
+/// `http.WsConn` poisons itself on write/flush failure, any error marks `session` closed before
+/// propagating so callers stop dispatching further writes or polls.
+pub fn WsSession.send_input(
+    mut session: WsSession,
+    data: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    if session.closed || data.len == 0u64 {
+        return
+    }
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), WS_SEND_TIMEOUT_MS)
+    let as_text: Option<str> = try {
+        .Some(std.bytes.to_str(data)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    try {
+        match as_text {
+            .Some(text) => session.conn.send_text(text, deadline)?,
+            .None => session.conn.send_binary(data, deadline)?,
+        }
+    } catch {
+        err => {
+            session.closed = true
+            fail move err
+        }
+    }
+}
+
+/// Most recent absolute output cursor announced by an OpenCode `0x00` meta control frame.
+pub fn WsSession.last_cursor(session: WsSession) -> Option<u64> {
+    session.last_cursor
+}
+
+/// Wire framing this session uses to decode incoming events.
+pub fn WsSession.framing(session: WsSession) -> WsFraming {
+    session.framing
+}
+
+/// True once the WebSocket connection has closed or failed.
+pub fn WsSession.is_closed(session: WsSession) -> bool {
+    session.closed
+}
+
+/// Sends a normal WebSocket close frame and releases the connection.
+pub fn WsSession.close(move session: WsSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    session.conn.close(http.WsClose.normal(), tr_CLOSE_TIMEOUT_MS)
+}
+
+/// Immediately drops the underlying socket without a close handshake.
+pub fn WsSession.abort(move session: WsSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    session.conn.abort()
+}
+
+/// Returns the platform-appropriate keyboard shortcut footer for `--demo` mode, matching
+/// `shortcut_from_host` (`Cmd+...` on macOS, `Ctrl+Shift+...` on Linux/Windows). The non-macOS
+/// footer wraps onto two lines so it fits cleanly inside 80- and 100-column grids.
+priv fn tr_demo_footer(platform: HostPlatform) -> str {
+    match platform {
+        .MacOs => "  Cmd+F find · Cmd+C copy · Cmd+V paste · Cmd+Up/Down prompts · Shift+drag select",
+        .Other => "  Ctrl+Shift+F find · Ctrl+Shift+C copy · Ctrl+Shift+V paste\r\n  Ctrl+Shift+Up/Down prompts · Shift+drag select",
+    }
+}
+
+/// Returns a rich showcase ANSI byte stream for `--demo` mode covering box drawing, truecolor
+/// gradients, ANSI swatches, text attributes, all five underline styles, Braille sparklines,
+/// Powerline status segments, CJK/emoji/ZWJ/flags, OSC 8 and plain links, and Blood syntax.
+pub fn build_demo_sample() -> str {
+    let out: str = std.text.with_capacity(4096u64)
+    out.push("\x1b]2;Blood Terminal Demo\x07")
+    out.push("\x1b]133;A\x07")
+    out.push("\x1b[34m╭──────────────────────────────────────────────────────────────────────╮\x1b[0m\r\n")
+    out.push("\x1b[34m│\x1b[0m  \x1b[1mBlood Terminal\x1b[0m \x1b[2m· pkg/ui/terminal · pure-Blood VT500 + pkg/ui\x1b[0m        \x1b[34m│\x1b[0m\r\n")
+    out.push("\x1b[34m╰──────────────────────────────────────────────────────────────────────╯\x1b[0m\r\n\r\n")
+
+    // Truecolor 24-bit gradient.
+    out.push("  Truecolor  ")
+    let i: u64 = 0u64
+    while i < 48u64 {
+        let r: u64 = (i * 255u64) / 47u64
+        let g: u64 = 90u64 + ((47u64 - i) * 140u64) / 47u64
+        let b: u64 = 255u64 - (i * 200u64) / 47u64
+        out.push("\x1b[48;2;")
+        std.text.push_u64(mut out, r)
+        out.push(";")
+        std.text.push_u64(mut out, g)
+        out.push(";")
+        std.text.push_u64(mut out, b)
+        out.push("m ")
+        i += 1u64
+    }
+    out.push("\x1b[0m\r\n")
+
+    // ANSI 16 swatches.
+    out.push("  ANSI 16    ")
+    let c: u64 = 0u64
+    while c < 8u64 {
+        out.push("\x1b[4")
+        std.text.push_u64(mut out, c)
+        out.push("m   ")
+        c += 1u64
+    }
+    let b_idx: u64 = 0u64
+    while b_idx < 8u64 {
+        out.push("\x1b[10")
+        std.text.push_u64(mut out, b_idx)
+        out.push("m   ")
+        b_idx += 1u64
+    }
+    out.push("\x1b[0m\r\n\r\n")
+
+    // Attributes & underlines.
+    out.push("  Styles     \x1b[1mBold\x1b[0m  \x1b[3mItalic\x1b[0m  \x1b[2mDim\x1b[0m  \x1b[9mStrike\x1b[0m  \x1b[7m Reverse \x1b[0m\r\n")
+    out.push("  Underlines \x1b[4:1mSingle\x1b[0m  \x1b[4:2mDouble\x1b[0m  \x1b[4:3;58;5;1mCurly\x1b[0m  \x1b[4:4;58;5;4mDotted\x1b[0m  \x1b[4:5;58;5;3mDashed\x1b[0m\r\n\r\n")
+
+    // Braille sparkline & block bars.
+    out.push("  Sparkline  \x1b[36m⣀⣤⣶⣿⣶⣤⣀\x1b[32m⢀⣠⣴⣾⣷⣦⣄⡀\x1b[33m⣀⣤⣶⣿⣷⣶⣤⣀\x1b[0m  ▁▂▃▄▅▆▇█\r\n\r\n")
+
+    // Powerline statusline (angled segments + rounded-cap chip).
+    out.push("  Powerline  \x1b[48;2;97;175;239;38;2;15;17;22;1m NORMAL \x1b[48;2;46;54;70;38;2;97;175;239;22m\u{e0b0}\x1b[38;2;224;228;235m main \u{e0b1} ui.terminal \x1b[49;38;2;46;54;70m\u{e0b0}\x1b[0m  \x1b[38;2;110;64;201m\u{e0b6}\x1b[48;2;110;64;201;38;2;255;255;255;1m chip \x1b[49;22;38;2;110;64;201m\u{e0b4}\x1b[0m\r\n\r\n")
+
+    // Unicode / CJK / emoji ZWJ / flags.
+    out.push("  Unicode    日本語  终端  터미널  ·  👩‍💻  🚀  🇺🇸  🇯🇵\r\n")
+
+    // Clickable links.
+    out.push("  Links      \x1b]8;;https://opencode.ai\x1b\\\x1b[34;4mOpenCode\x1b[0m\x1b]8;;\x1b\\  ·  https://github.com/anomalyco/blood  ·  pkg/ui/terminal/session.blood:42:5\r\n\r\n")
+
+    // Sample Blood snippet with OSC 133 prompt mark.
+    out.push("\x1b]133;A\x07\x1b[32m❯\x1b[0m \x1b[1mblood check pkg/ui/terminal/\x1b[0m\r\n")
+    out.push("  \x1b[35mpub fn\x1b[0m \x1b[34mgreet\x1b[0m(name: \x1b[33mstr\x1b[0m) -> \x1b[33mstr\x1b[0m {\r\n")
+    out.push("      \x1b[32m\"hello, \"\x1b[0m + name\r\n")
+    out.push("  }\r\n\x1b]133;D;0\x07")
+    out.push("\r\n\x1b[2m")
+    out.push(tr_demo_footer(HostPlatform.current()))
+    out.push("\x1b[0m")
+    out
+}

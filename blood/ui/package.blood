@@ -1,0 +1,12 @@
+Package {
+    name: "port_ui"
+    entry: "port.ui.main.main"
+    ffi: Ffi { symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*", "blood_pty_*"] }
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "pty", allow_ffi: true }
+        Dep { name: "port_term_core", caps: [.Env], allow_ffi: true }
+        Dep { name: "port_app", caps: [.Env], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,12 @@
+/// `abi.export_tests`: live `@derive(abi.C)` check on an `@export` function.
+/// Kept as a nested package so `abi` stays pure and external consumers such as `ui` and `ui.web`
+/// do not inherit an `ffi` grant solely for a test export.
+Package {
+    name: "abi.export_tests"
+    caps: []
+    test_caps: [.Fs, .Env, .Process]
+    deps: [
+        Dep { name: "abi" },
+    ]
+    ffi: Ffi { symbols: ["abi_live_export_step"] }
+}
