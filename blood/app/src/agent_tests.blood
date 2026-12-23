@@ -352,3 +352,35 @@ test "decide_con_pantalla_manifiesto" {
     let d3 = port.app.agent.decide(reg, sig_screen(0, true, "Working...\n", "pi"), false, .None, now)
     assert d3.state == st_working() && !d3.explicit_idle
 }
+
+test "aliases_declarados_en_manifiestos_reconocen_el_binario" {
+    assert port.app.agent.is_known_agent("cursor-agent")
+    assert port.app.agent.is_known_agent("/usr/local/bin/CURSOR-AGENT")
+    assert port.app.agent.is_known_agent("claude-code")
+    assert port.app.agent.is_known_agent("antigravity-cli")
+    assert port.app.agent.is_known_agent("grok-build")
+    assert port.app.agent.is_known_agent("open-code")
+    assert port.app.agent.is_known_agent("herdr:opencode")
+    assert port.app.agent.is_known_agent("herdr:pi")
+    assert port.app.agent.is_known_agent("amp-local")
+
+    let cursor = port.app.agent.manifest_id_for_bin("cursor-agent")
+    assert cursor is .Some("cursor")
+    let agy = port.app.agent.manifest_id_for_bin("antigravity-cli")
+    assert agy is .Some("agy")
+    let claude = port.app.agent.manifest_id_for_bin("claude-code")
+    assert claude is .Some("claude")
+    let grok = port.app.agent.manifest_id_for_bin("grok-build")
+    assert grok is .Some("grok")
+    let opencode = port.app.agent.manifest_id_for_bin("herdr:opencode")
+    assert opencode is .Some("opencode")
+    let pi = port.app.agent.manifest_id_for_bin("herdr:pi")
+    assert pi is .Some("pi")
+    let amp = port.app.agent.manifest_id_for_bin("amp-local")
+    assert amp is .Some("amp")
+
+    let registry = port.app.agent_manifest.Registry.load()
+    assert port.app.agent.registry_is_known_agent(registry, "cursor-agent")
+    let by_registry = port.app.agent.registry_manifest_id_for_bin(registry, "cursor-agent")
+    assert by_registry is .Some("cursor")
+}

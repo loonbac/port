@@ -54,6 +54,20 @@ priv const KNOWN_AGENTS: Vec<str> = [
     "aider",
 ]
 
+/// Declared aliases of the embedded manifests: alias binary base name to
+/// manifest id.
+priv const KNOWN_ALIASES: Vec<(str, str)> = [
+    ("amp-local", "amp"),
+    ("antigravity", "agy"),
+    ("antigravity-cli", "agy"),
+    ("claude-code", "claude"),
+    ("cursor-agent", "cursor"),
+    ("grok-build", "grok"),
+    ("open-code", "opencode"),
+    ("herdr:opencode", "opencode"),
+    ("herdr:pi", "pi"),
+]
+
 priv fn leaf_of(bin: str) -> str {
     try {
         std.path.file_name_in(std.path.host_flavor(), bin)?
@@ -104,6 +118,11 @@ pub fn is_known_agent(bin: str) -> bool {
             return true
         }
     }
+    for i in 0..KNOWN_ALIASES.len() {
+        if KNOWN_ALIASES[i].0 == base {
+            return true
+        }
+    }
     false
 }
 
@@ -126,7 +145,42 @@ pub fn manifest_id_for_bin(bin: str) -> Option<str> {
     if base == "droid" { return .Some("droid") }
     if base == "amp" { return .Some("amp") }
     if base == "grok" { return .Some("grok") }
+    for i in 0..KNOWN_ALIASES.len() {
+        if KNOWN_ALIASES[i].0 == base {
+            return .Some(KNOWN_ALIASES[i].1.clone())
+        }
+    }
     .None
+}
+
+/// Maps a binary base name to its manifest id using the manifest `id` and
+/// declared `aliases` of the loaded registry.
+pub fn registry_manifest_id_for_bin(
+    r: port.app.agent_manifest.Registry,
+    bin: str,
+) -> Option<str> {
+    let base = ascii_lower(exe_stripped(bin))
+    for i in 0..r.manifests.len() {
+        let m = r.manifests[i]
+        if m.id == base {
+            return .Some(m.id.clone())
+        }
+        for j in 0..m.aliases.len() {
+            if ascii_lower(m.aliases[j]) == base {
+                return .Some(m.id.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// `true` if the binary is an agent known by the loaded registry manifests
+/// (by id or declared alias) or by the fixed known list.
+pub fn registry_is_known_agent(r: port.app.agent_manifest.Registry, bin: str) -> bool {
+    if registry_manifest_id_for_bin(r, bin) is .Some(_) {
+        return true
+    }
+    is_known_agent(bin)
 }
 
 /// Signals derived from the screen content and OSC sequences, for manifest

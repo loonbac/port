@@ -120,3 +120,12 @@ test "carga_todos_los_manifiestos_embebidos_parsean_y_compilan" {
         assert port.app.agent_manifest.Registry.rule_count_of(registry, id) > 0
     }
 }
+
+test "parse_manifest_retiene_aliases" {
+    let m = port.app.agent_manifest.parse_manifest(port.app.agent_manifest_assets.CURSOR)?
+    assert m.aliases.len() == 1u64
+    assert m.aliases[0] == "cursor-agent"
+    let compiled = port.app.agent_manifest.compile_manifest(m)?
+    assert compiled.aliases.len() == 1u64
+    assert compiled.aliases[0] == "cursor-agent"
+}

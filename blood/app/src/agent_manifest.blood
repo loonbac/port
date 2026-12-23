@@ -62,6 +62,7 @@ pub struct ManifestDetection {
 /// A manifest as parsed from TOML, before compiling.
 pub struct Manifest {
     pub id: str
+    pub aliases: Vec<str>
     pub rules: Vec<Rule>
 }
 
@@ -88,6 +89,7 @@ pub struct Gate {
 /// lowercased, defaults applied.
 pub struct CompiledManifest {
     pub id: str
+    pub aliases: Vec<str>
     pub rules: Vec<CompiledRule>
 }
 
@@ -250,12 +252,13 @@ pub fn parse_manifest(raw: str) -> port.app.agent_manifest.Manifest fails { Mani
     let .Some(id) = id else {
         fail ManifestError { message: "el manifiesto necesita `id`" }
     }
+    let aliases: Vec<str> = parse_strings(doc.get_array("aliases") ?? [])?
     let rules_raw: Vec<toml.Value> = doc.get_array("rules") ?? []
     let rules: Vec<Rule> = []
     for item in rules_raw {
         rules.push(parse_rule(item)?)
     }
-    Manifest { id: id, rules: rules }
+    Manifest { id: id, aliases: aliases, rules: rules }
 }
 
 priv fn parse_rule(v: toml.Value) -> port.app.agent_manifest.Rule fails { ManifestError } {
@@ -426,7 +429,11 @@ pub fn compile_manifest(move manifest: port.app.agent_manifest.Manifest) -> port
             gate: gate,
         })
     }
-    CompiledManifest { id: manifest.id.clone(), rules: compiled_rules }
+    CompiledManifest {
+        id: manifest.id.clone(),
+        aliases: manifest.aliases.clone(),
+        rules: compiled_rules,
+    }
 }
 
 /// Simple Unicode lowercasing (Rust's `str::to_lowercase` in the reference;
