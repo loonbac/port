@@ -1,0 +1,122 @@
+//! Tests ported from `crates/port-app/src/agent_manifest.rs` (`mod tests`,
+//! 8 tests).
+
+namespace port.app.agent_manifest_tests
+
+priv fn reg() -> port.app.agent_manifest.Registry {
+    port.app.agent_manifest.Registry.load()
+}
+
+priv fn st_unknown() -> port.plugin_api.hooks.AgentState {
+    port.plugin_api.hooks.AgentState.Unknown
+}
+
+test "pi_working_literal_y_working_border" {
+    // Regla working_literal (contains "Working...")
+    let det = port.app.agent_manifest.detect(reg(), "pi", "Iniciando tarea...\nWorking...\n", "", "")
+    assert det.state == port.plugin_api.hooks.AgentState.Working
+    assert !det.visible_blocker
+    assert !det.skip
+
+    // Regla working_literal (line_regex con spinner)
+    let det_spinner = port.app.agent_manifest.detect(reg(), "pi", "Prompt anterior\n⠋ Working\n", "", "")
+    assert det_spinner.state == port.plugin_api.hooks.AgentState.Working
+
+    // Regla working_border en bottom_non_empty_lines(12)
+    let det_border = port.app.agent_manifest.detect(reg(), "pi", "Línea 1\nLínea 2\n── ⠹ Working ────────\n", "", "")
+    assert det_border.state == port.plugin_api.hooks.AgentState.Working
+
+    // Pantalla sin actividad
+    let det_idle = port.app.agent_manifest.detect(reg(), "pi", "user@box:~$$ ls -la\ntotal 0\n", "", "")
+    assert det_idle.state == port.plugin_api.hooks.AgentState.Unknown
+}
+
+test "agente_sin_manifiesto_devuelve_unknown" {
+    let det = port.app.agent_manifest.detect(reg(), "desconocido_xyz", "Working...", "", "")
+    assert det.state == st_unknown()
+    assert !det.visible_blocker
+    assert !det.skip
+}
+
+test "prioridad_y_desempate" {
+    let toml_content = "\nid = \"test_prio\"\n\n[[rules]]\nid = \"rule_low\"\nstate = \"idle\"\npriority = 10\ncontains = [\"marker\"]\n\n[[rules]]\nid = \"rule_high\"\nstate = \"working\"\npriority = 20\ncontains = [\"marker\"]\n\n[[rules]]\nid = \"rule_tie_first\"\nstate = \"blocked\"\npriority = 30\nvisible_blocker = true\ncontains = [\"tie\"]\n\n[[rules]]\nid = \"rule_tie_second\"\nstate = \"idle\"\npriority = 30\ncontains = [\"tie\"]\n"
+    let parsed = try { port.app.agent_manifest.parse_manifest(toml_content)? } catch { _ => { assert false; return } }
+    let compiled = try { port.app.agent_manifest.compile_manifest(parsed)? } catch { _ => { assert false; return } }
+    let reg = port.app.agent_manifest.Registry { manifests: [compiled] }
+
+    // 1. Prioridad mayor (working vs idle)
+    let win = port.app.agent_manifest.winning_rule_id(reg, "test_prio", "marker here", "", "")
+    assert (win ?? "") == "rule_high"
+    let det = port.app.agent_manifest.detect(reg, "test_prio", "marker here", "", "")
+    assert det.state == port.plugin_api.hooks.AgentState.Working
+
+    // 2. Desempate: gana la primera del archivo (rule_tie_first sobre rule_tie_second)
+    let win_tie = port.app.agent_manifest.winning_rule_id(reg, "test_prio", "tie here", "", "")
+    assert (win_tie ?? "") == "rule_tie_first"
+    let det_tie = port.app.agent_manifest.detect(reg, "test_prio", "tie here", "", "")
+    assert det_tie.state == port.plugin_api.hooks.AgentState.Blocked
+}
+
+test "compuertas_any_all_not" {
+    let toml_content = "\nid = \"test_gates\"\n\n[[rules]]\nid = \"rule_complex\"\nstate = \"blocked\"\npriority = 10\nvisible_blocker = true\ncontains = [\"base\"]\nall = [\n    { any = [{ contains = [\"apple\"] }, { contains = [\"banana\"] }] }\n]\nnot = [\n    { contains = [\"forbidden\"] }\n]\n"
+    let parsed = try { port.app.agent_manifest.parse_manifest(toml_content)? } catch { _ => { assert false; return } }
+    let compiled = try { port.app.agent_manifest.compile_manifest(parsed)? } catch { _ => { assert false; return } }
+
+    // Cumple base + any (apple) + sin not -> Coincide
+    assert port.app.agent_manifest.rule_matches(compiled, 0, "base with apple")
+    // Cumple base + any (banana) + sin not -> Coincide
+    assert port.app.agent_manifest.rule_matches(compiled, 0, "base with banana")
+    // No cumple any -> Falla
+    assert !port.app.agent_manifest.rule_matches(compiled, 0, "base with orange")
+    // No cumple base -> Falla
+    assert !port.app.agent_manifest.rule_matches(compiled, 0, "apple and banana")
+    // Cumple base + any pero contiene forbidden -> Falla por not
+    assert !port.app.agent_manifest.rule_matches(compiled, 0, "base with apple forbidden")
+}
+
+test "contains_insensible_a_mayusculas" {
+    let toml_content = "\nid = \"test_case\"\n\n[[rules]]\nid = \"rule_case\"\nstate = \"working\"\ncontains = [\"wOrKiNg...\"]\n"
+    let parsed = try { port.app.agent_manifest.parse_manifest(toml_content)? } catch { _ => { assert false; return } }
+    let compiled = try { port.app.agent_manifest.compile_manifest(parsed)? } catch { _ => { assert false; return } }
+
+    assert port.app.agent_manifest.rule_matches(compiled, 0, "WORKING...")
+    assert port.app.agent_manifest.rule_matches(compiled, 0, "working...")
+    assert port.app.agent_manifest.rule_matches(compiled, 0, "wOrKiNg...")
+    assert !port.app.agent_manifest.rule_matches(compiled, 0, "idle...")
+}
+
+test "regiones_bottom_non_empty_lines_y_osc_title" {
+    // osc_title
+    let reg_title = port.app.agent_manifest.region("osc_title", "pantalla", "título activo", "50%")
+    assert reg_title == "título activo"
+
+    // osc_progress
+    let reg_prog = port.app.agent_manifest.region("osc_progress", "pantalla", "título", "75%")
+    assert reg_prog == "75%"
+
+    // bottom_non_empty_lines(2)
+    let screen = "l1\n\nl2\n\nl3\n\n"
+    let reg_bottom = port.app.agent_manifest.region("bottom_non_empty_lines(2)", screen, "", "")
+    assert reg_bottom == "l2\n\nl3\n\n"
+
+    // top_non_empty_lines(2)
+    let reg_top = port.app.agent_manifest.region("top_non_empty_lines(2)", screen, "", "")
+    assert reg_top == "l1\n\nl2\n"
+}
+
+test "region_desconocida_devuelve_vacio" {
+    let reg_desconocida = port.app.agent_manifest.region("region_inexistente_123", "texto en pantalla", "t", "p")
+    assert reg_desconocida == ""
+
+    let reg_claude_omitted = port.app.agent_manifest.region("after_last_horizontal_rule", "texto en pantalla", "t", "p")
+    assert reg_claude_omitted == ""
+}
+
+test "carga_todos_los_manifiestos_embebidos_parsean_y_compilan" {
+    let registry = reg()
+    let expected_ids = ["pi", "claude", "codex", "gemini", "opencode", "cursor", "agy", "droid", "amp", "grok"]
+    for id in expected_ids {
+        // El manifiesto debe existir y tener reglas compiladas.
+        assert port.app.agent_manifest.Registry.rule_count_of(registry, id) > 0
+    }
+}

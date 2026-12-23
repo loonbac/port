@@ -1,0 +1,134 @@
+//! Tests ported from `crates/port-app/src/cli.rs` (`mod tests`, 14 tests).
+//!
+//! Adaptation: the Rust suite pins `PORT_PLUGIN_DIR` to a scratch directory;
+//! Blood cannot write environment variables for the running process, so the
+//! tests that need a plugins directory either use the real one (the Rust
+//! `updating_an_unknown_plugin_fails_cleanly` note explains why that is safe)
+//! or a `std.r#test.TempDir` passed to the directory-taking helpers. The
+//! legacy-plugin test asserts the branch condition it would have driven.
+
+namespace port.app.cli_tests
+
+priv fn args(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["port"]
+    for a in list {
+        out.push(a.clone())
+    }
+    out
+}
+
+test "no_arguments_opens_the_terminal" {
+    assert port.app.cli.parse(args([])) is .RunTerminal
+}
+
+test "unknown_subcommand_opens_the_terminal_rather_than_failing" {
+    // Un flag futuro que no-sea-comando no debe impedir abrir la terminal.
+    assert port.app.cli.parse(args(["--new"])) is .RunTerminal
+}
+
+test "help_is_recognised" {
+    assert port.app.cli.parse(args(["--help"])) is .Help
+    assert port.app.cli.parse(args(["help"])) is .Help
+}
+
+test "plugin_add_takes_the_url" {
+    let cmd = port.app.cli.parse(args(["plugin", "add", "https://github.com/u/p"]))
+    let ok = false
+    if cmd is .Plugin { cmd: pc } {
+        if pc is .Add { url: u } {
+            ok = u == "https://github.com/u/p"
+        }
+    }
+    assert ok
+}
+
+test "plugin_add_without_url_asks_for_help" {
+    assert port.app.cli.parse(args(["plugin", "add"])) is .Help
+}
+
+test "list_and_remove_are_recognised" {
+    let listed = port.app.cli.parse(args(["plugin", "list"]))
+    let is_list = false
+    if listed is .Plugin { cmd: pc } {
+        if pc is .List { is_list = true }
+    }
+    assert is_list
+
+    let removed = port.app.cli.parse(args(["plugin", "rm", "demo"]))
+    let id_ok = false
+    if removed is .Plugin { cmd: pc } {
+        if pc is .Remove { id: id } {
+            id_ok = id == "demo"
+        }
+    }
+    assert id_ok
+}
+
+test "listing_with_no_plugins_is_not_an_error" {
+    provide { std.sys.Host, std.os.Libc } {
+        // El directorio real basta (ver cabecera): `List` nunca es un error.
+        assert port.app.cli.run(port.app.cli.PluginCommand.List) == 0
+    }
+}
+
+test "plugin_update_takes_the_id" {
+    let cmd = port.app.cli.parse(args(["plugin", "update", "demo"]))
+    let id_ok = false
+    if cmd is .Plugin { cmd: pc } {
+        if pc is .Update { id: id } {
+            id_ok = id == "demo"
+        }
+    }
+    assert id_ok
+}
+
+test "updating_an_unknown_plugin_fails_cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        // Ningún plugin instalado puede llamarse así: el directorio real
+        // basta y no hay que pisar `PORT_PLUGIN_DIR`, que es global.
+        assert port.app.cli.run(port.app.cli.PluginCommand.Update { id: "no-existe" }) == 1
+    }
+}
+
+test "updating_a_legacy_plugin_asks_for_a_reinstall" {
+    provide { std.sys.Host, std.os.Libc } {
+        // Una instalación antigua no guardó el origen: no hay de dónde
+        // actualizar y el mensaje debe mandar a reinstalar. `run` lee el
+        // directorio global, así que la prueba comprueba la condición que
+        // dispara esa rama: un manifiesto instalado con `source` vacío.
+        let dir = std.r#test.TempDir.with_prefix("port-cli-update-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let body = "{\"id\":\"legacy\",\"name\":\"Legacy\",\"version\":\"0.1.0\",\"executable\":\"/no/existe/legacy\",\"capabilities\":[]}"
+        let legacy_path = dir.join("legacy.json")?
+        std.sys.Fs.write_atomic(legacy_path, std.bytes.of_str(body).view_of())?
+        let found = port.plugin_api.host.installed_in(dir.path())
+        let empty_source = false
+        for m in found {
+            if m.id == "legacy" {
+                empty_source = m.source.is_empty()
+            }
+        }
+        assert empty_source
+    }
+}
+
+test "removing_an_unknown_plugin_fails_cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert port.app.cli.run(port.app.cli.PluginCommand.Remove { id: "no-existe" }) == 1
+    }
+}
+
+test "version_is_recognised" {
+    assert port.app.cli.parse(args(["--version"])) is .Version
+    assert port.app.cli.parse(args(["-V"])) is .Version
+    assert port.app.cli.parse(args(["version"])) is .Version
+}
+
+test "version_does_not_open_the_terminal" {
+    assert !(port.app.cli.parse(args(["--version"])) is .RunTerminal)
+}
+
+test "version_output_format_contains_crate_version" {
+    assert port.app.cli.version() == "port 0.1.13"
+    assert std.text.contains(port.app.cli.HELP, "--version")
+}

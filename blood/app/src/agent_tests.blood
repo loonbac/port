@@ -1,0 +1,354 @@
+//! Tests ported from `crates/port-app/src/agent.rs` (`mod tests`, 14 tests).
+
+namespace port.app.agent_tests
+
+priv fn st_unknown() -> port.plugin_api.hooks.AgentState {
+    port.plugin_api.hooks.AgentState.Unknown
+}
+
+priv fn st_idle() -> port.plugin_api.hooks.AgentState {
+    port.plugin_api.hooks.AgentState.Idle
+}
+
+priv fn st_working() -> port.plugin_api.hooks.AgentState {
+    port.plugin_api.hooks.AgentState.Working
+}
+
+priv fn st_blocked() -> port.plugin_api.hooks.AgentState {
+    port.plugin_api.hooks.AgentState.Blocked
+}
+
+priv fn sig_osc(move state: str, seq: u64, known: bool) -> port.app.agent.SessionSignals {
+    port.app.agent.SessionSignals {
+        program_state: .Some(state),
+        output_seq: seq,
+        known_agent: known,
+        screen: .None,
+    }
+}
+
+priv fn sig_plain(seq: u64, known: bool) -> port.app.agent.SessionSignals {
+    port.app.agent.SessionSignals {
+        program_state: .None,
+        output_seq: seq,
+        known_agent: known,
+        screen: .None,
+    }
+}
+
+priv fn sig_screen(seq: u64, known: bool, move screen: str, move agent_id: str) -> port.app.agent.SessionSignals {
+    port.app.agent.SessionSignals {
+        program_state: .None,
+        output_seq: seq,
+        known_agent: known,
+        screen: .Some(port.app.agent.ScreenSignals {
+            screen: screen,
+            osc_title: "",
+            osc_progress: "",
+            agent_id: agent_id,
+        }),
+    }
+}
+
+priv fn one_change(
+    changes: Vec<(u64, port.plugin_api.hooks.AgentState, bool)>,
+    id: u64,
+    st: port.plugin_api.hooks.AgentState,
+    seen: bool,
+) -> bool {
+    if changes.len() != 1 { return false }
+    let (cid, cst, cseen) = changes.get(0) ?? (0u64, st_unknown(), false)
+    cid == id && cst == st && cseen == seen
+}
+
+test "is_known_agent_identifica_agentes_y_descarta_utilidades" {
+    assert port.app.agent.is_known_agent("pi")
+    assert port.app.agent.is_known_agent("PI")
+    assert port.app.agent.is_known_agent("/usr/local/bin/claude")
+    assert port.app.agent.is_known_agent("codex")
+    assert port.app.agent.is_known_agent("gemini")
+    assert port.app.agent.is_known_agent("opencode")
+    assert port.app.agent.is_known_agent("cursor")
+    assert port.app.agent.is_known_agent("antigravity")
+    assert port.app.agent.is_known_agent("droid")
+    assert port.app.agent.is_known_agent("amp")
+    assert port.app.agent.is_known_agent("grok")
+    assert port.app.agent.is_known_agent("aider")
+
+    assert !port.app.agent.is_known_agent("bash")
+    assert !port.app.agent.is_known_agent("zsh")
+    assert !port.app.agent.is_known_agent("vim")
+    assert !port.app.agent.is_known_agent("cargo")
+    assert !port.app.agent.is_known_agent("")
+}
+
+test "decide_pura_cubriendo_todos_los_casos" {
+    let now: u64 = 10_000_000_000
+
+    // 1. blocked vía OSC
+    let d1 = port.app.agent.decide(port.app.agent_manifest.Registry.load(), sig_osc("blocked", 10, true), false, .None, now)
+    assert d1.state == st_blocked() && !d1.explicit_idle
+
+    // 2. working vía OSC
+    let d2 = port.app.agent.decide(port.app.agent_manifest.Registry.load(), sig_osc("working", 0, false), false, .None, now)
+    assert d2.state == st_working() && !d2.explicit_idle
+
+    // 3. clear/idle vía OSC (exención explícita de anti-parpadeo)
+    let d3 = port.app.agent.decide(port.app.agent_manifest.Registry.load(), sig_osc("clear", 5, true), false, .None, now)
+    assert d3.state == st_idle() && d3.explicit_idle
+    let d3b = port.app.agent.decide(port.app.agent_manifest.Registry.load(), sig_osc("idle", 5, true), false, .None, now)
+    assert d3b.state == st_idle() && d3b.explicit_idle
+
+    // 4. agente desconocido sin OSC -> Unknown
+    let d4 = port.app.agent.decide(port.app.agent_manifest.Registry.load(), sig_plain(100, false), true, .Some(now), now)
+    assert d4.state == st_unknown() && !d4.explicit_idle
+
+    // 5. actividad reciente (secuencia cambió o dentro de WORKING_WINDOW) -> Working
+    let sig_agent = sig_plain(1, true)
+    let d5 = port.app.agent.decide(port.app.agent_manifest.Registry.load(), sig_agent, true, .None, now)
+    assert d5.state == st_working() && !d5.explicit_idle
+    let recent_time = now - 200_000_000
+    let d5b = port.app.agent.decide(port.app.agent_manifest.Registry.load(), sig_agent, false, .Some(recent_time), now)
+    assert d5b.state == st_working() && !d5b.explicit_idle
+
+    // 6. reposo (agente conocido sin salida reciente) -> Idle no explícito
+    let old_time = now - 2_000_000_000
+    let d6 = port.app.agent.decide(port.app.agent_manifest.Registry.load(), sig_agent, false, .Some(old_time), now)
+    assert d6.state == st_idle() && !d6.explicit_idle
+    let d6b = port.app.agent.decide(port.app.agent_manifest.Registry.load(), sig_agent, false, .None, now)
+    assert d6b.state == st_idle() && !d6b.explicit_idle
+}
+
+test "tracker_working_a_idle_en_sesion_no_activa_deja_seen_false" {
+    let tracker = port.app.agent.AgentTracker.new()
+    let now: u64 = 1_000_000_000
+
+    // Tick 1: Sesión 1 trabajando en segundo plano (activa es 2)
+    let changes = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_osc("working", 1, true))], 2, now)
+    assert one_change(changes, 1, st_working(), true)
+
+    // Tick 2: Pasa a Idle explícito con clear en sesión no activa -> seen = false
+    let changes2 = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_osc("clear", 1, true))], 2, now)
+    assert one_change(changes2, 1, st_idle(), false)
+}
+
+test "tracker_working_a_idle_en_sesion_activa_deja_seen_true" {
+    let tracker = port.app.agent.AgentTracker.new()
+    let now: u64 = 1_000_000_000
+
+    // Tick 1: Sesión 1 trabajando en primer plano (activa es 1)
+    let changes = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_osc("working", 1, true))], 1, now)
+    assert one_change(changes, 1, st_working(), true)
+
+    // Tick 2: Pasa a Idle explícito en sesión activa -> seen = true
+    let changes2 = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_osc("clear", 1, true))], 1, now)
+    assert one_change(changes2, 1, st_idle(), true)
+}
+
+test "tracker_anti_parpadeo_mantiene_working_hasta_3_confirmaciones" {
+    let tracker = port.app.agent.AgentTracker.new()
+    let now: u64 = 1_000_000_000
+
+    // Tick 1: Sesión 1 con actividad PTY (working)
+    let changes = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_plain(1, true))], 1, now)
+    assert one_change(changes, 1, st_working(), true)
+
+    // Cesa la actividad PTY. Tiempo avanza más allá de WORKING_WINDOW.
+    let quiet_time = now + 1_500_000_000
+
+    // Confirmación 1: se retiene Working
+    let c1 = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_plain(1, true))], 1, quiet_time)
+    assert c1.is_empty()
+    assert port.app.agent.AgentTracker.get(tracker, 1) == .Some((st_working(), true))
+
+    // Confirmación 2: se retiene Working
+    let c2 = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_plain(1, true))], 1, quiet_time + 50_000_000)
+    assert c2.is_empty()
+    assert port.app.agent.AgentTracker.get(tracker, 1) == .Some((st_working(), true))
+
+    // Confirmación 3: se retiene Working
+    let c3 = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_plain(1, true))], 1, quiet_time + 100_000_000)
+    assert c3.is_empty()
+    assert port.app.agent.AgentTracker.get(tracker, 1) == .Some((st_working(), true))
+
+    // Confirmación 4 (3 alcanzadas): pasa finalmente a Idle
+    let c4 = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_plain(1, true))], 1, quiet_time + 150_000_000)
+    assert one_change(c4, 1, st_idle(), true)
+}
+
+test "tracker_anti_parpadeo_respeta_idle_cap" {
+    let tracker = port.app.agent.AgentTracker.new()
+    let now: u64 = 1_000_000_000
+
+    // Tick 1: Sesión 1 con actividad PTY (working)
+    let _ = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_plain(1, true))], 1, now)
+
+    let quiet_time = now + 1_500_000_000
+
+    // Primera observación de reposo
+    let _ = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_plain(1, true))], 1, quiet_time)
+
+    // Siguiente observación tras IDLE_CAP (700 ms): debe aceptar Idle de inmediato
+    let time_after_cap = quiet_time + port.app.agent.IDLE_CAP_NS + 10_000_000
+    let changes = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_plain(1, true))], 1, time_after_cap)
+    assert one_change(changes, 1, st_idle(), true)
+}
+
+test "tracker_cambios_se_emiten_solo_cuando_cambian" {
+    let tracker = port.app.agent.AgentTracker.new()
+    let now: u64 = 1_000_000_000
+
+    // Primer tick: se emite el estado inicial
+    let c1 = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_osc("blocked", 0, true))], 1, now)
+    assert one_change(c1, 1, st_blocked(), true)
+
+    // Ticks sucesivos sin cambio: no emiten nada
+    let c2 = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_osc("blocked", 0, true))], 1, now + 50_000_000)
+    assert c2.is_empty()
+    let c3 = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_osc("blocked", 0, true))], 1, now + 100_000_000)
+    assert c3.is_empty()
+}
+
+test "tracker_sesion_desaparecida_se_poda" {
+    let tracker = port.app.agent.AgentTracker.new()
+    let now: u64 = 1_000_000_000
+
+    // Rastrea ambas sesiones
+    let _ = port.app.agent.AgentTracker.update(
+        mut tracker,
+        [(1, sig_osc("working", 1, true)), (2, sig_osc("blocked", 2, true))],
+        1,
+        now,
+    )
+    assert port.app.agent.AgentTracker.len(tracker) == 2
+    assert port.app.agent.AgentTracker.get(tracker, 1) is .Some(_)
+    assert port.app.agent.AgentTracker.get(tracker, 2) is .Some(_)
+
+    // Sesión 1 desaparece
+    let _ = port.app.agent.AgentTracker.update(mut tracker, [(2, sig_osc("blocked", 2, true))], 2, now + 50_000_000)
+    assert port.app.agent.AgentTracker.len(tracker) == 1
+    assert port.app.agent.AgentTracker.get(tracker, 1) is .None
+    assert port.app.agent.AgentTracker.get(tracker, 2) is .Some(_)
+}
+
+test "tracker_enfocar_sesion_idle_no_vista_la_marca_como_vista" {
+    let tracker = port.app.agent.AgentTracker.new()
+    let now: u64 = 1_000_000_000
+
+    // Sesión 1 en working en segundo plano (activa = 2)
+    let _ = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_osc("working", 1, true))], 2, now)
+
+    // Pasa a idle en segundo plano -> seen = false
+    let changes = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_osc("clear", 1, true))], 2, now)
+    assert one_change(changes, 1, st_idle(), false)
+
+    // El usuario enfoca la sesión 1 (active_id = 1) -> seen pasa a true
+    let changes2 = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_osc("clear", 1, true))], 1, now + 50_000_000)
+    assert one_change(changes2, 1, st_idle(), true)
+    assert port.app.agent.AgentTracker.get(tracker, 1) == .Some((st_idle(), true))
+}
+
+test "manifest_id_for_bin_mapea_correctamente" {
+    assert port.app.agent.manifest_id_for_bin("pi") == .Some("pi")
+    assert port.app.agent.manifest_id_for_bin("/usr/bin/claude") == .Some("claude")
+    assert port.app.agent.manifest_id_for_bin("codex.exe") == .Some("codex")
+    assert port.app.agent.manifest_id_for_bin("gemini") == .Some("gemini")
+    assert port.app.agent.manifest_id_for_bin("opencode") == .Some("opencode")
+    assert port.app.agent.manifest_id_for_bin("cursor") == .Some("cursor")
+    assert port.app.agent.manifest_id_for_bin("antigravity") == .Some("agy")
+    assert port.app.agent.manifest_id_for_bin("droid") == .Some("droid")
+    assert port.app.agent.manifest_id_for_bin("amp") == .Some("amp")
+    assert port.app.agent.manifest_id_for_bin("grok") == .Some("grok")
+    assert port.app.agent.manifest_id_for_bin("aider") is .None
+    assert port.app.agent.manifest_id_for_bin("bash") is .None
+}
+
+test "tracker_visible_blocker_del_manifiesto_vence_a_actividad" {
+    let tracker = port.app.agent.AgentTracker.new()
+    let now: u64 = 1_000_000_000
+
+    // Pantalla con visible_blocker para droid (cumple execute_selection_blocker)
+    let screen_blocker = "Ejecutar comando?\n> yes, allow\n↑↓ to navigate\nenter to select\nesc to cancel\n"
+    let sig = sig_screen(5, true, screen_blocker, "droid")
+
+    // Aunque hay actividad (output_seq: 5), visible_blocker del manifiesto gana -> Blocked
+    let changes = port.app.agent.AgentTracker.update(mut tracker, [(1, sig)], 1, now)
+    assert one_change(changes, 1, st_blocked(), true)
+}
+
+test "tracker_skip_state_update_deja_pasar_a_actividad_reposo" {
+    let tracker = port.app.agent.AgentTracker.new()
+    let now: u64 = 1_000_000_000
+
+    // claude: regla transcript_viewer en bottom_non_empty_lines(3) activa skip_state_update
+    let screen_transcript = "output\nshowing detailed transcript\nctrl+o to toggle\n"
+    let sig_with_activity = sig_screen(1, true, screen_transcript.clone(), "claude")
+
+    // Con actividad y skip_state_update -> pasa a Working
+    let changes = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_with_activity)], 1, now)
+    assert one_change(changes, 1, st_working(), true)
+
+    // Sin actividad reciente (tras superar IDLE_CAP de anti-parpadeo) -> pasa a Idle
+    let later = now + 1_500_000_000
+    let _ = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_screen(1, true, screen_transcript.clone(), "claude"))], 1, later)
+    let changes2 = port.app.agent.AgentTracker.update(
+        mut tracker,
+        [(1, sig_screen(1, true, screen_transcript, "claude"))],
+        1,
+        later + port.app.agent.IDLE_CAP_NS + 10_000_000,
+    )
+    assert one_change(changes2, 1, st_idle(), true)
+}
+
+test "tracker_is_manifest_due_respeta_intervalos" {
+    let tracker = port.app.agent.AgentTracker.new()
+    let t0: u64 = 1_000_000_000
+
+    // 1. Nunca evaluado -> true
+    assert port.app.agent.AgentTracker.is_manifest_due(tracker, 1, 0, t0)
+
+    // Registramos evaluación en t0
+    let _ = port.app.agent.AgentTracker.update(mut tracker, [(1, sig_screen(10, true, "", "pi"))], 1, t0)
+
+    // 2. Mismo output_seq antes de MANIFEST_MAX_INTERVAL (1000 ms) -> false
+    assert !port.app.agent.AgentTracker.is_manifest_due(tracker, 1, 10, t0 + 50_000_000)
+
+    // 3. output_seq cambió pero antes de MANIFEST_MIN_INTERVAL (200 ms) -> false
+    assert !port.app.agent.AgentTracker.is_manifest_due(tracker, 1, 11, t0 + 100_000_000)
+
+    // 4. output_seq cambió y pasaron >= MANIFEST_MIN_INTERVAL (200 ms) -> true
+    assert port.app.agent.AgentTracker.is_manifest_due(tracker, 1, 11, t0 + 250_000_000)
+
+    // 5. Mismo output_seq pero pasaron >= MANIFEST_MAX_INTERVAL (1000 ms) -> true
+    assert port.app.agent.AgentTracker.is_manifest_due(tracker, 1, 10, t0 + 1_050_000_000)
+}
+
+test "decide_con_pantalla_manifiesto" {
+    let now: u64 = 1_000_000_000
+    let reg = port.app.agent_manifest.Registry.load()
+
+    let droid_blocker = "Ejecutar comando?\n> yes, allow\n↑↓ to navigate\nenter to select\nesc to cancel\n"
+
+    // 1. OSC state vence a pantalla
+    let sig_osc_and_screen = port.app.agent.SessionSignals {
+        program_state: .Some("working"),
+        output_seq: 10,
+        known_agent: true,
+        screen: .Some(port.app.agent.ScreenSignals {
+            screen: droid_blocker.clone(),
+            osc_title: "",
+            osc_progress: "",
+            agent_id: "droid",
+        }),
+    }
+    let d1 = port.app.agent.decide(reg, sig_osc_and_screen, false, .None, now)
+    assert d1.state == st_working() && !d1.explicit_idle
+
+    // 2. Manifiesto detecta visible_blocker sin OSC -> Blocked
+    let d2 = port.app.agent.decide(reg, sig_screen(10, true, droid_blocker.clone(), "droid"), true, .None, now)
+    assert d2.state == st_blocked() && !d2.explicit_idle
+
+    // 3. Manifiesto detecta working sin OSC -> Working
+    let d3 = port.app.agent.decide(reg, sig_screen(0, true, "Working...\n", "pi"), false, .None, now)
+    assert d3.state == st_working() && !d3.explicit_idle
+}

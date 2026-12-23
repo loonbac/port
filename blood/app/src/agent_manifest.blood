@@ -1,0 +1,763 @@
+//! Agent state detection engine driven by embedded TOML manifests.
+//!
+//! This module ports herdr's rule engine for agents that do not emit OSC 7501
+//! sequences, allowing their state (`Unknown`, `Idle`, `Working`, `Blocked`)
+//! to be inferred from the visible screen content and the OSC title/progress
+//! strings. Ported from `crates/port-app/src/agent_manifest.rs`.
+//!
+//! # Supported and omitted regions
+//!
+//! Implemented regions:
+//! - `whole_recent`: full text of the recent screen tail.
+//! - `bottom_lines(N)`: the last N lines of the screen.
+//! - `bottom_non_empty_lines(N)`: the last N non-empty lines.
+//! - `top_non_empty_lines(N)`: the first N non-empty lines.
+//! - `osc_title`: the terminal's OSC title.
+//! - `osc_progress`: the reported OSC progress.
+//!
+//! Regions not implemented in PORT (they return empty text `""` and so their
+//! rules never match):
+//! - `last_non_empty_above_prompt_box`: in `claude.toml` (rule `background_agents_working`).
+//! - `after_last_horizontal_rule`: in `claude.toml` (rules `live_blocked_form`, `generic_permission_prompt`).
+//! - `prompt_box_body`: in `claude.toml` (rule `live_prompt_box`).
+//! - `after_last_prompt_marker`: in `codex.toml` (rules `transcript_viewer`, `live_strong_blocker`).
+//! - `whole_recent_without_current_prompt_marker`: in `codex.toml` (rule `weak_blocker`).
+//! - `before_current_prompt_marker`: in `codex.toml` (rule `screen_working_fallback`).
+//!
+//! # Adaptation from Rust
+//!
+//! Rust embeds each `assets/agent-detection/*.toml` with `include_str!` and
+//! caches the compiled manifests in a `OnceLock` global. Blood has neither:
+//! the TOML contents are embedded as string constants
+//! (`port.app.agent_manifest_assets`, generated from the copies under
+//! `assets/agent-detection/`, the same include semantics with no hot disk
+//! I/O), and the registry is an explicit `Registry` value the caller holds
+//! (the `AgentTracker` owns one). `detect`/`decide` therefore take the
+//! registry as a parameter where Rust read the global.
+
+namespace port.app.agent_manifest
+
+/// Maximum number of rules per manifest, to prevent abuse or overflows.
+priv const MAX_RULES_PER_MANIFEST: u64 = 128
+
+/// Maximum nesting depth of logic gates (`all`, `any`, `not`).
+priv const MAX_GATE_DEPTH: u64 = 8
+
+/// Failure parsing or compiling a manifest (Rust carried a `String`).
+pub struct ManifestError {
+    pub message: str
+}
+
+/// Result of the manifest engine's detection.
+@derive(Eq, Copy)
+pub struct ManifestDetection {
+    /// State deduced by the winning rule, or `Unknown` when nothing matched.
+    pub state: port.plugin_api.hooks.AgentState
+    /// `true` only if the winning rule declares `visible_blocker = true` and its state is `Blocked`.
+    pub visible_blocker: bool
+    /// The winning rule's `skip_state_update` flag.
+    pub skip: bool
+}
+
+/// A manifest as parsed from TOML, before compiling.
+pub struct Manifest {
+    pub id: str
+    pub rules: Vec<Rule>
+}
+
+pub struct Rule {
+    pub id: str
+    pub state: Option<port.plugin_api.hooks.AgentState>
+    pub priority: i64
+    pub r#region: str
+    pub visible_blocker: bool
+    pub skip_state_update: bool
+    pub gate: Gate
+}
+
+pub struct Gate {
+    pub all: Vec<Gate>
+    pub any: Vec<Gate>
+    pub not_gate: Vec<Gate>
+    pub contains: Vec<str>
+    pub regex: Vec<str>
+    pub line_regex: Vec<str>
+}
+
+/// A manifest with its rules compiled: regexes compiled, `contains`
+/// lowercased, defaults applied.
+pub struct CompiledManifest {
+    pub id: str
+    pub rules: Vec<CompiledRule>
+}
+
+pub struct CompiledRule {
+    pub id: str
+    pub state: port.plugin_api.hooks.AgentState
+    pub priority: i64
+    pub r#region: str
+    pub visible_blocker: bool
+    pub skip_state_update: bool
+    pub gate: CompiledGate
+}
+
+pub struct CompiledGate {
+    pub all: Vec<CompiledGate>
+    pub any: Vec<CompiledGate>
+    pub not_gate: Vec<CompiledGate>
+    pub contains: Vec<str>
+    pub regex: Vec<regex.Matcher>
+    pub line_regex: Vec<regex.Matcher>
+}
+
+/// The registry of compiled manifests, keyed by the manifest `id`.
+///
+/// Rust kept a `BTreeMap` global; the order is never observable (lookups are
+/// by id), so a Vec scan gives the same behavior.
+pub struct Registry {
+    pub manifests: Vec<CompiledManifest>
+}
+
+/// Builds the registry of embedded manifests.
+///
+/// Like the Rust initializer, a manifest that fails to parse or compile is
+/// silently skipped.
+pub fn Registry.load() -> port.app.agent_manifest.Registry {
+    let manifests: Vec<CompiledManifest> = []
+    try {
+        let m = parse_manifest(port.app.agent_manifest_assets.PI)?
+        manifests.push(compile_manifest(m)?)
+    } catch { _ => {} }
+    try {
+        let m = parse_manifest(port.app.agent_manifest_assets.CLAUDE)?
+        manifests.push(compile_manifest(m)?)
+    } catch { _ => {} }
+    try {
+        let m = parse_manifest(port.app.agent_manifest_assets.CODEX)?
+        manifests.push(compile_manifest(m)?)
+    } catch { _ => {} }
+    try {
+        let m = parse_manifest(port.app.agent_manifest_assets.GEMINI)?
+        manifests.push(compile_manifest(m)?)
+    } catch { _ => {} }
+    try {
+        let m = parse_manifest(port.app.agent_manifest_assets.OPENCODE)?
+        manifests.push(compile_manifest(m)?)
+    } catch { _ => {} }
+    try {
+        let m = parse_manifest(port.app.agent_manifest_assets.CURSOR)?
+        manifests.push(compile_manifest(m)?)
+    } catch { _ => {} }
+    try {
+        let m = parse_manifest(port.app.agent_manifest_assets.ANTIGRAVITY)?
+        manifests.push(compile_manifest(m)?)
+    } catch { _ => {} }
+    try {
+        let m = parse_manifest(port.app.agent_manifest_assets.DROID)?
+        manifests.push(compile_manifest(m)?)
+    } catch { _ => {} }
+    try {
+        let m = parse_manifest(port.app.agent_manifest_assets.AMP)?
+        manifests.push(compile_manifest(m)?)
+    } catch { _ => {} }
+    try {
+        let m = parse_manifest(port.app.agent_manifest_assets.GROK)?
+        manifests.push(compile_manifest(m)?)
+    } catch { _ => {} }
+    Registry { manifests: manifests }
+}
+
+/// Number of compiled rules the manifest with that id contributed.
+///
+/// 0 when the registry has no such manifest; the bundled-registry test uses
+/// it to assert both presence and non-empty rules.
+pub fn Registry.rule_count_of(r: port.app.agent_manifest.Registry, id: str) -> u64 {
+    for m in r.manifests {
+        if m.id == id {
+            return m.rules.len()
+        }
+    }
+    0
+}
+
+/// Names of a TOML table's entries, in document order.
+priv fn table_names(v: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Table { entries: es } {
+        for ent in es {
+            let toml.Entry { key: name, value: _ } = ent
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn check_known(v: toml.Value, known: Vec<str>, what: str) fails { ManifestError } {
+    for name in table_names(v) {
+        let ok = false
+        for k in known {
+            if k == name {
+                ok = true
+            }
+        }
+        if !ok {
+            let msg1 = std.text.concat("campo desconocido `", name.clone())
+            let msg2 = std.text.concat(msg1, "` en ")
+            fail ManifestError { message: std.text.concat(msg2, what) }
+        }
+    }
+}
+
+priv fn manifest_keys() -> Vec<str> {
+    ["id", "version", "min_engine_version", "updated_at", "aliases", "rules"]
+}
+
+priv fn rule_keys() -> Vec<str> {
+    [
+        "id",
+        "state",
+        "priority",
+        "region",
+        "visible_idle",
+        "visible_blocker",
+        "visible_working",
+        "skip_state_update",
+        "all",
+        "any",
+        "not",
+        "contains",
+        "regex",
+        "line_regex",
+    ]
+}
+
+priv fn gate_keys() -> Vec<str> {
+    ["all", "any", "not", "contains", "regex", "line_regex"]
+}
+
+/// Parses a manifest's TOML text.
+///
+/// Like the serde shapes in Rust, unknown fields are rejected and every
+/// field but `id` is optional with its documented default.
+pub fn parse_manifest(raw: str) -> port.app.agent_manifest.Manifest fails { ManifestError } {
+    let doc = try {
+        toml.parse(raw)?
+    } catch {
+        e => fail ManifestError { message: std.text.show(e) },
+    }
+    check_known(doc, manifest_keys(), "manifiesto")?
+    let id = doc.get_str("id")
+    let .Some(id) = id else {
+        fail ManifestError { message: "el manifiesto necesita `id`" }
+    }
+    let rules_raw: Vec<toml.Value> = doc.get_array("rules") ?? []
+    let rules: Vec<Rule> = []
+    for item in rules_raw {
+        rules.push(parse_rule(item)?)
+    }
+    Manifest { id: id, rules: rules }
+}
+
+priv fn parse_rule(v: toml.Value) -> port.app.agent_manifest.Rule fails { ManifestError } {
+    check_known(v, rule_keys(), "regla")?
+    let id = v.get_str("id")
+    let .Some(id) = id else {
+        fail ManifestError { message: "la regla necesita `id`" }
+    }
+    let state: Option<port.plugin_api.hooks.AgentState> = .None
+    if v.get_str("state") is .Some(state_raw) {
+        state = .Some(parse_state(state_raw)?)
+    }
+    let priority = v.get_int("priority") ?? 0
+    let region_val = v.get_str("region") ?? "whole_recent"
+    let visible_blocker = v.get_bool("visible_blocker") ?? false
+    let skip_state_update = v.get_bool("skip_state_update") ?? false
+    let gate = Gate {
+        all: parse_gates(v.get_array("all") ?? [])?,
+        any: parse_gates(v.get_array("any") ?? [])?,
+        not_gate: parse_gates(v.get_array("not") ?? [])?,
+        contains: parse_strings(v.get_array("contains") ?? [])?,
+        regex: parse_strings(v.get_array("regex") ?? [])?,
+        line_regex: parse_strings(v.get_array("line_regex") ?? [])?,
+    }
+    Rule {
+        id: id,
+        state: state,
+        priority: priority,
+        r#region: region_val,
+        visible_blocker: visible_blocker,
+        skip_state_update: skip_state_update,
+        gate: gate,
+    }
+}
+
+/// Maps the manifest's `state` string to the agent state (serde's
+/// `snake_case` names). An unknown string is a parse error, as in Rust.
+priv fn parse_state(raw: str) -> port.plugin_api.hooks.AgentState fails { ManifestError } {
+    if raw == "idle" { return port.plugin_api.hooks.AgentState.Idle }
+    if raw == "working" { return port.plugin_api.hooks.AgentState.Working }
+    if raw == "blocked" { return port.plugin_api.hooks.AgentState.Blocked }
+    if raw == "unknown" { return port.plugin_api.hooks.AgentState.Unknown }
+    let msg = std.text.concat("estado desconocido `", raw)
+    fail ManifestError { message: std.text.concat(msg, "`") }
+}
+
+priv fn parse_gate(v: toml.Value) -> port.app.agent_manifest.Gate fails { ManifestError } {
+    check_known(v, gate_keys(), "compuerta")?
+    Gate {
+        all: parse_gates(v.get_array("all") ?? [])?,
+        any: parse_gates(v.get_array("any") ?? [])?,
+        not_gate: parse_gates(v.get_array("not") ?? [])?,
+        contains: parse_strings(v.get_array("contains") ?? [])?,
+        regex: parse_strings(v.get_array("regex") ?? [])?,
+        line_regex: parse_strings(v.get_array("line_regex") ?? [])?,
+    }
+}
+
+priv fn parse_gates(items: Vec<toml.Value>) -> Vec<port.app.agent_manifest.Gate> fails { ManifestError } {
+    let out: Vec<Gate> = []
+    for item in items {
+        out.push(parse_gate(item)?)
+    }
+    out
+}
+
+priv fn parse_strings(items: Vec<toml.Value>) -> Vec<str> fails { ManifestError } {
+    let out: Vec<str> = []
+    for item in items {
+        if item is .Str { v: s } {
+            out.push(s.clone())
+        } else {
+            fail ManifestError { message: "se esperaba una cadena" }
+        }
+    }
+    out
+}
+
+pub fn validate_manifest(manifest: port.app.agent_manifest.Manifest) fails { ManifestError } {
+    if manifest.rules.is_empty() {
+        fail ManifestError { message: "el manifiesto debe contener al menos una regla" }
+    }
+    if manifest.rules.len() > MAX_RULES_PER_MANIFEST {
+        let msg = std.text.concat("el manifiesto excede el límite de ", std.text.show(MAX_RULES_PER_MANIFEST))
+        fail ManifestError { message: std.text.concat(msg, " reglas") }
+    }
+    for rule in manifest.rules {
+        if std.text.trim(rule.id).is_empty() {
+            fail ManifestError { message: "el id de regla no puede estar vacío" }
+        }
+        validate_gate(rule.gate, 0)?
+    }
+}
+
+pub fn validate_gate(gate: port.app.agent_manifest.Gate, depth: u64) fails { ManifestError } {
+    if depth > MAX_GATE_DEPTH {
+        let msg = std.text.concat("profundidad de compuerta excede ", std.text.show(MAX_GATE_DEPTH))
+        fail ManifestError { message: msg }
+    }
+    for nested in gate.all {
+        validate_gate(nested, depth + 1)?
+    }
+    for nested in gate.any {
+        validate_gate(nested, depth + 1)?
+    }
+    for nested in gate.not_gate {
+        validate_gate(nested, depth + 1)?
+    }
+}
+
+/// Compiles one regex, mapping a compile refusal to the manifest error.
+priv fn compile_regex(pat: str) -> regex.Matcher fails { ManifestError } {
+    try {
+        regex.Matcher.compile(pat, regex.CompileOptions {})?
+    } catch {
+        e => fail ManifestError { message: std.text.show(e) },
+    }
+}
+
+pub fn compile_gate(gate: port.app.agent_manifest.Gate) -> port.app.agent_manifest.CompiledGate fails { ManifestError } {
+    let all: Vec<CompiledGate> = []
+    for nested in gate.all {
+        all.push(compile_gate(nested)?)
+    }
+    let any: Vec<CompiledGate> = []
+    for nested in gate.any {
+        any.push(compile_gate(nested)?)
+    }
+    let not_gate: Vec<CompiledGate> = []
+    for nested in gate.not_gate {
+        not_gate.push(compile_gate(nested)?)
+    }
+    let contains: Vec<str> = []
+    for needle in gate.contains {
+        contains.push(lower_str(needle))
+    }
+    let regexes: Vec<regex.Matcher> = []
+    for pat in gate.regex {
+        regexes.push(compile_regex(pat)?)
+    }
+    let line_regexes: Vec<regex.Matcher> = []
+    for pat in gate.line_regex {
+        line_regexes.push(compile_regex(pat)?)
+    }
+    CompiledGate {
+        all: all,
+        any: any,
+        not_gate: not_gate,
+        contains: contains,
+        regex: regexes,
+        line_regex: line_regexes,
+    }
+}
+
+pub fn compile_manifest(move manifest: port.app.agent_manifest.Manifest) -> port.app.agent_manifest.CompiledManifest fails { ManifestError } {
+    validate_manifest(manifest)?
+    let compiled_rules: Vec<CompiledRule> = []
+    for rule in manifest.rules {
+        let gate = compile_gate(rule.gate)?
+        let state = if rule.state is .Some(s) { s } else { port.plugin_api.hooks.AgentState.Unknown }
+        compiled_rules.push(CompiledRule {
+            id: rule.id.clone(),
+            state: state,
+            priority: rule.priority,
+            r#region: rule.r#region.clone(),
+            visible_blocker: rule.visible_blocker,
+            skip_state_update: rule.skip_state_update,
+            gate: gate,
+        })
+    }
+    CompiledManifest { id: manifest.id.clone(), rules: compiled_rules }
+}
+
+/// Simple Unicode lowercasing (Rust's `str::to_lowercase` in the reference;
+/// the manifests' needles only ever differ in ASCII case, and the braille
+/// spinners are caseless).
+pub fn lower_str(s: str) -> str {
+    let out = std.text.with_capacity(s.len)
+    for c in std.text.chars(s) {
+        std.text.push_char(mut out, std.text.lower_char(c))
+    }
+    out
+}
+
+pub fn compiled_gate_matches(gate: port.app.agent_manifest.CompiledGate, text: str, lower_text: str) -> bool {
+    for needle in gate.contains {
+        if !std.text.contains(lower_text, needle) {
+            return false
+        }
+    }
+    for m in gate.regex {
+        if !regex.is_match(m, text) {
+            return false
+        }
+    }
+    for m in gate.line_regex {
+        let hit = false
+        for line in std.text.lines(text) {
+            if regex.is_match(m, line) {
+                hit = true
+            }
+        }
+        if !hit {
+            return false
+        }
+    }
+    for nested in gate.all {
+        if !compiled_gate_matches(nested, text, lower_text) {
+            return false
+        }
+    }
+    if !gate.any.is_empty() {
+        let any_hit = false
+        for nested in gate.any {
+            if compiled_gate_matches(nested, text, lower_text) {
+                any_hit = true
+            }
+        }
+        if !any_hit {
+            return false
+        }
+    }
+    for nested in gate.not_gate {
+        if compiled_gate_matches(nested, text, lower_text) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn compiled_rule_matches(rule: port.app.agent_manifest.CompiledRule, text: str) -> bool {
+    let lower_text = lower_str(text)
+    compiled_gate_matches(rule.gate, text, lower_text)
+}
+
+/// A winning rule reduced to the fields `detect` and the tests read.
+pub struct Win {
+    pub id: str
+    pub state: port.plugin_api.hooks.AgentState
+    pub priority: i64
+    pub visible_blocker: bool
+    pub skip: bool
+}
+
+/// Scans the rules and returns the winner: the matching rule with the
+/// highest priority, ties broken by file order (Rust's `>=` keeps the
+/// earlier rule).
+pub fn scan_rules(rules: Vec<port.app.agent_manifest.CompiledRule>, screen: str, osc_title: str, osc_progress: str) -> Option<port.app.agent_manifest.Win> {
+    let best: Option<Win> = .None
+    let best_priority: Option<i64> = .None
+    for rule in rules {
+        let region_text = r#region(rule.r#region, screen, osc_title, osc_progress)
+        if compiled_rule_matches(rule, region_text) {
+            let replace = if best_priority is .None {
+                true
+            } else {
+                rule.priority > (best_priority ?? 0)
+            }
+            if replace {
+                best = .Some(Win {
+                    id: rule.id.clone(),
+                    state: rule.state,
+                    priority: rule.priority,
+                    visible_blocker: rule.visible_blocker,
+                    skip: rule.skip_state_update,
+                })
+                best_priority = .Some(rule.priority)
+            }
+        }
+    }
+    best
+}
+
+priv fn line_start_offset(content: str, lines: Vec<str>, index: u64) -> u64 {
+    let total: u64 = 0
+    let lim = if index < lines.len() { index } else { lines.len() }
+    let i: u64 = 0
+    while i < lim {
+        let line = lines.get(i) ?? ""
+        total += line.len() + 1
+        i += 1
+    }
+    if total > content.len { content.len } else { total }
+}
+
+priv fn safe_slice_from(content: str, byte_offset: u64) -> str {
+    let offset = if byte_offset < content.len { byte_offset } else { content.len }
+    while offset < content.len && !std.text.is_char_boundary(content, offset) {
+        offset += 1
+    }
+    content[offset..content.len].clone()
+}
+
+priv fn safe_slice_to(content: str, byte_offset: u64) -> str {
+    let offset = if byte_offset < content.len { byte_offset } else { content.len }
+    while offset > 0 && !std.text.is_char_boundary(content, offset) {
+        offset -= 1
+    }
+    content[0..offset].clone()
+}
+
+priv fn slice_from_line_index(content: str, lines: Vec<str>, index: u64) -> str {
+    let byte_offset = line_start_offset(content, lines, index)
+    safe_slice_from(content, byte_offset)
+}
+
+priv fn bottom_lines(content: str, count: u64) -> str {
+    let lines = std.text.lines(content)
+    let start = if lines.len() > count { lines.len() - count } else { 0 }
+    slice_from_line_index(content, lines, start)
+}
+
+priv fn bottom_non_empty_lines(content: str, count: u64) -> str {
+    let lines = std.text.lines(content)
+    let seen: u64 = 0
+    let start_index: Option<u64> = .None
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines.get(i) ?? ""
+        if !std.text.trim(line).is_empty() {
+            seen += 1
+            if seen <= count {
+                start_index = .Some(i)
+            }
+        }
+    }
+    let .Some(start) = start_index else { return "" }
+    slice_from_line_index(content, lines, start)
+}
+
+priv fn top_non_empty_lines(content: str, count: u64) -> str {
+    let lines = std.text.lines(content)
+    let seen: u64 = 0
+    let end_index: Option<u64> = .None
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        if !std.text.trim(line).is_empty() {
+            seen += 1
+            end_index = .Some(i)
+            if seen == count {
+                i = lines.len()
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    let .Some(end) = end_index else { return "" }
+    let byte_offset = line_start_offset(content, lines, end + 1)
+    safe_slice_to(content, byte_offset)
+}
+
+/// `usize::from_str` shape: optional `+`, digits only, no overflow.
+priv fn parse_usize(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let digits = if s.byte(0) == '+' { s[1..s.len] } else { s }
+    if digits.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        let dv = (b - '0').to_u64()
+        if acc > (18_446_744_073_709_551_615 - dv) / 10 {
+            return .None
+        }
+        acc = acc * 10 + dv
+    }
+    .Some(acc)
+}
+
+priv fn parse_region_count(spec: str, name: str) -> Option<u64> {
+    let rest = try {
+        std.text.strip_prefix(spec, name)?
+    } catch {
+        _ => return .None,
+    }
+    let rest2 = try {
+        std.text.strip_prefix(rest, "(")?
+    } catch {
+        _ => return .None,
+    }
+    let rest3 = try {
+        std.text.strip_suffix(rest2, ")")?
+    } catch {
+        _ => return .None,
+    }
+    parse_usize(std.text.trim(rest3))
+}
+
+/// The stricter shape `top_non_empty_lines` uses in Rust: no leading zero,
+/// no sign, digits only.
+priv fn parse_top_non_empty_lines(spec: str) -> Option<u64> {
+    let rest = try {
+        std.text.strip_prefix(spec, "top_non_empty_lines")?
+    } catch {
+        _ => return .None,
+    }
+    let rest2 = try {
+        std.text.strip_prefix(rest, "(")?
+    } catch {
+        _ => return .None,
+    }
+    let count = try {
+        std.text.strip_suffix(rest2, ")")?
+    } catch {
+        _ => return .None,
+    }
+    let trimmed = std.text.trim(count)
+    if trimmed.is_empty() { return .None }
+    if trimmed.byte(0) == '0' { return .None }
+    let acc: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+/// Resolves a region spec to the text it names.
+pub fn r#region(spec: str, screen: str, osc_title: str, osc_progress: str) -> str {
+    let trimmed = std.text.trim(spec)
+    if trimmed == "osc_title" {
+        return osc_title.clone()
+    }
+    if trimmed == "osc_progress" {
+        return osc_progress.clone()
+    }
+    if trimmed == "whole_recent" {
+        return screen.clone()
+    }
+    let bottom = parse_region_count(trimmed, "bottom_lines")
+    if bottom is .Some(n) {
+        return bottom_lines(screen, n)
+    }
+    let bottom_ne = parse_region_count(trimmed, "bottom_non_empty_lines")
+    if bottom_ne is .Some(n) {
+        return bottom_non_empty_lines(screen, n)
+    }
+    let top = parse_top_non_empty_lines(trimmed)
+    if top is .Some(n) {
+        return top_non_empty_lines(screen, n)
+    }
+    ""
+}
+
+/// Evaluates the agent's manifest over the screen and the OSC sequences.
+///
+/// When there is no manifest for `agent_id` or no rule matches, returns a
+/// `ManifestDetection` with state `Unknown`, `visible_blocker: false` and
+/// `skip: false`.
+pub fn detect(registry: port.app.agent_manifest.Registry, agent_id: str, screen: str, osc_title: str, osc_progress: str) -> port.app.agent_manifest.ManifestDetection {
+    for manifest in registry.manifests {
+        if manifest.id == agent_id {
+            let win = scan_rules(manifest.rules, screen, osc_title, osc_progress)
+            let .Some(rule) = win else {
+                return unknown_detection()
+            }
+            let visible_blocker = rule.visible_blocker && rule.state is .Blocked
+            return ManifestDetection {
+                state: rule.state,
+                visible_blocker: visible_blocker,
+                skip: rule.skip,
+            }
+        }
+    }
+    unknown_detection()
+}
+
+pub fn unknown_detection() -> port.app.agent_manifest.ManifestDetection {
+    ManifestDetection {
+        state: port.plugin_api.hooks.AgentState.Unknown,
+        visible_blocker: false,
+        skip: false,
+    }
+}
+
+/// The id of the rule `detect` would pick, for tests that assert on rule
+/// identity (Rust's tests walked the rules inline).
+pub fn winning_rule_id(registry: port.app.agent_manifest.Registry, agent_id: str, screen: str, osc_title: str, osc_progress: str) -> Option<str> {
+    for manifest in registry.manifests {
+        if manifest.id == agent_id {
+            let win = scan_rules(manifest.rules, screen, osc_title, osc_progress)
+            let .Some(w) = win else { return .None }
+            return .Some(w.id)
+        }
+    }
+    .None
+}
+
+/// Whether the compiled rule at `index` matches `text`.
+pub fn rule_matches(manifest: port.app.agent_manifest.CompiledManifest, index: u64, text: str) -> bool {
+    let lower_text = lower_str(text)
+    let i: u64 = 0
+    for rule in manifest.rules {
+        if i == index {
+            return compiled_gate_matches(rule.gate, text, lower_text)
+        }
+        i = i + 1
+    }
+    false
+}

@@ -1,0 +1,106 @@
+//! Tests ported from `crates/port-app/src/keys.rs` (`mod tests`, 11 tests).
+//!
+//! The Rust tests build GPUI `Keystroke`s; here they build the same pure
+//! mapping input (`port.app.keys.Keystroke`). The GPUI event glue is part of
+//! the T6 UI slice.
+
+namespace port.app.keys_tests
+
+priv fn keystroke(key: str, key_char: Option<str>, control: bool, alt: bool, shift: bool) -> port.app.keys.Keystroke {
+    port.app.keys.Keystroke {
+        key: key.clone(),
+        key_char: key_char.clone(),
+        control: control,
+        alt: alt,
+        shift: shift,
+    }
+}
+
+priv fn bytes(key: str, key_char: Option<str>, control: bool, alt: bool, shift: bool) -> Option<Vec<u8>> {
+    let ks = keystroke(key, key_char, control, alt, shift)
+    let core = port.app.keys.to_core_key(ks)
+    let .Some(k) = core else { return .None }
+    port.term_core.input.encode(k, port.term_core.input.KEY_MODE_NORMAL)
+}
+
+priv fn tecla(key: str, ctrl: bool, shift: bool, alt: bool) -> port.term_core.input.Key {
+    port.term_core.input.Key {
+        key: key.clone(),
+        text: .None,
+        ctrl: ctrl,
+        alt: alt,
+        shift: shift,
+    }
+}
+
+test "named_keys_are_translated" {
+    assert bytes("enter", .None, false, false, false) == .Some([13u8])
+    assert bytes("backspace", .None, false, false, false) == .Some([0x7fu8])
+    assert bytes("tab", .None, false, false, false) == .Some([9u8])
+    assert bytes("escape", .None, false, false, false) == .Some([0x1bu8])
+    assert bytes("up", .None, false, false, false) == .Some([0x1bu8, 91u8, 65u8])
+}
+
+test "function_keys_are_translated" {
+    assert bytes("f1", .None, false, false, false) == .Some([0x1bu8, 79u8, 80u8])
+    assert bytes("f12", .None, false, false, false) == .Some([0x1bu8, 91u8, 50u8, 52u8, 126u8])
+    // F13 no existe en este teclado
+    assert bytes("f13", .None, false, false, false) is .None
+}
+
+test "text_goes_through_as_utf8" {
+    assert bytes("a", .Some("a"), false, false, false) == .Some([97u8])
+    // el layout decide el carácter, no el nombre de la tecla
+    assert bytes("n", .Some("ñ"), false, false, false) == .Some([195u8, 177u8])
+}
+
+test "control_letters_become_control_codes" {
+    assert bytes("c", .Some("c"), true, false, false) == .Some([3u8])
+    assert bytes("d", .Some("d"), true, false, false) == .Some([4u8])
+    assert bytes("space", .Some(" "), true, false, false) == .Some([0u8])
+}
+
+test "alt_prefixes_the_escape" {
+    assert bytes("b", .Some("b"), false, true, false) == .Some([0x1bu8, 98u8])
+}
+
+test "modifier_without_a_key_sends_nothing" {
+    assert bytes("shift", .None, false, false, false) is .None
+}
+
+/// `Ctrl+Shift+C` copia y `Ctrl+Shift+V` pega: son atajos de PORT, no bytes.
+test "ctrl_shift_c_copia_y_ctrl_shift_v_pega" {
+    assert port.app.keys.edit_action(tecla("c", true, true, false)) == .Some(port.app.keys.EditAction.Copy)
+    assert port.app.keys.edit_action(tecla("v", true, true, false)) == .Some(port.app.keys.EditAction.Paste)
+}
+
+/// Falta `Ctrl` o falta `Shift`: la combinación no es el atajo de edición.
+test "sin_ctrl_o_sin_shift_no_hay_atajo_de_edicion" {
+    assert port.app.keys.edit_action(tecla("c", true, false, false)) is .None
+    assert port.app.keys.edit_action(tecla("c", false, true, false)) is .None
+    assert port.app.keys.edit_action(tecla("v", true, false, false)) is .None
+    assert port.app.keys.edit_action(tecla("v", false, true, false)) is .None
+    // `Alt` añadido tampoco vale como atajo de edición.
+    assert port.app.keys.edit_action(tecla("c", true, true, true)) is .None
+}
+
+/// Otras letras con la misma combinación no son atajos de edición.
+test "otras_letras_con_ctrl_shift_no_disparan_nada" {
+    assert port.app.keys.edit_action(tecla("a", true, true, false)) is .None
+    assert port.app.keys.edit_action(tecla("x", true, true, false)) is .None
+}
+
+/// `Ctrl+C` y `Ctrl+V` pelados siguen siendo del shell: la señal de
+/// interrupción y el pegado literal, no el portapapeles de PORT.
+test "ctrl_c_y_ctrl_v_pelados_no_se_tragan" {
+    assert port.app.keys.edit_action(tecla("c", true, false, false)) is .None
+    assert port.app.keys.edit_action(tecla("v", true, false, false)) is .None
+}
+
+test "arrows_follow_the_program_cursor_mode" {
+    let ks = keystroke("right", .None, false, false, false)
+    let key = port.app.keys.to_core_key(ks)
+    let .Some(k) = key else { assert false; return }
+    assert port.term_core.input.encode(k, port.term_core.input.KEY_MODE_NORMAL) == .Some([0x1bu8, 91u8, 67u8])
+    assert port.term_core.input.encode(k, port.term_core.input.KEY_MODE_APPLICATION) == .Some([0x1bu8, 79u8, 67u8])
+}

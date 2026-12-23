@@ -1,0 +1,70 @@
+//! Text-cell geometry.
+//!
+//! Lives apart from the view because it is a count, not a painting behavior:
+//! the font size decides how many columns and rows fit, and painting and the
+//! PTY `resize` both need that answer. Ported from
+//! `crates/port-app/src/metrics.rs`.
+
+namespace port.app.metrics
+
+/// Monospaced font and line height.
+///
+/// Fira Code has a fixed advance of 0.6 em, which is exactly what makes a
+/// constant cell width align columns without measuring every glyph.
+priv const FONT_FAMILY: str = "Fira Code"
+
+/// Horizontal advance in thousandths of an em.
+priv const ADVANCE: f32 = 0.6
+
+/// Cell height relative to the font size.
+priv const LINE_HEIGHT: f32 = 1.35
+
+pub struct Metrics {
+    pub font_family: str
+    pub font_size: f32
+    /// Width of a cell in logical pixels.
+    pub cell_width: f32
+    /// Height of a cell in logical pixels.
+    pub cell_height: f32
+    /// Window inner margin, in logical pixels.
+    ///
+    /// Text does not stick to the edge: without this margin the first
+    /// character touches the window chrome and the grid looks wider than it
+    /// is.
+    pub padding: f32
+}
+
+pub fn Metrics.new(font_size: f32, padding: f32) -> Metrics {
+    Metrics {
+        font_family: FONT_FAMILY,
+        font_size: font_size,
+        cell_width: font_size * ADVANCE,
+        cell_height: std.f32.round(font_size * LINE_HEIGHT),
+        padding: padding,
+    }
+}
+
+/// Usable area: the window minus the margin on the four edges.
+///
+/// Never below one cell: a window smaller than its own margin must still
+/// show text, not an empty area.
+pub fn Metrics.content_size(m: Metrics, width: f32, height: f32) -> (f32, f32) {
+    let raw_width = width - 2.0 * m.padding
+    let usable_width = std.f32.max(raw_width, m.cell_width)
+    let raw_height = height - 2.0 * m.padding
+    let usable_height = std.f32.max(raw_height, m.cell_height)
+    (usable_width, usable_height)
+}
+
+/// How many cells fit in a logical-pixel area.
+///
+/// Never returns zero: a grid without rows or columns cannot even render
+/// the shell that uses it.
+pub fn Metrics.grid_for(m: Metrics, width: f32, height: f32) -> port.term_core.session.GridSize {
+    let (usable_width, usable_height) = Metrics.content_size(m, width, height)
+    let columns = std.f32.to_u64(usable_width / m.cell_width)
+    let columns = if columns > 1 { columns } else { 1 }
+    let rows = std.f32.to_u64(usable_height / m.cell_height)
+    let rows = if rows > 1 { rows } else { 1 }
+    port.term_core.session.GridSize.new(columns, rows)
+}
