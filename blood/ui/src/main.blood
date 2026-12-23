@@ -1,21 +1,229 @@
+//! PORT window entry (`port.ui.main.main`): CLI + real PTY terminal rendered
+//! with the vendored pkg/ui toolkit.
+//!
+//! Wiring (T6 slice, S1-S2):
+//! - CLI: `port.app.cli.parse(std.os.args())` handles help/version/plugin and
+//!   exits 0/1 exactly like `blood/app/src/main.blood`; `.RunTerminal` opens
+//!   the window.
+//! - Terminal state: one `port.term_core.session.SessionManager` (PTY + VT +
+//!   frame) lives in a `std.hot` box handle because `ui.app.run` requires
+//!   `S: Storable` and a linear manager cannot be moved through the runner.
+//!   The handle is a plain `u64`; the box is consumed with `box_into_inner`
+//!   and `SessionManager.close_all()` on every exit path.
+//! - Draw: `draw(state, mut v)` is pure and renders the cached active-session
+//!   `Frame`, one `v.text` per row (runs joined) inside a gap-0 `v.col`, with
+//!   per-row foreground/background colors mapped to `ui.Color.srgb` and the
+//!   mono face.
+//! - Input: `Msg.Tick` (scheduled with `cmds.after(16 ms)` from `on`) pumps the
+//!   PTY and refreshes the frame; keyboard goes through a root `View.on_input`
+//!   handler (focus the terminal with a click) that packs the key/text and
+//!   modifiers into `Msg.Key(u32)`. The handler encodes bytes with
+//!   `port.term_core.input.encode` and writes them to the active session.
+//!   Gap vs bterm: `pkg/ui/terminal` is not used, so there is no IME/IME
+//!   commit, mouse reporting, selection/clipboard, or cursor cell painting yet.
+//!   pkg/ui's own `ui.app.run` polls the window, routes host events into the
+//!   scene, and runs `draw`/`on`; bterm additionally translates raw
+//!   `HostEvent`s through `ui.terminal.translate_host_event` into `PaneInput`
+//!   (mouse, wheel, shortcuts, IME) and paints cells with `ui.terminal.view_pane`.
+
 namespace port.ui.main
 
-pub enum Msg { Quit }
-
-priv fn draw(s: u64, mut v: ui.View<Msg>) {
- 
+/// UI messages: timer tick, packed key input, clean quit.
+@derive(Copy, Eq)
+pub enum Msg {
+    Tick
+    Key(u32)
+    Quit
 }
 
-priv fn on(mut s: u64, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+/// Runner state. Only the box handle and the cached frame cross into
+/// `ui.app.run`; `SessionManager` itself stays in the hot box.
+pub struct AppState {
+    session: u64
+    frame: port.term_core.frame.Frame
+}
+
+priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
+    port.term_core.pty.PtyConfig.default()
+}
+
+/// Root `View.on_input` handler: turns focused key/text events into `Msg.Key`.
+priv fn on_term_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Key { key, repeat: _ } {
+        let packed = port.ui.term_view.pack_keyin(key, e.mods, false)
+        if packed == 0u32 {
+            return .Pass
+        }
+        return .Send(Msg.Key(packed))
+    }
+    if e.kind is .Text { text } {
+        let packed = port.ui.term_view.pack_text(text, e.mods)
+        if packed == 0u32 {
+            return .Pass
+        }
+        return .Send(Msg.Key(packed))
+    }
+    if e.kind is .Down { .. } {
+        // Clicking the terminal focuses it so key/text events route here.
+        return .Take
+    }
+    .Pass
+}
+
+priv fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let default_style = port.term_core.frame.Style.plain()
+    let bg = port.ui.term_view.rgb_to_ui(default_style.bg)
+    let fg = port.ui.term_view.rgb_to_ui(default_style.fg)
+    let root_style = v.style(ui.Style {
+        bg: .Some(bg),
+        color: .Some(fg),
+        pad: ui.Insets.all(port.ui.term_view.PAD_PT),
+        font: ui.Font.sized(port.ui.term_view.FONT_SIZE_PT, ui.FACE_MONO),
+    })
+    v.col("term", ui.Box {
+        style: root_style,
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+    }) { mut v =>
+        let r: u64 = 0
+        while r < s.frame.rows.len() {
+            let row = s.frame.rows[r]
+            let text = port.ui.term_view.row_line(row, s.frame.columns)
+            let row_style = port.ui.term_view.row_style_ui(row)
+            let row_sid = v.style(row_style)
+            let key = "row"
+            std.text.push_u64(mut key, r)
+            v.text(key, text, row_sid)
+            r += 1
+        }
+    }
+    v.on_input(|move e| on_term_input(move e))
+}
+
+priv fn refresh_frame(session: u64) -> port.term_core.frame.Frame needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let _ = mgr.pump()
+    let frame = mgr.frame()
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    frame
+}
+
+priv fn send_key(session: u64, packed: u32) needs { pty.PtySys, std.os.Libc } {
+    let .Some(core_key) = port.ui.term_view.core_key_from_packed(packed) else { return }
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let mode = mgr.cursor_key_mode()
+    if port.term_core.input.encode(core_key, mode) is .Some(bytes) {
+        let _ = try { mgr.write(bytes)?; true } catch { _ => false }
+    }
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+}
+
+priv fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     match move msg {
+        .Tick => {
+            s.frame = refresh_frame(s.session)
+            cmds.focus(ui.key("term"))
+        }
+        .Key(packed) => {
+            send_key(s.session, packed)
+            s.frame = refresh_frame(s.session)
+        }
         .Quit => cmds.quit()
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.Unsafe } {
-        provide { ui.WindowHost } {
-            ui.app.run("PORT", 900.0, 600.0, 0u64, draw, on)
+priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+    let cfg = default_cfg()
+    let grid = port.ui.term_view.grid_for_window(
+        port.ui.term_view.INITIAL_W,
+        port.ui.term_view.INITIAL_H,
+    )
+    let mgr = try {
+        port.term_core.session.SessionManager.new(cfg, grid)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("port: could not start shell session")
+            return 1u8
+        },
+    }
+    let frame = mgr.frame()
+    let session = match std.hot.try_box_new<port.term_core.session.SessionManager>(move mgr) {
+        .Ok(handle) => handle,
+        .Err(back) => {
+            back.close_all()
+            return 1u8
+        },
+    }
+    let state = AppState { session, frame }
+    let code = run_window(mut state)
+    let closed = std.hot.box_into_inner<port.term_core.session.SessionManager>(session)
+    closed.close_all()
+    code
+}
+
+/// Drives the pkg/ui runner: the shell declares the window and a 16 ms timer
+/// (`Msg.Tick`) that pumps the PTY; `on` refreshes the cached frame and sends
+/// keystrokes to the active session. Returns 2 when the window cannot open.
+priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(16u64)
+    let code = 0u8
+    let first = true
+    let running = true
+    while running {
+        running = r.next(
+            mut state,
+            { _s, mut sh => {
+                sh.window(ui.app.MAIN, "PORT", port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H)
+                sh.every("tick", std.time.millis(16), Msg.Tick)
+            } },
+            { _w, s, mut v => draw(s, mut v) },
+            on,
+        )
+        if first {
+            first = false
+            if !r.is_open(ui.app.MAIN) {
+                code = 2u8
+                break
+            }
         }
     }
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Host } {
+    provide { std.Unsafe } {
+        provide { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+            main_inner()
+        }
+    }
+}
+
+priv fn main_inner() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+    // `std.os.args()` omits argv[0], while `port.app.cli.parse` expects the
+    // program name at index 0 (as its tests pass it), so prepend a synthetic one.
+    let raw = std.os.args()
+    let args: Vec<str> = ["port"]
+    for a in raw {
+        args.push(a.clone())
+    }
+    let cmd = port.app.cli.parse(args)
+    if cmd is .Help {
+        let line = std.text.concat(port.app.cli.HELP, "\n")
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { _ => false }
+        return 0u8
+    }
+    if cmd is .Version {
+        let line = std.text.concat(port.app.cli.version(), "\n")
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { _ => false }
+        return 0u8
+    }
+    if cmd is .Plugin { cmd: pcmd } {
+        let code = port.app.cli.run(pcmd)
+        if code == 0 { return 0u8 }
+        return 1u8
+    }
+    run_terminal()
 }
