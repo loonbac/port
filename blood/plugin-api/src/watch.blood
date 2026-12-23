@@ -1,0 +1,109 @@
+//! Reload of plugins while developing.
+//!
+//! # The expensive step happens once
+//!
+//! A plugin is compiled when installed, not when loaded. Loading is spawning
+//! a process: a few milliseconds. So the dev loop can afford recompiles
+//! without a noticeable pause in the terminal.
+//!
+//! # What is watched, and why
+//!
+//! The installed binary is watched, not the source. Source changes constantly
+//! during a work session and rarely produces a different binary; the binary
+//! is the point where a recompile became real. Watching it avoids restarting
+//! the plugin on every save that did not touch it, which is most of them.
+//!
+//! # Why size and date
+//!
+//! Comparing only the modification time loses changes: two writes within the
+//! same clock tick leave the same date. So the fingerprint is both. A
+//! replacement preserving size and date within that granularity would be
+//! invisible, so the reload script always copies over the binary, and the
+//! installed binary changes size at least on relinking.
+//!
+//! # Adaptation from Rust
+//!
+//! In Rust, `Watcher.poll` receives the external plugin (`host::ExternalPlugin`)
+//! and calls `plugin.reload()`. The host slice is not ported yet, so `poll`
+//! takes the executable path plus a `reload` callback returning whether the
+//! reload succeeded; the future host layer passes its own reload call.
+
+namespace port.plugin_api.watch
+
+/// Fingerprint of a binary: size and last modification.
+///
+/// Both are compared because a replacement can keep the date within the
+/// filesystem's granularity.
+@derive(Eq, Copy)
+pub struct Fingerprint {
+    pub len: u64
+    pub modified: Option<u64>
+}
+
+pub fn Fingerprint.of(path: str) -> Option<Fingerprint> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => { return .None } }
+    .Some(Fingerprint { len: st.len, modified: .Some(st.modified.ns.to_u64()) })
+}
+
+/// What to do with a plugin whose binary changed.
+@derive(Eq, Copy)
+pub enum Reaction {
+    /// The binary did not change.
+    Nothing
+    /// The process was relaunched with the new binary.
+    Reloaded
+    /// The binary changed but the process did not come back up.
+    Failed
+}
+
+/// Watches a plugin's binary and reloads it when it changes.
+///
+/// It is kept between calls: it stores the fingerprint seen last time, so it
+/// only reacts to real changes.
+pub struct Watcher {
+    pub fingerprint: Option<Fingerprint>
+    /// How often to look, in nanoseconds. Low enough to react before it is
+    /// noticed, and cheap enough to run on every frame.
+    pub interval: u64
+}
+
+pub fn Watcher.new() -> Watcher {
+    Watcher { fingerprint: .None, interval: 250000000 }
+}
+
+/// Looks at the binary and reloads the plugin if needed.
+///
+/// `reload` plays the part of Rust's `plugin.reload()`: it returns `true` when
+/// the process came back up with the new binary. It never traps nor lets a
+/// plugin's failure escape: a plugin that does not compile is a plugin that
+/// is not there, not a broken terminal.
+pub fn Watcher.poll(mut w: Watcher, executable: str, reload: () -> bool) -> Reaction needs { std.sys.Fs } {
+    let current = Fingerprint.of(executable)
+    let previous = w.fingerprint
+    match previous {
+        .None => {
+            // First observation: memorize it and reload nothing. Without
+            // this, starting PORT would restart every plugin for no reason.
+            w.fingerprint = current
+            .Nothing
+        }
+        .Some(prev) => match current {
+            .Some(c) if c == prev => .Nothing,
+            .Some(c) => {
+                w.fingerprint = .Some(c)
+                if reload() {
+                    .Reloaded
+                } else {
+                    // The fingerprint stays put: if the binary keeps changing,
+                    // do not insist every 250 ms against a broken plugin.
+                    .Failed
+                }
+            }
+            .None => {
+                // The binary is gone: the plugin deregistered itself.
+                w.fingerprint = .None
+                .Failed
+            }
+        },
+    }
+}

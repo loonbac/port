@@ -40,7 +40,7 @@ pub struct MouseModifiers {
 /// The selection fields (`copy_on_select`, `word_on_double_click`,
 /// `line_on_triple_click`, `highlight` and `highlight_opacity`) do not change
 /// core behavior: the core only stores and returns them for the UI.
-@derive(Copy)
+@derive(Eq, Copy)
 pub struct MousePolicy {
     /// Forward clicks and releases to the program that asked for reports.
     pub forward_clicks: bool

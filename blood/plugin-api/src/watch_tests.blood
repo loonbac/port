@@ -1,0 +1,192 @@
+//! Tests ported from `crates/plugin-api/src/watch.rs` (`mod tests`, 7 tests).
+//!
+//! Adaptation: the Rust tests spawn a real `ExternalPlugin` (a shell script
+//! speaking the plugin protocol) and assert `invoke()` returns the new
+//! version after a reload. The host slice is not ported yet, so the watcher
+//! is exercised through the `reload` callback: a callback returning `false`
+//! makes any spurious reload attempt fail the test, and a callback returning
+//! `true` stands in for a successful relaunch. The process/protocol side of
+//! these scenarios is re-homed with the host slice.
+
+namespace port.plugin_api.watch_tests
+
+test "a_file_that_is_not_there_has_no_fingerprint" {
+    provide { std.sys.Host } {
+        assert port.plugin_api.watch.Fingerprint.of("/no/existe/nada") == .None
+    }
+}
+
+// Writes the fingerprint scenario into a temp dir; returns
+// (len_before, len_after, stable_while_untouched).
+priv fn scenario_fingerprint(move dir: std.r#test.TempDir) -> Option<(u64, u64, bool)> needs { std.sys.Fs } {
+    let out: Option<(u64, u64, bool)> = try {
+        let path = dir.join("fp")?
+        std.sys.write_text(path, "uno")?
+        let before = port.plugin_api.watch.Fingerprint.of(path)
+        let before2 = port.plugin_api.watch.Fingerprint.of(path)
+        std.sys.write_text(path, "uno-mas-largo")?
+        let after = port.plugin_api.watch.Fingerprint.of(path)
+        if before.is_some() && before2.is_some() && after.is_some() {
+            .Some((
+                (before ?? port.plugin_api.watch.Fingerprint { len: 0, modified: .None }).len,
+                (after ?? port.plugin_api.watch.Fingerprint { len: 0, modified: .None }).len,
+                before2 == before,
+            ))
+        } else {
+            .None
+        }
+    } catch {
+        _ => .None
+    }
+    let _ = try { dir.close()? } catch { _ => {} }
+    out
+}
+
+test "a_fingerprint_changes_when_the_content_changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-fp-")?
+        let .Some((len_before, len_after, stable)) = scenario_fingerprint(dir) else {
+            assert false
+        }
+        assert stable
+        assert len_before == 3
+        assert len_after == 13
+    }
+}
+
+test "starting_the_watcher_does_not_reload_anything" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-watch-first-")?
+        let outcome = run_first_poll(dir)
+        let .Some(r) = outcome else { assert false }
+        // The first observation only memorizes: without this, opening PORT
+        // would restart every plugin with nobody recompiling anything.
+        assert r == .Nothing
+    }
+}
+
+priv fn run_first_poll(move dir: std.r#test.TempDir) -> Option<port.plugin_api.watch.Reaction> needs { std.sys.Fs } {
+    let out: Option<port.plugin_api.watch.Reaction> = try {
+        let path = dir.join("watch-first")?
+        std.sys.write_text(path, "#!/bin/sh\nprintf v1\n")?
+        let watcher = port.plugin_api.watch.Watcher.new()
+        // The reload callback returns false: if the watcher wrongly tried to
+        // reload here, the reaction would be Failed, not Nothing.
+        .Some(watcher.poll(path, { => false }))
+    } catch {
+        _ => .None
+    }
+    let _ = try { dir.close()? } catch { _ => {} }
+    out
+}
+
+test "an_untouched_plugin_is_left_alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-watch-quiet-")?
+        let .Some(quiet) = run_quiet_polls(dir) else { assert false }
+        assert quiet
+    }
+}
+
+priv fn run_quiet_polls(move dir: std.r#test.TempDir) -> Option<bool> needs { std.sys.Fs } {
+    let out: Option<bool> = try {
+        let path = dir.join("watch-quiet")?
+        std.sys.write_text(path, "#!/bin/sh\nprintf v1\n")?
+        let watcher = port.plugin_api.watch.Watcher.new()
+        let quiet = loop (n: u64 = 0, quiet: bool = true) {
+            if n >= 5 {
+                break quiet
+            }
+            if watcher.poll(path, { => false }) != .Nothing {
+                continue(n + 1, false)
+            }
+            continue(n + 1, quiet)
+        }
+        .Some(quiet)
+    } catch {
+        _ => .None
+    }
+    let _ = try { dir.close()? } catch { _ => {} }
+    out
+}
+
+test "recompiling_the_plugin_reloads_it_without_being_asked" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-watch-reload-")?
+        let .Some((r1, r2, r3)) = run_reload(dir) else { assert false }
+        assert r1 == .Nothing
+        assert r2 == .Reloaded
+        // And once reloaded, it settles again.
+        assert r3 == .Nothing
+    }
+}
+
+priv fn run_reload(move dir: std.r#test.TempDir) -> Option<(port.plugin_api.watch.Reaction, port.plugin_api.watch.Reaction, port.plugin_api.watch.Reaction)> needs { std.sys.Fs } {
+    let out: Option<(port.plugin_api.watch.Reaction, port.plugin_api.watch.Reaction, port.plugin_api.watch.Reaction)> = try {
+        let path = dir.join("watch-reload")?
+        std.sys.write_text(path, "#!/bin/sh\nprintf v1\n")?
+        let watcher = port.plugin_api.watch.Watcher.new()
+        let r1 = watcher.poll(path, { => false })
+        // Rewriting the binary simulates a recompilation (different size).
+        std.sys.write_text(path, "#!/bin/sh\nprintf v2-recompilado\n")?
+        let r2 = watcher.poll(path, { => true })
+        let r3 = watcher.poll(path, { => false })
+        .Some((r1, r2, r3))
+    } catch {
+        _ => .None
+    }
+    let _ = try { dir.close()? } catch { _ => {} }
+    out
+}
+
+test "a_broken_rebuild_does_not_break_the_terminal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-watch-broken-")?
+        let .Some((r1, r2)) = run_broken(dir) else { assert false }
+        assert r1 == .Nothing
+        // Still a contained failure: the watcher does not throw.
+        assert r2 == .Failed
+    }
+}
+
+priv fn run_broken(move dir: std.r#test.TempDir) -> Option<(port.plugin_api.watch.Reaction, port.plugin_api.watch.Reaction)> needs { std.sys.Fs } {
+    let out: Option<(port.plugin_api.watch.Reaction, port.plugin_api.watch.Reaction)> = try {
+        let path = dir.join("watch-broken")?
+        std.sys.write_text(path, "#!/bin/sh\nprintf v1\n")?
+        let watcher = port.plugin_api.watch.Watcher.new()
+        let r1 = watcher.poll(path, { => false })
+        // Replacing it with something that cannot start.
+        std.sys.write_text(path, "#!/bin/sh\nexit 1\n")?
+        let r2 = watcher.poll(path, { => false })
+        .Some((r1, r2))
+    } catch {
+        _ => .None
+    }
+    let _ = try { dir.close()? } catch { _ => {} }
+    out
+}
+
+test "a_deleted_binary_is_reported_as_a_failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("port-watch-gone-")?
+        let .Some((r1, r2)) = run_deleted(dir) else { assert false }
+        assert r1 == .Nothing
+        assert r2 == .Failed
+    }
+}
+
+priv fn run_deleted(move dir: std.r#test.TempDir) -> Option<(port.plugin_api.watch.Reaction, port.plugin_api.watch.Reaction)> needs { std.sys.Fs, std.os.Libc } {
+    let out: Option<(port.plugin_api.watch.Reaction, port.plugin_api.watch.Reaction)> = try {
+        let path = dir.join("watch-gone")?
+        std.sys.write_text(path, "#!/bin/sh\nprintf v1\n")?
+        let watcher = port.plugin_api.watch.Watcher.new()
+        let r1 = watcher.poll(path, { => false })
+        std.os.unlink(path)?
+        let r2 = watcher.poll(path, { => false })
+        .Some((r1, r2))
+    } catch {
+        _ => .None
+    }
+    let _ = try { dir.close()? } catch { _ => {} }
+    out
+}

@@ -1,0 +1,360 @@
+//! Native sections of the config file that PORT ships out of the box.
+//!
+//! Source and mouse policy are not capabilities a plugin replaces: they are
+//! data the terminal always needs. They used to live in two plugins that only
+//! parsed their own block; the block is now parsed here, with the same names
+//! and the same keys, so an existing `config.md` keeps working and a plugin
+//! implementing the appearance or mouse hook still gets the last word (that
+//! hook wiring arrives with the registry slice).
+//!
+//! Parsing at load time, never per frame, is what keeps this off the hot
+//! path: per-frame getters only read the already-resolved value.
+
+namespace port.plugin_api.native
+
+/// Block describing the typography.
+pub const FONT_SECTION: str = "font"
+
+/// Block describing the mouse and selection policy.
+pub const SELECTION_SECTION: str = "selection"
+
+/// Typographic family PORT uses without configuration.
+pub const DEFAULT_FAMILY: str = "FiraCode Nerd Font Mono"
+
+/// Typography in effect, already resolved from the file.
+///
+/// Both fields are optional on purpose: `None` means "the file said nothing"
+/// and the caller decides — the UI, with the font and zoom it already has.
+/// So a terminal without configuration behaves as always and the kernel's
+/// default is not hijacked by this layer.
+@derive(Eq)
+pub struct Font {
+    /// Main family, if the file sets one.
+    pub family: Option<str> = .None
+    /// Size in points, if the file sets one.
+    pub size: Option<f32> = .None
+    /// Fallback families, in the order they are tried.
+    pub fallbacks: Option<Vec<str>> = .None
+}
+
+pub fn Font.default() -> Font {
+    Font {}
+}
+
+/// Reads the font section.
+///
+/// An empty family or a size that is not a positive number keeps the default:
+/// the file cannot leave the terminal without typography. With
+/// `enabled = false`, none of the section applies.
+pub fn font_from_config(config: port.plugin_api.config.PluginConfig) -> Font needs { std.sys.Stdio } {
+    let font = Font.default()
+    if !is_enabled(config) {
+        return font
+    }
+    let fam = config.get("family")
+    if fam is .Some(family) {
+        let family = family.trim()
+        if family.len() > 0 {
+            font.family = .Some(family)
+        }
+    }
+    let raw_size = config.get("size")
+    if raw_size is .Some(raw) {
+        match parse_positive_f32(raw) {
+            .Some(size) => {
+                font.size = .Some(size)
+            }
+            .None => {
+                warn(FONT_SECTION, "size", raw, "se esperaba un número positivo")
+            }
+        }
+    }
+    // The empty list is not stored: without fallbacks the appearance uses its
+    // own.
+    let raw_fb = config.get("fallbacks")
+    if raw_fb is .Some(raw) {
+        let parts: Vec<str> = raw.split(",")
+        let kept: Vec<str> = []
+        for part in parts {
+            let t = part.trim()
+            if t.len() > 0 {
+                kept.push(t)
+            }
+        }
+        if kept.len() > 0 {
+            font.fallbacks = .Some(kept)
+        }
+    }
+    font
+}
+
+/// Config block with the default values of a typography.
+pub fn font_default_config(font: Font) -> port.plugin_api.config.PluginConfig {
+    let cfg = port.plugin_api.config.PluginConfig.new()
+    // The distributed file documents the kernel family even though `Font`
+    // leaves it as `None`: it is the value the terminal starts with when
+    // unconfigured.
+    let family = match font.family {
+        .Some(f) => f.clone(),
+        .None => DEFAULT_FAMILY,
+    }
+    cfg.set("family", family)
+    if font.size is .Some(size) {
+        cfg.set_f32("size", size)
+    }
+    if font.fallbacks is .Some(fallbacks) {
+        cfg.set("fallbacks", std.text.join(fallbacks.clone(), ", "))
+    }
+    cfg.set_bool("enabled", true)
+    cfg
+}
+
+/// Reads the mouse and selection section.
+///
+/// It always starts from `MousePolicy.default()`: a missing key leaves its
+/// field at the default and not at the value of a previous load, so the file
+/// is the only source of truth.
+pub fn mouse_policy_from_config(config: port.plugin_api.config.PluginConfig) -> port.term_core.session_mouse.MousePolicy needs { std.sys.Stdio } {
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    if !is_enabled(config) {
+        return policy
+    }
+    let section = SELECTION_SECTION
+    if read_bool(config, section, "forward_clicks") is .Some(v) {
+        policy.forward_clicks = v
+    }
+    if read_bool(config, section, "forward_drag") is .Some(v) {
+        policy.forward_drag = v
+    }
+    if read_bool(config, section, "forward_motion") is .Some(v) {
+        policy.forward_motion = v
+    }
+    if read_bool(config, section, "shift_selects") is .Some(v) {
+        policy.shift_selects = v
+    }
+    if read_bool(config, section, "copy_on_select") is .Some(v) {
+        policy.copy_on_select = v
+    }
+    if read_bool(config, section, "word_on_double_click") is .Some(v) {
+        policy.word_on_double_click = v
+    }
+    if read_bool(config, section, "line_on_triple_click") is .Some(v) {
+        policy.line_on_triple_click = v
+    }
+    if read_color(config, section, "highlight_color") is .Some(c) {
+        policy.highlight = c
+    }
+    if read_opacity(config, section, "highlight_opacity") is .Some(o) {
+        policy.highlight_opacity = o
+    }
+    policy
+}
+
+/// Config block derived from a policy.
+///
+/// It is derived instead of repeating the numbers: that is what keeps the
+/// distributed file and the kernel defaults from drifting apart.
+///
+/// What is written pins the kernel values in that file. An existing file
+/// keeps its own: changing a default here rewrites nothing, so the drift only
+/// appears when the user creates the file from scratch.
+pub fn mouse_policy_default_config(policy: port.term_core.session_mouse.MousePolicy) -> port.plugin_api.config.PluginConfig {
+    let cfg = port.plugin_api.config.PluginConfig.new()
+    cfg.set_bool("forward_clicks", policy.forward_clicks)
+    cfg.set_bool("forward_drag", policy.forward_drag)
+    cfg.set_bool("forward_motion", policy.forward_motion)
+    cfg.set_bool("shift_selects", policy.shift_selects)
+    cfg.set_bool("copy_on_select", policy.copy_on_select)
+    cfg.set_bool("word_on_double_click", policy.word_on_double_click)
+    cfg.set_bool("line_on_triple_click", policy.line_on_triple_click)
+    cfg.set("highlight_color", hex_rgb(policy.highlight))
+    cfg.set_f32("highlight_opacity", policy.highlight_opacity)
+    cfg.set_bool("enabled", true)
+    cfg
+}
+
+/// Parses a `#rrggbb` or `rrggbb` color, with or without spaces around.
+///
+/// The trim comes before removing the hash: `  #58a6ff` and `  58a6ff` are
+/// the same entry, and whoever writes the file need not know the order things
+/// are looked at. Cuts are by byte, so a non-pure-ASCII value is rejected
+/// before reaching them; a multibyte character would split the slice at an
+/// invalid boundary.
+pub fn parse_hex_color(hex: str) -> Option<port.term_core.frame.Rgb> {
+    let t = hex.trim()
+    let start = if t.starts_with("#") {
+        1u64
+    } else {
+        0u64
+    }
+    if t.len() - start != 6 || !is_ascii_str(t) {
+        return .None
+    }
+    let r = hex_pair(t, start)
+    let .Some(r) = r else { return .None }
+    let g = hex_pair(t, start + 2)
+    let .Some(g) = g else { return .None }
+    let b = hex_pair(t, start + 4)
+    let .Some(b) = b else { return .None }
+    .Some(port.term_core.frame.Rgb.new(r, g, b))
+}
+
+/// Without the key the section applies; `enabled = false` ignores it whole.
+priv fn is_enabled(config: port.plugin_api.config.PluginConfig) -> bool {
+    config.get_bool("enabled") ?? true
+}
+
+priv fn read_bool(config: port.plugin_api.config.PluginConfig, section: str, key: str) -> Option<bool> needs { std.sys.Stdio } {
+    let raw = config.get(key)
+    let .Some(raw) = raw else { return .None }
+    match config.get_bool(key) {
+        .Some(v) => .Some(v),
+        .None => {
+            warn(section, key, raw, "se esperaba true o false")
+            .None
+        }
+    }
+}
+
+priv fn read_color(config: port.plugin_api.config.PluginConfig, section: str, key: str) -> Option<port.term_core.frame.Rgb> needs { std.sys.Stdio } {
+    let raw = config.get(key)
+    let .Some(raw) = raw else { return .None }
+    match parse_hex_color(raw) {
+        .Some(color) => .Some(color),
+        .None => {
+            warn(section, key, raw, "se esperaba un color #rrggbb")
+            .None
+        }
+    }
+}
+
+priv fn read_opacity(config: port.plugin_api.config.PluginConfig, section: str, key: str) -> Option<f32> needs { std.sys.Stdio } {
+    let raw = config.get(key)
+    let .Some(raw) = raw else { return .None }
+    match parse_positive_f32_loosely(raw) {
+        .Some(value) => .Some(clamp_f32(value, 0.0, 1.0)),
+        .None => {
+            warn(section, key, raw, "se esperaba un número de 0 a 1")
+            .None
+        }
+    }
+}
+
+/// Parses a positive, finite number (the font `size` key).
+priv fn parse_positive_f32(raw: str) -> Option<f32> {
+    let v = parse_f64_ascii(raw.trim())
+    let .Some(v) = v else { return .None }
+    if !(v > 0.0) || !is_finite_f64(v) {
+        return .None
+    }
+    let f = v.to_f32()
+    if f > 3.4028235e38 {
+        return .None
+    }
+    .Some(f)
+}
+
+/// Parses any number (the opacity is clamped afterwards, like Rust did:
+/// `inf` clamps to 1.0 and `NaN` propagates).
+priv fn parse_positive_f32_loosely(raw: str) -> Option<f32> {
+    let v = parse_f64_ascii(raw.trim())
+    let .Some(v) = v else { return .None }
+    .Some(v.to_f32())
+}
+
+priv fn parse_f64_ascii(s: str) -> Option<f64> {
+    let v: f64 = try { std.num.parse_f64(s)? } catch { _ => { return .None } }
+    .Some(v)
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    if v != v {
+        return false
+    }
+    let a = if v < 0.0 {
+        0.0 - v
+    } else {
+        v
+    }
+    a <= 1.7976931348623157e308
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    let ok = loop (i: u64 = 0, ok: bool = true) {
+        if i >= s.len() {
+            break ok
+        }
+        if s.byte(i) > 127u8 {
+            continue(i + 1, false)
+        }
+        continue(i + 1, ok)
+    }
+    ok
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10u8)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10u8)
+    }
+    .None
+}
+
+priv fn hex_pair(s: str, i: u64) -> Option<u8> {
+    let hi = hex_val(s.byte(i))
+    let .Some(hi) = hi else { return .None }
+    let lo = hex_val(s.byte(i + 1))
+    let .Some(lo) = lo else { return .None }
+    .Some(hi * 16u8 + lo)
+}
+
+priv fn hex_digit(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    out.push_byte(digits.byte(v.to_u64()))
+    out
+}
+
+priv fn hex_rgb(c: port.term_core.frame.Rgb) -> str {
+    let out = ""
+    out.push_byte('#')
+    out.push(hex_digit(c.r / 16u8))
+    out.push(hex_digit(c.r % 16u8))
+    out.push(hex_digit(c.g / 16u8))
+    out.push(hex_digit(c.g % 16u8))
+    out.push(hex_digit(c.b / 16u8))
+    out.push(hex_digit(c.b % 16u8))
+    out
+}
+
+/// A value that cannot be read keeps the default and warns on stderr.
+///
+/// Failing out loud on purpose: a typo that silently turns a setting off is
+/// more expensive to find than a warning on the terminal.
+priv fn warn(section: str, key: str, raw: str, expected: str) needs { std.sys.Stdio } {
+    let out = ""
+    out.push("aviso: la sección '")
+    out.push(section)
+    out.push("' ignoró `")
+    out.push(key)
+    out.push(" = ")
+    out.push(raw)
+    out.push("`: ")
+    out.push(expected)
+    std.sys.Stdio.eprintln(out)
+}
