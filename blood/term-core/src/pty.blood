@@ -1,0 +1,369 @@
+//! PTY adapter: spawns the shell and exposes its pipe.
+//!
+//! Built on Blood's first-party `pkg/pty` (`pty.Pty`). Keeps the same public
+//! API semantics as the Rust `port_term_core::pty` adapter: config, spawn,
+//! bounded inbox (`MAX_PENDING_BYTES`), non-blocking `try_read`, `write`,
+//! `resize`, `has_exited`, `close`/`kill_and_close`, `current_working_directory`,
+//! and stabilized `foreground_app` detection.
+//!
+//! Note on threading: Blood's `pty.Pty` is structurally linear and provides
+//! timed non-blocking reads (`read_within`), so instead of a detached background
+//! thread with `Arc<Mutex<Inbox>>`, `Pty.drain_available` pulls ready bytes into
+//! the bounded `Inbox` on demand.
+
+namespace port.term_core.pty
+
+/// Maximum unparsed PTY output retained in the inbox (4 MiB).
+pub const MAX_PENDING_BYTES: u64 = 4 * 1024 * 1024
+
+/// Consecutive matching polls required before reporting a foreground app as stable.
+const STABILITY_SAMPLES: u8 = 2u8
+
+/// How to launch the shell or program inside a PTY.
+@derive(Eq)
+pub struct PtyConfig {
+    /// Program to execute; by default `$SHELL` (or `/bin/sh`).
+    pub command: str
+    /// Arguments passed to the program.
+    pub args: Vec<str> = []
+    /// Initial working directory, if any.
+    pub cwd: Option<str> = .None
+    /// Extra environment variables applied after `TERM`, `COLORTERM`, `TERM_PROGRAM`.
+    pub env: Vec<(str, str)> = []
+}
+
+/// Default configuration: `$SHELL -l` in `$HOME`.
+pub fn PtyConfig.default() -> PtyConfig needs { std.sys.Env } {
+    let shell = try {
+        std.os.env("SHELL")?
+    } catch {
+        _ => "/bin/sh",
+    }
+    let home: Option<str> = try {
+        .Some(std.os.env("HOME")?)
+    } catch {
+        _ => .None,
+    }
+    PtyConfig {
+        command: shell,
+        args: ["-l"],
+        cwd: home,
+        env: [],
+    }
+}
+
+/// Program currently running in the foreground of a session.
+@derive(Eq)
+pub struct RunningApp {
+    /// OS process ID.
+    pub pid: u32
+    /// Short binary name, without path or extension.
+    pub bin: str
+}
+
+/// Display title for the running app.
+pub fn RunningApp.title(app: RunningApp) -> str {
+    app.bin.clone()
+}
+
+/// Bounded queue of unparsed PTY output bytes.
+pub struct Inbox {
+    bytes: Vec<u8> = []
+    head: u64 = 0u64
+    dropped: u64 = 0u64
+}
+
+pub fn Inbox.new() -> Inbox {
+    Inbox {}
+}
+
+pub fn Inbox.pending(inbox: Inbox) -> u64 {
+    inbox.bytes.len() - inbox.head
+}
+
+pub fn Inbox.dropped_bytes(inbox: Inbox) -> u64 {
+    inbox.dropped
+}
+
+pub fn Inbox.push(mut inbox: Inbox, chunk: [u8]) {
+    if chunk.len() == 0 {
+        return
+    }
+    if chunk.len() >= MAX_PENDING_BYTES {
+        let pend = inbox.bytes.len() - inbox.head
+        inbox.dropped += pend + chunk.len() - MAX_PENDING_BYTES
+        inbox.bytes = []
+        inbox.head = 0u64
+        let start = chunk.len() - MAX_PENDING_BYTES
+        for i in start..chunk.len() {
+            inbox.bytes.push(chunk[i])
+        }
+        return
+    }
+    let pend = inbox.bytes.len() - inbox.head
+    let total = pend + chunk.len()
+    if total > MAX_PENDING_BYTES {
+        let overflow = total - MAX_PENDING_BYTES
+        inbox.head += overflow
+        inbox.dropped += overflow
+    }
+    for i in 0..chunk.len() {
+        inbox.bytes.push(chunk[i])
+    }
+    inbox.compact()
+}
+
+pub fn Inbox.take(mut inbox: Inbox, budget: u64) -> Vec<u8> {
+    let avail = inbox.bytes.len() - inbox.head
+    let count = if budget < avail { budget } else { avail }
+    let out: Vec<u8> = []
+    for i in 0..count {
+        out.push(inbox.bytes[inbox.head + i])
+    }
+    inbox.head += count
+    inbox.compact()
+    out
+}
+
+priv fn Inbox.compact(mut inbox: Inbox) {
+    if inbox.head == 0 {
+        return
+    }
+    if inbox.head >= inbox.bytes.len() {
+        inbox.bytes = []
+        inbox.head = 0u64
+        return
+    }
+    if inbox.head >= MAX_PENDING_BYTES / 2 {
+        let rem: Vec<u8> = []
+        for i in inbox.head..inbox.bytes.len() {
+            rem.push(inbox.bytes[i])
+        }
+        inbox.bytes = rem
+        inbox.head = 0u64
+    }
+}
+
+/// Shell process attached to a pseudo-terminal.
+///
+/// Linear because it owns `pty.Pty`: callers must eventually consume it via
+/// `Pty.close(move p)` or `Pty.kill_and_close(move p)`.
+pub struct Pty {
+    inner: pty.Pty
+    inbox: Inbox
+    stable_app: Option<RunningApp>
+    pending_app: Option<RunningApp>
+    pending_count: u8
+}
+
+/// Spawn a new PTY running `config` at `(columns, rows)`.
+pub fn Pty.spawn(
+    config: PtyConfig,
+    columns: u64,
+    rows: u64,
+) -> Pty needs { pty.PtySys } fails { std.sys.IoError } {
+    let win = pty.WinSize.new(rows.to_u16(), columns.to_u16())
+    let env_pairs: Vec<(str, str)> = [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", "port"),
+    ]
+    for i in 0..config.env.len() {
+        env_pairs.push(config.env[i].clone())
+    }
+    let cwd_str = if config.cwd is .Some(c) { c.clone() } else { "" }
+    let opts = pty.SpawnOptions {
+        cwd: cwd_str,
+        env: .Overlay(env_pairs),
+        size: win,
+        raw_win_args: .None,
+    }
+    let inner = pty.Pty.spawn(config.command, config.args, opts)?
+    Pty {
+        inner: inner,
+        inbox: Inbox.new(),
+        stable_app: .None,
+        pending_app: .None,
+        pending_count: 0u8,
+    }
+}
+
+/// Pull any immediately ready bytes from the OS PTY into the bounded inbox.
+pub fn Pty.drain_available(mut p: Pty) needs { pty.PtySys, std.os.Libc } {
+    if p.inner.is_eof() {
+        return
+    }
+    let zero = std.time.nanos(0u64)
+    let rounds = 0u64
+    while rounds < 64u64 {
+        let buf = std.bytes.Bytes.with_capacity(65536u64)
+        let n = try {
+            p.inner.read_within(mut buf, zero)?
+        } catch {
+            _ => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        p.inbox.push(buf.view_of())
+        rounds += 1u64
+    }
+}
+
+/// Return up to `budget` bytes of available output without blocking.
+pub fn Pty.try_read(mut p: Pty, budget: u64) -> Vec<u8> needs { pty.PtySys, std.os.Libc } {
+    p.drain_available()
+    p.inbox.take(budget)
+}
+
+/// Bytes waiting in the inbox (after draining any ready kernel output).
+pub fn Pty.pending_bytes(mut p: Pty) -> u64 needs { pty.PtySys, std.os.Libc } {
+    p.drain_available()
+    p.inbox.pending()
+}
+
+/// Total bytes discarded by the inbox cap since spawn.
+pub fn Pty.dropped_bytes(p: Pty) -> u64 {
+    p.inbox.dropped_bytes()
+}
+
+/// Write all bytes to the PTY input.
+pub fn Pty.write(mut p: Pty, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    p.inner.write_all(bytes)?
+}
+
+/// Resize the PTY to `(columns, rows)`.
+pub fn Pty.resize(mut p: Pty, columns: u64, rows: u64) needs { pty.PtySys } fails { std.sys.IoError } {
+    let win = pty.WinSize.new(rows.to_u16(), columns.to_u16())
+    p.inner.resize(win)?
+}
+
+/// `true` if the other end closed output (EOF observed).
+pub fn Pty.output_closed(p: Pty) -> bool {
+    p.inner.is_eof()
+}
+
+/// `true` if the child process has exited.
+pub fn Pty.has_exited(mut p: Pty) -> bool needs { pty.PtySys } {
+    if p.inner.is_eof() {
+        return true
+    }
+    p.inner.try_wait() is .Some(_)
+}
+
+/// Non-blocking exit status check.
+pub fn Pty.try_wait(mut p: Pty) -> Option<pty.ExitStatus> needs { pty.PtySys } {
+    p.inner.try_wait()
+}
+
+/// Close the PTY gracefully and reap the child.
+pub fn Pty.close(move p: Pty) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    p.inner.close()
+}
+
+/// Force-kill the child and close the PTY.
+pub fn Pty.kill_and_close(move p: Pty) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    p.inner.kill_and_close()
+}
+
+/// OS process ID of the child shell.
+pub fn Pty.process_id(p: Pty) -> Option<u32> {
+    .Some(p.inner.process_id().raw())
+}
+
+/// Current working directory of the child shell (Linux `/proc/<pid>/cwd`).
+pub fn Pty.current_working_directory(
+    p: Pty,
+) -> Option<str> needs { port.term_core.sysinfo.PosixSysinfo, std.mem.Arena } {
+    let pid = p.inner.process_id().raw()
+    port.term_core.sysinfo.cwd_of(pid)
+}
+
+/// Foreground process group of the terminal via `tcgetpgrp`.
+priv fn Pty.foreground_process_group(
+    p: Pty,
+) -> Option<i32> needs { port.term_core.sysinfo.PosixSysinfo } {
+    if p.inner.wait_handle().as_raw_fd() is .Some(fd) {
+        port.term_core.sysinfo.foreground_group(fd)
+    } else {
+        .None
+    }
+}
+
+priv fn is_in_group(pid: u32, group: Option<i32>) -> bool needs { std.sys.Fs } {
+    match group {
+        .None => true,
+        .Some(g) => port.term_core.sysinfo.process_group_of(pid) == .Some(g),
+    }
+}
+
+priv fn is_shell_binary(bin: str) -> bool {
+    match bin {
+        "fish" | "bash" | "zsh" | "sh" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "elvish"
+        | "xonsh" | "pwsh" | "powershell" | "screen" | "tmux" | "mosh" | "ssh" | "login" => true,
+        _ => false,
+    }
+}
+
+priv fn is_prompt_helper(bin: str) -> bool {
+    match bin {
+        "oh-my-posh" | "starship" | "posh-git" | "omp" | "powerline" | "direnv" | "nix-direnv"
+        | "atuin" => true,
+        _ => false,
+    }
+}
+
+priv fn Pty.detect_foreground_app(
+    p: Pty,
+) -> Option<RunningApp> needs { std.sys.Fs, port.term_core.sysinfo.PosixSysinfo } {
+    let foreground = p.foreground_process_group()
+    let pid = p.inner.process_id().raw()
+
+    for _ in 0..8 {
+        let children = port.term_core.sysinfo.children_of(pid)
+        if children.len() == 0 {
+            return .None
+        }
+        let nested_shell: Option<u32> = .None
+        for i in 0..children.len() {
+            let child = children[i]
+            let .Some(bin) = port.term_core.sysinfo.name_of(child) else {
+                continue
+            }
+            if is_prompt_helper(bin) {
+                continue
+            }
+            if is_shell_binary(bin) {
+                nested_shell = .Some(child)
+                continue
+            }
+            if is_in_group(child, foreground) {
+                return .Some(RunningApp { pid: child, bin: bin })
+            }
+        }
+        let .Some(next_pid) = nested_shell else {
+            return .None
+        }
+        pid = next_pid
+    }
+    .None
+}
+
+/// Stabilized foreground application detection (requires 2 consecutive matching polls).
+pub fn Pty.foreground_app(
+    mut p: Pty,
+) -> Option<RunningApp> needs { std.sys.Fs, port.term_core.sysinfo.PosixSysinfo } {
+    let raw = p.detect_foreground_app()
+    if p.pending_app == raw {
+        if p.pending_count < 255u8 {
+            p.pending_count += 1u8
+        }
+    } else {
+        p.pending_app = raw
+        p.pending_count = 1u8
+    }
+    if p.pending_count >= STABILITY_SAMPLES {
+        p.stable_app = p.pending_app.clone()
+    }
+    p.stable_app.clone()
+}

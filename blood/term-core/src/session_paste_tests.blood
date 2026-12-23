@@ -1,0 +1,17 @@
+namespace port.term_core.session_paste_tests
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+test "paste_without_brackets_sends_raw_text" {
+    assert port.term_core.session_paste.paste_bytes("hola\n", false) == bytes_of("hola\n")
+}
+
+test "paste_with_brackets_wraps_text" {
+    assert port.term_core.session_paste.paste_bytes("hola", true) == bytes_of("\x1b[200~hola\x1b[201~")
+}

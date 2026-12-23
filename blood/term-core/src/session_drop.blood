@@ -1,0 +1,64 @@
+//! Shell-safe formatting of file paths dropped onto the terminal.
+//!
+//! Dragging a file from a file manager and dropping it onto the grid is user
+//! input, just like pasting: what gets inserted is the path, never a command.
+//! Path-to-text conversion is pure so escaping can be verified without a PTY.
+
+namespace port.term_core.session_drop
+
+priv fn is_safe_byte(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' {
+        return true
+    }
+    if b >= 'A' && b <= 'Z' {
+        return true
+    }
+    if b >= '0' && b <= '9' {
+        return true
+    }
+    match b {
+        '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-' | '_' => true,
+        _ => false,
+    }
+}
+
+priv fn needs_quotes(text: str) -> bool {
+    if text.len() == 0 {
+        return true
+    }
+    for i in 0..text.len() {
+        if !is_safe_byte(text.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn shell_quote(text: str) -> str {
+    if !needs_quotes(text) {
+        return text.clone()
+    }
+    let out = "'"
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '\'' {
+            out.push("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out
+}
+
+/// Format dropped file paths as shell-escaped text separated by spaces.
+pub fn paths_as_text(paths: Vec<str>) -> str {
+    let out = ""
+    for i in 0..paths.len() {
+        if i > 0 {
+            out.push_byte(' ')
+        }
+        out.push(shell_quote(paths[i]))
+    }
+    out
+}

@@ -1,0 +1,70 @@
+/// Vendored from anomalyco/blood v0.0.19 pkg/pty (MIT). The upstream manifest
+/// declares batches with repo-root paths (pkg/pty/*.blood), which break external
+/// consumption of the .Blood package; vendored as a workspace member instead.
+/// `pty`: native cross-platform pseudo-terminal support (`namespace pty`).
+/// On macOS and Linux, `pty.c` handles async-signal-safe PTY allocation, `fork`/`exec`,
+/// `TIOCSWINSZ`, session signaling, non-blocking waits, and bounded session reaping while
+/// `pty.blood` owns the linear `Pty` handle, typed options/status/signal API, validation, and
+/// blocking/timed I/O over `std.os.Libc`. On Windows, `win_conpty.blood` drives ConPTY
+/// (`CreatePseudoConsole` / `ResizePseudoConsole` / `ClosePseudoConsole`) and Job Objects directly
+/// through `kernel32` in pure Blood (no C source compiled). Wasm fails with `ENOSYS`.
+Package {
+    name: "pty"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "blood_pty_*",
+            "CreatePipe",
+            "CreateNamedPipeW",
+            "CreateFileW",
+            "CreateEventW",
+            "ResetEvent",
+            "GetOverlappedResult",
+            "CancelIoEx",
+            "GetCurrentProcessId",
+            "GetTickCount64",
+            "SetHandleInformation",
+            "CreatePseudoConsole",
+            "ResizePseudoConsole",
+            "ClosePseudoConsole",
+            "InitializeProcThreadAttributeList",
+            "UpdateProcThreadAttribute",
+            "DeleteProcThreadAttributeList",
+            "CreateJobObjectW",
+            "SetInformationJobObject",
+            "AssignProcessToJobObject",
+            "TerminateJobObject",
+            "CreateProcessW",
+            "GetFileAttributesW",
+            "ResumeThread",
+            "GetExitCodeProcess",
+            "TerminateProcess",
+            "WaitForSingleObject",
+            "ReadFile",
+            "WriteFile",
+            "PeekNamedPipe",
+            "CloseHandle",
+            "GetLastError",
+            "SetLastError",
+            "Sleep",
+            "GetProcessHeap",
+            "HeapAlloc",
+            "HeapFree",
+            "GetEnvironmentStringsW",
+            "FreeEnvironmentStringsW",
+            "lstrlenW",
+            "WideCharToMultiByte",
+        ]
+        macos: Link {
+            c_sources: ["pty.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["pty.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

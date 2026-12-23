@@ -1,0 +1,24 @@
+namespace port.term_core.session_drop_tests
+
+test "single_simple_path_is_not_quoted" {
+    assert port.term_core.session_drop.paths_as_text(["/home/ana/foto.png"]) == "/home/ana/foto.png"
+}
+
+test "path_with_spaces_is_single_quoted" {
+    let got = port.term_core.session_drop.paths_as_text(["/home/ana/mis fotos/foto 1.png"])
+    assert got == "'/home/ana/mis fotos/foto 1.png'"
+}
+
+test "inner_single_quote_is_closed_and_reopened" {
+    let got = port.term_core.session_drop.paths_as_text(["/tmp/a'b.txt"])
+    assert got == "'/tmp/a'\\''b.txt'"
+}
+
+test "multiple_paths_are_space_separated" {
+    let got = port.term_core.session_drop.paths_as_text(["/tmp/uno.txt", "/tmp/dos tres.txt"])
+    assert got == "/tmp/uno.txt '/tmp/dos tres.txt'"
+}
+
+test "empty_paths_returns_empty_string" {
+    assert port.term_core.session_drop.paths_as_text([]) == ""
+}

@@ -1,0 +1,1059 @@
+/// Cross-platform native pseudo-terminal handles (`namespace pty`).
+///
+/// `Pty` is structurally linear via its private `PtyGuard`, so every spawned handle must be
+/// consumed by `Pty.close(move p)` or `Pty.kill_and_close(move p)` while still allowing in-place
+/// `eof` and cached `ExitStatus` updates. Linux and macOS use `pty.c` plus `std.os.Libc`; Windows
+/// uses the pure-Blood ConPTY backend in `win_conpty.blood` over `kernel32`; Wasm fails cleanly
+/// with `std.os.ENOSYS`.
+namespace pty
+
+/// Terminal dimensions in character cells and optional pixel dimensions.
+@derive(std.Eq, std.Hash, std.Show, std.Default, Copy)
+pub struct WinSize {
+    pub rows: u16,
+    pub cols: u16,
+    pub xpixel: u16 = 0u16,
+    pub ypixel: u16 = 0u16,
+}
+
+/// Creates a `WinSize` with the given character-cell dimensions and zero pixel dimensions.
+pub fn WinSize.new(rows: u16, cols: u16) -> WinSize {
+    WinSize { rows, cols, xpixel: 0u16, ypixel: 0u16 }
+}
+
+/// Sealed OS process identifier for a spawned PTY child.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct ProcessId {
+    priv raw: u32,
+}
+
+/// Returns the underlying OS process ID.
+pub fn ProcessId.raw(id: ProcessId) -> u32 { id.raw }
+
+priv fn process_id_from_raw(raw: u32) -> ProcessId { ProcessId { raw } }
+
+/// Platform-native handle borrowed from an open `Pty`; never close it directly.
+///
+/// - `PosixFd(i32)` is the POSIX PTY master descriptor and is pollable for read readiness
+///   (`poll`, `epoll`, `kqueue`).
+/// - `WindowsPipe(u64)` is a raw synchronous anonymous ConPTY output pipe `HANDLE` suitable for
+///   non-blocking inspection with `PeekNamedPipe` — it is **NOT** waitable with
+///   `WaitForSingleObject` or IOCP.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum WaitHandle {
+    /// Pollable POSIX PTY master file descriptor for read readiness.
+    PosixFd(i32),
+    /// Raw synchronous anonymous ConPTY output pipe `HANDLE` for `PeekNamedPipe` (NOT waitable with `WaitForSingleObject`).
+    WindowsPipe(u64),
+}
+
+/// Returns the POSIX master descriptor when this handle is `WaitHandle.PosixFd`.
+pub fn WaitHandle.as_raw_fd(h: WaitHandle) -> Option<i32> {
+    match h {
+        .PosixFd(fd) => .Some(fd),
+        .WindowsPipe(_) => .None,
+    }
+}
+
+/// Returns the Win32 `HANDLE` word when this handle is `WaitHandle.WindowsPipe`.
+pub fn WaitHandle.as_windows_handle(h: WaitHandle) -> Option<u64> {
+    match h {
+        .WindowsPipe(raw) => .Some(raw),
+        .PosixFd(_) => .None,
+    }
+}
+
+/// Portable termination or job-control signal delivered to a `Pty` child.
+///
+/// On POSIX, tags are translated to `<signal.h>` constants inside `pty.c` and delivered to the
+/// child's session (its process group plus any remaining process groups still in its session).
+/// On Windows (ConPTY), `Interrupt` writes Ctrl-C (`0x03`) to the pseudo-console input pipe,
+/// `Quit` writes `0x1C`, and `Hangup`, `Terminate`, and `Kill` terminate the child's Job Object
+/// (or process if unattached).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Signal {
+    Hangup,
+    Interrupt,
+    Quit,
+    Terminate,
+    Kill,
+}
+
+/// Outcome of a terminated `Pty` child, distinguishing normal exit codes (e.g. `Exited(137)`)
+/// from signal termination (e.g. `Signaled(9)`).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ExitStatus {
+    Exited(u32),
+    Signaled(u32),
+    Unknown,
+}
+
+/// Returns `true` strictly when the child exited normally with code `0`.
+pub fn ExitStatus.is_success(s: ExitStatus) -> bool {
+    match s {
+        .Exited(code) => code == 0u32,
+        .Signaled(_) | .Unknown => false,
+    }
+}
+
+/// Returns the exit code when the child exited normally, or `None` if signaled or unknown.
+pub fn ExitStatus.code(s: ExitStatus) -> Option<u32> {
+    match s {
+        .Exited(code) => .Some(code),
+        .Signaled(_) | .Unknown => .None,
+    }
+}
+
+/// Returns the terminating signal number when the child ended by signal, or `None` otherwise.
+pub fn ExitStatus.signal(s: ExitStatus) -> Option<u32> {
+    match s {
+        .Signaled(sig) => .Some(sig),
+        .Exited(_) | .Unknown => .None,
+    }
+}
+
+/// Line-discipline canonical and echo state observed on a `Pty`.
+///
+/// Pairing `ICANON` with `ECHO` distinguishes real password prompts (`CanonicalNoEcho`, e.g.
+/// `sudo`, `ssh`, `read -s`) from interactive shell line editors and raw TUIs (`RawNoEcho`, e.g.
+/// `zsh` ZLE, `bash` readline, `fish`, `vim`).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum LineMode {
+    /// Canonical line buffering and echo are both enabled (`ICANON` and `ECHO` set).
+    CanonicalEcho,
+    /// Canonical line buffering is enabled and echo is disabled (`ICANON` set, `ECHO` clear).
+    CanonicalNoEcho,
+    /// Non-canonical input with echo enabled (`ICANON` clear, `ECHO` set).
+    RawEcho,
+    /// Non-canonical input with echo disabled (`ICANON` and `ECHO` clear).
+    RawNoEcho,
+    /// Line mode cannot be determined (EOF/reaped, `tcgetattr` error, Windows ConPTY, or Wasm).
+    Unknown,
+}
+
+/// Returns `true` strictly when the slave is in canonical no-echo mode (`ICANON` on, `ECHO` off),
+/// matching conventional password prompts without flagging raw TUIs or shell line editors.
+pub fn LineMode.is_password_prompt(m: LineMode) -> bool {
+    m is LineMode.CanonicalNoEcho
+}
+
+/// Line-discipline echo state observed on a `Pty`, derived from `LineMode`.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum EchoState {
+    /// Echo is enabled (`ECHO` set in the slave termios `c_lflag`).
+    Enabled,
+    /// Echo is disabled (`ECHO` clear, e.g. password prompt or raw mode).
+    Disabled,
+    /// Echo state cannot be determined (EOF/reaped, `tcgetattr` error, Windows ConPTY, or Wasm).
+    Unknown,
+}
+
+/// Environment construction policy for a spawned `Pty` child.
+@derive(std.Eq, std.Show)
+pub enum EnvPolicy {
+    /// Inherit the parent process environment unchanged.
+    Inherit,
+    /// Inherit the parent environment and overlay `(key, value)` pairs (later duplicates win).
+    Overlay(Vec<(str, str)>),
+    /// Start from an empty environment containing only the supplied `(key, value)` pairs.
+    Clear(Vec<(str, str)>),
+}
+
+/// Configuration for `Pty.spawn`.
+pub struct SpawnOptions {
+    /// Child working directory when non-empty; `""` inherits the caller's.
+    pub cwd: str = "",
+    /// How the child's environment is constructed.
+    pub env: EnvPolicy = EnvPolicy.Inherit,
+    /// Initial pseudo-terminal dimensions applied before executing the child.
+    pub size: WinSize = WinSize { rows: 24u16, cols: 80u16, xpixel: 0u16, ypixel: 0u16 },
+    /// Optional raw Windows `CreateProcessW` argument tail appended verbatim after the quoted
+    /// `program` name without MSVCRT `\"` escaping (matching `std.sys.Command.raw_win_args`).
+    pub raw_win_args: Option<str> = .None,
+}
+
+/// Creates `SpawnOptions` with inherited working directory and environment at `size`.
+pub fn SpawnOptions.new(size: WinSize) -> SpawnOptions {
+    SpawnOptions { cwd: "", env: .Inherit, size }
+}
+
+/// Foreign operations backing `Pty`: `pty.c` on Linux/macOS and `kernel32.dll` ConPTY on Windows.
+/// Wire `PtySys` (alongside `std.os.Libc` for I/O and closing) at the program root or test.
+/// Marked `shareable` so `Pty.close`, `Pty.kill_and_close`, I/O, control, and `EnvPolicy.Clear`
+/// spawns can run on `PoolTasks` worker threads: `pty.c` holds no mutable globals, uses
+/// `ptsname_r`, private `DIR *` / `pgrp_set` storage, strictly async-signal-safe calls between
+/// `fork` and `execve`, and on Darwin `sys_spawn` holds `std.sys.WatchedSpawn.hold()` across
+/// `open_ptmx`/`pipe`/`set_cloexec`/`fork` (matching `std.sys.process_spawn`). On POSIX, `spawn`
+/// with `EnvPolicy.Clear` never reads `environ`; `Inherit` and `Overlay` read `environ` and must
+/// not race a concurrent foreign `setenv`.
+pub shareable extern service PtySys {
+    @target(os = "linux", os = "macos")
+    priv fn spawn(
+        argv: [u8],
+        cwd: [u8],
+        env: [u8],
+        clear_env: i32,
+        size_cells: u32,
+        size_pixels: u32,
+        mut out_fd: i32,
+        mut out_pid: i32,
+    ) -> i32 = "blood_pty_spawn";
+    @target(os = "linux", os = "macos")
+    priv fn resize(fd: i32, size_cells: u32, size_pixels: u32) -> i32 = "blood_pty_resize";
+    @target(os = "linux", os = "macos")
+    priv fn line_mode(fd: i32) -> i32 = "blood_pty_line_mode";
+    @target(os = "linux", os = "macos")
+    priv fn signal(
+        pid: i32,
+        sig_tag: i32,
+        mut out_exited: i32,
+        mut out_kind: i32,
+        mut out_val: u32,
+    ) -> i32 = "blood_pty_signal";
+    @target(os = "linux", os = "macos")
+    priv fn try_wait(pid: i32, mut out_kind: i32, mut out_val: u32) -> i32 = "blood_pty_try_wait";
+    @target(os = "linux", os = "macos")
+    priv fn reap(pid: i32, force: i32, grace_ms: i32, mut out_kind: i32, mut out_val: u32) -> i32 = "blood_pty_reap";
+    @target(os = "linux", os = "macos")
+    priv fn test_pgrp_set_probe() -> i32 = "blood_pty_test_pgrp_set_probe";
+
+    // Windows ConPTY ops (`kernel32.dll`), infallible (`GetLastError` translates on failure).
+    // LLVM parameter/return shapes match `std.rt.WinKernelSys`, `std.WinProcSys`, `std.rt.WinRtSys`,
+    // and `C_RT_SIGS` so single-shard Windows builds never hit conflicting declarations.
+    @target(os = "windows")
+    priv fn win_get_last_error() -> u32 = "GetLastError";
+    @target(os = "windows")
+    priv fn win_set_last_error(code: u32) = "SetLastError";
+    @target(os = "windows")
+    priv fn win_get_current_process_id() -> u32 = "GetCurrentProcessId";
+    @target(os = "windows")
+    priv fn win_get_tick_count64() -> u64 = "GetTickCount64";
+    @target(os = "windows")
+    priv fn win_close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os = "windows")
+    priv fn win_set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    @target(os = "windows")
+    priv fn win_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os = "windows")
+    priv fn win_sleep(ms: u32) = "Sleep";
+    @target(os = "windows")
+    priv fn win_create_event_w(sec: Option<WinPtr>, manual_reset: i32, initial_state: i32, name: Option<WinPtr>) -> u64 = "CreateEventW";
+    @target(os = "windows")
+    priv fn win_reset_event(h_event: u64) -> i32 = "ResetEvent";
+    @target(os = "windows")
+    priv fn win_create_pipe(mut read_pipe: u64, mut write_pipe: u64, attrs: Option<WinPtr>, size: u32) -> i32 = "CreatePipe";
+    @target(os = "windows")
+    priv fn win_create_named_pipe_w(
+        @ptr name: [u16],
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        out_buf_size: u32,
+        in_buf_size: u32,
+        default_timeout: u32,
+        sec_attrs: Option<WinPtr>,
+    ) -> u64 = "CreateNamedPipeW";
+    @target(os = "windows")
+    priv fn win_create_file_w(
+        @ptr path: [u16],
+        desired_access: u32,
+        share_mode: u32,
+        sec_attrs: Option<WinPtr>,
+        creation_disp: u32,
+        flags_and_attrs: u32,
+        template_file: u64,
+    ) -> u64 = "CreateFileW";
+    @target(os = "windows")
+    priv fn win_create_pseudo_console(size: u32, h_input: u64, h_output: u64, flags: u32, mut h_pc: u64) -> i32 = "CreatePseudoConsole";
+    @target(os = "windows")
+    priv fn win_resize_pseudo_console(h_pc: u64, size: u32) -> i32 = "ResizePseudoConsole";
+    @target(os = "windows")
+    priv fn win_close_pseudo_console(h_pc: u64) = "ClosePseudoConsole";
+    @target(os = "windows")
+    priv fn win_init_attr_list(list_ptr: Option<WinPtr>, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
+    @target(os = "windows")
+    priv fn win_update_attr(
+        list_ptr: Option<WinPtr>,
+        flags: u32,
+        attr: u64,
+        val_ptr: Option<WinPtr>,
+        cb_size: u64,
+        prev: Option<WinPtr>,
+        ret_size: Option<WinPtr>,
+    ) -> i32 = "UpdateProcThreadAttribute";
+    @target(os = "windows")
+    priv fn win_delete_attr_list(list_ptr: Option<WinPtr>) = "DeleteProcThreadAttributeList";
+    @target(os = "windows")
+    priv fn win_create_job_object_w(attrs: Option<WinPtr>, name: Option<WinPtr>) -> u64 = "CreateJobObjectW";
+    @target(os = "windows")
+    priv fn win_set_information_job_object(h_job: u64, info_class: u32, @ptr info: [u64], info_len: u32) -> i32 = "SetInformationJobObject";
+    @target(os = "windows")
+    priv fn win_assign_process_to_job_object(h_job: u64, h_process: u64) -> i32 = "AssignProcessToJobObject";
+    @target(os = "windows")
+    priv fn win_terminate_job_object(h_job: u64, exit_code: u32) -> i32 = "TerminateJobObject";
+    @target(os = "windows")
+    priv fn win_create_process_w(
+        @ptr app_name: Option<[u16]>,
+        @ptr mut cmd_line: [u16],
+        proc_attrs: Option<WinPtr>,
+        thread_attrs: Option<WinPtr>,
+        inherit_handles: i32,
+        creation_flags: u32,
+        @ptr env_block: Option<[u16]>,
+        @ptr cur_dir: Option<[u16]>,
+        @ptr startup_info: [u64],
+        mut proc_info: WinProcessInfo,
+    ) -> i32 = "CreateProcessW";
+    @target(os = "windows")
+    priv fn win_get_file_attributes_w(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    @target(os = "windows")
+    priv fn win_resume_thread(h_thread: u64) -> u32 = "ResumeThread";
+    @target(os = "windows")
+    priv fn win_get_exit_code_process(h_process: u64, mut exit_code: u32) -> i32 = "GetExitCodeProcess";
+    @target(os = "windows")
+    priv fn win_terminate_process(h_process: Option<WinPtr>, exit_code: u32) -> i32 = "TerminateProcess";
+    @target(os = "windows")
+    priv fn win_read_file(
+        handle: Option<WinPtr>,
+        @ptr mut buf: [u8],
+        to_read: u32,
+        mut bytes_read: Option<WinU32Out>,
+        overlapped: Option<WinPtr>,
+    ) -> i32 = "ReadFile";
+    @target(os = "windows")
+    priv fn win_write_file(
+        handle: Option<WinPtr>,
+        @ptr buf: [u8],
+        to_write: u32,
+        mut bytes_written: Option<WinU32Out>,
+        @ptr mut overlapped: [u64],
+    ) -> i32 = "WriteFile";
+    @target(os = "windows")
+    priv fn win_get_overlapped_result(
+        h_file: u64,
+        @ptr mut overlapped: [u64],
+        mut transferred: u32,
+        wait: i32,
+    ) -> i32 = "GetOverlappedResult";
+    @target(os = "windows")
+    priv fn win_cancel_io_ex(
+        h_file: u64,
+        @ptr mut overlapped: [u64],
+    ) -> i32 = "CancelIoEx";
+    @target(os = "windows")
+    priv fn win_peek_named_pipe(
+        h_pipe: u64,
+        buf: Option<WinPtr>,
+        buf_size: u32,
+        bytes_read: Option<WinPtr>,
+        mut total_avail: u32,
+        bytes_left: Option<WinPtr>,
+    ) -> i32 = "PeekNamedPipe";
+    @target(os = "windows")
+    priv fn win_get_process_heap() -> u64 = "GetProcessHeap";
+    @target(os = "windows")
+    priv fn win_heap_alloc(h_heap: u64, flags: u32, bytes: u64) -> Option<WinPtr> = "HeapAlloc";
+    @target(os = "windows")
+    priv fn win_heap_free(h_heap: u64, flags: u32, mem: Option<WinPtr>) -> i32 = "HeapFree";
+    @target(os = "windows")
+    priv fn win_get_environment_strings_w() -> Option<WinPtr> = "GetEnvironmentStringsW";
+    @target(os = "windows")
+    priv fn win_free_environment_strings_w(block: Option<WinPtr>) -> i32 = "FreeEnvironmentStringsW";
+    @target(os = "windows")
+    priv fn win_lstrlen_w(s: Option<WinPtr>) -> i32 = "lstrlenW";
+    @target(os = "windows")
+    priv fn win_wide_to_utf8(
+        code_page: u32,
+        flags: u32,
+        wide_str: Option<WinPtr>,
+        cch_wide: i32,
+        @ptr mut mb_str: Option<[u8]>,
+        cb_mb: i32,
+        default_char: Option<WinPtr>,
+        used_default: Option<WinPtr>,
+    ) -> i32 = "WideCharToMultiByte";
+}
+
+/// Proof a `Pty` is live; only `close_and_reap` consumes it, keeping `Pty` structurally linear
+/// while `eof` and cached `ExitStatus` update in place.
+priv linear struct PtyGuard {}
+priv fn PtyGuard.open() -> PtyGuard { PtyGuard {} }
+priv fn PtyGuard.close(move g: PtyGuard) { let PtyGuard {} = g }
+
+@derive(Copy)
+priv enum PtyBackend {
+    Posix { fd: i32, child_pid: i32 },
+    Windows { state: WinPty },
+}
+
+@derive(Copy)
+priv enum CloseMode {
+    Graceful,
+    Force,
+}
+
+/// Owned handle to a spawned child attached to a pseudo-terminal.
+/// Consume via `Pty.close(move p)` or `Pty.kill_and_close(move p)`.
+pub struct Pty {
+    priv guard: PtyGuard,
+    priv backend: PtyBackend,
+    priv eof: bool,
+    priv reaped: Option<ExitStatus>,
+    priv pending_out: std.bytes.Bytes,
+    priv pending_off: u64,
+    priv exit_drain: WinExitDrain,
+    priv program: str,
+}
+
+/// Grace period after hangup/close before escalating to forced termination.
+priv const CLOSE_GRACE_MS: i32 = 2000i32
+/// Bounded post-SIGKILL reap wait on POSIX force close (returns `ExitStatus.Unknown` if exceeded).
+priv const FORCE_REAP_MS: i32 = 500i32
+
+priv fn pack_pair(hi: u16, lo: u16) -> u32 {
+    (hi.to_u32() << 16u32) | lo.to_u32()
+}
+
+priv fn signal_tag(sig: Signal) -> i32 {
+    match sig {
+        .Hangup => 0i32,
+        .Interrupt => 1i32,
+        .Quit => 2i32,
+        .Terminate => 3i32,
+        .Kill => 4i32,
+    }
+}
+
+priv fn decode_status_parts(kind: i32, val: u32) -> ExitStatus {
+    if kind == 1i32 {
+        .Exited(val)
+    } else if kind == 2i32 {
+        .Signaled(val)
+    } else {
+        .Unknown
+    }
+}
+
+priv fn duration_to_ns(d: std.time.Duration) -> u64 {
+    if d.ns <= 0i64 { 0u64 } else { d.ns.to_u64() }
+}
+
+priv fn has_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0u64, s.len, 0u8) < s.len
+}
+
+priv fn validate_env_entry(key: str, value: str, program: str) fails { std.sys.IoError } {
+    if key.len == 0u64 || has_nul(key) || std.text.find_byte_in(key, 0u64, key.len, 61u8) < key.len || has_nul(value) {
+        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    }
+}
+
+priv fn validate_env_policy(env: EnvPolicy, program: str) fails { std.sys.IoError } {
+    match env {
+        .Inherit => (),
+        .Overlay(entries) | .Clear(entries) => {
+            for i: u64 in 0..entries.len() {
+                validate_env_entry(entries[i].0, entries[i].1, program)?
+            }
+        },
+    }
+}
+
+priv fn push_env_entries(mut out: std.bytes.Bytes, entries: [(str, str)]) {
+    for i: u64 in 0..entries.len() {
+        out.push_str(entries[i].0)
+        out.push_byte(61u8)
+        out.push_str(entries[i].1)
+        out.push_byte(0u8)
+    }
+}
+
+priv fn sys_spawn(
+    argv: [u8],
+    cwd: [u8],
+    env: [u8],
+    clear_env: i32,
+    size_cells: u32,
+    size_pixels: u32,
+    mut out_fd: i32,
+    mut out_pid: i32,
+) -> i32 needs { PtySys } {
+    if std.os.target_os() >= 2u8 {
+        return std.os.ENOSYS
+    }
+    if !std.os.linux() {
+        // Darwin lacks `pipe2`; share `std.sys`'s spawn lock across `pipe`/`fcntl`/`fork` so no
+        // concurrent `std.sys` or `pty` spawn inherits `err_pipe` before `FD_CLOEXEC` is set.
+        let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+        defer { std.sys.WatchedSpawn.release(move held) }
+        return PtySys.spawn(argv, cwd, env, clear_env, size_cells, size_pixels, mut out_fd, mut out_pid)
+    }
+    PtySys.spawn(argv, cwd, env, clear_env, size_cells, size_pixels, mut out_fd, mut out_pid)
+}
+
+priv fn posix_spawn(program: str, args: [str], opts: SpawnOptions) -> PtyBackend needs { PtySys } fails { std.sys.IoError } {
+    let argv_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    argv_buf.push_str(program)
+    argv_buf.push_byte(0u8)
+    for i: u64 in 0..args.len() {
+        argv_buf.push_str(args[i])
+        argv_buf.push_byte(0u8)
+    }
+    let cwd_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if opts.cwd.len > 0u64 {
+        cwd_buf.push_str(opts.cwd)
+        cwd_buf.push_byte(0u8)
+    }
+    let env_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let clear_env: i32 = match opts.env {
+        .Inherit => 0i32,
+        .Overlay(entries) => {
+            push_env_entries(mut env_buf, entries.view_of())
+            0i32
+        },
+        .Clear(entries) => {
+            push_env_entries(mut env_buf, entries.view_of())
+            1i32
+        },
+    }
+    let fd: i32 = -1i32
+    let child_pid: i32 = -1i32
+    let err: i32 = sys_spawn(
+        argv_buf.view_of(),
+        cwd_buf.view_of(),
+        env_buf.view_of(),
+        clear_env,
+        pack_pair(opts.size.rows, opts.size.cols),
+        pack_pair(opts.size.xpixel, opts.size.ypixel),
+        mut fd,
+        mut child_pid,
+    )
+    if err != 0i32 || fd < 0i32 || child_pid <= 0i32 {
+        fail std.sys.io_of(if err != 0i32 { err } else { std.os.EIO }, program)
+    }
+    .Posix { fd, child_pid }
+}
+
+/// Spawns `program` attached to a fresh pseudo-terminal configured by `options`.
+///
+/// `args` follow `argv[0]` (`program` itself becomes `argv[0]`). `options.cwd` sets the child's
+/// working directory when non-empty; `""` inherits the caller's. `options.env` selects `Inherit`,
+/// `Overlay` (later duplicate keys win), or `Clear` (empty baseline plus supplied pairs).
+///
+/// On POSIX, the child leads a new session (`setsid`) with the slave terminal on descriptors 0, 1,
+/// and 2 and `options.size` applied before `exec`. `EnvPolicy.Inherit` and `Overlay` read the
+/// process environment (`environ` / `_NSGetEnviron`) and must not race a concurrent foreign
+/// `setenv`; `EnvPolicy.Clear` skips reading it altogether and is safe from worker threads. On
+/// Windows, the child starts suspended attached
+/// to a ConPTY and a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object before resuming. Fails
+/// `IoKind.Other { code: std.os.ENOSYS }` on Wasm.
+pub fn Pty.spawn(
+    program: str,
+    args: [str],
+    options: SpawnOptions,
+) -> Pty needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() > 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if program.len == 0u64 {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    if has_nul(program) {
+        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    }
+    if has_nul(options.cwd) {
+        fail std.sys.io(std.sys.IoKind.Invalid, options.cwd)
+    }
+    for i: u64 in 0..args.len() {
+        if has_nul(args[i]) {
+            fail std.sys.io(std.sys.IoKind.Invalid, program)
+        }
+    }
+    if options.raw_win_args is .Some(raw) && has_nul(raw) {
+        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    }
+    validate_env_policy(options.env, program)?
+    let backend: PtyBackend = if std.os.target_os() == 2u8 {
+        .Windows { state: win_spawn(program, args, options)? }
+    } else {
+        posix_spawn(program, args, options)?
+    }
+    Pty {
+        guard: PtyGuard.open(),
+        backend,
+        eof: false,
+        reaped: .None,
+        pending_out: std.bytes.Bytes.new(),
+        pending_off: 0u64,
+        exit_drain: .Running,
+        program: program.clone(),
+    }
+}
+
+priv fn posix_read_some(raw_fd: i32, program: str, mut into: std.bytes.Bytes, mut eof: bool) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    if raw_fd < 0i32 {
+        eof = true
+        return 0u64
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let got: std.Result<u64, i32> = try {
+        std.Result.Ok { value: into.read_from_fd(fd, std.sys.READ_SPARE)? }
+    } catch {
+        std.os.Errno { code } => std.Result.Err { error: code },
+    }
+    match got {
+        std.Result.Ok { value: n } => {
+            if n == 0u64 { eof = true }
+            n
+        },
+        std.Result.Err { error: code } => {
+            if code == std.os.EIO {
+                eof = true
+                0u64
+            } else {
+                fail std.sys.io_of(code, program)
+            }
+        },
+    }
+}
+
+/// Appends one read from the PTY into `into`, retrying `EINTR` and returning the byte count.
+/// Returns `0` at end of file (including Linux's `EIO`, Windows' `ERROR_BROKEN_PIPE` /
+/// `ERROR_PIPE_NOT_CONNECTED`, or on Windows after the child exits and a brief post-exit drain
+/// flush finds no remaining bytes) and marks `Pty.is_eof` true. On Windows, buffered output
+/// drained during earlier `write_all` calls is served first.
+pub fn Pty.read_some(mut p: Pty, mut into: std.bytes.Bytes) -> u64 needs { PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if p.eof { return 0u64 }
+    let eof_flag: bool = false
+    let n: u64 = match p.backend {
+        .Posix { fd, .. } => {
+            if std.os.target_os() >= 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            posix_read_some(fd, p.program, mut into, mut eof_flag)?
+        },
+        .Windows { state } => {
+            if std.os.target_os() != 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            win_read_some(state, p.program, mut p.pending_out, mut p.pending_off, mut p.exit_drain, mut into, mut eof_flag)?
+        },
+    }
+    if eof_flag { p.eof = true }
+    n
+}
+
+/// Like `Pty.read_some`, waiting at most `timeout` for readable bytes or hangup.
+/// Non-positive durations poll once. Fails `IoKind.TimedOut` on timeout without modifying `into`;
+/// returns `0` on EOF and marks `Pty.is_eof` true. On Windows, buffered output drained during
+/// earlier `write_all` calls is served first, and the post-exit drain deadline persists across
+/// repeated short or zero-timeout calls (returning `0` once elapsed before raising `TimedOut`).
+pub fn Pty.read_within(mut p: Pty, mut into: std.bytes.Bytes, timeout: std.time.Duration) -> u64 needs { PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if p.eof { return 0u64 }
+    let timeout_ns: u64 = duration_to_ns(timeout)
+    match p.backend {
+        .Posix { fd, .. } => {
+            if std.os.target_os() >= 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            if fd < 0i32 {
+                p.eof = true
+                return 0u64
+            }
+            let n: u64 = std.sys.read_fd_within(fd, p.program, mut into, timeout_ns, true)?
+            if n == 0u64 { p.eof = true }
+            n
+        },
+        .Windows { state } => {
+            if std.os.target_os() != 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            let eof_flag: bool = false
+            let n: u64 = win_read_within(state, p.program, mut p.pending_out, mut p.pending_off, mut p.exit_drain, mut into, timeout_ns, mut eof_flag)?
+            if eof_flag { p.eof = true }
+            n
+        },
+    }
+}
+
+priv fn posix_write_some(raw_fd: i32, program: str, bytes: [u8]) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target_os() >= 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if raw_fd < 0i32 {
+        fail std.sys.io_of(std.os.EBADF, program)
+    }
+    if bytes.len == 0u64 {
+        return 0u64
+    }
+    let chunk: [u8] = bytes[0u64..std.os.io_end(0u64, bytes.len)]
+    loop {
+        let res: std.Result<u64, i32> = try {
+            let rc: i64 = std.os.Libc.write(raw_fd, chunk)?
+            if rc <= 0i64 { std.Result.Err(std.os.EPIPE) } else { std.Result.Ok(rc.to_u64()) }
+        } catch {
+            std.os.Errno { code } => std.Result.Err(code),
+        }
+        match res {
+            std.Result.Ok(step) => break step,
+            std.Result.Err(code) => if code == std.os.EINTR {
+                continue
+            } else {
+                fail std.sys.io_of(code, program)
+            },
+        }
+    }
+}
+
+/// Performs one write attempt of `bytes` to the PTY input, returning the exact byte count accepted
+/// (`0` when `bytes` is empty).
+///
+/// On POSIX, retries `EINTR` and fails `IoKind.WouldBlock` when a non-blocking descriptor cannot
+/// accept bytes immediately. On Windows ConPTY, submits a single overlapped `WriteFile` of up to
+/// 64 KiB, drains unread output into the bounded 4 MiB buffer while pending, and cancels cleanly
+/// if the pipe cannot accept the chunk within one poll slice — returning any bytes transferred
+/// before cancellation instead of discarding progress, or failing `IoKind.WouldBlock` (or
+/// `IoKind.BrokenPipe` if the child exited) when zero bytes were accepted.
+pub fn Pty.write_some(mut p: Pty, bytes: [u8]) -> u64 needs { PtySys, std.os.Libc } fails { std.sys.IoError } {
+    match p.backend {
+        .Posix { fd, .. } => {
+            if std.os.target_os() >= 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            posix_write_some(fd, p.program, bytes)?
+        },
+        .Windows { state } => {
+            if std.os.target_os() != 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            win_write_some(state, p.program, bytes, mut p.pending_out, mut p.pending_off, mut p.exit_drain)?
+        },
+    }
+}
+
+/// Writes every byte of `bytes` to the PTY input, retrying partial writes and `EINTR`.
+///
+/// On Windows ConPTY, writes use an overlapped named input pipe in up to 64 KiB chunks. While a
+/// write is pending, unread bytes on the 256 KiB output pipe are drained into a bounded 4 MiB
+/// internal buffer (zero-alloc when empty), served first by `read_some` and `read_within`. If
+/// the internal buffer fills to 4 MiB while more output remains unreadable and the write is still
+/// pending, the pending write is cancelled and drained via `CancelIoEx` + `GetOverlappedResult`
+/// and the call fails with `IoKind.WouldBlock` (or `IoKind.BrokenPipe` if the child exits while
+/// pending), preventing bidirectional deadlock without unbounded buffering.
+pub fn Pty.write_all(mut p: Pty, bytes: [u8]) needs { PtySys, std.os.Libc } fails { std.sys.IoError } {
+    match p.backend {
+        .Posix { fd, .. } => {
+            if std.os.target_os() >= 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            if fd < 0i32 {
+                fail std.sys.io_of(std.os.EBADF, p.program)
+            }
+            let err: i32 = try {
+                std.os.write_raw_all(fd, bytes)?
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+            if err != 0i32 {
+                fail std.sys.io_of(err, p.program)
+            }
+        },
+        .Windows { state } => {
+            if std.os.target_os() != 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            win_write_all(state, p.program, bytes, mut p.pending_out, mut p.pending_off, mut p.exit_drain)?
+        },
+    }
+}
+
+/// Updates the PTY window size (`TIOCSWINSZ` on POSIX, `ResizePseudoConsole` on Windows).
+pub fn Pty.resize(p: Pty, size: WinSize) needs { PtySys } fails { std.sys.IoError } {
+    match p.backend {
+        .Posix { fd, .. } => {
+            if std.os.target_os() >= 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            if fd < 0i32 {
+                fail std.sys.io_of(std.os.EBADF, p.program)
+            }
+            let err: i32 = PtySys.resize(fd, pack_pair(size.rows, size.cols), pack_pair(size.xpixel, size.ypixel))
+            if err != 0i32 {
+                fail std.sys.io_of(err, p.program)
+            }
+        },
+        .Windows { state } => {
+            if std.os.target_os() != 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            win_resize(state, size, p.program)?
+        },
+    }
+}
+
+/// Delivers `sig` to the running child without closing the PTY.
+///
+/// Probes whether the child has already terminated before signaling (caching the terminal
+/// `ExitStatus` on `p` and failing `ESRCH` without signaling), ensuring an exited or recycled
+/// OS PID is never signaled. On Windows, records `sig` so `ExitStatus` distinguishes
+/// `Hangup`/`Interrupt`/`Quit`/`Terminate`/`Kill` (`1`/`2`/`3`/`15`/`9`).
+pub fn Pty.signal(mut p: Pty, sig: Signal) needs { PtySys } fails { std.sys.IoError } {
+    if p.reaped is .Some(_) {
+        fail std.sys.io_of(std.os.ESRCH, p.program)
+    }
+    match p.backend {
+        .Posix { child_pid, .. } => {
+            if std.os.target_os() >= 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            let exited: i32 = 0i32
+            let kind: i32 = 0i32
+            let val: u32 = 0u32
+            let err: i32 = PtySys.signal(child_pid, signal_tag(sig), mut exited, mut kind, mut val)
+            if exited != 0i32 {
+                p.reaped = .Some(decode_status_parts(kind, val))
+            }
+            if err != 0i32 {
+                fail std.sys.io_of(err, p.program)
+            }
+        },
+        .Windows { state } => {
+            if std.os.target_os() != 2u8 {
+                fail std.sys.io_of(std.os.ENOSYS, p.program)
+            }
+            let next_state: WinPty = state
+            if win_try_wait(next_state) is .Some(st) {
+                p.reaped = .Some(st)
+                fail std.sys.io_of(std.os.ESRCH, p.program)
+            }
+            win_signal(mut next_state, sig, p.program, mut p.pending_out, mut p.pending_off, mut p.exit_drain)?
+            p.backend = .Windows { state: next_state }
+        },
+    }
+}
+
+/// Checks without blocking whether the child has exited.
+///
+/// The first observed `ExitStatus` is cached on `p` so repeated `try_wait` calls and the final
+/// `close` / `kill_and_close` return the same status without ever waiting on or signaling a
+/// recycled OS PID.
+pub fn Pty.try_wait(mut p: Pty) -> Option<ExitStatus> needs { PtySys } {
+    if p.reaped is .Some(status) {
+        return .Some(status)
+    }
+    let observed: Option<ExitStatus> = match p.backend {
+        .Posix { child_pid, .. } => {
+            if std.os.target_os() >= 2u8 {
+                .None
+            } else {
+                let kind: i32 = 0i32
+                let val: u32 = 0u32
+                if PtySys.try_wait(child_pid, mut kind, mut val) != 0i32 {
+                    .Some(decode_status_parts(kind, val))
+                } else {
+                    .None
+                }
+            }
+        },
+        .Windows { state } => {
+            if std.os.target_os() != 2u8 {
+                .None
+            } else {
+                win_try_wait(state)
+            }
+        },
+    }
+    if observed is .Some(status) {
+        p.reaped = .Some(status)
+    }
+    observed
+}
+
+/// Returns `true` once `read_some` or `read_within` has observed end of file.
+pub fn Pty.is_eof(p: Pty) -> bool { p.eof }
+
+/// Queries the current line-discipline canonical and echo mode of `p`.
+///
+/// On Linux and macOS, reads `ICANON` and `ECHO` from `c_lflag` via `tcgetattr` on the master
+/// descriptor (reflecting the slave line discipline). Returns `LineMode.Unknown` once EOF or child
+/// exit has been observed (since both kernels keep returning the last termios after the slave
+/// closes), when `tcgetattr` fails (e.g. `EBADF`/`ENOTTY`/`EIO`), on Windows ConPTY (where
+/// `h_in_w` is a pipe rather than a console handle), and on Wasm.
+pub fn Pty.line_mode(p: Pty) -> LineMode needs { PtySys } {
+    if p.eof || p.reaped is .Some(_) {
+        return .Unknown
+    }
+    match p.backend {
+        .Posix { fd, .. } => {
+            if std.os.target_os() >= 2u8 || fd < 0i32 {
+                .Unknown
+            } else {
+                match PtySys.line_mode(fd) {
+                    0i32 => .RawNoEcho,
+                    1i32 => .RawEcho,
+                    2i32 => .CanonicalNoEcho,
+                    3i32 => .CanonicalEcho,
+                    _ => .Unknown,
+                }
+            }
+        },
+        .Windows { .. } => .Unknown,
+    }
+}
+
+/// Queries the current line-discipline echo state of `p`, derived from `Pty.line_mode`.
+///
+/// Returns `EchoState.Unknown` whenever `Pty.line_mode` returns `LineMode.Unknown` (after EOF or
+/// child exit, on `tcgetattr` failure, on Windows ConPTY, or on Wasm).
+pub fn Pty.echo_state(p: Pty) -> EchoState needs { PtySys } {
+    match p.line_mode() {
+        .CanonicalEcho | .RawEcho => .Enabled,
+        .CanonicalNoEcho | .RawNoEcho => .Disabled,
+        .Unknown => .Unknown,
+    }
+}
+
+/// Returns the borrowed platform-native handle (`PosixFd` on POSIX, pollable for read readiness;
+/// `WindowsPipe` on Windows, a raw synchronous anonymous ConPTY output pipe handle for
+/// `PeekNamedPipe`, NOT waitable with `WaitForSingleObject`). Remains owned by `p` until
+/// `close` or `kill_and_close`.
+pub fn Pty.wait_handle(p: Pty) -> WaitHandle {
+    match p.backend {
+        .Posix { fd, .. } => .PosixFd(fd),
+        .Windows { state } => .WindowsPipe(state.h_out_r),
+    }
+}
+
+/// Returns the sealed OS process ID of the spawned child.
+pub fn Pty.process_id(p: Pty) -> ProcessId {
+    match p.backend {
+        .Posix { child_pid, .. } => process_id_from_raw(if child_pid > 0i32 { child_pid.to_u32() } else { 0u32 }),
+        .Windows { state } => process_id_from_raw(state.child_pid),
+    }
+}
+
+priv fn posix_reap(child_pid: i32, mode: CloseMode) -> ExitStatus needs { PtySys } {
+    if std.os.target_os() >= 2u8 || child_pid <= 1i32 {
+        return .Unknown
+    }
+    let kind: i32 = 3i32
+    let val: u32 = 0u32
+    let force: i32 = match mode {
+        .Graceful => 0i32,
+        .Force => 1i32,
+    }
+    let grace: i32 = match mode {
+        .Graceful => CLOSE_GRACE_MS,
+        .Force => FORCE_REAP_MS,
+    }
+    let err: i32 = PtySys.reap(child_pid, force, grace, mut kind, mut val)
+    if err == 0i32 { decode_status_parts(kind, val) } else { .Unknown }
+}
+
+priv fn close_and_reap(move p: Pty, mode: CloseMode) -> ExitStatus needs { PtySys, std.os.Libc } {
+    match p {
+        Pty { guard, backend, reaped, .. } => {
+            PtyGuard.close(move guard)
+            match backend {
+                .Posix { fd, child_pid } => {
+                    if std.os.target_os() >= 2u8 {
+                        reaped ?? .Unknown
+                    } else if reaped is .Some(status) {
+                        if fd >= 0i32 {
+                            std.os.close_quiet(move std.os.from_raw(fd))
+                        }
+                        status
+                    } else {
+                        match mode {
+                            .Force => {
+                                // Deliver SIGKILL to the session and leader before closing the master
+                                // so kernel SIGHUP cannot win, then close the master before reaping so
+                                // macOS cannot stall draining unread PTY output from a dying child.
+                                if child_pid > 1i32 {
+                                    let exited: i32 = 0i32
+                                    let kind: i32 = 0i32
+                                    let val: u32 = 0u32
+                                    let _ = PtySys.signal(child_pid, signal_tag(.Kill), mut exited, mut kind, mut val)
+                                    if fd >= 0i32 {
+                                        std.os.close_quiet(move std.os.from_raw(fd))
+                                    }
+                                    if exited != 0i32 {
+                                        decode_status_parts(kind, val)
+                                    } else {
+                                        posix_reap(child_pid, .Force)
+                                    }
+                                } else {
+                                    if fd >= 0i32 {
+                                        std.os.close_quiet(move std.os.from_raw(fd))
+                                    }
+                                    .Unknown
+                                }
+                            },
+                            .Graceful => {
+                                if fd >= 0i32 {
+                                    std.os.close_quiet(move std.os.from_raw(fd))
+                                }
+                                posix_reap(child_pid, .Graceful)
+                            },
+                        }
+                    }
+                },
+                .Windows { state } => {
+                    if std.os.target_os() != 2u8 {
+                        reaped ?? .Unknown
+                    } else {
+                        win_close(state, mode, reaped)
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Closes the PTY gracefully and returns the child's `ExitStatus`.
+///
+/// If the child was already reaped by `Pty.try_wait` (or `Pty.signal`), returns the cached status
+/// without touching the OS PID (on Windows, still terminates any surviving Job Object descendants
+/// and waits boundedly before `ClosePseudoConsole`). Otherwise:
+/// - On POSIX, closes the master descriptor, waits briefly for hangup exit, sends `SIGHUP` to the
+///   child's session, and escalates to `SIGKILL` after `CLOSE_GRACE_MS` (2,000 ms) before reaping.
+///   Drain output to EOF first when you need the child's normal exit code without racing `SIGHUP`.
+/// - On Windows, closes the input pipe, drains the output pipe while waiting up to `CLOSE_GRACE_MS`
+///   (2,000 ms) for the child to exit, calls `TerminateJobObject` plus a bounded wait if still
+///   alive (or to clear surviving descendants), closes the output pipe right before
+///   `ClosePseudoConsole`, and closes the Job Object and process handles.
+///
+/// `CLOSE_GRACE_MS` (2,000 ms) is the grace wait before `SIGKILL`/`TerminateJobObject` escalation,
+/// **not** a strict total wall-clock ceiling (session enumeration, post-kill waits,
+/// `ClosePseudoConsole`, or reaping can add extra time). Whenever a UI event loop remains running,
+/// offload the `Pty` to a background worker (without calling `join`/`join_ok`, blocking `recv`, or
+/// exiting an enclosing task `scope` on the UI thread, since those wait for completion and
+/// `PoolTasks` may also run the work inline). Single-window callers already exiting `main` may wait
+/// inline after closing their window to run the bounded teardown and reap the child when possible.
+pub fn Pty.close(move p: Pty) -> ExitStatus needs { PtySys, std.os.Libc } {
+    close_and_reap(move p, .Graceful)
+}
+
+/// Force-terminates the child (if still running), closes the PTY, and returns its `ExitStatus`.
+///
+/// If already reaped by `Pty.try_wait` (or `Pty.signal`), returns the cached status without
+/// touching the OS PID. On POSIX, sends `SIGKILL` to the child's session and leader before closing
+/// the master descriptor (so `SIGHUP` cannot win), immediately closes the master descriptor (so
+/// unread PTY output cannot stall termination on macOS), and then performs a bounded `FORCE_REAP_MS`
+/// (500 ms) reap wait (returning `ExitStatus.Unknown` if still unkillable). On Windows, calls
+/// `TerminateJobObject` and a bounded wait
+/// on the process handle before closing pipes and calling `ClosePseudoConsole` (preserving the
+/// child's exit status if it had already exited).
+///
+/// Skips `CLOSE_GRACE_MS` (2,000 ms), which is only `close`'s pre-escalation grace wait and not a
+/// strict total wall-clock ceiling for either `close` or `kill_and_close` (post-kill waits,
+/// `ClosePseudoConsole`, and OS reaping can still block). Whenever a UI event loop remains running,
+/// offload the `Pty` to a background worker (without calling `join`/`join_ok`, blocking `recv`, or
+/// exiting an enclosing task `scope` on the UI thread, since those wait for completion and
+/// `PoolTasks` may also run the work inline). Single-window callers already exiting `main` may wait
+/// inline after closing their window to run the bounded teardown and reap the child when possible.
+pub fn Pty.kill_and_close(move p: Pty) -> ExitStatus needs { PtySys, std.os.Libc } {
+    close_and_reap(move p, .Force)
+}
