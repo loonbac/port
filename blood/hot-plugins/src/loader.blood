@@ -1,0 +1,101 @@
+//! Loader for `--emit dylib` hot plugin images.
+//!
+//! Blood 0.0.19 has no `std.hot` load helper: the host opens the image with
+//! libc `dlopen`, resolves the `@export("plugin_hook")` entry with `dlsym`,
+//! and calls it through a C function pointer (`@indirect`, which needs the
+//! `std.Unsafe` capability). The image's own runtime state (arena, TLS, and
+//! the process-wide `std.hot` slot table) is imported from the host built
+//! with `--export-rt`, which is why a `std.hot` box handle minted by one
+//! generation stays valid after `dlclose`/`dlopen` of the next one.
+
+namespace port.hot_plugins.loader
+
+/// Host-side libdl imports and the indirect plugin hook call.
+pub extern service Dl {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(handle: u64) -> i32 = "dlclose"
+    @indirect fn call_plugin(fp: u64, state: u64, op: u64, arg: u64) -> u64
+}
+
+/// One loaded plugin image plus the `std.hot` state handle that survives reload.
+pub struct LoadedPlugin {
+    pub handle: u64
+    pub hook: u64
+    pub state: u64
+    pub enabled: bool
+    pub path: str
+}
+
+/// Opens `path` and resolves `plugin_hook`. `.None` on any load/resolve failure.
+pub fn LoadedPlugin.load(path: str) -> Option<LoadedPlugin> needs { Dl, std.mem.Arena } {
+    let cpath = std.ffi.CStr.from_str(path.clone()) ?? return .None
+    let handle = Dl.dlopen(cpath, 2i32)
+    if handle == 0u64 { return .None }
+    let hook = Dl.dlsym(handle, std.ffi.cstr_static("plugin_hook"))
+    if hook == 0u64 {
+        let _ = Dl.dlclose(handle)
+        return .None
+    }
+    .Some(LoadedPlugin { handle: handle, hook: hook, state: 0u64, enabled: true, path: path.clone() })
+}
+
+/// Asks the plugin to create the state box once (`op == 0`) and records the handle.
+pub fn LoadedPlugin.start(mut p: LoadedPlugin) -> u64 needs { Dl } {
+    if p.state == 0u64 && p.hook != 0u64 {
+        p.state = Dl.call_plugin(p.hook, 0u64, 0u64, 0u64)
+    }
+    p.state
+}
+
+/// Stops hook dispatch without unloading the image.
+pub fn LoadedPlugin.disable(mut p: LoadedPlugin) {
+    p.enabled = false
+}
+
+/// Resumes hook dispatch when an image is still loaded.
+pub fn LoadedPlugin.enable(mut p: LoadedPlugin) {
+    if p.handle != 0u64 { p.enabled = true }
+}
+
+/// Unloads the image and invalidates its resolved entry point; `state` stays owned by the host.
+pub fn LoadedPlugin.unload(mut p: LoadedPlugin) needs { Dl } {
+    if p.handle != 0u64 {
+        let _ = Dl.dlclose(p.handle)
+        p.handle = 0u64
+        p.hook = 0u64
+    }
+    p.enabled = false
+}
+
+/// Replaces the loaded generation at `path` while keeping `state` untouched.
+pub fn LoadedPlugin.reload(mut p: LoadedPlugin, path: str) -> bool needs { Dl, std.mem.Arena } {
+    let cpath = std.ffi.CStr.from_str(path) ?? return false
+    if p.handle != 0u64 {
+        let _ = Dl.dlclose(p.handle)
+        p.handle = 0u64
+        p.hook = 0u64
+    }
+    let handle = Dl.dlopen(cpath, 2i32)
+    if handle == 0u64 { return false }
+    let hook = Dl.dlsym(handle, std.ffi.cstr_static("plugin_hook"))
+    if hook == 0u64 {
+        let _ = Dl.dlclose(handle)
+        return false
+    }
+    p.handle = handle
+    p.hook = hook
+    p.path = path.clone()
+    true
+}
+
+/// Calls the resolved entry point when enabled and loaded; returns 0 when gated off.
+pub fn LoadedPlugin.call_hook(p: LoadedPlugin, op: u64, arg: u64) -> u64 needs { Dl } {
+    if !p.enabled || p.hook == 0u64 { return 0u64 }
+    Dl.call_plugin(p.hook, p.state, op, arg)
+}
+
+/// Reads the carried state through its `std.hot` box handle: `(calls, total)`.
+pub fn state_calls_total(box: u64) -> Option<(u64, u64)> {
+    std.hot.try_with_box<port.hot_plugins.PluginState, (u64, u64)>(box, |st: port.hot_plugins.PluginState| -> (u64, u64) { (st.calls, st.total) })
+}

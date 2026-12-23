@@ -1,0 +1,64 @@
+//! Host executable for the hot plugin demo (`--export-rt` + `--state-type`).
+//!
+//! Usage: `host <v1.dylib> <v2.dylib>`. Loads v1, creates the state box,
+//! calls the hook twice, verifies disable/enable, reloads v2 over the same
+//! state handle, calls again, reads the carried state, unloads, and runs the
+//! compatibility service-layer demo. Exits 0 only when every check matches.
+
+namespace port.hot_plugins.host
+
+/// Demo host entry point.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { std.Unsafe } {
+        provide { port.hot_plugins.loader.Dl } {
+            provide { std.mem.Arena } {
+                let args = std.os.args()
+                if args.len() < 2u64 { return 2u8 }
+                let v1_path = args[0].clone()
+                let v2_path = args[1].clone()
+                let loaded = port.hot_plugins.loader.LoadedPlugin.load(v1_path)
+                let .Some(p) = loaded else { return 3u8 }
+                let _ = p.start()
+                let v1_first = p.call_hook(1u64, 7u64)
+                let v1_second = p.call_hook(1u64, 5u64)
+                p.disable()
+                let disabled = p.call_hook(1u64, 9u64)
+                p.enable()
+                if !p.reload(v2_path) { return 4u8 }
+                let v2_first = p.call_hook(1u64, 3u64)
+                let calls_total = port.hot_plugins.loader.state_calls_total(p.state) ?? (0u64, 0u64)
+                let state_code = calls_total.0 * 100u64 + calls_total.1
+                p.unload()
+                let unloaded = p.call_hook(1u64, 1u64)
+                let base_ok = provide { port.hot_plugins.compat.PluginHook.Base } {
+                    let b = port.hot_plugins.compat.demo()
+                    b.0 == 1u64 && b.1 == 10203u64 && b.2 == "base"
+                }
+                let patched_ok = provide { port.hot_plugins.compat.PluginHook.Base, port.hot_plugins.compat.PluginHook.Compat } {
+                    let c = port.hot_plugins.compat.demo()
+                    c.0 == 1u64 && c.1 == 11203u64 && c.2 == "base"
+                }
+                let out = "v1="
+                out.push_u64(v1_first)
+                out.push(" v1again=")
+                out.push_u64(v1_second)
+                out.push(" disabled=")
+                out.push_u64(disabled)
+                out.push(" v2=")
+                out.push_u64(v2_first)
+                out.push(" state=")
+                out.push_u64(state_code)
+                out.push(" unloaded=")
+                out.push_u64(unloaded)
+                out.push(" compat_base=")
+                out.push_bool(base_ok)
+                out.push(" compat_compat=")
+                out.push_bool(patched_ok)
+                out.push("\n")
+                std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) ?? return 5u8
+                let ok = v1_first == 10107u64 && v1_second == 10212u64 && disabled == 0u64 && v2_first == 20315u64 && state_code == 315u64 && unloaded == 0u64 && base_ok && patched_ok
+                if ok { 0u8 } else { 1u8 }
+            }
+        }
+    }
+}

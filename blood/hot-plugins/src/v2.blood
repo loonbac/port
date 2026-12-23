@@ -1,0 +1,20 @@
+//! Hot plugin generation 2: same state layout and export name, new behavior
+//! (`20000 + calls * 100 + total`). Loaded over generation 1 with
+//! `dlclose`/`dlopen`; the `std.hot` box handle created by generation 1 stays
+//! valid because both generations share the host's `RtRoot` slot table.
+
+namespace port.hot_plugins.v2
+
+/// Entry point resolved by the host with `dlsym("plugin_hook")`.
+@export("plugin_hook")
+pub fn plugin_hook(state: u64, op: u64, arg: u64) -> u64 {
+    if op == 0u64 {
+        let st = port.hot_plugins.PluginState { calls: 0u64, total: 0u64 }
+        return std.hot.box_new<port.hot_plugins.PluginState>(move st)
+    }
+    let st: port.hot_plugins.PluginState = std.hot.box_take<port.hot_plugins.PluginState>(state)
+    defer std.hot.box_put<port.hot_plugins.PluginState>(state, move st)
+    st.calls = st.calls + 1u64
+    st.total = st.total + arg
+    20000u64 + st.calls * 100u64 + st.total
+}

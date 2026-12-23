@@ -1,0 +1,18 @@
+//! Hot plugin generation 1: creates the `std.hot` state box on `op == 0` and
+//! returns `10000 + calls * 100 + total` on `op == 1`.
+
+namespace port.hot_plugins.v1
+
+/// Entry point resolved by the host with `dlsym("plugin_hook")`.
+@export("plugin_hook")
+pub fn plugin_hook(state: u64, op: u64, arg: u64) -> u64 {
+    if op == 0u64 {
+        let st = port.hot_plugins.PluginState { calls: 0u64, total: 0u64 }
+        return std.hot.box_new<port.hot_plugins.PluginState>(move st)
+    }
+    let st: port.hot_plugins.PluginState = std.hot.box_take<port.hot_plugins.PluginState>(state)
+    defer std.hot.box_put<port.hot_plugins.PluginState>(state, move st)
+    st.calls = st.calls + 1u64
+    st.total = st.total + arg
+    10000u64 + st.calls * 100u64 + st.total
+}

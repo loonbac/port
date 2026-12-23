@@ -1,0 +1,17 @@
+Package {
+    name: "port_hot_plugins"
+    src: "src"
+    entry: "port.hot_plugins.host.main"
+    ffi: Ffi {
+        symbols: [
+            "dlopen",
+            "dlsym",
+            "dlclose",
+            "@indirect",
+            "plugin_hook",
+        ]
+        linux: Link {
+            libs: ["dl"]
+        }
+    }
+}

@@ -1,0 +1,33 @@
+//! Compatibility patches between plugins as Blood service layers.
+//!
+//! A plugin exposes a service; a compatibility patch is a `layer S.Wrap:
+//! S needs { S } { ... } ..` that overrides only the operation it patches and
+//! forwards the rest to the wrapped service. Composition happens in `provide`
+//! blocks, like any other Blood capability wiring.
+
+namespace port.hot_plugins.compat
+
+/// The plugin service being patched.
+pub service PluginHook {
+    fn version() -> u64;
+    fn transform(calls: u64, arg: u64) -> u64;
+    fn label() -> str;
+}
+
+/// Generation 1 implemented as a layer.
+pub layer PluginHook.Base: PluginHook {
+    fn version() -> u64 { 1u64 }
+    fn transform(calls: u64, arg: u64) -> u64 { 10000u64 + calls * 100u64 + arg }
+    fn label() -> str { "base" }
+}
+
+/// Compatibility patch: overrides `transform` (+1000) and forwards the rest.
+pub layer PluginHook.Compat: PluginHook needs { PluginHook } {
+    fn transform(calls: u64, arg: u64) -> u64 { PluginHook.transform(calls, arg) + 1000u64 }
+    ..
+}
+
+/// Calls every operation once under the composed services.
+pub fn demo() -> (u64, u64, str) needs { PluginHook } {
+    (PluginHook.version(), PluginHook.transform(2u64, 3u64), PluginHook.label())
+}
