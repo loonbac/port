@@ -1,0 +1,267 @@
+//! System process introspection.
+//!
+//! The terminal needs three pieces of context from the shell process: its
+//! current working directory, the foreground process group of the terminal,
+//! and the short name of the running program.
+//!
+//! When a platform cannot provide a value, functions return `.None` (or an
+//! empty `Vec`) so the UI simply omits that detail instead of failing.
+
+namespace port.term_core.sysinfo
+
+/// C ABI imports for POSIX process/terminal introspection.
+pub extern service PosixSysinfo {
+    fn tcgetpgrp(fd: i32) -> i32 = "tcgetpgrp"
+    fn readlink(path: std.ffi.CStr, mut buf: [u8]) -> i64 = "readlink"
+}
+
+priv fn u32_to_str(n: u32) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let v = n
+    while v > 0 {
+        digits.push((v % 10).to_u8() + '0')
+        v = v / 10
+    }
+    let out = ""
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+    out
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let out = ""
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    out
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn parse_i32(s: str) -> Option<i32> {
+    if s.len() == 0 {
+        return .None
+    }
+    let i = 0u64
+    let neg = false
+    if s.byte(0) == '-' {
+        neg = true
+        i = 1
+        if i >= s.len() {
+            return .None
+        }
+    }
+    let acc = 0i64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_i64()
+        i += 1
+    }
+    if neg {
+        .Some((-acc).to_i32())
+    } else {
+        .Some(acc.to_i32())
+    }
+}
+
+priv fn parse_u32(s: str) -> Option<u32> {
+    if s.len() == 0 {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parse the process group id (`pgrp`, 3rd field after `)`) from `/proc/<pid>/stat`.
+pub fn parse_stat_pgrp(stat: str) -> Option<i32> {
+    let last_paren = 0u64
+    let found = false
+    for i in 0..stat.len() {
+        if stat.byte(i) == ')' {
+            last_paren = i
+            found = true
+        }
+    }
+    if !found {
+        return .None
+    }
+    let tail = slice_str(stat, last_paren + 1, stat.len())
+    let field_idx = 0u64
+    let i = 0u64
+    let n = tail.len()
+    while i < n {
+        while i < n && is_ws(tail.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ws(tail.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            if field_idx == 2 {
+                return parse_i32(slice_str(tail, start, i))
+            }
+            field_idx += 1
+        }
+    }
+    .None
+}
+
+/// Parse whitespace-separated child PIDs from `/proc/<pid>/task/<pid>/children`.
+pub fn parse_children(raw: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        while i < n && is_ws(raw.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ws(raw.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            if parse_u32(slice_str(raw, start, i)) is .Some(pid) {
+                out.push(pid)
+            }
+        }
+    }
+    out
+}
+
+/// Trim and lowercase `/proc/<pid>/comm`, returning `.None` if empty.
+pub fn normalize_comm(comm: str) -> Option<str> {
+    let start = 0u64
+    while start < comm.len() && is_ws(comm.byte(start)) {
+        start += 1
+    }
+    let end = comm.len()
+    while end > start && is_ws(comm.byte(end - 1)) {
+        end -= 1
+    }
+    if end <= start {
+        return .None
+    }
+    let out = ""
+    for i in start..end {
+        let b = comm.byte(i)
+        let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lower)
+    }
+    .Some(out)
+}
+
+priv fn read_proc_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 65536)?
+        let out = ""
+        for i in 0..bytes.len() {
+            out.push_byte(bytes.byte(i))
+        }
+        .Some(out)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Current working directory of a process (Linux `/proc/<pid>/cwd`).
+pub fn cwd_of(pid: u32) -> Option<str> needs { PosixSysinfo, std.mem.Arena } {
+    if !std.os.linux() {
+        return .None
+    }
+    let path = "/proc/"
+    path.push(u32_to_str(pid))
+    path.push("/cwd")
+    let cpath = try {
+        std.ffi.CStr.from_str(path)?
+    } catch {
+        _ => return .None,
+    }
+    let buf: Vec<u8> = []
+    for _ in 0..4096 {
+        buf.push(0u8)
+    }
+    let n = PosixSysinfo.readlink(cpath, mut buf)
+    if n <= 0 {
+        return .None
+    }
+    let out = ""
+    let len = n.to_u64()
+    for i in 0..len {
+        out.push_byte(buf[i])
+    }
+    .Some(out)
+}
+
+/// Process group id to which a process belongs (Linux `/proc/<pid>/stat`).
+pub fn process_group_of(pid: u32) -> Option<i32> needs { std.sys.Fs } {
+    if !std.os.linux() {
+        return .None
+    }
+    let path = "/proc/"
+    path.push(u32_to_str(pid))
+    path.push("/stat")
+    let .Some(stat) = read_proc_text(path) else {
+        return .None
+    }
+    parse_stat_pgrp(stat)
+}
+
+/// Direct child PIDs of a process (Linux `/proc/<pid>/task/<pid>/children`).
+pub fn children_of(pid: u32) -> Vec<u32> needs { std.sys.Fs } {
+    if !std.os.linux() {
+        return []
+    }
+    let pid_s = u32_to_str(pid)
+    let path = "/proc/"
+    path.push(pid_s)
+    path.push("/task/")
+    path.push(pid_s)
+    path.push("/children")
+    let .Some(raw) = read_proc_text(path) else {
+        return []
+    }
+    parse_children(raw)
+}
+
+/// Short executable name of a process in lowercase (Linux `/proc/<pid>/comm`).
+pub fn name_of(pid: u32) -> Option<str> needs { std.sys.Fs } {
+    if !std.os.linux() {
+        return .None
+    }
+    let path = "/proc/"
+    path.push(u32_to_str(pid))
+    path.push("/comm")
+    let .Some(comm) = read_proc_text(path) else {
+        return .None
+    }
+    normalize_comm(comm)
+}
+
+/// Foreground process group of a terminal file descriptor (`tcgetpgrp`).
+pub fn foreground_group(tty_fd: i32) -> Option<i32> needs { PosixSysinfo } {
+    let pgid = PosixSysinfo.tcgetpgrp(tty_fd)
+    if pgid < 0 {
+        .None
+    } else {
+        .Some(pgid)
+    }
+}

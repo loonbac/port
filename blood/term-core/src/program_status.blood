@@ -1,0 +1,423 @@
+//! Pure streaming OSC scanner for program status, window title, progress, and debug overlay.
+//!
+//! Processes raw bytes emitted by the terminal process without performing I/O.
+//! Extracts:
+//! - Program Status protocol (OSC 7501): capability queries and status reports
+//!   (`state`, `kind`, `message`).
+//! - Window title (OSC 0 and OSC 2).
+//! - Taskbar progress (OSC 9;4).
+//! - Debug overlay layers (OSC 556).
+//!
+//! Supports sequences split across multiple PTY reads, bounds the pending
+//! accumulator to `MAX_PENDING_OSC`, and fails closed on corrupt or unknown data.
+
+namespace port.term_core.program_status
+
+/// Exact response required by pi to confirm OSC 7501 support.
+pub const PROGRAM_STATUS_RESPONSE: str = "\x1b]7501;?port\x1b\\"
+
+/// Maximum size of the pending OSC accumulator buffer (8 KiB).
+pub const MAX_PENDING_OSC: u64 = 8192
+
+/// Execution status announced by an interactive program (OSC 7501).
+@derive(Eq)
+pub struct ProgramStatus {
+    pub state: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub message: Option<str> = .None
+}
+
+@derive(Eq, Copy)
+priv enum ScannerState {
+    Ground
+    Escape
+    OscPayload
+    OscEscape
+}
+
+/// Streaming OSC scanner over raw PTY bytes.
+pub struct ProgramStatusScanner {
+    state: ScannerState = .Ground
+    buffer: Vec<u8> = []
+    status: Option<ProgramStatus> = .None
+    title: str = ""
+    progress: str = ""
+    overlay: port.term_core.overlay.Flags = port.term_core.overlay.FLAGS_NONE
+}
+
+/// Create a new scanner with clean initial state.
+pub fn ProgramStatusScanner.new() -> ProgramStatusScanner {
+    ProgramStatusScanner {}
+}
+
+/// Current program status announced via OSC 7501, if any.
+pub fn ProgramStatusScanner.status(s: ProgramStatusScanner) -> Option<ProgramStatus> {
+    s.status.clone()
+}
+
+/// Window title announced via OSC 0 or OSC 2.
+pub fn ProgramStatusScanner.title(s: ProgramStatusScanner) -> str {
+    s.title.clone()
+}
+
+/// Progress announced via OSC 9;4.
+pub fn ProgramStatusScanner.progress(s: ProgramStatusScanner) -> str {
+    s.progress.clone()
+}
+
+/// Debug overlay layers requested via OSC 556.
+pub fn ProgramStatusScanner.overlay(s: ProgramStatusScanner) -> port.term_core.overlay.Flags {
+    s.overlay
+}
+
+priv fn bytes_to_utf8(bytes: Vec<u8>) -> Option<str> {
+    let n = bytes.len()
+    let i = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            i += 1
+        } else if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+            if i + 1 >= n || (bytes[i + 1] & 0xc0u8) != 0x80u8 {
+                return .None
+            }
+            i += 2
+        } else if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+            if i + 2 >= n {
+                return .None
+            }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 {
+                return .None
+            }
+            if b0 == 0xe0u8 && b1 < 0xa0u8 {
+                return .None
+            }
+            if b0 == 0xedu8 && b1 >= 0xa0u8 {
+                return .None
+            }
+            i += 3
+        } else if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+            if i + 3 >= n {
+                return .None
+            }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            let b3 = bytes[i + 3]
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8 {
+                return .None
+            }
+            if b0 == 0xf0u8 && b1 < 0x90u8 {
+                return .None
+            }
+            if b0 == 0xf4u8 && b1 > 0x8fu8 {
+                return .None
+            }
+            i += 4
+        } else {
+            return .None
+        }
+    }
+    let out = ""
+    for j in 0..n {
+        out.push_byte(bytes[j])
+    }
+    .Some(out)
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let out = ""
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    out
+}
+
+priv fn starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !starts_with(s, prefix) {
+        return .None
+    }
+    .Some(slice_str(s, prefix.len(), s.len()))
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let start = 0u64
+    while start < s.len() {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let end = s.len()
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    slice_str(s, start, end)
+}
+
+priv fn decode_base64_byte(b: u8) -> Option<u8> {
+    if b >= 'A' && b <= 'Z' {
+        return .Some(b - 'A')
+    }
+    if b >= 'a' && b <= 'z' {
+        return .Some(b - 'a' + 26)
+    }
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0' + 52)
+    }
+    if b == '+' || b == '-' {
+        return .Some(62)
+    }
+    if b == '/' || b == '_' {
+        return .Some(63)
+    }
+    .None
+}
+
+/// Decode a standard or URL-safe base64 string into UTF-8.
+pub fn decode_base64(input: str) -> Option<str> {
+    let trimmed = trim_ascii(input)
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let buf = 0u32
+    let bits = 0u32
+
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '=' {
+            break
+        }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        let .Some(val) = decode_base64_byte(b) else {
+            return .None
+        }
+        buf = (buf << 6) | val.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((buf >> bits) & 0xffu32).to_u8())
+            buf = buf & ((1u32 << bits) - 1u32)
+        }
+    }
+    bytes_to_utf8(out)
+}
+
+priv fn handle_osc_payload(mut s: ProgramStatusScanner) -> bool {
+    let .Some(payload) = bytes_to_utf8(s.buffer) else {
+        return false
+    }
+
+    if strip_prefix(payload, "7501;") is .Some(rest) {
+        if rest == "?" || starts_with(rest, "?") {
+            return true
+        }
+        let st: Option<str> = .None
+        let kd: Option<str> = .None
+        let msg: Option<str> = .None
+
+        let i = 0u64
+        let n = rest.len()
+        while i <= n {
+            let start = i
+            while i < n && rest.byte(i) != ':' {
+                i += 1
+            }
+            let pair = slice_str(rest, start, i)
+            let eq = 0u64
+            let found_eq = false
+            while eq < pair.len() {
+                if pair.byte(eq) == '=' {
+                    found_eq = true
+                    break
+                }
+                eq += 1
+            }
+            if found_eq {
+                let k = slice_str(pair, 0, eq)
+                let v = slice_str(pair, eq + 1, pair.len())
+                match k {
+                    "state" => st = .Some(v),
+                    "kind" => kd = .Some(v),
+                    "msg" => {
+                        if v.len() > 0 {
+                            if decode_base64(v) is .Some(decoded) {
+                                msg = .Some(decoded)
+                            } else {
+                                msg = .Some(v)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1
+        }
+
+        s.status = .Some(ProgramStatus {
+            state: st,
+            kind: kd,
+            message: msg,
+        })
+        return false
+    }
+
+    if strip_prefix(payload, "556;") is .Some(rest) {
+        s.overlay = port.term_core.overlay.Flags.parse(rest)
+        return false
+    }
+    if trim_ascii(payload) == "556" {
+        s.overlay = port.term_core.overlay.Flags.parse("")
+        return false
+    }
+
+    if strip_prefix(payload, "0;") is .Some(title) {
+        s.title = title
+        return false
+    }
+    if strip_prefix(payload, "2;") is .Some(title) {
+        s.title = title
+        return false
+    }
+
+    if strip_prefix(payload, "9;") is .Some(rest) {
+        if starts_with(rest, "4;") || rest == "4" {
+            s.progress = rest
+            return false
+        }
+    }
+
+    false
+}
+
+/// Feed raw PTY bytes into the scanner.
+///
+/// Returns how many capability queries (`ESC ] 7501 ; ?`) were detected in
+/// this chunk so the terminal can reply with `PROGRAM_STATUS_RESPONSE`.
+pub fn ProgramStatusScanner.advance(mut s: ProgramStatusScanner, bytes: Vec<u8>) -> u64 {
+    let queries = 0u64
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        match s.state {
+            .Ground => {
+                if byte == 0x1bu8 {
+                    s.state = .Escape
+                } else if byte == 0x9du8 {
+                    s.buffer = []
+                    s.state = .OscPayload
+                }
+            }
+            .Escape => {
+                if byte == ']' {
+                    s.buffer = []
+                    s.state = .OscPayload
+                } else if byte == 0x1bu8 {
+                    // Stay in Escape
+                } else {
+                    s.state = .Ground
+                }
+            }
+            .OscPayload => {
+                if byte == 0x07u8 || byte == 0x9cu8 {
+                    if handle_osc_payload(mut s) {
+                        queries += 1
+                    }
+                    s.buffer = []
+                    s.state = .Ground
+                } else if byte == 0x1bu8 {
+                    s.state = .OscEscape
+                } else if s.buffer.len() < MAX_PENDING_OSC {
+                    s.buffer.push(byte)
+                } else {
+                    s.buffer = []
+                    s.state = .Ground
+                }
+            }
+            .OscEscape => {
+                if byte == '\\' {
+                    if handle_osc_payload(mut s) {
+                        queries += 1
+                    }
+                    s.buffer = []
+                    s.state = .Ground
+                } else if byte == ']' {
+                    s.buffer = []
+                    s.state = .OscPayload
+                } else if byte == 0x1bu8 {
+                    // Stay in OscEscape
+                } else {
+                    s.buffer = []
+                    s.state = .Ground
+                }
+            }
+        }
+    }
+    queries
+}
+
+/// Extract the last `max_lines` non-empty lines, trimmed and joined with `\n`.
+pub fn screen_tail_from_lines(lines: Vec<str>, max_lines: u64) -> str {
+    if max_lines == 0 {
+        return ""
+    }
+    let non_empty: Vec<str> = []
+    for i in 0..lines.len() {
+        let trimmed = trim_ascii(lines[i])
+        if trimmed.len() > 0 {
+            non_empty.push(trimmed)
+        }
+    }
+    let count = non_empty.len()
+    let start = if count > max_lines { count - max_lines } else { 0u64 }
+    let out = ""
+    for i in start..count {
+        if i > start {
+            out.push_byte('\n')
+        }
+        out.push(non_empty[i])
+    }
+    out
+}
+
+/// Extract the last `max_lines` non-empty lines from a newline-delimited string.
+pub fn screen_tail_from_text(text: str, max_lines: u64) -> str {
+    let lines: Vec<str> = []
+    let i = 0u64
+    let n = text.len()
+    let start = 0u64
+    while i < n {
+        if text.byte(i) == '\n' {
+            let end = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            lines.push(slice_str(text, start, end))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        lines.push(slice_str(text, start, n))
+    }
+    screen_tail_from_lines(lines, max_lines)
+}

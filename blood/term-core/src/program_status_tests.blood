@@ -1,0 +1,124 @@
+namespace port.term_core.program_status_tests
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+test "parse_state_working" {
+    let scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let _ = scanner.advance(bytes_of("\x1b]7501;state=working\x1b\\"))
+    assert scanner.status() == .Some(port.term_core.program_status.ProgramStatus {
+        state: .Some("working"),
+        kind: .None,
+        message: .None,
+    })
+
+    let scanner_with_msg = port.term_core.program_status.ProgramStatusScanner.new()
+    // "working" in base64 is "d29ya2luZw=="
+    let _ = scanner_with_msg.advance(bytes_of("\x1b]7501;app=pi:state=working:msg=d29ya2luZw==\x07"))
+    assert scanner_with_msg.status() == .Some(port.term_core.program_status.ProgramStatus {
+        state: .Some("working"),
+        kind: .None,
+        message: .Some("working"),
+    })
+}
+
+test "parse_state_blocked_kind_question" {
+    let scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let _ = scanner.advance(bytes_of("\x1b]7501;state=blocked:kind=question\x1b\\"))
+    assert scanner.status() == .Some(port.term_core.program_status.ProgramStatus {
+        state: .Some("blocked"),
+        kind: .Some("question"),
+        message: .None,
+    })
+}
+
+test "parse_state_clear" {
+    let scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let _ = scanner.advance(bytes_of("\x1b]7501;state=clear\x1b\\"))
+    assert scanner.status() == .Some(port.term_core.program_status.ProgramStatus {
+        state: .Some("clear"),
+        kind: .None,
+        message: .None,
+    })
+}
+
+test "query_produces_expected_response" {
+    let scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let q1 = scanner.advance(bytes_of("\x1b]7501;?\x1b\\"))
+    assert q1 == 1
+
+    let q2 = scanner.advance(bytes_of("\x1b]7501;?\x07"))
+    assert q2 == 1
+
+    assert port.term_core.program_status.PROGRAM_STATUS_RESPONSE == "\x1b]7501;?port\x1b\\"
+}
+
+test "title_and_progress" {
+    let scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let _ = scanner.advance(bytes_of("\x1b]0;Primer Titulo\x07"))
+    assert scanner.title() == "Primer Titulo"
+
+    let _ = scanner.advance(bytes_of("\x1b]2;Segundo Titulo\x1b\\"))
+    assert scanner.title() == "Segundo Titulo"
+
+    let _ = scanner.advance(bytes_of("\x1b]9;4;3\x1b\\"))
+    assert scanner.progress() == "4;3"
+
+    let _ = scanner.advance(bytes_of("\x1b]9;4;0\x07"))
+    assert scanner.progress() == "4;0"
+}
+
+test "split_sequence_across_two_chunks" {
+    let scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let _ = scanner.advance(bytes_of("\x1b]7501;state=work"))
+    assert scanner.status() == .None
+
+    let _ = scanner.advance(bytes_of("ing\x1b\\"))
+    assert scanner.status() == .Some(port.term_core.program_status.ProgramStatus {
+        state: .Some("working"),
+        kind: .None,
+        message: .None,
+    })
+
+    let title_scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let _ = title_scanner.advance(bytes_of("\x1b]2;titulo partido\x1b"))
+    assert title_scanner.title() == ""
+    let _ = title_scanner.advance(bytes_of("\\"))
+    assert title_scanner.title() == "titulo partido"
+
+    let query_scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let _ = query_scanner.advance(bytes_of("\x1b"))
+    let q = query_scanner.advance(bytes_of("]7501;?\x07"))
+    assert q == 1
+}
+
+test "oversized_buffer_does_not_panic" {
+    let scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let _ = scanner.advance(bytes_of("\x1b]"))
+    let huge: Vec<u8> = []
+    for _ in 0..10000 {
+        huge.push('a')
+    }
+    let _ = scanner.advance(huge)
+    let _ = scanner.advance(bytes_of("\x07"))
+
+    assert scanner.title() == ""
+    assert scanner.status() == .None
+
+    let _ = scanner.advance(bytes_of("\x1b]0;recuperado\x07"))
+    assert scanner.title() == "recuperado"
+}
+
+test "screen_tail_over_text" {
+    assert port.term_core.program_status.screen_tail_from_text("", 5) == ""
+    assert port.term_core.program_status.screen_tail_from_text("linea 1\nlinea 2", 0) == ""
+
+    let sample = "linea 1\n\n  linea 2  \n   \nlinea 3\n\n"
+    assert port.term_core.program_status.screen_tail_from_text(sample, 2) == "linea 2\nlinea 3"
+    assert port.term_core.program_status.screen_tail_from_text(sample, 5) == "linea 1\nlinea 2\nlinea 3"
+}

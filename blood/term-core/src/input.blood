@@ -1,0 +1,191 @@
+//! Key -> bytes for the PTY.
+//!
+//! Pure headless logic: takes a normalized key with modifiers and produces the
+//! byte sequence expected by the program on the other side of the PTY. Covers
+//! the xterm sequence set used by interactive shells; unhandled keys return
+//! `.None` rather than sending a wrong sequence.
+
+namespace port.term_core.input
+
+/// A key already normalized by the UI layer.
+@derive(Eq)
+pub struct Key {
+    /// Platform key name: `a`, `Enter`, `Up`, `Backspace`, `F5`.
+    pub key: str
+    /// Character produced by the active keyboard layout, if any.
+    pub text: Option<str> = .None
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+}
+
+pub fn Key.new(key: str) -> Key {
+    Key { key: key.clone() }
+}
+
+pub fn Key.with_text(k: Key, text: str) -> Key {
+    Key {
+        key: k.key.clone(),
+        text: .Some(text.clone()),
+        ctrl: k.ctrl,
+        alt: k.alt,
+        shift: k.shift,
+    }
+}
+
+pub fn Key.with_ctrl(k: Key) -> Key {
+    Key {
+        key: k.key.clone(),
+        text: k.text.clone(),
+        ctrl: true,
+        alt: k.alt,
+        shift: k.shift,
+    }
+}
+
+pub fn Key.with_alt(k: Key) -> Key {
+    Key {
+        key: k.key.clone(),
+        text: k.text.clone(),
+        ctrl: k.ctrl,
+        alt: true,
+        shift: k.shift,
+    }
+}
+
+pub fn Key.with_shift(k: Key) -> Key {
+    Key {
+        key: k.key.clone(),
+        text: k.text.clone(),
+        ctrl: k.ctrl,
+        alt: k.alt,
+        shift: true,
+    }
+}
+
+/// Terminal mode affecting how certain keys are encoded.
+@derive(Eq, Copy)
+pub struct KeyMode {
+    /// DECCKM: arrow keys are sent in application mode (SS3).
+    pub application_cursor: bool = false
+}
+
+/// Default mode: normal ANSI sequences (`\x1b[A`).
+pub const KEY_MODE_NORMAL: KeyMode = KeyMode { application_cursor: false }
+
+/// Application mode: arrow keys sent as SS3 (`\x1bOA`).
+pub const KEY_MODE_APPLICATION: KeyMode = KeyMode { application_cursor: true }
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let count = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b & 0xc0u8) != 0x80u8 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn cursor_sequence(final_byte: u8, mode: KeyMode) -> Vec<u8> {
+    let introducer: u8 = if mode.application_cursor { 'O' } else { '[' }
+    [0x1bu8, introducer, final_byte]
+}
+
+priv fn control_code(key: Key) -> Option<u8> {
+    if !key.ctrl {
+        return .None
+    }
+    if key.key == " " {
+        return .Some(0x00u8)
+    }
+    if key.key.len() != 1 {
+        return .None
+    }
+    let first = key.key.byte(0)
+    let lower: u8 = if first >= 'A' && first <= 'Z' { first + 32 } else { first }
+    if lower >= 'a' && lower <= 'z' {
+        return .Some(lower - 'a' + 1)
+    }
+    match first {
+        '[' => .Some(0x1bu8),
+        '\\' => .Some(0x1cu8),
+        ']' => .Some(0x1du8),
+        '^' => .Some(0x1eu8),
+        '_' => .Some(0x1fu8),
+        '@' => .Some(0x00u8),
+        _ => .None,
+    }
+}
+
+priv fn payload_of(key: Key, mode: KeyMode) -> Option<Vec<u8>> {
+    if control_code(key) is .Some(ctrl_byte) {
+        return .Some([ctrl_byte])
+    }
+
+    match key.key {
+        "Enter" | "Return" => return .Some([0x0du8]),
+        "Backspace" => return .Some([0x7fu8]),
+        "Tab" => return .Some([0x09u8]),
+        "Escape" | "Esc" => return .Some([0x1bu8]),
+        "Up" => return .Some(cursor_sequence('A', mode)),
+        "Down" => return .Some(cursor_sequence('B', mode)),
+        "Right" => return .Some(cursor_sequence('C', mode)),
+        "Left" => return .Some(cursor_sequence('D', mode)),
+        "Home" => return .Some(str_to_bytes("\x1b[H")),
+        "End" => return .Some(str_to_bytes("\x1b[F")),
+        "Delete" => return .Some(str_to_bytes("\x1b[3~")),
+        "Insert" => return .Some(str_to_bytes("\x1b[2~")),
+        "PageUp" => return .Some(str_to_bytes("\x1b[5~")),
+        "PageDown" => return .Some(str_to_bytes("\x1b[6~")),
+        "F1" => return .Some(str_to_bytes("\x1bOP")),
+        "F2" => return .Some(str_to_bytes("\x1bOQ")),
+        "F3" => return .Some(str_to_bytes("\x1bOR")),
+        "F4" => return .Some(str_to_bytes("\x1bOS")),
+        "F5" => return .Some(str_to_bytes("\x1b[15~")),
+        "F6" => return .Some(str_to_bytes("\x1b[17~")),
+        "F7" => return .Some(str_to_bytes("\x1b[18~")),
+        "F8" => return .Some(str_to_bytes("\x1b[19~")),
+        "F9" => return .Some(str_to_bytes("\x1b[20~")),
+        "F10" => return .Some(str_to_bytes("\x1b[21~")),
+        "F11" => return .Some(str_to_bytes("\x1b[23~")),
+        "F12" => return .Some(str_to_bytes("\x1b[24~")),
+        _ => {}
+    }
+
+    if key.text is .Some(t) {
+        if t.len() > 0 {
+            return .Some(str_to_bytes(t))
+        }
+    }
+    if utf8_char_count(key.key) == 1 {
+        return .Some(str_to_bytes(key.key))
+    }
+    .None
+}
+
+/// Bytes to write to the PTY, or `.None` if the key is unhandled.
+pub fn encode(key: Key, mode: KeyMode) -> Option<Vec<u8>> {
+    let .Some(payload) = payload_of(key, mode) else {
+        return .None
+    }
+    if payload.len() == 0 {
+        return .None
+    }
+    if key.alt && payload[0] != 0x1bu8 {
+        let bytes: Vec<u8> = [0x1bu8]
+        for i in 0..payload.len() {
+            bytes.push(payload[i])
+        }
+        return .Some(bytes)
+    }
+    .Some(payload)
+}
