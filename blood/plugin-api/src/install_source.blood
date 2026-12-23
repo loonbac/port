@@ -1,0 +1,98 @@
+//! Interpreting the source the person typed: repository and subfolder.
+//!
+//! It separates what is cloned from what is installed. Its contract is the
+//! command-line interface's: `source#subdirectory` and the heuristic of a URL
+//! that already carries the path.
+
+namespace port.plugin_api.install_source
+
+/// Splits the source into its repository and, when applicable, the plugin's
+/// subfolder.
+///
+/// It accepts two forms of subdirectory selector:
+///
+/// - `source#subdirectory`, the explicit convention. It works for a URL and
+///   for a local path alike.
+/// - a URL that already carries the path
+///   (`https://github.com/user/repo/plugins/x`), where the first two segments
+///   after the host are taken as the repository and the rest as the
+///   subdirectory. It is a heuristic for GitHub/GitLab/Codeberg: a host that
+///   serves a repository under an arbitrary path would be split wrong, so in
+///   that case `#` must be used.
+///
+/// An intact local path (without `#`) is exactly the given directory and
+/// nothing is trimmed from it: the `host/owner/repo` convention does not exist
+/// on disk.
+pub fn split_source(source: str) -> (str, Option<str>) {
+    let hash: Option<std.text.Pair> = try { Option.Some(std.text.rsplit_once(source, "#")?) } catch { _ => Option.None }
+    if hash is .Some(pair) {
+        let base = pair.before.clone()
+        let sub = std.text.trim_matches(pair.after.clone(), "/")
+        if !base.is_empty() && !sub.is_empty() {
+            return (base, .Some(sub))
+        }
+    }
+    match url_with_path(source) {
+        .Some((base, sub)) => (base, .Some(sub)),
+        .None => (source.clone(), .None),
+    }
+}
+
+/// Extracts repository and subfolder from a URL that already includes the
+/// path.
+///
+/// Returns `None` when there is no subfolder to separate (two segments or
+/// fewer after the host) or when the source is not a URL with a scheme.
+pub fn url_with_path(source: str) -> Option<(str, str)> {
+    let scheme_end: Option<u64> = try { Option.Some(std.text.find(source, "://")?) } catch { _ => Option.None }
+    let .Some(scheme_end) = scheme_end else { return .None }
+    let rest = source[scheme_end + 3..source.len()].clone()
+    let slash: Option<u64> = try { Option.Some(std.text.find(rest.clone(), "/")?) } catch { _ => Option.None }
+    let .Some(slash) = slash else { return .None }
+    let host = rest[0..slash].clone()
+    let path_raw = rest[slash + 1..rest.len()].clone()
+
+    let path_end = path_raw.len()
+    while path_end > 0 && path_raw.byte(path_end - 1) == '/' {
+        path_end -= 1
+    }
+    let path_trimmed = path_raw[0..path_end].clone()
+
+    let cut = loop (i: u64 = 0) {
+        if i >= path_trimmed.len() {
+            break path_trimmed.len()
+        }
+        let b = path_trimmed.byte(i)
+        if b == '?' || b == '#' {
+            break i
+        }
+        continue(i + 1)
+    }
+    let path = path_trimmed[0..cut].clone()
+
+    let segments: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() {
+            segments.push(part.clone())
+        }
+    }
+    if segments.len() <= 2 {
+        return .None
+    }
+    let tail: Vec<str> = []
+    for i in 2..segments.len() {
+        tail.push(segments[i].clone())
+    }
+    let subdir = std.text.join(tail, "/")
+    if subdir.is_empty() {
+        return .None
+    }
+    let repo = source[0..scheme_end].clone()
+    repo.push("://")
+    repo.push(host)
+    repo.push("/")
+    repo.push(segments[0].clone())
+    repo.push("/")
+    repo.push(segments[1].clone())
+    .Some((repo, subdir))
+}

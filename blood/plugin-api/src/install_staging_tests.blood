@@ -1,0 +1,58 @@
+//! Tests ported from `crates/plugin-api/src/install/staging.rs`
+//! (`mod tests`, 2 tests).
+
+namespace port.plugin_api.install_staging_tests
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try { std.path.parent(path.clone())? } catch { _ => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(path, text)?
+}
+
+test "a_local_path_install_rewrites_escaping_dependencies" {
+    provide { std.sys.Host } {
+        // The case that broke the documentation: copying a plugin with a
+        // `path = "../..."` dependency makes that path stop resolving in
+        // staging, so it must be pointed at the origin.
+        let from = std.r#test.TempDir.with_prefix("port-from-")?
+        defer std.r#test.TempDir.close_quiet(move from)
+        let to = std.r#test.TempDir.with_prefix("port-to-")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        write_file(
+            std.path.join(from.path(), "Cargo.toml"),
+            "[[bin]]\nname = \"x\"\npath = \"src/main.rs\"\n\n             [dependencies]\nsdk = { path = \"../crates/sdk\" }\n",
+        )?
+
+        let copied = port.plugin_api.install_staging.copy_tree(from.path(), to.path())
+        let .Ok(()) = copied else { assert false; return }
+        let resolved = port.plugin_api.install_staging.resolve_path_dependencies(from.path(), to.path())
+        let .Ok(()) = resolved else { assert false; return }
+
+        let staged = std.sys.Fs.read_text(std.path.join(to.path(), "Cargo.toml"))?
+        let escaped = from.path()
+        escaped.push("/../crates/sdk")
+        assert staged.contains(escaped)
+        assert staged.contains("path = \"src/main.rs\"")
+    }
+}
+
+test "copying_a_tree_skips_build_output" {
+    provide { std.sys.Host } {
+        let from = std.r#test.TempDir.with_prefix("port-skip-")?
+        defer std.r#test.TempDir.close_quiet(move from)
+        let to = std.r#test.TempDir.with_prefix("port-skip-to-")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        write_file(std.path.join(from.path(), "src/main.rs"), "fn main() {}")?
+        write_file(std.path.join(from.path(), "target/big.bin"), "pesado")?
+
+        let copied = port.plugin_api.install_staging.copy_tree(from.path(), to.path())
+        let .Ok(()) = copied else { assert false; return }
+
+        let main_stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(std.path.join(to.path(), "src/main.rs"))?) } catch { _ => Option.None }
+        assert main_stat is .Some(stat) && stat.kind is .File
+        let target_stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(std.path.join(to.path(), "target"))?) } catch { _ => Option.None }
+        assert target_stat is .None
+    }
+}

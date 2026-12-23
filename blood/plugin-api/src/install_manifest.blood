@@ -1,0 +1,354 @@
+//! Reading a repository's `Cargo.toml` and discovering its plugins.
+//!
+//! This piece interprets the manifest — registration metadata, the binary and
+//! the version, including workspace inheritance — and decides which
+//! subdirectories of the tree are installable plugins. It does not touch the
+//! destination or compile: it only reads what is in the source.
+//!
+//! # Adaptation from Rust
+//!
+//! Rust used the `toml` crate. Here the same parse goes through Blood's
+//! first-party `toml` package (added as a dependency in `package.blood`), so
+//! table/dotted-key/inline-table semantics match the reference instead of a
+//! hand-written subset.
+
+namespace port.plugin_api.install_manifest
+
+/// `[package.metadata]`: today only the `port` subsection has meaning.
+pub struct MetadataTable {
+    pub port: Option<PluginMetadata>
+}
+
+/// Optional data from `[package.metadata.port]`.
+pub struct PluginMetadata {
+    /// Identifier the plugin is registered under.
+    pub id: Option<str>
+    /// Capabilities, if the repository wants to declare them without starting.
+    pub capabilities: Option<Vec<port.plugin_sdk.protocol.Capability>>
+}
+
+/// What is read from the repository's `Cargo.toml`.
+pub struct CargoManifest {
+    pub package: CargoPackage
+    pub bin: Vec<CargoBin>
+}
+
+pub struct CargoPackage {
+    pub name: str
+    /// `version` can be a literal or inherited from the workspace
+    /// (`version.workspace = true`), so it is accepted as a table.
+    pub version: Option<WorkspaceVersion>
+    pub metadata: Option<MetadataTable>
+}
+
+/// Value of `package.version`: literal or inheritance declaration.
+pub enum WorkspaceVersion {
+    Literal { value: str }
+    Inherited { workspace: bool }
+}
+
+pub struct CargoBin {
+    pub name: str
+}
+
+/// Failure parsing a `Cargo.toml`.
+pub struct ManifestError {
+    pub message: str
+}
+
+/// Parses the relevant shape of a `Cargo.toml`.
+pub fn parse_cargo_manifest(text: str) -> CargoManifest fails { ManifestError } {
+    let root = try {
+        toml.parse(text)?
+    } catch {
+        e => fail ManifestError { message: std.text.show(e) },
+    }
+    parse_manifest_value(root)?
+}
+
+priv fn parse_manifest_value(root: toml.Value) -> CargoManifest fails { ManifestError } {
+    let package = root.get_table("package")
+    let .Some(package_v) = package else {
+        fail ManifestError { message: "falta [package]" }
+    }
+    let name_opt = package_v.get_str("name")
+    let .Some(name) = name_opt else {
+        fail ManifestError { message: "falta package.name" }
+    }
+    let version = parse_version(package_v)
+    let metadata = parse_metadata(package_v)?
+    let bins: Vec<CargoBin> = []
+    match root.get_array("bin") {
+        .Some(items) => {
+            for item in move items {
+                match item.get_str("name") {
+                    .Some(bin_name) => bins.push(CargoBin { name: bin_name }),
+                    .None => fail ManifestError { message: "falta bin.name" },
+                }
+            }
+        }
+        .None => {},
+    }
+    CargoManifest {
+        package: CargoPackage { name: name, version: version, metadata: metadata },
+        bin: bins,
+    }
+}
+
+priv fn parse_version(package: toml.Value) -> Option<WorkspaceVersion> {
+    let version = package.get("version")
+    let .Some(v) = version else { return .None }
+    if v is .Str { v: s } {
+        return .Some(WorkspaceVersion.Literal { value: s.clone() })
+    }
+    if v is .Table { .. } {
+        if v.get_bool("workspace") is .Some(workspace) {
+            return .Some(WorkspaceVersion.Inherited { workspace: workspace })
+        }
+    }
+    .None
+}
+
+priv fn parse_metadata(package: toml.Value) -> Option<MetadataTable> fails { ManifestError } {
+    let metadata = package.get_table("metadata")
+    let .Some(metadata_v) = metadata else { return .None }
+    let port = metadata_v.get_table("port")
+    let .Some(port_v) = port else { return .None }
+    let id = port_v.get_str("id")
+    let capabilities = parse_capabilities(port_v)?
+    .Some(MetadataTable {
+        port: .Some(PluginMetadata { id: id, capabilities: capabilities }),
+    })
+}
+
+priv fn parse_capabilities(port_value: toml.Value) -> Option<Vec<port.plugin_sdk.protocol.Capability>> fails { ManifestError } {
+    let caps = port_value.get_array("capabilities")
+    let .Some(items) = caps else { return .None }
+    let out: Vec<port.plugin_sdk.protocol.Capability> = []
+    for item in move items {
+        match item {
+            .Str { v: wire } => {
+                match port.plugin_sdk.protocol.capability_from_wire(wire.clone()) {
+                    .Some(cap) => out.push(cap),
+                    .None => fail ManifestError { message: "capacidad desconocida en metadata.port" },
+                }
+            }
+            _ => fail ManifestError { message: "capabilities debe ser una lista de cadenas" },
+        }
+    }
+    .Some(out)
+}
+
+/// Paths where the executable can be after building.
+pub fn candidate_paths(dir: str, name: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    let release = std.path.join(dir.clone(), "target/release")
+    paths.push(std.path.join(release.clone(), name.clone()))
+    let release_exe = name.clone()
+    release_exe.push(".exe")
+    paths.push(std.path.join(release, release_exe))
+    let debug = std.path.join(dir, "target/debug")
+    paths.push(std.path.join(debug.clone(), name.clone()))
+    let debug_exe = name.clone()
+    debug_exe.push(".exe")
+    paths.push(std.path.join(debug, debug_exe))
+    paths
+}
+
+/// Name of the binary to build: the first `[[bin]]` or, if none is declared,
+/// the package name (cargo's default bin).
+pub fn binary_name(manifest: CargoManifest) -> str {
+    if !manifest.bin.is_empty() {
+        return manifest.bin[0].name.clone()
+    }
+    manifest.package.name.clone()
+}
+
+/// Resolves `package.version`, including workspace inheritance.
+pub fn resolve_version(package_version: Option<WorkspaceVersion>, plugin_dir: str, staging: str) -> str needs { std.sys.Fs } {
+    match package_version {
+        .Some(.Literal { value }) => return value.clone(),
+        _ => {},
+    }
+    match workspace_version(plugin_dir) {
+        .Some(value) => return value,
+        .None => {},
+    }
+    match workspace_version(staging) {
+        .Some(value) => return value,
+        .None => {},
+    }
+    "0.0.0"
+}
+
+/// `[workspace.package].version` of the given root, if it exists.
+pub fn workspace_version(root: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(root, "Cargo.toml")
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => Option.None }
+    let .Some(text) = text else { return .None }
+    let value: Option<toml.Value> = try { Option.Some(toml.parse(text)?) } catch { _ => Option.None }
+    let .Some(value) = value else { return .None }
+    let workspace = value.get_table("workspace")
+    let .Some(workspace_v) = workspace else { return .None }
+    let package = workspace_v.get_table("package")
+    let .Some(package_v) = package else { return .None }
+    package_v.get_str("version")
+}
+
+/// If the root is a virtual workspace, returns the available plugins.
+///
+/// It relies on a `CargoManifest` having failed to parse: if there is also
+/// `[workspace]` and no `[package]`, what is missing is not a valid toml but
+/// choosing which plugin to install.
+pub fn virtual_workspace_plugins(root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let path = std.path.join(root.clone(), "Cargo.toml")
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => Option.None }
+    let .Some(text) = text else { return .None }
+    let value: Option<toml.Value> = try { Option.Some(toml.parse(text)?) } catch { _ => Option.None }
+    let .Some(value) = value else { return .None }
+    if value.get("package") is .Some(_) { return .None }
+    if value.get("workspace") is .None { return .None }
+    .Some(plugin_directories(root))
+}
+
+/// Directories of the workspace that contain a plugin.
+///
+/// First it uses the root `Cargo.toml`'s `members`; if they contain globs (for
+/// example `plugins/*`) or leave none, it walks the tree looking for
+/// `Cargo.toml` files that belong to a plugin. Results are paths relative to
+/// `root`, ready to paste into `source#path`.
+pub fn plugin_directories(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let members = workspace_members(root.clone())
+    if members is .Some(list) {
+        let has_glob = false
+        for member in list.clone() {
+            if member.contains("*") || member.contains("?") {
+                has_glob = true
+            }
+        }
+        if !has_glob {
+            let found: Vec<str> = []
+            for member in list.clone() {
+                let trimmed = trim_trailing_slash(member.clone())
+                if trimmed.is_empty() {
+                    continue
+                }
+                let dir = std.path.join(root.clone(), trimmed.clone())
+                if !is_plugin_dir(dir) {
+                    continue
+                }
+                if !found.contains(trimmed.clone()) {
+                    found.push(trimmed)
+                }
+            }
+            if !found.is_empty() {
+                return found
+            }
+        }
+    }
+
+    let found: Vec<str> = []
+    scan_plugin_dirs(root.clone(), root, 0, mut found)
+    std.Vec.sort(mut found)
+    found
+}
+
+/// Lists workspace `members` without expanding globs.
+pub fn workspace_members(root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let path = std.path.join(root, "Cargo.toml")
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => Option.None }
+    let .Some(text) = text else { return .None }
+    let value: Option<toml.Value> = try { Option.Some(toml.parse(text)?) } catch { _ => Option.None }
+    let .Some(value) = value else { return .None }
+    let workspace = value.get_table("workspace")
+    let .Some(workspace_v) = workspace else { return .None }
+    let members = workspace_v.get_array("members")
+    let .Some(items) = members else { return .None }
+    let out: Vec<str> = []
+    for item in move items {
+        if item is .Str { v: member } {
+            out.push(member.clone())
+        }
+    }
+    .Some(out)
+}
+
+/// Walks `dir` looking for directories with a plugin `Cargo.toml`.
+priv fn scan_plugin_dirs(root: str, dir: str, depth: u64, mut found: Vec<str>) needs { std.sys.Fs } {
+    if depth > 3 {
+        return
+    }
+    let entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(dir.clone())?) } catch { _ => Option.None }
+    let .Some(entries) = entries else { return }
+    for entry in move entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let name = entry.name.clone()
+        if name.starts_with(".") || name == "target" {
+            continue
+        }
+        let path = std.path.join(dir.clone(), name)
+        if is_plugin_dir(path.clone()) {
+            match strip_prefix(root.clone(), path.clone()) {
+                .Some(relative) => {
+                    let normalized = std.text.replace(relative, "\\", "/")
+                    if !found.contains(normalized.clone()) {
+                        found.push(normalized)
+                    }
+                }
+                .None => {},
+            }
+        }
+        scan_plugin_dirs(root.clone(), path, depth + 1, mut found)
+    }
+}
+
+priv fn strip_prefix(root: str, path: str) -> Option<str> {
+    if !path.starts_with(root) {
+        return .None
+    }
+    let rest = path[root.len()..path.len()].clone()
+    if !rest.is_empty() && !rest.starts_with("/") {
+        return .None
+    }
+    let start = 0
+    while start < rest.len() && rest.byte(start) == '/' {
+        start += 1
+    }
+    .Some(rest[start..rest.len()].clone())
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// `true` if the directory contains a `Cargo.toml` shaped like a plugin.
+///
+/// It requires `[package.metadata.port]`, a `[[bin]]` or `src/main.rs` so it
+/// does not suggest library crates that are only auxiliary workspace members.
+pub fn is_plugin_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let cargo = std.path.join(dir.clone(), "Cargo.toml")
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(cargo)?) } catch { _ => Option.None }
+    let .Some(text) = text else { return false }
+    let value: Option<toml.Value> = try { Option.Some(toml.parse(text)?) } catch { _ => Option.None }
+    let .Some(value) = value else { return false }
+    let package = value.get("package")
+    let .Some(package_v) = package else { return false }
+    let has_metadata = match package_v.get("metadata") {
+        .Some(metadata_v) => metadata_v.get("port") is .Some(_),
+        .None => false,
+    }
+    let has_bin = value.get("bin") is .Some(_)
+    let main_path = std.path.join(std.path.join(dir, "src"), "main.rs")
+    let main_stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(main_path)?) } catch { _ => Option.None }
+    let has_main = match main_stat {
+        .Some(stat) => stat.kind is .File,
+        .None => false,
+    }
+    has_metadata || has_bin || has_main
+}

@@ -1,0 +1,67 @@
+//! Tests ported from `crates/plugin-api/src/install/manifest.rs`
+//! (`mod tests`, 4 tests).
+
+namespace port.plugin_api.install_manifest_tests
+
+test "a_manifest_without_metadata_still_parses" {
+    // The minimum required: name and version. Small plugins should not have to
+    // declare anything to be installed.
+    let text = "\n[package]\nname = \"port-plugin-demo\"\nversion = \"0.1.0\"\n"
+    let m = port.plugin_api.install_manifest.parse_cargo_manifest(text)?
+    assert m.package.name == "port-plugin-demo"
+    assert m.bin.is_empty()
+    assert m.package.metadata is .None
+}
+
+test "metadata_carries_the_registration_identity" {
+    let text = "\n[package]\nname = \"port-plugin-demo\"\nversion = \"0.2.0\"\n\n[package.metadata.port]\nid = \"demo\"\ncapabilities = [\"appearance\", \"input\"]\n"
+    let m = port.plugin_api.install_manifest.parse_cargo_manifest(text)?
+    let metadata = m.package.metadata
+    let .Some(table) = metadata else { assert false; return }
+    let port_metadata = table.port
+    let .Some(meta) = port_metadata else { assert false; return }
+    match meta.id {
+        .Some(id) => assert id == "demo",
+        .None => assert false,
+    }
+    match meta.capabilities {
+        .Some(caps) => assert caps.len() == 2,
+        .None => assert false,
+    }
+}
+
+test "a_repository_without_cargo_toml_is_not_a_plugin" {
+    let failed = try {
+        let _ = port.plugin_api.install_manifest.parse_cargo_manifest("")?
+        false
+    } catch {
+        _ => true,
+    }
+    assert failed
+}
+
+test "binary_paths_cover_release_and_debug_and_windows" {
+    let paths = port.plugin_api.install_manifest.candidate_paths("/repo", "demo")
+    // `candidate_paths` builds paths with the platform separator, so on
+    // Windows they appear as `release\demo.exe`. The comparison is over the
+    // file name and its folder, not how the path is written there, hence the
+    // normalization.
+    let has_release_demo = false
+    let has_release_exe = false
+    let has_debug_demo = false
+    for p in paths {
+        let name = std.text.replace(p, "\\", "/")
+        if name.contains("release/demo") {
+            has_release_demo = true
+        }
+        if name.contains("release/demo.exe") {
+            has_release_exe = true
+        }
+        if name.contains("debug/demo") {
+            has_debug_demo = true
+        }
+    }
+    assert has_release_demo
+    assert has_release_exe
+    assert has_debug_demo
+}

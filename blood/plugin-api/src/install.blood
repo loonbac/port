@@ -1,0 +1,375 @@
+//! Installation of external plugins from a repository.
+//!
+//! # Why this is not "cargo add"
+//!
+//! A plugin is a standalone executable, not a library. Installing it means
+//! cloning, building once and leaving the binary next to a manifest. From
+//! there, loading it costs a few milliseconds: starting a process.
+//!
+//! That separation is the key to the design. The expensive part (compiling)
+//! happens once, at installation; starting afterwards is a `fork`/`exec`. A
+//! plugin loaded as a `.so` saved those milliseconds at the cost of sharing
+//! heap, runtime and GPUI types with the core, turning any version mismatch
+//! into undefined behaviour.
+//!
+//! # Why a copy, not a link to the repository
+//!
+//! If the installed executable points at the build tree, a `cargo clean`
+//! leaves the installation unusable. It is copied to
+//! `~/.local/share/port/plugins` and the origin is saved in the manifest so it
+//! can be updated later.
+//!
+//! # What is expected from the repository
+//!
+//! A `Cargo.toml` that produces a binary, and optionally a
+//! `[package.metadata.port]` section with the identifier and version that will
+//! be registered. Without that section they are derived from the package name.
+//!
+//! # Adaptations from Rust
+//!
+//! - `install_into` returns `Result<PluginManifest, InstallError>` like Rust;
+//!   the staging cleanup that Rust did in `Drop` is a `defer` here.
+//! - The build step invokes Blood (`blood build --release -o ...`) or stages a
+//!   prebuilt executable next to the manifest; see `install_staging.blood`.
+//! - `set_executable` uses `std.sys.set_file_mode` instead of
+//!   `std::os::unix::fs::PermissionsExt`.
+
+namespace port.plugin_api.install
+
+/// Installation errors.
+///
+/// All are messages for a person: the command reports and does not leave the
+/// system half-done, because `install` copies at the end and until then it
+/// does not touch the existing installation.
+pub enum InstallError {
+    Clone { url: str, source: str }
+    MissingManifest { url: str }
+    InvalidManifest { url: str, source: str }
+    Build { output: str }
+    Copy { source: str, source_err: str }
+    NoBinary { id: str, tried: Vec<str> }
+    /// The source is a virtual workspace: a plugin must be chosen with `#`.
+    WorkspaceWithoutSelection { source: str, plugins: Vec<str> }
+    /// The `#...` selector does not point to any plugin in the repository.
+    UnknownSelection { source: str, selector: str, plugins: Vec<str> }
+    Io { message: str }
+}
+
+/// Readable message of an error, like Rust's `Display`.
+pub fn InstallError.message(e: InstallError) -> str {
+    match e {
+        .Clone { url, source } => {
+            let out = "no se pudo clonar "
+            out.push(url.clone())
+            out.push(": ")
+            out.push(source.clone())
+            out
+        }
+        .MissingManifest { url } => {
+            let out = url.clone()
+            out.push(" no parece un plugin: falta Cargo.toml")
+            out
+        }
+        .InvalidManifest { url, source } => {
+            let out = "el Cargo.toml de "
+            out.push(url.clone())
+            out.push(" no se pudo leer: ")
+            out.push(source.clone())
+            out
+        }
+        .Build { output } => {
+            let out = "el plugin no compiló:\n"
+            out.push(output.clone())
+            out
+        }
+        .Copy { source, source_err } => {
+            let out = "no se pudo copiar "
+            out.push(std.text.fmt_quoted(source.clone()))
+            out.push(": ")
+            out.push(source_err.clone())
+            out
+        }
+        .Io { message } => {
+            let out = "error de sistema: "
+            out.push(message.clone())
+            out
+        }
+        .NoBinary { id, tried } => {
+            let out = "el plugin "
+            out.push(id.clone())
+            out.push(" no produjo ningún binario; se buscaron: ")
+            let joined = std.text.join(tried.clone(), ", ")
+            out.push(joined)
+            out
+        }
+        .WorkspaceWithoutSelection { source, plugins } => {
+            let out = source.clone()
+            out.push(" es un workspace virtual (no tiene [package] propio): elige un plugin con el selector '#'.\nPlugins disponibles:")
+            out.push(write_available_plugins(source.clone(), plugins.clone()))
+            out
+        }
+        .UnknownSelection { source, selector, plugins } => {
+            let out = source.clone()
+            out.push(" no tiene un plugin en el subdirectorio '")
+            out.push(selector.clone())
+            out.push("': falta ")
+            out.push(selector.clone())
+            out.push("/Cargo.toml.\nPlugins disponibles:")
+            out.push(write_available_plugins(source.clone(), plugins.clone()))
+            out
+        }
+    }
+}
+/// Writes the available plugin list, ready to copy and paste.
+///
+/// Shared by the two errors that let a plugin be chosen: the virtual
+/// workspace without a selector and a selector that points to no plugin.
+priv fn write_available_plugins(source: str, plugins: Vec<str>) -> str {
+    if plugins.is_empty() {
+        return " ninguno con un Cargo.toml de plugin".clone()
+    }
+    let out = ""
+    for dir in plugins {
+        out.push("\n  port plugin add ")
+        out.push(source.clone())
+        out.push("#")
+        out.push(dir)
+    }
+    out
+}
+
+/// Installs a plugin from a URL or path into the usual plugins directory.
+///
+/// Returns the registered manifest. If the plugin was already installed, it is
+/// rebuilt and replaced: updating and reinstalling are the same operation.
+pub fn install(source: str) -> Result<port.plugin_sdk.protocol.PluginManifest, InstallError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = port.plugin_api.host.plugins_dir()
+    install_into(source, dir)
+}
+
+/// Like `install`, but writing into `plugins_root`.
+///
+/// It exists so tests do not depend on `PORT_PLUGIN_DIR`, which is global to
+/// the process and would be trampled between threads.
+pub fn install_into(source: str, plugins_root: str) -> Result<port.plugin_sdk.protocol.PluginManifest, InstallError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (base, subdir) = port.plugin_api.install_source.split_source(source)
+    let staging = port.plugin_api.install_staging.staging_dir()
+    let _ = try { std.sys.Fs.remove_tree(staging.clone())?; true } catch { _ => false }
+    // Staging is cleaned on exit, whether success or failure.
+    defer cleanup_staging(staging.clone())
+
+    // The repository root is ALWAYS copied or cloned, not just the plugin
+    // folder: workspace inheritance depends on the root Cargo.toml and its
+    // members, which would not travel with a loose copy.
+    let base_stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(base.clone())?) } catch { _ => Option.None }
+    let is_local = match base_stat {
+        .Some(stat) => stat.kind is .Dir,
+        .None => false,
+    }
+    if is_local {
+        let created = try { std.sys.Fs.make_dir_all(staging.clone())?; true } catch { _ => false }
+        if !created {
+            return .Err(InstallError.Clone { url: source.clone(), source: "no se pudo crear el staging" })
+        }
+        match port.plugin_api.install_staging.copy_tree(base.clone(), staging.clone()) {
+            .Ok(()) => {},
+            .Err(err) => return .Err(err),
+        }
+        match port.plugin_api.install_staging.resolve_path_dependencies(base.clone(), staging.clone()) {
+            .Ok(()) => {},
+            .Err(err) => return .Err(err),
+        }
+    } else {
+        match port.plugin_api.install_staging.clone(base.clone(), staging.clone()) {
+            .Ok(()) => {},
+            .Err(err) => return .Err(err),
+        }
+    }
+
+    // The manifest that identifies the plugin is the chosen subdirectory's;
+    // the root only contributes the workspace. Without a selector, the root is
+    // the plugin itself.
+    let plugin_dir = match subdir.clone() {
+        .Some(relative) => std.path.join(staging.clone(), relative),
+        .None => staging.clone(),
+    }
+    let cargo_path = std.path.join(plugin_dir.clone(), "Cargo.toml")
+    let text_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(cargo_path.clone())?) } catch { _ => Option.None }
+    let text = match text_opt {
+        .Some(text) => text,
+        .None => {
+            // With a selector, a missing Cargo.toml no longer means "this is
+            // not a plugin": the chosen subdirectory may not exist or may not
+            // be a plugin. Naming it and listing what is available is what
+            // lets the command be corrected.
+            match subdir.clone() {
+                .Some(relative) => return .Err(InstallError.UnknownSelection {
+                    source: source.clone(),
+                    selector: relative,
+                    plugins: port.plugin_api.install_manifest.plugin_directories(staging.clone()),
+                }),
+                .None => return .Err(InstallError.MissingManifest { url: source.clone() }),
+            }
+        }
+    }
+
+    let manifest_result: Result<port.plugin_api.install_manifest.CargoManifest, port.plugin_api.install_manifest.ManifestError> = try {
+        Result.Ok(port.plugin_api.install_manifest.parse_cargo_manifest(text)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let manifest = match manifest_result {
+        .Ok(manifest) => manifest,
+        .Err(err) => {
+            // A root without `[package]` may be a virtual workspace: what is
+            // missing is not a valid toml but choosing which plugin to install.
+            if subdir is .None {
+                let plugins = port.plugin_api.install_manifest.virtual_workspace_plugins(staging.clone())
+                if plugins is .Some(list) {
+                    return .Err(InstallError.WorkspaceWithoutSelection {
+                        source: source.clone(),
+                        plugins: list,
+                    })
+                }
+            }
+            return .Err(InstallError.InvalidManifest { url: source.clone(), source: err.message })
+        }
+    }
+
+    let package_name = manifest.package.name.clone()
+    let id = match manifest.package.metadata.clone() {
+        .Some(metadata) => match metadata.port {
+            .Some(port_metadata) => match port_metadata.id {
+                .Some(value) => value,
+                .None => std.text.replace(package_name.clone(), "-", "_"),
+            },
+            .None => std.text.replace(package_name.clone(), "-", "_"),
+        },
+        .None => std.text.replace(package_name.clone(), "-", "_"),
+    }
+
+    let bin = port.plugin_api.install_manifest.binary_name(manifest.clone())
+    let version = port.plugin_api.install_manifest.resolve_version(
+        manifest.package.version.clone(),
+        plugin_dir.clone(),
+        staging.clone(),
+    )
+
+    match port.plugin_api.install_staging.build(cargo_path, bin.clone(), plugin_dir.clone()) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+
+    // The binary is looked up by the package name or by any `[[bin]]`. The
+    // `target/` may be at the workspace root or next to the plugin if it is
+    // not part of one.
+    let names: Vec<str> = []
+    if manifest.bin.is_empty() {
+        names.push(package_name.clone())
+    } else {
+        for i in 0..manifest.bin.len() {
+            names.push(manifest.bin[i].name.clone())
+        }
+    }
+
+    let found: Option<str> = .None
+    let tried: Vec<str> = []
+    let done = false
+    for name in move names {
+        if done {
+            break
+        }
+        let root_candidates = port.plugin_api.install_manifest.candidate_paths(staging.clone(), name.clone())
+        for candidate in move root_candidates {
+            let stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(candidate.clone())?) } catch { _ => Option.None }
+            if stat is .Some(s) && s.kind is .File {
+                found = .Some(candidate)
+                done = true
+                break
+            }
+            tried.push(candidate)
+        }
+        if done {
+            break
+        }
+        let local_candidates = port.plugin_api.install_manifest.candidate_paths(plugin_dir.clone(), name.clone())
+        for candidate in move local_candidates {
+            let stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(candidate.clone())?) } catch { _ => Option.None }
+            if stat is .Some(s) && s.kind is .File {
+                found = .Some(candidate)
+                done = true
+                break
+            }
+            tried.push(candidate)
+        }
+    }
+    let built = match found {
+        .Some(path) => path,
+        .None => return .Err(InstallError.NoBinary { id: id.clone(), tried: tried }),
+    }
+
+    let created = try { std.sys.Fs.make_dir_all(plugins_root.clone())?; true } catch { _ => false }
+    if !created {
+        return .Err(InstallError.Io { message: "no se pudo crear el directorio de plugins" })
+    }
+    let destination = std.path.join(plugins_root.clone(), id.clone())
+    let copied = try {
+        let _ = std.sys.Fs.copy_file(built.clone(), destination.clone())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !copied {
+        return .Err(InstallError.Copy { source: built.clone(), source_err: "no se pudo copiar el binario" })
+    }
+    if !set_executable(destination.clone()) {
+        return .Err(InstallError.Io { message: "no se pudieron fijar los permisos del ejecutable" })
+    }
+
+    let capabilities: Vec<port.plugin_sdk.protocol.Capability> = match manifest.package.metadata.clone() {
+        .Some(metadata) => match metadata.port {
+            .Some(port_metadata) => match port_metadata.capabilities {
+                .Some(caps) => caps,
+                .None => [],
+            },
+            .None => [],
+        },
+        .None => [],
+    }
+    let registered = port.plugin_sdk.protocol.PluginManifest {
+        id: id,
+        name: package_name,
+        version: version,
+        executable: destination,
+        source: source.clone(),
+        capabilities: capabilities,
+    }
+    let wrote = try {
+        port.plugin_api.host.write_manifest_in(plugins_root, registered.clone())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !wrote {
+        return .Err(InstallError.Io { message: "no se pudo escribir el manifiesto" })
+    }
+    .Ok(registered)
+}
+
+priv fn cleanup_staging(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { _ => false }
+}
+
+/// Sets mode 0755 on the installed executable.
+priv fn set_executable(path: str) -> bool needs { std.sys.Fs } {
+    let fd: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?) } catch { _ => Option.None }
+    let .Some(fd) = fd else { return false }
+    let ok = try {
+        std.sys.set_file_mode(fd, 493)?
+        true
+    } catch {
+        _ => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
