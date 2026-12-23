@@ -1,0 +1,494 @@
+//! Kitty Graphics protocol parser (`ESC _ G ... ST`).
+//!
+//! Interprets APC sequences with prefix `'G'` per the Kitty graphics protocol:
+//! transmit, display, delete and query commands, without touching the UI or
+//! decoding image formats such as PNG (higher layers own that).
+
+namespace port.term_core.graphics_kitty
+
+/// Pixel data format of a transmission.
+@derive(Eq, Copy)
+pub enum Format {
+    Rgba
+    Rgb
+    Png
+}
+
+/// Medium or source of the image data.
+@derive(Eq)
+pub enum Payload {
+    Inline(Vec<u8>)
+    File(str)
+    TempFile(str)
+}
+
+/// Placement and layout parameters of an image in the cell grid.
+@derive(Eq)
+pub struct Placement {
+    pub image: u32
+    pub placement: Option<u32>
+    pub columns: Option<u64>
+    pub rows: Option<u64>
+    pub column_offset: u64
+    pub row_offset: u64
+    pub z: i32
+    pub no_cursor_move: bool
+}
+
+/// Image transmission command to terminal memory.
+@derive(Eq)
+pub struct Transmission {
+    pub image: u32
+    pub format: Format
+    pub width: u64
+    pub height: u64
+    pub payload: Payload
+    pub more: bool
+    pub quiet: bool
+    pub display: Option<Placement>
+}
+
+/// Image or placement deletion criterion.
+@derive(Eq, Copy)
+pub enum Delete {
+    All
+    Image(u32)
+    Placement { image: u32, placement: u32 }
+}
+
+/// Recognized Kitty Graphics protocol commands.
+@derive(Eq)
+pub enum Command {
+    Transmit(Transmission)
+    Display(Placement)
+    Delete(Delete)
+    Query { image: Option<u32> }
+    Unsupported
+}
+
+priv fn slice_copy(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i += 1
+    }
+    out
+}
+
+priv fn owned_slice(s: str, start: u64, end: u64) -> str {
+    let out = ""
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    out
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    try {
+        .Some(std.num.parse_u32(s)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn parse_u8_opt(s: str) -> Option<u8> {
+    try {
+        .Some(std.num.parse_u8(s)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn parse_i32_opt(s: str) -> Option<i32> {
+    try {
+        .Some(std.num.parse_i32(s)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+/// Manual Base64 decoder tolerant of whitespace and padding variants.
+fn decode_base64(input: [u8]) -> Option<Vec<u8>> {
+    let sextets: Vec<u8> = []
+    let padding_count = 0u64
+    let saw_padding = false
+
+    for i in 0..input.len() {
+        let b = input[i]
+        if ascii_space(b) {
+            continue
+        }
+        if b == '=' {
+            saw_padding = true
+            padding_count += 1
+            if padding_count > 2 {
+                return .None
+            }
+            continue
+        }
+        // Once '=' appeared no more data characters may follow.
+        if saw_padding {
+            return .None
+        }
+        let sextet: u8 = if b >= 'A' && b <= 'Z' {
+            b - 'A'
+        } else if b >= 'a' && b <= 'z' {
+            b - 'a' + 26u8
+        } else if b >= '0' && b <= '9' {
+            b - '0' + 52u8
+        } else if b == '+' {
+            62u8
+        } else if b == '/' {
+            63u8
+        } else {
+            return .None
+        }
+        sextets.push(sextet)
+    }
+
+    let len = sextets.len()
+    if padding_count == 2 {
+        if len % 4 != 2 {
+            return .None
+        }
+    } else if padding_count == 1 {
+        if len % 4 != 3 {
+            return .None
+        }
+    } else if len % 4 == 1 {
+        // A lone sextet holds only 6 bits: insufficient to rebuild a byte.
+        return .None
+    }
+
+    let num_quads = len / 4
+    let remainder = len % 4
+    let out: Vec<u8> = []
+
+    for q in 0..num_quads {
+        let base = q * 4
+        let s0 = sextets[base]
+        let s1 = sextets[base + 1]
+        let s2 = sextets[base + 2]
+        let s3 = sextets[base + 3]
+        out.push((s0 << 2) | (s1 >> 4))
+        out.push(((s1 & 0x0fu8) << 4) | (s2 >> 2))
+        out.push(((s2 & 0x03u8) << 6) | s3)
+    }
+
+    if remainder == 2 {
+        let s0 = sextets[num_quads * 4]
+        let s1 = sextets[num_quads * 4 + 1]
+        out.push((s0 << 2) | (s1 >> 4))
+    } else if remainder == 3 {
+        let s0 = sextets[num_quads * 4]
+        let s1 = sextets[num_quads * 4 + 1]
+        let s2 = sextets[num_quads * 4 + 2]
+        out.push((s0 << 2) | (s1 >> 4))
+        out.push(((s1 & 0x0fu8) << 4) | (s2 >> 2))
+    }
+
+    .Some(out)
+}
+
+/// Parse the payload of a Kitty APC sequence (starting with `'G'`).
+///
+/// Any malformed sequence, unknown action, or missing required field returns
+/// `Command.Unsupported` and never traps.
+pub fn Command.parse(payload: [u8]) -> Command {
+    // A Kitty APC sequence must start with the byte 'G'.
+    if payload.len() == 0 || payload[0] != 'G' {
+        return .Unsupported
+    }
+
+    // Find the first ';' separating control data from payload data.
+    let semi: Option<u64> = .None
+    for i in 1..payload.len() {
+        if payload[i] == ';' {
+            semi = .Some(i)
+            break
+        }
+    }
+
+    let control_bytes: [u8] = if semi is .Some(pos) {
+        payload[1..pos]
+    } else {
+        payload[1..]
+    }
+    let data_bytes: Option<Vec<u8>> = if semi is .Some(pos) {
+        .Some(slice_copy(payload[pos + 1..]))
+    } else {
+        .None
+    }
+
+    // The control block must be valid UTF-8 (ASCII keys and values).
+    let ctrl_res: Option<str> = try {
+        .Some(std.text.from_utf8_slice(control_bytes)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(control_str) = ctrl_res else {
+        return .Unsupported
+    }
+
+    let action: Option<str> = .None
+    let format_val: Option<str> = .None
+    let medium: Option<str> = .None
+    let image_id: Option<u32> = .None
+    let placement_id: Option<u32> = .None
+    let pixel_width: Option<u64> = .None
+    let pixel_height: Option<u64> = .None
+    let columns: Option<u64> = .None
+    let rows: Option<u64> = .None
+    let column_offset = 0u64
+    let row_offset = 0u64
+    let no_cursor_move = false
+    let z_index = 0i32
+    let more = false
+    let quiet = false
+    let delete_val: Option<str> = .None
+
+    if control_str.len() > 0 {
+        let pairs = control_str.split(",")
+        for i in 0..pairs.len() {
+            let pair = pairs[i]
+            if pair.len() == 0 {
+                continue
+            }
+            let eq: Option<u64> = try {
+                .Some(pair.find("=")?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(pos) = eq else {
+                return .Unsupported
+            }
+            let key = owned_slice(pair, 0, pos)
+            let val = owned_slice(pair, pos + 1, pair.len())
+            if key == "a" {
+                action = .Some(val)
+            } else if key == "f" {
+                format_val = .Some(val)
+            } else if key == "t" {
+                medium = .Some(val)
+            } else if key == "i" {
+                let .Some(v) = parse_u32_opt(val) else { return .Unsupported }
+                image_id = .Some(v)
+            } else if key == "p" {
+                let .Some(v) = parse_u32_opt(val) else { return .Unsupported }
+                placement_id = .Some(v)
+            } else if key == "s" {
+                let .Some(v) = parse_u64_opt(val) else { return .Unsupported }
+                pixel_width = .Some(v)
+            } else if key == "v" {
+                let .Some(v) = parse_u64_opt(val) else { return .Unsupported }
+                pixel_height = .Some(v)
+            } else if key == "c" {
+                let .Some(v) = parse_u64_opt(val) else { return .Unsupported }
+                columns = .Some(v)
+            } else if key == "r" {
+                let .Some(v) = parse_u64_opt(val) else { return .Unsupported }
+                rows = .Some(v)
+            } else if key == "C" {
+                let .Some(v) = parse_u8_opt(val) else { return .Unsupported }
+                if v == 1 {
+                    no_cursor_move = true
+                } else if v == 0 {
+                    no_cursor_move = false
+                } else {
+                    return .Unsupported
+                }
+            } else if key == "z" {
+                let .Some(v) = parse_i32_opt(val) else { return .Unsupported }
+                z_index = v
+            } else if key == "m" {
+                let .Some(v) = parse_u8_opt(val) else { return .Unsupported }
+                if v == 1 {
+                    more = true
+                } else if v == 0 {
+                    more = false
+                } else {
+                    return .Unsupported
+                }
+            } else if key == "q" {
+                let .Some(v) = parse_u8_opt(val) else { return .Unsupported }
+                if v == 2 {
+                    quiet = true
+                } else {
+                    quiet = false
+                }
+            } else if key == "d" {
+                delete_val = .Some(val)
+            } else if key == "X" {
+                let .Some(v) = parse_u64_opt(val) else { return .Unsupported }
+                column_offset = v
+            } else if key == "Y" {
+                let .Some(v) = parse_u64_opt(val) else { return .Unsupported }
+                row_offset = v
+            }
+            // "x"/"y" pixel offsets and unknown keys are ignored.
+        }
+    }
+
+    // Action resolution:
+    // - 'a=T' is the default when 'a' is absent but data follows.
+    // - If 'a' is absent and there is no data, not a valid executable command.
+    let effective_action: str = if action is .Some(a) {
+        a
+    } else if data_bytes is .Some(d) && d.len() > 0 {
+        "T"
+    } else {
+        return .Unsupported
+    }
+
+    if effective_action == "t" || effective_action == "T" {
+        let format: Format = if format_val is .None {
+            Format.Rgba
+        } else if format_val is .Some(fv) {
+            if fv == "32" {
+                Format.Rgba
+            } else if fv == "24" {
+                Format.Rgb
+            } else if fv == "100" {
+                Format.Png
+            } else {
+                return .Unsupported
+            }
+        } else {
+            return .Unsupported
+        }
+
+        let .Some(raw_data) = data_bytes else { return .Unsupported }
+        if raw_data.len() == 0 {
+            return .Unsupported
+        }
+
+        let payload_medium: Payload = if medium is .None {
+            let .Some(bytes) = decode_base64(raw_data) else { return .Unsupported }
+            Payload.Inline(bytes)
+        } else if medium is .Some(mv) {
+            if mv == "d" {
+                let .Some(bytes) = decode_base64(raw_data) else { return .Unsupported }
+                Payload.Inline(bytes)
+            } else if mv == "f" {
+                Payload.File(std.text.from_utf8_lossy(raw_data))
+            } else if mv == "t" {
+                Payload.TempFile(std.text.from_utf8_lossy(raw_data))
+            } else {
+                return .Unsupported
+            }
+        } else {
+            return .Unsupported
+        }
+
+        let image = image_id ?? 0u32
+        let display: Option<Placement> = if effective_action == "T" {
+            .Some(Placement {
+                image: image,
+                placement: placement_id,
+                columns: columns,
+                rows: rows,
+                column_offset: column_offset,
+                row_offset: row_offset,
+                z: z_index,
+                no_cursor_move: no_cursor_move,
+            })
+        } else {
+            .None
+        }
+
+        return Command.Transmit(Transmission {
+            image: image,
+            format: format,
+            width: pixel_width ?? 0u64,
+            height: pixel_height ?? 0u64,
+            payload: payload_medium,
+            more: more,
+            quiet: quiet,
+            display: display,
+        })
+    }
+
+    if effective_action == "p" {
+        // a=p produces Display; 'i' is mandatory.
+        let .Some(image) = image_id else { return .Unsupported }
+        return Command.Display(Placement {
+            image: image,
+            placement: placement_id,
+            columns: columns,
+            rows: rows,
+            column_offset: column_offset,
+            row_offset: row_offset,
+            z: z_index,
+            no_cursor_move: no_cursor_move,
+        })
+    }
+
+    if effective_action == "d" {
+        // a=d produces Delete: absent or 'd=a' is All; 'd=i' is Image;
+        // 'd=p' is Placement { image, placement }.
+        let delete: Delete = if delete_val is .None {
+            Delete.All
+        } else if delete_val is .Some(dv) {
+            if dv == "a" {
+                Delete.All
+            } else if dv == "i" {
+                let .Some(id) = image_id else { return .Unsupported }
+                Delete.Image(id)
+            } else if dv == "p" {
+                let .Some(img) = image_id else { return .Unsupported }
+                let .Some(plc) = placement_id else { return .Unsupported }
+                Delete.Placement { image: img, placement: plc }
+            } else {
+                return .Unsupported
+            }
+        } else {
+            return .Unsupported
+        }
+        return Command.Delete(delete)
+    }
+
+    if effective_action == "q" {
+        return Command.Query { image: image_id }
+    }
+
+    .Unsupported
+}
+
+/// Generate the synchronous reply requested by the sender (e.g. for `a=q`).
+///
+/// Every command except `Command.Query` returns `.None` (S7: no unsolicited
+/// replies toward the PTY).
+pub fn Command.reply(c: Command) -> Option<Vec<u8>> {
+    if c is .Query { image } {
+        let id = image ?? 0u32
+        let out: Vec<u8> = []
+        let s = "\x1b_Gi="
+        for i in 0..s.len() {
+            out.push(s.byte(i))
+        }
+        let id_s = std.text.show(id)
+        for i in 0..id_s.len() {
+            out.push(id_s.byte(i))
+        }
+        let tail = ";OK\x1b\\"
+        for i in 0..tail.len() {
+            out.push(tail.byte(i))
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}

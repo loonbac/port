@@ -90,16 +90,6 @@ pub struct SelectionSpan {
     pub end: u64
 }
 
-/// Placeholder for visible inline images (sixel / kitty graphics).
-/// Populated by the graphics slice once ported.
-@derive(Eq)
-pub struct PlacedImage {
-    pub id: u64 = 0
-    pub row: u64 = 0
-    pub column: u64 = 0
-    pub z: i32 = 0
-}
-
 /// A visible row, already grouped into runs.
 @derive(Eq)
 pub struct Row {
@@ -127,7 +117,7 @@ pub struct Frame {
     /// How many lines the viewport is scrolled back from the bottom.
     pub display_offset: u64
     /// Visible images placed on top of or behind the grid.
-    pub images: Vec<PlacedImage>
+    pub images: Vec<port.term_core.graphics_store.PlacedImage>
     /// Debug overlay flags and HUD counters from OSC 556.
     pub debug: port.term_core.overlay.State
 }
@@ -589,7 +579,7 @@ pub fn build(grid: GridSnapshot) -> Frame {
 }
 
 /// Build a frame and attach visible inline images.
-pub fn build_with(grid: GridSnapshot, images: Vec<PlacedImage>) -> Frame {
+pub fn build_with(grid: GridSnapshot, images: Vec<port.term_core.graphics_store.PlacedImage>) -> Frame {
     let frame = build(grid)
     frame.images = images.clone()
     frame

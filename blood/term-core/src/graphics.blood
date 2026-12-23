@@ -1,0 +1,256 @@
+//! Detection and extraction of graphics sequences from the raw PTY byte stream.
+//!
+//! Processes bytes before the terminal emulator to intercept:
+//! - Sixel graphics (`ESC P ... q ... ST`)
+//! - Kitty Graphics protocol (`ESC _ G ... ST`)
+//!
+//! Ordinary bytes pass through cleanly to the emulator without alteration or
+//! unnecessary delay.
+//!
+//! `store` is the other end: it keeps the pixels, resolves where each image
+//! falls in the grid, and delivers a positioned list to the UI, so the emulator
+//! never knows an image exists and the UI never touches the grid.
+
+namespace port.term_core.graphics
+
+/// Rasterized in-memory image in 8-bit-per-channel RGBA format.
+@derive(Eq)
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+}
+
+/// Graphics event emitted when a sequence is detected and decoded in the stream.
+@derive(Eq)
+pub enum GraphicsEvent {
+    Sixel(Image)
+    Kitty(Vec<u8>)
+}
+
+/// Result of processing a byte block with the `Scanner`.
+@derive(Eq)
+pub struct Scan {
+    pub plain: Vec<u8>
+    pub events: Vec<GraphicsEvent>
+}
+
+/// Maximum number of bytes accumulated in an incomplete sequence (32 MiB).
+pub const MAX_PENDING_SEQUENCE: u64 = 32 * 1024 * 1024
+
+@derive(Eq, Copy)
+pub enum ScannerState {
+    Ground
+    Escape
+    Dcs
+    DcsEscape
+    Apc
+    ApcEscape
+}
+
+/// Streaming scanner for Sixel and Kitty graphics sequences.
+@derive(Eq)
+pub struct Scanner {
+    state: ScannerState = .Ground
+    pending: Vec<u8> = []
+}
+
+pub fn Scanner.new() -> Scanner {
+    Scanner {
+        state: .Ground,
+        pending: [],
+    }
+}
+
+priv fn append_bytes(mut dest: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dest.push(src[i])
+    }
+}
+
+priv fn contains_escape(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0x1bu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn slice_copy(bytes: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in start..end {
+        out.push(bytes[i])
+    }
+    out
+}
+
+/// Extract the Sixel body if the complete DCS sequence ends with `'q'`.
+fn parse_sixel_dcs(dcs_bytes: [u8]) -> Option<Vec<u8>> {
+    if dcs_bytes.len() < 4 || dcs_bytes[0] != 0x1bu8 || dcs_bytes[1] != 'P' {
+        return .None
+    }
+    let n = dcs_bytes.len()
+    if dcs_bytes[n - 2] != 0x1bu8 || dcs_bytes[n - 1] != '\\' {
+        return .None
+    }
+    let inner_start = 2u64
+    let inner_end = n - 2
+    // Sixel parameters are semicolon-separated numbers. Accepting the whole
+    // 0x20..=0x3f range turned any DCS containing a 'q' into an image, which
+    // mis-decodes XTGETTCAP queries (ESC P + q ...) shells send at startup.
+    let idx = inner_start
+    while idx < inner_end && (is_digit(dcs_bytes[idx]) || dcs_bytes[idx] == ';') {
+        idx += 1
+    }
+    if idx < inner_end && dcs_bytes[idx] == 'q' {
+        .Some(slice_copy(dcs_bytes, idx + 1, inner_end))
+    } else {
+        .None
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Process a block of raw bytes, returning ordinary bytes plus detected events.
+pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
+    // Fast path: in Ground with no ESC the whole block is text.
+    if s.state is .Ground && !contains_escape(bytes) {
+        return Scan {
+            plain: slice_copy(bytes, 0, bytes.len()),
+            events: [],
+        }
+    }
+
+    let plain: Vec<u8> = []
+    let events: Vec<GraphicsEvent> = []
+
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        match s.state {
+            .Ground => {
+                if byte == 0x1bu8 {
+                    s.pending.push(0x1bu8)
+                    s.state = .Escape
+                } else {
+                    plain.push(byte)
+                }
+            }
+            .Escape => {
+                if byte == 'P' {
+                    s.pending.push('P')
+                    s.state = .Dcs
+                } else if byte == '_' {
+                    s.pending.push('_')
+                    s.state = .Apc
+                } else if byte == 0x18u8 || byte == 0x1au8 {
+                    s.pending.clear()
+                    s.state = .Ground
+                } else if byte == 0x1bu8 {
+                    plain.push(0x1bu8)
+                } else {
+                    plain.push(0x1bu8)
+                    plain.push(byte)
+                    s.pending.clear()
+                    s.state = .Ground
+                }
+            }
+            .Dcs => {
+                if byte == 0x18u8 || byte == 0x1au8 {
+                    s.pending.clear()
+                    s.state = .Ground
+                } else if byte == 0x1bu8 {
+                    s.pending.push(0x1bu8)
+                    s.state = .DcsEscape
+                } else if s.pending.len() >= MAX_PENDING_SEQUENCE {
+                    s.pending.clear()
+                    s.state = .Ground
+                } else {
+                    s.pending.push(byte)
+                }
+            }
+            .DcsEscape => {
+                if byte == '\\' {
+                    s.pending.push('\\')
+                    if parse_sixel_dcs(s.pending) is .Some(sixel_body) {
+                        if port.term_core.graphics_sixel.decode(sixel_body) is .Some(img) {
+                            events.push(.Sixel(img))
+                        }
+                    } else {
+                        append_bytes(mut plain, s.pending)
+                    }
+                    s.pending.clear()
+                    s.state = .Ground
+                } else if byte == 0x18u8 || byte == 0x1au8 {
+                    s.pending.clear()
+                    s.state = .Ground
+                } else if byte == 0x1bu8 {
+                    // Stay in DcsEscape with the 0x1b already retained.
+                } else {
+                    if parse_sixel_dcs(s.pending) is .Some(_) {
+                        s.pending.clear()
+                        plain.push(byte)
+                    } else {
+                        append_bytes(mut plain, s.pending)
+                        plain.push(byte)
+                        s.pending.clear()
+                    }
+                    s.state = .Ground
+                }
+            }
+            .Apc => {
+                if byte == 0x18u8 || byte == 0x1au8 {
+                    s.pending.clear()
+                    s.state = .Ground
+                } else if byte == 0x1bu8 {
+                    s.pending.push(0x1bu8)
+                    s.state = .ApcEscape
+                } else if s.pending.len() >= MAX_PENDING_SEQUENCE {
+                    s.pending.clear()
+                    s.state = .Ground
+                } else {
+                    s.pending.push(byte)
+                }
+            }
+            .ApcEscape => {
+                if byte == '\\' {
+                    s.pending.push('\\')
+                    let plen = s.pending.len()
+                    if plen >= 4 && s.pending[2] == 'G' {
+                        let copy = slice_copy(s.pending, 2, plen - 2)
+                        events.push(.Kitty(copy))
+                    } else {
+                        append_bytes(mut plain, s.pending)
+                    }
+                    s.pending.clear()
+                    s.state = .Ground
+                } else if byte == 0x18u8 || byte == 0x1au8 {
+                    s.pending.clear()
+                    s.state = .Ground
+                } else if byte == 0x1bu8 {
+                    // Stay in ApcEscape with the 0x1b already retained.
+                } else {
+                    let plen = s.pending.len()
+                    if plen >= 4 && s.pending[2] == 'G' {
+                        s.pending.clear()
+                        plain.push(byte)
+                    } else {
+                        append_bytes(mut plain, s.pending)
+                        plain.push(byte)
+                        s.pending.clear()
+                    }
+                    s.state = .Ground
+                }
+            }
+        }
+    }
+
+    Scan { plain: plain, events: events }
+}
+
+/// Number of bytes currently retained in the pending sequence buffer.
+pub fn Scanner.pending_len(s: Scanner) -> u64 {
+    s.pending.len()
+}

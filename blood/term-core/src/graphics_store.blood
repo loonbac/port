@@ -1,0 +1,631 @@
+//! Image store and placement in the grid.
+//!
+//! The core does not paint: it keeps pixels, remembers where each image goes,
+//! and delivers a list resolved to screen rows so the UI can draw it. Compressed
+//! images (PNG) travel as-is to the UI, which owns the decoder; sixel and raw
+//! RGBA are stored already as pixels.
+//!
+//! Anchoring: a primary-screen placement anchors to an absolute stream line so
+//! it scrolls with the text; on the alternate screen it anchors to a screen row
+//! and stays fixed, as full-screen programs expect.
+
+namespace port.term_core.graphics_store
+
+/// Per-image cap: anything larger is discarded instead of stored.
+pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024
+/// Whole-store memory cap.
+pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024
+/// Simultaneous placements.
+pub const MAX_PLACEMENTS: u64 = 256
+/// Cap when reading a file a program asks to show.
+pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024
+/// Sixel has no identifier: numbered from here so they never collide with
+/// identifiers programs assign through the kitty protocol.
+const SIXEL_ID_BASE: u32 = 1u32 << 31
+
+/// Compressed format the core does not decode.
+@derive(Eq, Copy)
+pub enum EncodedFormat {
+    Png
+}
+
+/// Image pixels as the UI needs them.
+@derive(Eq)
+pub enum Pixels {
+    /// 8-bit-per-channel RGBA, already decoded.
+    Rgba {
+        width: u64,
+        height: u64,
+        data: Vec<u8>,
+    }
+    /// Compressed image: the UI decodes it when painting.
+    Encoded {
+        format: EncodedFormat,
+        bytes: Vec<u8>,
+    }
+}
+
+/// Pixel size, when known without decoding the image.
+pub fn Pixels.dimensions(p: Pixels) -> Option<(u64, u64)> {
+    if p is .Rgba { width, height, .. } {
+        .Some((width, height))
+    } else if p is .Encoded { format, bytes } {
+        if format is .Png {
+            png_dimensions(bytes)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Bytes occupied in memory.
+pub fn Pixels.bytes(p: Pixels) -> u64 {
+    if p is .Rgba { data, .. } {
+        data.len()
+    } else if p is .Encoded { bytes, .. } {
+        bytes.len()
+    } else {
+        0
+    }
+}
+
+/// An image placed in the grid, already resolved to screen rows.
+@derive(Eq)
+pub struct PlacedImage {
+    pub image: u32
+    pub placement: u32
+    /// Screen row where it starts. Negative if it starts above the top edge:
+    /// the UI clips it.
+    pub row: i32
+    pub column: u64
+    pub columns: u64
+    pub rows: u64
+    pub z: i32
+    pub pixels: Pixels
+}
+
+/// Where the cursor is when the sequence arrives.
+@derive(Eq, Copy)
+pub struct Origin {
+    /// Absolute stream line (grows as the screen scrolls).
+    pub line: i64
+    /// Zero-based cursor screen row.
+    pub row: u64
+    /// Zero-based cursor column.
+    pub column: u64
+    /// Whether the program is on the alternate screen.
+    pub alternate: bool
+}
+
+@derive(Eq, Copy)
+pub enum Anchor {
+    Line(i64)
+    Screen(u64)
+}
+
+@derive(Eq)
+struct StoredPlacement {
+    image: u32
+    placement: u32
+    anchor: Anchor
+    column: u64
+    columns: u64
+    rows: u64
+    z: i32
+}
+
+/// What a graphics sequence leaves for the core.
+@derive(Eq)
+pub struct Effect {
+    /// Bytes the program asked to receive back.
+    pub reply: Option<Vec<u8>> = .None
+    /// Rows the cursor moves down after painting.
+    pub rows: u64 = 0
+}
+
+/// Image and placement store.
+@derive(Eq)
+pub struct Store {
+    /// In-transit bytes of a split transmission, by identifier.
+    chunked: Map<u32, Vec<u8>> = Map.new()
+    images: Map<u32, Pixels> = Map.new()
+    /// Arrival order, to evict oldest first.
+    order: Vec<u32> = []
+    total: u64 = 0
+    placements: Vec<StoredPlacement> = []
+    next_placement: u32 = 1
+    next_sixel: u32 = 0
+    cell_width: u64 = 8
+    cell_height: u64 = 18
+}
+
+pub fn Store.new() -> Store {
+    Store {
+        chunked: Map.new(),
+        images: Map.new(),
+        order: [],
+        total: 0,
+        placements: [],
+        next_placement: 1,
+        next_sixel: 0,
+        cell_width: 8,
+        cell_height: 18,
+    }
+}
+
+/// Real pixel size of a cell, set by the UI.
+///
+/// Returns whether it changed: the UI calls this every frame and must not wake
+/// the session when the cell size is unchanged.
+pub fn Store.set_cell_size(mut s: Store, width: u64, height: u64) -> bool {
+    let w = if width < 1 { 1u64 } else { width }
+    let h = if height < 1 { 1u64 } else { height }
+    if s.cell_width == w && s.cell_height == h {
+        return false
+    }
+    s.cell_width = w
+    s.cell_height = h
+    true
+}
+
+/// Place a sixel at the cursor and return the rows it occupies.
+pub fn Store.add_sixel(mut s: Store, move image: port.term_core.graphics.Image, at: Origin) -> u64 {
+    s.next_sixel = std.u32.wrapping_add(s.next_sixel, 1)
+    let id = std.u32.wrapping_add(SIXEL_ID_BASE, s.next_sixel)
+    let width = image.width
+    let height = image.height
+    let rows_raw = ceil_rows(s, height)
+    let rows = if rows_raw < 1 { 1u64 } else { rows_raw }
+    let columns_raw = ceil_columns(s, width)
+    let columns = if columns_raw < 1 { 1u64 } else { columns_raw }
+    let pixels = Pixels.Rgba {
+        width: width,
+        height: height,
+        data: image.rgba,
+    }
+    insert_image(mut s, id, pixels)
+    place(mut s, id, .None, at, 0, 0, 0, .Some(columns), .Some(rows))
+    rows
+}
+
+/// Apply a kitty graphics command.
+pub fn Store.apply(mut s: Store, command: port.term_core.graphics_kitty.Command, at: Origin) -> Effect needs { std.sys.Fs } {
+    if command is .Transmit(transmission) {
+        transmit(mut s, transmission, at)
+    } else if command is .Display(geometry) {
+        let effect = Effect { reply: .None, rows: 0 }
+        let .Some(pixels) = s.images.get_cloned(geometry.image) else {
+            return effect
+        }
+        let dims = pixels.dimensions() ?? (0u64, 0u64)
+        let height = dims.1
+        let rows = geometry.rows ?? ceil_rows(s, height)
+        place(
+            mut s,
+            geometry.image,
+            geometry.placement,
+            at,
+            geometry.column_offset,
+            geometry.row_offset,
+            geometry.z,
+            geometry.columns,
+            .Some(rows),
+        )
+        if !geometry.no_cursor_move {
+            effect.rows = rows
+        }
+        effect
+    } else if command is .Delete(delete) {
+        if delete is .All {
+            s.placements.clear()
+            s.images.clear()
+            s.order.clear()
+            s.chunked.clear()
+            s.total = 0
+        } else if delete is .Image(image) {
+            remove_image(mut s, image)
+        } else if delete is .Placement { image, placement } {
+            let kept: Vec<StoredPlacement> = []
+            for i in 0..s.placements.len() {
+                let item = s.placements[i]
+                if !(item.image == image && item.placement == placement) {
+                    kept.push(item)
+                }
+            }
+            s.placements = kept
+        }
+        Effect { reply: .None, rows: 0 }
+    } else if command is .Query { image } {
+        let q = port.term_core.graphics_kitty.Command.Query { image: image }
+        Effect {
+            reply: q.reply(),
+            rows: 0,
+        }
+    } else {
+        Effect { reply: .None, rows: 0 }
+    }
+}
+
+/// Placements visible on a screen starting at `top_line`.
+pub fn Store.visible(s: Store, top_line: i64, screen_rows: u64) -> Vec<PlacedImage> {
+    let out: Vec<PlacedImage> = []
+    for i in 0..s.placements.len() {
+        let placement = s.placements[i]
+        let row: i64 = if placement.anchor is .Line(line) {
+            line - top_line
+        } else if placement.anchor is .Screen(srow) {
+            srow.to_i64()
+        } else {
+            0
+        }
+        if row + placement.rows.to_i64() <= 0 {
+            continue
+        }
+        if row >= screen_rows.to_i64() {
+            continue
+        }
+        let .Some(pixels) = s.images.get_cloned(placement.image) else {
+            continue
+        }
+        out.push(PlacedImage {
+            image: placement.image,
+            placement: placement.placement,
+            row: row.to_i32(),
+            column: placement.column,
+            columns: placement.columns,
+            rows: placement.rows,
+            z: placement.z,
+            pixels: pixels,
+        })
+    }
+    out
+}
+
+/// Whether any placed image exists: the UI uses this to skip its cache.
+pub fn Store.has_placements(s: Store) -> bool {
+    s.placements.len() > 0
+}
+
+/// How many placements are still active, for the debug HUD.
+pub fn Store.placement_count(s: Store) -> u64 {
+    s.placements.len()
+}
+
+priv fn transmit(
+    mut s: Store,
+    transmission: port.term_core.graphics_kitty.Transmission,
+    at: Origin,
+) -> Effect needs { std.sys.Fs } {
+    let effect = Effect { reply: .None, rows: 0 }
+
+    if transmission.more {
+        // Split arrival: accumulate until the final chunk.
+        let current: Vec<u8> = s.chunked.get_cloned(transmission.image) ?? []
+        if transmission.payload is .Inline(bytes) {
+            append_bytes(mut current, bytes)
+        }
+        if current.len() > MAX_FILE_BYTES {
+            let _ = s.chunked.remove(transmission.image)
+        } else {
+            s.chunked.insert(transmission.image, current)
+        }
+        return effect
+    }
+
+    let pending = s.chunked.remove(transmission.image)
+    let payload: port.term_core.graphics_kitty.Payload = if transmission.payload is .Inline(bytes) {
+        if pending is .Some(p) {
+            let acc = slice_copy(p, 0, p.len())
+            append_bytes(mut acc, bytes)
+            port.term_core.graphics_kitty.Payload.Inline(acc)
+        } else {
+            port.term_core.graphics_kitty.Payload.Inline(slice_copy(bytes, 0, bytes.len()))
+        }
+    } else {
+        clone_payload(transmission.payload)
+    }
+
+    let .Some(pixels) = decode(
+        transmission.format,
+        payload,
+        transmission.width,
+        transmission.height,
+    ) else {
+        return effect
+    }
+    if pixels.bytes() > MAX_IMAGE_BYTES {
+        return effect
+    }
+
+    let dims = pixels.dimensions() ?? (0u64, 0u64)
+    let height = dims.1
+    insert_image(mut s, transmission.image, pixels)
+
+    if transmission.display is .Some(geometry) {
+        let rows_val: Option<u64> = if geometry.rows is .Some(r) {
+            .Some(r)
+        } else if height > 0 {
+            .Some(ceil_rows(s, height))
+        } else {
+            .None
+        }
+        place(
+            mut s,
+            transmission.image,
+            geometry.placement,
+            at,
+            geometry.column_offset,
+            geometry.row_offset,
+            geometry.z,
+            geometry.columns,
+            rows_val,
+        )
+        if !geometry.no_cursor_move {
+            effect.rows = rows_val ?? ceil_rows(s, height)
+        }
+    }
+    if !transmission.quiet {
+        effect.reply = .Some(ok_reply(transmission.image))
+    }
+    effect
+}
+
+priv fn clone_payload(p: port.term_core.graphics_kitty.Payload) -> port.term_core.graphics_kitty.Payload {
+    if p is .Inline(bytes) {
+        port.term_core.graphics_kitty.Payload.Inline(slice_copy(bytes, 0, bytes.len()))
+    } else if p is .File(path) {
+        port.term_core.graphics_kitty.Payload.File(path.clone())
+    } else if p is .TempFile(path) {
+        port.term_core.graphics_kitty.Payload.TempFile(path.clone())
+    } else {
+        port.term_core.graphics_kitty.Payload.Inline([])
+    }
+}
+
+priv fn append_bytes(mut dest: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dest.push(src[i])
+    }
+}
+
+priv fn slice_copy(bytes: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in start..end {
+        out.push(bytes[i])
+    }
+    out
+}
+
+priv fn insert_image(mut s: Store, id: u32, move pixels: Pixels) {
+    let bytes = pixels.bytes()
+    if s.images.remove(id) is .Some(previous) {
+        s.total = std.u64.saturating_sub(s.total, previous.bytes())
+    } else {
+        s.order.push(id)
+    }
+    s.images.insert(id, pixels)
+    s.total += bytes
+    while s.total > MAX_TOTAL_BYTES && s.order.len() > 0 {
+        let oldest = s.order[0]
+        try { let _ = s.order.remove(0)? } catch { _ => {} }
+        remove_image(mut s, oldest)
+    }
+}
+
+priv fn remove_image(mut s: Store, id: u32) {
+    if s.images.remove(id) is .Some(pixels) {
+        s.total = std.u64.saturating_sub(s.total, pixels.bytes())
+    }
+    let kept_order: Vec<u32> = []
+    for i in 0..s.order.len() {
+        if s.order[i] != id {
+            kept_order.push(s.order[i])
+        }
+    }
+    s.order = kept_order
+    let kept_placements: Vec<StoredPlacement> = []
+    for i in 0..s.placements.len() {
+        if s.placements[i].image != id {
+            kept_placements.push(s.placements[i].clone())
+        }
+    }
+    s.placements = kept_placements
+}
+
+priv fn place(
+    mut s: Store,
+    image: u32,
+    placement: Option<u32>,
+    at: Origin,
+    column_offset: u64,
+    row_offset: u64,
+    z: i32,
+    columns: Option<u64>,
+    rows: Option<u64>,
+) {
+    let .Some(pixels) = s.images.get_cloned(image) else {
+        return
+    }
+    if s.placements.len() >= MAX_PLACEMENTS {
+        try { let _ = s.placements.remove(0)? } catch { _ => {} }
+    }
+    let dims = pixels.dimensions() ?? (0u64, 0u64)
+    let pixel_width = dims.0
+    let pixel_height = dims.1
+    let columns_raw = columns ?? ceil_columns(s, pixel_width)
+    let columns_val = if columns_raw < 1 { 1u64 } else { columns_raw }
+    let rows_raw = rows ?? ceil_rows(s, pixel_height)
+    let rows_val = if rows_raw < 1 { 1u64 } else { rows_raw }
+    let anchor: Anchor = if at.alternate {
+        Anchor.Screen(std.u64.saturating_add(at.row, row_offset))
+    } else {
+        Anchor.Line(at.line + row_offset.to_i64())
+    }
+    let placement_id: u32 = if placement is .Some(id) {
+        id
+    } else {
+        let id = s.next_placement
+        let next = std.u32.wrapping_add(s.next_placement, 1)
+        if next < 1 { next = 1 }
+        s.next_placement = next
+        id
+    }
+    let kept: Vec<StoredPlacement> = []
+    for i in 0..s.placements.len() {
+        let item = s.placements[i]
+        if !(item.image == image && item.placement == placement_id) {
+            kept.push(item)
+        }
+    }
+    s.placements = kept
+    s.placements.push(StoredPlacement {
+        image: image,
+        placement: placement_id,
+        anchor: anchor,
+        column: std.u64.saturating_add(at.column, column_offset),
+        columns: columns_val,
+        rows: rows_val,
+        z: z,
+    })
+}
+
+priv fn ceil_columns(s: Store, pixels: u64) -> u64 {
+    if s.cell_width == 0 {
+        return pixels
+    }
+    (pixels + s.cell_width - 1) / s.cell_width
+}
+
+priv fn ceil_rows(s: Store, pixels: u64) -> u64 {
+    if s.cell_height == 0 {
+        return pixels
+    }
+    (pixels + s.cell_height - 1) / s.cell_height
+}
+
+/// Turn the received payload into pixels or a compressed image.
+///
+/// For raw formats the protocol declares width and height; if the block does
+/// not match exactly there is no image: guessing would paint garbage.
+priv fn decode(
+    format: port.term_core.graphics_kitty.Format,
+    payload: port.term_core.graphics_kitty.Payload,
+    width: u64,
+    height: u64,
+) -> Option<Pixels> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = if payload is .Inline(inline_bytes) {
+        slice_copy(inline_bytes, 0, inline_bytes.len())
+    } else if payload is .File(path) {
+        let .Some(b) = read_bounded(path) else { return .None }
+        b
+    } else if payload is .TempFile(path) {
+        let .Some(b) = read_bounded(path) else { return .None }
+        b
+    } else {
+        return .None
+    }
+    if bytes.len() > MAX_FILE_BYTES {
+        return .None
+    }
+    if format is .Png {
+        .Some(Pixels.Encoded {
+            format: EncodedFormat.Png,
+            bytes: bytes,
+        })
+    } else if format is .Rgba {
+        if width == 0 || height == 0 || bytes.len() != width * height * 4 {
+            return .None
+        }
+        .Some(Pixels.Rgba {
+            width: width,
+            height: height,
+            data: bytes,
+        })
+    } else if format is .Rgb {
+        if width == 0 || height == 0 || bytes.len() != width * height * 3 {
+            return .None
+        }
+        let data: Vec<u8> = []
+        let count = width * height
+        for p in 0..count {
+            data.push(bytes[p * 3])
+            data.push(bytes[p * 3 + 1])
+            data.push(bytes[p * 3 + 2])
+            data.push(255u8)
+        }
+        .Some(Pixels.Rgba {
+            width: width,
+            height: height,
+            data: data,
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn read_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let stat_res: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(stat) = stat_res else { return .None }
+    if stat.len > MAX_FILE_BYTES {
+        return .None
+    }
+    let read_res: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        _ => .None,
+    }
+    read_res
+}
+
+/// Acceptance reply kitty expects after a transmission.
+priv fn ok_reply(image: u32) -> Vec<u8> {
+    let reply: Vec<u8> = []
+    let head = "\x1b_Gi="
+    for i in 0..head.len() {
+        reply.push(head.byte(i))
+    }
+    let id_s = std.text.show(image)
+    for i in 0..id_s.len() {
+        reply.push(id_s.byte(i))
+    }
+    let tail = ";OK\x1b\\"
+    for i in 0..tail.len() {
+        reply.push(tail.byte(i))
+    }
+    reply
+}
+
+/// Read width and height from a PNG IHDR header.
+///
+/// Header only: decoding pixels is the UI's job, but geometry is needed here
+/// to know how many cells it occupies.
+pub fn png_dimensions(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 24 {
+        return .None
+    }
+    if bytes[0] != 0x89u8 || bytes[1] != 'P' || bytes[2] != 'N' || bytes[3] != 'G' || bytes[4] != 0x0du8 || bytes[5] != 0x0au8 || bytes[6] != 0x1au8 || bytes[7] != 0x0au8 {
+        return .None
+    }
+    if bytes[12] != 'I' || bytes[13] != 'H' || bytes[14] != 'D' || bytes[15] != 'R' {
+        return .None
+    }
+    let width = read_u32_be(bytes, 16)
+    let height = read_u32_be(bytes, 20)
+    if width == 0 || height == 0 {
+        return .None
+    }
+    .Some((width.to_u64(), height.to_u64()))
+}
+
+priv fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}

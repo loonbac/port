@@ -1,0 +1,272 @@
+//! Sixel graphics decoder to RGBA pixel map.
+//!
+//! Pure decoding of a Sixel sequence body per the DEC VT340 standard:
+//! - Initial 16-entry VT340 palette.
+//! - Color definitions with RGB percentages (`#n;2;r;g;b`).
+//! - Active color selection (`#n`); undefined entries paint black.
+//! - Repeat operator (`!n<byte>`).
+//! - 6-pixel band jump (`-`) and carriage return to band start (`$`).
+//! - Six-pixel byte bit mapping (0x3f..=0x7e, bit i = row i of the band).
+//! - Output size bounded to rightmost painted column + 1 and the last painted band.
+
+namespace port.term_core.graphics_sixel
+
+/// Default 16-color palette per the DEC VT340 terminal specification.
+pub const VT340_PALETTE: [[u8; 4]; 16] = [
+    [0u8, 0u8, 0u8, 255u8],         // 0: Black (0%, 0%, 0%)
+    [51u8, 51u8, 204u8, 255u8],     // 1: Blue (20%, 20%, 80%)
+    [204u8, 33u8, 33u8, 255u8],     // 2: Red (80%, 13%, 13%)
+    [51u8, 204u8, 51u8, 255u8],     // 3: Green (20%, 80%, 20%)
+    [204u8, 51u8, 204u8, 255u8],    // 4: Magenta (80%, 20%, 80%)
+    [51u8, 204u8, 204u8, 255u8],    // 5: Cyan (20%, 80%, 80%)
+    [204u8, 204u8, 51u8, 255u8],    // 6: Yellow (80%, 80%, 20%)
+    [135u8, 135u8, 135u8, 255u8],   // 7: Gray 53% (53%, 53%, 53%)
+    [66u8, 66u8, 66u8, 255u8],      // 8: Gray 26% (26%, 26%, 26%)
+    [84u8, 153u8, 255u8, 255u8],    // 9: Light blue (33%, 60%, 100%)
+    [255u8, 84u8, 84u8, 255u8],     // 10: Light red (100%, 33%, 33%)
+    [84u8, 255u8, 84u8, 255u8],     // 11: Light green (33%, 100%, 33%)
+    [255u8, 84u8, 255u8, 255u8],    // 12: Light magenta (100%, 33%, 100%)
+    [84u8, 255u8, 255u8, 255u8],    // 13: Light cyan (33%, 100%, 100%)
+    [255u8, 255u8, 84u8, 255u8],    // 14: Light yellow (100%, 100%, 33%)
+    [255u8, 255u8, 255u8, 255u8],   // 15: White (100%, 100%, 100%)
+]
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Parse a non-negative decimal number starting at `start`.
+/// Returns the value (if any digits were consumed) and the new index.
+priv fn parse_number(bytes: [u8], start: u64) -> (Option<u64>, u64) {
+    let idx = start
+    let val = 0u64
+    while idx < bytes.len() && is_digit(bytes[idx]) {
+        let d = (bytes[idx] - '0').to_u64()
+        val = std.u64.saturating_add(std.u64.saturating_mul(val, 10u64), d)
+        idx += 1
+    }
+    if idx > start {
+        (.Some(val), idx)
+    } else {
+        (.None, idx)
+    }
+}
+
+priv fn max_maybe(current: Option<u64>, value: u64) -> u64 {
+    if current is .Some(m) {
+        if value > m { value } else { m }
+    } else {
+        value
+    }
+}
+
+priv fn is_sixel_byte(b: u8) -> bool {
+    b >= 0x3fu8 && b <= 0x7eu8
+}
+
+fn get_color(palette: Map<u64, [u8; 4]>, color_idx: u64) -> [u8; 4] {
+    if palette.get_cloned(color_idx) is .Some(c) {
+        c
+    } else if color_idx < 16 {
+        VT340_PALETTE[color_idx]
+    } else {
+        [0u8, 0u8, 0u8, 255u8]
+    }
+}
+
+priv fn paint_bit(mut rgba: Vec<u8>, width: u64, height: u64, x: u64, y: u64, color: [u8; 4]) {
+    if x < width && y < height {
+        let offset = (y * width + x) * 4
+        rgba[offset] = color[0]
+        rgba[offset + 1] = color[1]
+        rgba[offset + 2] = color[2]
+        rgba[offset + 3] = color[3]
+    }
+}
+
+/// Decode a Sixel sequence body into an RGBA `Image`.
+///
+/// Returns `.None` for an invalid or empty body or one that paints no pixel.
+/// Never traps and never exceeds `MAX_PENDING_SEQUENCE` bytes of raster memory.
+pub fn decode(body: [u8]) -> Option<port.term_core.graphics.Image> {
+    if body.len() == 0 {
+        return .None
+    }
+
+    // Pass 1: determine exact output dimensions without allocating.
+    let col = 0u64
+    let band = 0u64
+    let max_painted_col: Option<u64> = .None
+    let max_painted_band: Option<u64> = .None
+
+    let idx = 0u64
+    while idx < body.len() {
+        let b = body[idx]
+        if b == '#' {
+            idx += 1
+            while idx < body.len() && (is_digit(body[idx]) || body[idx] == ';') {
+                idx += 1
+            }
+        } else if b == '!' {
+            idx += 1
+            let parsed = parse_number(body, idx)
+            let count = parsed.0 ?? 0
+            idx = parsed.1
+            if idx < body.len() {
+                let sixel_b = body[idx]
+                idx += 1
+                if is_sixel_byte(sixel_b) {
+                    let val = sixel_b - 0x3fu8
+                    if val != 0 && count > 0 {
+                        max_painted_band = .Some(max_maybe(max_painted_band, band))
+                        let rightmost = std.u64.saturating_add(
+                            col,
+                            std.u64.saturating_sub(count, 1),
+                        )
+                        max_painted_col = .Some(max_maybe(max_painted_col, rightmost))
+                    }
+                    col = std.u64.saturating_add(col, count)
+                }
+            }
+        } else if b == '-' {
+            band = std.u64.saturating_add(band, 1)
+            col = 0
+            idx += 1
+        } else if b == '$' {
+            col = 0
+            idx += 1
+        } else if b == '"' {
+            idx += 1
+            // Raster attributes: ignored per the specification.
+            while idx < body.len() && (is_digit(body[idx]) || body[idx] == ';') {
+                idx += 1
+            }
+        } else if is_sixel_byte(b) {
+            let val = b - 0x3fu8
+            if val != 0 {
+                max_painted_band = .Some(max_maybe(max_painted_band, band))
+                max_painted_col = .Some(max_maybe(max_painted_col, col))
+            }
+            col = std.u64.saturating_add(col, 1)
+            idx += 1
+        } else {
+            idx += 1
+        }
+    }
+
+    let .Some(rightmost_col) = max_painted_col else { return .None }
+    let .Some(last_band) = max_painted_band else { return .None }
+
+    let width = std.u64.saturating_add(rightmost_col, 1)
+    let height = std.u64.saturating_mul(std.u64.saturating_add(last_band, 1), 6)
+    let total_bytes = std.u64.saturating_mul(std.u64.saturating_mul(width, height), 4)
+    if total_bytes > port.term_core.graphics.MAX_PENDING_SEQUENCE {
+        return .None
+    }
+
+    let rgba: Vec<u8> = []
+    // Fully opaque background: unpainted pixels stay black ([0, 0, 0, 255]).
+    for _ in 0..(total_bytes / 4) {
+        rgba.push(0u8)
+        rgba.push(0u8)
+        rgba.push(0u8)
+        rgba.push(255u8)
+    }
+
+    // Pass 2: render pixels with the active palette and band mapping.
+    let palette: Map<u64, [u8; 4]> = Map.new()
+    let active_color = 0u64
+    let col2 = 0u64
+    let band2 = 0u64
+    let idx2 = 0u64
+
+    while idx2 < body.len() {
+        let b = body[idx2]
+        if b == '#' {
+            idx2 += 1
+            let parsed_n = parse_number(body, idx2)
+            if parsed_n.0 is .Some(n) {
+                idx2 = parsed_n.1
+                let params: Vec<u64> = []
+                while idx2 < body.len() && body[idx2] == ';' {
+                    idx2 += 1
+                    let parsed_p = parse_number(body, idx2)
+                    if parsed_p.0 is .Some(p) {
+                        idx2 = parsed_p.1
+                        params.push(p)
+                    }
+                }
+                if params.len() == 4 && params[0] == 2 {
+                    let r = if params[1] > 100 { 100u64 } else { params[1] }
+                    let g = if params[2] > 100 { 100u64 } else { params[2] }
+                    let b_val = if params[3] > 100 { 100u64 } else { params[3] }
+                    let r_8 = ((r * 255 + 50) / 100).to_u8()
+                    let g_8 = ((g * 255 + 50) / 100).to_u8()
+                    let b_8 = ((b_val * 255 + 50) / 100).to_u8()
+                    palette.insert(n, [r_8, g_8, b_8, 255u8])
+                }
+                active_color = n
+            }
+        } else if b == '!' {
+            idx2 += 1
+            let parsed = parse_number(body, idx2)
+            let count = parsed.0 ?? 0
+            idx2 = parsed.1
+            if idx2 < body.len() {
+                let sixel_b = body[idx2]
+                idx2 += 1
+                if is_sixel_byte(sixel_b) {
+                    let val = sixel_b - 0x3fu8
+                    let color = get_color(palette, active_color)
+                    let cx = col2
+                    if val != 0 {
+                        for k in 0..count {
+                            for bit in 0..6 {
+                                let shifted: u8 = val >> bit.to_u8()
+                                if (shifted & 1u8) == 1u8 {
+                                    let y = band2 * 6 + bit
+                                    paint_bit(mut rgba, width, height, cx + k, y, color)
+                                }
+                            }
+                        }
+                    }
+                    col2 = std.u64.saturating_add(col2, count)
+                }
+            }
+        } else if b == '-' {
+            band2 = std.u64.saturating_add(band2, 1)
+            col2 = 0
+            idx2 += 1
+        } else if b == '$' {
+            col2 = 0
+            idx2 += 1
+        } else if b == '"' {
+            idx2 += 1
+            while idx2 < body.len() && (is_digit(body[idx2]) || body[idx2] == ';') {
+                idx2 += 1
+            }
+        } else if is_sixel_byte(b) {
+            let val = b - 0x3fu8
+            let color = get_color(palette, active_color)
+            if val != 0 {
+                for bit in 0..6 {
+                    let shifted: u8 = val >> bit.to_u8()
+                    if (shifted & 1u8) == 1u8 {
+                        let y = band2 * 6 + bit
+                        paint_bit(mut rgba, width, height, col2, y, color)
+                    }
+                }
+            }
+            col2 = std.u64.saturating_add(col2, 1)
+            idx2 += 1
+        } else {
+            idx2 += 1
+        }
+    }
+
+    .Some(port.term_core.graphics.Image {
+        width: width,
+        height: height,
+        rgba: rgba,
+    })
+}
