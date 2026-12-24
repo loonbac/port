@@ -29,8 +29,8 @@ cd "$ROOT"
 source "$ROOT/scripts/version.sh"
 VERSION="$PORT_VERSION"
 
-echo "=== 1. build-portable.sh (binario de release, contenedor real) ==="
-./scripts/build-portable.sh
+echo "=== 1. build-blood.sh (binario de release Blood) ==="
+./scripts/build-blood.sh dist/port-blood
 
 echo "=== 2. package.sh deb ==="
 ./scripts/package.sh deb

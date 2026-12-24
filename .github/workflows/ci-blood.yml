@@ -1,0 +1,88 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CI de PORT (Blood rewrite)
+#
+# Hardening igual que el resto de workflows:
+#  - acciones fijadas a SHA completo con comentario de versión
+#  - solo acciones de GitHub (`actions/*`)
+#  - `permissions: contents: read`
+#  - `persist-credentials: false` en checkout
+#  - nunca `pull_request_target`
+#
+# Instala clang/lld y el release oficial de Blood 0.0.19 (verificado por
+# sha256), valida el workspace `blood/` y compila el binario de humo.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: CI (Blood)
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-blood-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    name: blood / ubuntu-24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Instalar clang, lld y librerías de runtime
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          # Las librerías de runtime hacen falta para el test nativo de
+          # `decode_png` (enlaza contra pkg/ui) y para que el binario de humo
+          # pueda cargarse si alguna vez se ejecuta algo más que `--version`.
+          sudo apt-get install -y --no-install-recommends \
+            clang lld ca-certificates curl \
+            libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 \
+            libxcb1 libxcb-xkb1 libxcb-randr0 \
+            libharfbuzz0b libfreetype6 libfontconfig1 libvulkan1
+
+      - name: Instalar Blood 0.0.19
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/blood-0.0.19.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+          expected="$(printf '%s' 'HtnBoi8mpd4EkBoM0qxOXchvx03BFRIx0wzAH4ihucg=' | base64 -d | od -An -tx1 | tr -d ' \n')"
+          actual="$(sha256sum /tmp/blood-0.0.19.tar.gz | cut -d' ' -f1)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::sha256 de Blood no coincide: $actual != $expected"
+            exit 1
+          fi
+          tar -xzf /tmp/blood-0.0.19.tar.gz -C "$HOME/.local/blood"
+          chmod +x "$HOME/.local/blood/blood" "$HOME/.local/blood/blood-dev"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version || true
+
+      - name: Validar workspace Blood
+        run: |
+          set -euo pipefail
+          cd blood
+          blood pkg lock
+          blood pkg fetch
+          blood check
+          blood test
+
+      - name: Compilar y probar binario de humo
+        run: |
+          set -euo pipefail
+          scripts/build-blood.sh /tmp/port-blood-smoke
+          /tmp/port-blood-smoke --version

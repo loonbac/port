@@ -30,7 +30,7 @@ DIST="$ROOT/dist"
 have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 have_podman() { command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; }
 
-# Deteccion de motor igual que build-portable.sh. En esta maquina la sesion de
+# Deteccion de motor. En esta maquina la sesion de
 # login es anterior a la incorporacion al grupo docker, asi que un shell normal
 # no tiene acceso al socket; si docker existe pero `docker info` falla, el
 # mensaje lo explica antes de fallar de forma opaca.

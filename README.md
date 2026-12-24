@@ -4,6 +4,29 @@ A terminal emulator written in Rust on [GPUI](https://github.com/zed-industries/
 
 [Español](README.es.md)
 
+## Blood rewrite
+
+PORT is being rewritten in Blood (0.0.19). The implementation lives in the
+`blood/` workspace: `term-core`, `plugin-api`, `plugin-sdk`, `app`, `ui` and
+`hot-plugins` (dylib code-patch plugins), plus vendored `pkg/ui` and `pty`.
+
+Build it either way:
+
+```bash
+scripts/build-blood.sh                 # -> dist/port-blood (needs clang + lld)
+nix build .#port-blood                 # -> result/bin/port
+```
+
+Runtime needs a Wayland or X11 session and a Vulkan ICD (lavapipe works for
+testing: `VK_ICD_FILENAMES=/run/current-system/sw/share/vulkan/icd.d/lvp_icd.x86_64.json`).
+A script-built binary also needs `LD_LIBRARY_PATH` pointing at the vendored
+libraries under `blood/vendor/ui/pkg/ui/linux/third_party/libs` plus the Nix
+system libraries listed in the header of `scripts/build-blood.sh`. The Nix
+package pins its RPATH and needs no `LD_LIBRARY_PATH`.
+
+The Rust sections below document the previous 0.1.x implementation and remain
+until the rewrite is released.
+
 ```
 ┌─ port ───────────────────────────────┐
 │ crates/term-core    PTY · VT grid ·   │
