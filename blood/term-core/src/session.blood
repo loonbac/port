@@ -176,6 +176,9 @@ pub fn prune_overwritten_plain(bytes: [u8]) -> Option<Vec<u8>> {
 /// cursor) is out of scope: it only clears part of the screen and placements
 /// have no cell-overlap tracking yet.
 priv fn plain_erase_display_screens(bytes: [u8], alt_start: bool) -> Vec<bool> {
+    if std.bytes.find_byte(bytes, 0u64, bytes.len(), 0x1bu8) >= bytes.len() {
+        return []
+    }
     let clears: Vec<bool> = []
     let alt = alt_start
     let i = 0u64
