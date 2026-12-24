@@ -343,20 +343,20 @@ pub fn sync_all(move entries: Vec<HotEntry>, dir: str, configs: Map<str, port.pl
 /// with the `std.hot` state handle surviving the swap), then give every
 /// loaded image its tick hook (op 1, before the PTY pump) so it can mutate
 /// its state. Returns the refreshed entry list.
-pub fn tick_all(move entries: Vec<HotEntry>) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+pub fn tick_all(move entries: Vec<HotEntry>, paint_box: u64) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
     let out: Vec<HotEntry> = []
     for e in move entries {
-        let ticked = tick_entry(e)
+        let ticked = tick_entry(e, paint_box)
         out.push(ticked)
     }
     out
 }
 
-priv fn tick_entry(move e: HotEntry) -> HotEntry needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+priv fn tick_entry(move e: HotEntry, paint_box: u64) -> HotEntry needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
     let path = e.plugin.path.clone()
     let current = mtime_of(path)
     if current == e.mtime_ns {
-        e.plugin.call_hook(HOOK_OP_TICK, 0u64)
+        e.plugin.call_hook(HOOK_OP_TICK, paint_box)
         return e
     }
     if e.plugin.reload(path) {
@@ -368,7 +368,7 @@ priv fn tick_entry(move e: HotEntry) -> HotEntry needs { port.hot_plugins.loader
     // so the next tick does not spin on a broken image; the next write to
     // the file changes the mtime again and retries.
     e.mtime_ns = current
-    e.plugin.call_hook(HOOK_OP_TICK, 0u64)
+    e.plugin.call_hook(HOOK_OP_TICK, paint_box)
     e
 }
 
