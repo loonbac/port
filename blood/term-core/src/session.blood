@@ -848,6 +848,19 @@ pub fn SessionManager.write(
     }
 }
 
+/// Paste text into the active session, honoring bracketed paste mode.
+pub fn SessionManager.paste(
+    mut m: SessionManager,
+    text: str,
+) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.paste(text)?
+            return
+        }
+    }
+}
+
 /// Scroll the active session's viewport by `delta_lines` (positive = up into history).
 pub fn SessionManager.scroll(mut m: SessionManager, delta_lines: i64) -> bool {
     for i in 0..m.entries.len() {

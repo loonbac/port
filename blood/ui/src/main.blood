@@ -437,9 +437,8 @@ priv fn copy_selection_text(mut s: AppState, mut sh: ui.Window) needs { ui.Windo
 priv fn paste_clipboard(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
     if ui.Window.clipboard_read(sh) is .Some(text) {
         if text.len() > 0u64 {
-            let bytes = port.term_core.session_paste.paste_bytes(text, false)
             let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
-            let _ = try { mgr.write(bytes)?; true } catch { _ => false }
+            let _ = try { mgr.paste(text)?; true } catch { _ => false }
             std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
         }
     }
