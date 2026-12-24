@@ -191,6 +191,7 @@
               # GLIBC_2.43/2.44 y ld.lld rechaza el enlace). Es la misma versión
               # (wgpu-native 29.0.1.1); se reemplaza en la copia del build por la
               # de este nixpkgs para enlazar contra el mismo glibc.
+              chmod u+w blood/vendor/ui/pkg/ui/linux/third_party/libs/libwgpu_native.so
               cp -f ${pkgs.wgpu-native}/lib/libwgpu_native.so \
                 blood/vendor/ui/pkg/ui/linux/third_party/libs/libwgpu_native.so
               # El binario de Blood necesita su intérprete /lib64 en un chroot

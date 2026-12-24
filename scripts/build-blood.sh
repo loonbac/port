@@ -38,6 +38,15 @@ esac
 
 # clang/lld vía nix shell si no están instalados en el sistema.
 if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+  if [ "${BLOOD_BUILD_REEXEC:-0}" = "1" ]; then
+    echo "falta clang o ld.lld en PATH (nix shell no los expuso)" >&2
+    exit 1
+  fi
+  if ! command -v nix >/dev/null 2>&1; then
+    echo "falta clang/ld.lld y nix no está instalado" >&2
+    exit 1
+  fi
+  export BLOOD_BUILD_REEXEC=1
   exec nix shell nixpkgs#clang nixpkgs#lld -c "$0" "$OUT"
 fi
 
@@ -56,15 +65,17 @@ fi
 
 # Copia de trabajo: Blood crea `.blood/` al lado del workspace.
 WORK="$(mktemp -d)"
-trap 'chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
 cp -a "$ROOT/blood" "$WORK/blood"
 chmod -R u+w "$WORK/blood"
 
 export HOME="${HOME:-$WORK}"
 export BLOOD_CC="$(command -v clang)"
 mkdir -p "$(dirname "$OUT")"
+TMP_OUT="$OUT.tmp.$$"
+trap 'chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"; rm -f "$TMP_OUT"' EXIT
 (
   cd "$WORK/blood/ui"
-  "$BLOOD_BIN" build -o "$OUT"
+  "$BLOOD_BIN" build -o "$TMP_OUT"
 )
+mv -f "$TMP_OUT" "$OUT"
 echo "==> $OUT"
