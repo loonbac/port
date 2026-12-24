@@ -517,7 +517,11 @@ priv fn transmit(
             effect.rows = rows_val ?? ceil_rows(s, px_height)
         }
     }
-    if !quiet {
+    // Only commands that carry an id get a response (reference gate: no
+    // `i=` → no reply at all). Answering fastfetch's id-less logo transmit
+    // synthesizes `Gi=0;OK`, which the requester never reads and the shell
+    // then leaks into the prompt.
+    if image != 0u32 && !quiet {
         effect.reply = .Some(ok_reply(image))
     }
     effect

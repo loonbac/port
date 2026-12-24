@@ -661,6 +661,56 @@ test "kitty_direct_base64_file_path_loads_the_png_from_disk" {
     }
 }
 
+test "kitty_transmit_without_image_id_gets_no_reply" {
+    provide { std.sys.Host } {
+        // Real fastfetch startup shape (captured at shell startup:
+        // `\x1b_Ga=T,f=100,t=f,c=40,r=18;<base64 logo path>\x1b\`): a PNG
+        // transmit with no `i=` and no `q=`. The reference implementation
+        // answers only commands that carry an id; replying here is what
+        // leaks `Gi=0;OK` into the shell prompt.
+        let store = port.term_core.graphics_store.Store.new()
+        let payload = "Ga=T,f=100,c=40,r=18;iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAALUlEQVR4nO3OIQEAAAgDsEckNq0gxs3E/JKdqxIQEBAQEBAQEBAQEBAQEGgHHrj8XHnYwI/nAAAAAElFTkSuQmCC"
+        let cmd = port.term_core.graphics_kitty.Command.parse(bytes_of(payload))
+        let effect = store.apply(cmd, port.term_core.graphics_store.Origin {
+            line: 0i64,
+            row: 0u64,
+            column: 0u64,
+            alternate: false,
+        })
+        assert effect.reply == .None
+    }
+}
+
+test "kitty_transmit_with_image_id_replies_ok" {
+    provide { std.sys.Host } {
+        let store = port.term_core.graphics_store.Store.new()
+        let payload = "Ga=T,f=100,i=9,c=40,r=18;iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAALUlEQVR4nO3OIQEAAAgDsEckNq0gxs3E/JKdqxIQEBAQEBAQEBAQEBAQEGgHHrj8XHnYwI/nAAAAAElFTkSuQmCC"
+        let cmd = port.term_core.graphics_kitty.Command.parse(bytes_of(payload))
+        let effect = store.apply(cmd, port.term_core.graphics_store.Origin {
+            line: 0i64,
+            row: 0u64,
+            column: 0u64,
+            alternate: false,
+        })
+        assert effect.reply == .Some(bytes_of("\x1b_Gi=9;OK\x1b\\"))
+    }
+}
+
+test "kitty_quiet_transmit_with_image_id_replies_nothing" {
+    provide { std.sys.Host } {
+        let store = port.term_core.graphics_store.Store.new()
+        let payload = "Ga=T,f=100,i=9,q=2,c=40,r=18;iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAALUlEQVR4nO3OIQEAAAgDsEckNq0gxs3E/JKdqxIQEBAQEBAQEBAQEBAQEGgHHrj8XHnYwI/nAAAAAElFTkSuQmCC"
+        let cmd = port.term_core.graphics_kitty.Command.parse(bytes_of(payload))
+        let effect = store.apply(cmd, port.term_core.graphics_store.Origin {
+            line: 0i64,
+            row: 0u64,
+            column: 0u64,
+            alternate: false,
+        })
+        assert effect.reply == .None
+    }
+}
+
 test "placements_are_filtered_by_the_current_screen" {
     provide { std.sys.Host } {
         // Primary placement (alternate: false) anchored to a Line.

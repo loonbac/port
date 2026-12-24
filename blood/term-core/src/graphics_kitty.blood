@@ -508,7 +508,12 @@ pub fn Command.parse(payload: [u8]) -> Command {
 /// replies toward the PTY).
 pub fn Command.reply(c: Command) -> Option<Vec<u8>> {
     if c is .Query { image } {
-        let id = image ?? 0u32
+        // Commands without an id get no response (reference gate: reply only
+        // when `i=` is present); synthesizing id 0 leaks `Gi=0;OK` into the
+        // shell prompt.
+        let .Some(id) = image else {
+            return .None
+        }
         let out: Vec<u8> = []
         let s = "\x1b_Gi="
         for i in 0..s.len() {

@@ -205,7 +205,10 @@ test "query_action_replies_ok_and_other_commands_reply_none" {
 
     let cmd_q_no_i = parse("Ga=q")
     assert cmd_q_no_i == .Query { image: .None }
-    assert cmd_q_no_i.reply() == .Some(bytes_of("\x1b_Gi=0;OK\x1b\\"))
+    // A command without an id gets no response at all (reference gate:
+    // reply only when `i=` is present). Synthesizing `Gi=0;OK` is what
+    // leaks the text into shell prompts.
+    assert cmd_q_no_i.reply() == .None
 
     let cmd_transmit = parse("Ga=t,f=100;AAAA")
     assert cmd_transmit.reply() == .None

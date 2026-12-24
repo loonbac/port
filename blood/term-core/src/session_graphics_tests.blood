@@ -83,6 +83,20 @@ test "a kitty query is answered on the pty" {
     }
 }
 
+test "an id-less kitty transmit writes nothing to the pty" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        // Real fastfetch startup shape (captured: `\x1b_Ga=T,f=100,t=f,c=40,r=18;<base64
+        // logo path>\x1b\\`): PNG transmit without `i=` and without `q=`. Reference
+        // terminals answer nothing; answering leaks `Gi=0;OK` into the prompt.
+        let s = started("printf '\\033_Ga=T,f=100,c=40,r=18;iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAALUlEQVR4nO3OIQEAAAgDsEckNq0gxs3E/JKdqxIQEBAQEBAQEBAQEBAQEGgHHrj8XHnYwI/nAAAAAElFTkSuQmCC\\033\\\\'; head -c 11 2>/dev/null | od -An -tx1; ")?
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 30, 500)
+        let text = port.term_core.session_test_helpers.text_of(mut s)
+        let compact = text.replace(" ", "").replace("\n", "").replace("\t", "")
+        assert !compact.contains("1b5f4769")
+        let _ = s.kill_and_close()
+    }
+}
+
 test "deleting an image removes it from the frame" {
     provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
         let s = started("")?
