@@ -610,3 +610,71 @@ test "cell_count_counts_utf8_scalars" (seed: u64, mut t: std.Tape) {
     assert port.ui.term_view.cell_count("a€") == 2u64
     assert port.ui.term_view.cell_count("") == 0u64
 }
+
+// Cell-grid placement (L65): segments carry frame columns, and draw pins each
+// segment at col × cell_width so a fallback-face glyph (Nerd Font icon) whose
+// shaped advance differs from the cell width may overflow its cell but can
+// never shift later columns.
+
+test "row_segments_pins_non_ascii_clusters_to_cells" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    // fastfetch shape: one same-style run holding a Nerd Font icon
+    // (U+F0399-class private-use scalar) followed by ASCII — 3 frame cells.
+    let row = port.term_core.frame.Row {
+        runs: [port.term_core.frame.Run { text: "\u{f0399}OS", style: plain, columns: 3u64 }],
+    }
+    let segs = port.ui.term_view.row_segments(row, 3u64, .None, 0u64)
+    assert segs.len() == 2u64
+    assert segs[0].text == "\u{f0399}"
+    assert segs[0].col == 0u64 && segs[0].cols == 1u64
+    assert segs[0].pinned
+    assert segs[1].text == "OS"
+    assert segs[1].col == 1u64 && segs[1].cols == 2u64
+    assert !segs[1].pinned
+}
+
+test "row_segments_accounts_wide_cells_by_frame_columns" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let red = colored(port.term_core.frame.Rgb.new(255u8, 0u8, 0u8), port.term_core.frame.RGB_DEFAULT_BG)
+    // "漢" spans 2 frame cells; a run mixing a wide scalar with ASCII stays
+    // whole (the frame does not carry per-scalar widths) but its column span
+    // is the frame's, not the string's scalar count. The next run starts at
+    // frame column 3, not at scalar 2.
+    let row = port.term_core.frame.Row {
+        runs: [
+            port.term_core.frame.Run { text: "漢a", style: plain, columns: 3u64 },
+            port.term_core.frame.Run { text: "b", style: red, columns: 1u64 },
+        ],
+    }
+    let segs = port.ui.term_view.row_segments(row, 4u64, .None, 0u64)
+    assert segs.len() == 2u64
+    assert segs[0].text == "漢a"
+    assert segs[0].col == 0u64 && segs[0].cols == 3u64
+    assert segs[1].text == "b"
+    assert segs[1].col == 3u64 && segs[1].cols == 1u64
+}
+
+test "segment_placement_ignores_shaped_advance" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let row = port.term_core.frame.Row {
+        runs: [port.term_core.frame.Run { text: "\u{f0399}OS", style: plain, columns: 3u64 }],
+    }
+    let segs = port.ui.term_view.row_segments(row, 3u64, .None, 0u64)
+    // The fallback face may shape the icon at (say) 2.1× the cell width; the
+    // placement math never sees a shaped advance: x = col × cell_width.
+    let cw = 7.8f32
+    let icon = port.ui.term_view.segment_placement(segs[0].col, segs[0].cols, cw)
+    assert icon.x == 0.0 && icon.w == cw
+    let next = port.ui.term_view.segment_placement(segs[1].col, segs[1].cols, cw)
+    assert next.x == cw
+    assert next.w == 2.0f32 * cw
+    // Next segment starts exactly one cell after the icon's column, whatever
+    // the icon's shaped advance is.
+    assert next.x == icon.x + icon.w
+}

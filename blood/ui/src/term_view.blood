@@ -117,6 +117,19 @@ pub fn cell_count(text: str) -> u64 {
     cells
 }
 
+/// X/width of a segment's paint area in logical points: `x = col ×
+/// cell_width`, `w = cols × cell_width` — frame columns only, NEVER a shaped
+/// advance (draw must not let a fallback-face glyph shift later columns).
+@derive(Eq, Copy)
+pub struct SegmentPlacement {
+    pub x: f32
+    pub w: f32
+}
+
+pub fn segment_placement(col: u64, cols: u64, cell_width: f32) -> SegmentPlacement {
+    SegmentPlacement { x: col.to_f32() * cell_width, w: cols.to_f32() * cell_width }
+}
+
 /// Join a row's runs into one string (in cell order).
 pub fn row_text(row: port.term_core.frame.Row) -> str {
     let out = ""
@@ -138,11 +151,22 @@ pub fn row_style(row: port.term_core.frame.Row) -> port.term_core.frame.Style {
 // Styled row segments (per-run styles + cursor cell + padding)
 // ---------------------------------------------------------------------------
 
-/// One styled piece of a rendered row: `text` drawn with `style`.
+/// One styled piece of a rendered row: `text` drawn with `style`, pinned to
+/// frame cells. `col` is the segment's first terminal column and `cols` its
+/// span in FRAME cells (never derived from `text`'s scalar count: a wide
+/// scalar spans 2 frame cells). `pinned` marks a per-cluster non-ASCII
+/// segment (upstream vt "pinned" rule, snapshot.blood: any non-ASCII scalar
+/// pins its cell); pinned segments never merge with neighbors, and draw
+/// places every segment at `col × cell_width` independent of shaped widths,
+/// so a fallback-face glyph (Nerd Font icon) wider or narrower than its cell
+/// may overflow its cell but never shifts later columns.
 @derive(Eq)
 pub struct Segment {
     pub text: str
     pub style: port.term_core.frame.Style
+    pub col: u64
+    pub cols: u64
+    pub pinned: bool
 }
 
 /// Style of the cursor cell: Block swaps fg/bg (classic inverted cursor);
@@ -214,20 +238,75 @@ priv fn sort_cuts(mut cuts: Vec<u64>) {
     }
 }
 
-priv fn push_segment(mut out: Vec<port.ui.term_view.Segment>, text: str, style: port.term_core.frame.Style) {
+priv fn push_segment(mut out: Vec<port.ui.term_view.Segment>, text: str, style: port.term_core.frame.Style, col: u64, cols: u64, pinned: bool) {
     if text.len() == 0u64 {
         return
     }
     if out.len() > 0u64 {
         let last = out.len() - 1u64
-        if out[last].style == style {
+        if out[last].style == style && !out[last].pinned && !pinned {
             let combined = out[last].text.clone()
             combined.push(text)
-            out[last] = port.ui.term_view.Segment { text: combined, style: style }
+            out[last] = port.ui.term_view.Segment { text: combined, style: style, col: out[last].col, cols: out[last].cols + cols, pinned: false }
             return
         }
     }
-    out.push(port.ui.term_view.Segment { text: text.clone(), style: style })
+    out.push(port.ui.term_view.Segment { text: text.clone(), style: style, col: col, cols: cols, pinned: pinned })
+}
+
+/// UTF-8 sequence length in bytes from a scalar's lead byte (continuation
+/// bytes never lead a scalar in valid UTF-8).
+priv fn utf8_seq_len(b0: u8) -> u64 {
+    if (b0 & 0x80u8) == 0u8 { return 1u64 }
+    if (b0 & 0xE0u8) == 0xC0u8 { return 2u64 }
+    if (b0 & 0xF0u8) == 0xE0u8 { return 3u64 }
+    if (b0 & 0xF8u8) == 0xF0u8 { return 4u64 }
+    1u64
+}
+
+/// Push one run piece (frame columns `[col, col + cols)`, already sliced to
+/// `text`). Narrow pieces (cell span == scalar count, so every scalar is
+/// exactly one cell) split into maximal ASCII spans plus one pinned segment
+/// per non-ASCII scalar — the upstream vt "pinned" rule (snapshot.blood:888)
+/// keeps fallback-face shaping from drifting columns. Pieces whose cell span
+/// differs from their scalar count (wide scalars, combining marks) stay
+/// whole: the frame does not carry per-scalar widths, so the piece's exact
+/// frame columns are kept and only its internal shaped run may drift.
+priv fn push_piece_segments(mut out: Vec<port.ui.term_view.Segment>, text: str, style: port.term_core.frame.Style, col: u64, cols: u64) {
+    if text.len() == 0u64 {
+        return
+    }
+    if cols != port.ui.term_view.cell_count(text) {
+        push_segment(mut out, text, style, col, cols, false)
+        return
+    }
+    let start = 0u64
+    let si = 0u64
+    let span_start = 0u64
+    let span_si = 0u64
+    while start < text.len() {
+        let b0 = text.byte(start)
+        let w = utf8_seq_len(b0)
+        if b0 >= 0x80u8 {
+            if start > span_start {
+                push_segment(mut out, text[span_start..start].clone(), style, col + span_si, si - span_si, false)
+            }
+            out.push(port.ui.term_view.Segment {
+                text: text[start..start + w].clone(),
+                style: style,
+                col: col + si,
+                cols: 1u64,
+                pinned: true,
+            })
+            span_start = start + w
+            span_si = si + 1u64
+        }
+        start += w
+        si += 1u64
+    }
+    if span_start < text.len() {
+        push_segment(mut out, text[span_start..text.len()].clone(), style, col + span_si, si - span_si, false)
+    }
 }
 
 priv fn style_for_column(
@@ -305,9 +384,9 @@ pub fn row_segments_with_policy(
             if b > a {
                 let byte_a = byte_offset_for_column(r.text, a - run_start)
                 let byte_b = byte_offset_for_column(r.text, b - run_start)
-                let piece = if byte_b > byte_a { r.text[byte_a..byte_b].clone() } else { "" }
-                let st = style_for_column(r.style, a, cur_col, cur_shape, row.selection, policy)
-                push_segment(mut out, piece, st)
+                if byte_b > byte_a {
+                    push_piece_segments(mut out, r.text[byte_a..byte_b].clone(), style_for_column(r.style, a, cur_col, cur_shape, row.selection, policy), a, b - a)
+                }
             }
             k += 1u64
         }
@@ -331,8 +410,7 @@ pub fn row_segments_with_policy(
                 for _ in a..b {
                     piece.push(" ")
                 }
-                let st = style_for_column(port.term_core.frame.Style.plain(), a, cur_col, cur_shape, row.selection, policy)
-                push_segment(mut out, piece, st)
+                push_piece_segments(mut out, piece, style_for_column(port.term_core.frame.Style.plain(), a, cur_col, cur_shape, row.selection, policy), a, b - a)
             }
             k += 1u64
         }

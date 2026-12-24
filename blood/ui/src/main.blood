@@ -348,7 +348,16 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             }
             i += 1u64
         }
-        // Text layer.
+        // Text layer: cell-grid painting (upstream pkg/ui/terminal/render.blood
+        // rn_emit_row model). Each row is a fixed-size clipped group; every
+        // segment paints with `paint_rect` (bg, underline) and `paint_text`
+        // marks at x = column × cell_width — NEVER cumulative shaped width —
+        // so a fallback-face glyph (Nerd Font icon) may overflow its cell but
+        // never shifts later columns. Within a group, rect marks paint before
+        // text marks (gpu/encode.blood sidecar order).
+        let row_w = s.frame.columns.to_f32() * m.cell_width
+        let clip_st = v.style(ui.Style { clip_children: true })
+        let ul = port.ui.term_view.underline_geometry(m.cell_height)
         v.col("term", ui.Box {
             style: root_style,
             w: .Fill,
@@ -361,39 +370,51 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                 let segs = port.ui.term_view.row_segments_with_policy(row, s.frame.columns, s.frame.cursor, r, s.mouse_policy)
                 let row_key = "row"
                 std.text.push_u64(mut row_key, r)
-                v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
-                    let i2 = 0u64
-                    let ul = port.ui.term_view.underline_geometry(m.cell_height)
-                    while i2 < segs.len() {
-                        let seg = segs[i2]
-                        let face = port.ui.term_view.face_for_style(seg.style, s.face, s.bold_face)
-                        let seg_style = v.style(port.ui.term_view.style_to_ui_sized(seg.style, face, ap.font_size))
-                        let seg_key = "seg"
-                        std.text.push_u64(mut seg_key, i2)
-                        if seg.style.underline {
-                            // pkg/ui ui.Style has no underline decoration: draw the
-                            // text in a stack and a proportional underline rect
-                            // below it (geometry from the measured cell height).
-                            let cells = port.ui.term_view.cell_count(seg.text)
-                            let ul_w = cells.to_f32() * m.cell_width
-                            let ul_key = "ul"
-                            std.text.push_u64(mut ul_key, i2)
-                            v.stack(seg_key, ui.Box { w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
-                                v.text("t", seg.text, seg_style)
-                                let ul_style = v.style(ui.Style {
-                                    bg: .Some(port.ui.term_view.rgb_to_ui(seg.style.fg)),
-                                    pad: ui.Insets { left: 0.0, top: ul.y, right: 0.0, bottom: 0.0, specified: true },
-                                })
-                                v.rect(ul_key, ui.Box {
-                                    w: .Fixed { pt: ul_w },
-                                    h: .Fixed { pt: ul.thickness },
-                                    style: ul_style,
+                v.col(row_key, ui.Box { w: .Fixed { pt: row_w }, h: .Fixed { pt: m.cell_height }, gap: 0.0, style: clip_st }) { mut v =>
+                    v.stack("r", ui.Box { w: .Fixed { pt: row_w }, h: .Fixed { pt: m.cell_height }, gap: 0.0, style: clip_st }) { mut v =>
+                        // Backgrounds: one cell-span rect per segment (also
+                        // covers selection highlight and the cursor cell).
+                        let i2 = 0u64
+                        while i2 < segs.len() {
+                            let seg = segs[i2]
+                            let p = port.ui.term_view.segment_placement(seg.col, seg.cols, m.cell_width)
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(p.x, 0.0, p.w, m.cell_height),
+                                fill: port.ui.term_view.rgb_to_ui(seg.style.bg),
+                            })
+                            i2 += 1u64
+                        }
+                        // Underlines: a proportional rect under the glyphs
+                        // (rect marks precede text marks in a group); width
+                        // from the segment's frame cells, not char count.
+                        let i2 = 0u64
+                        while i2 < segs.len() {
+                            let seg = segs[i2]
+                            if seg.style.underline {
+                                let p = port.ui.term_view.segment_placement(seg.col, seg.cols, m.cell_width)
+                                let _ = v.paint_rect(ui.PaintRect {
+                                    at: ui.Rect.new(p.x, ul.y, p.w, ul.thickness),
+                                    fill: port.ui.term_view.rgb_to_ui(seg.style.fg),
                                 })
                             }
-                        } else {
-                            v.text(seg_key, seg.text, seg_style)
+                            i2 += 1u64
                         }
-                        i2 += 1u64
+                        // Text: painted at the segment's cell x; a glyph may
+                        // overflow its span visually (alloc adds two cells of
+                        // slack, like upstream rn_emit_text_at) but the next
+                        // segment's x never depends on shaped widths.
+                        let i2 = 0u64
+                        while i2 < segs.len() {
+                            let seg = segs[i2]
+                            let face = port.ui.term_view.face_for_style(seg.style, s.face, s.bold_face)
+                            let p = port.ui.term_view.segment_placement(seg.col, seg.cols, m.cell_width)
+                            let _ = v.paint_text(seg.text, ui.PaintText {
+                                at: ui.Rect.new(p.x, 0.0, p.w + m.cell_width * 2.0, m.cell_height),
+                                color: port.ui.term_view.rgb_to_ui(seg.style.fg),
+                                font: ui.Font.sized(ap.font_size, face),
+                            })
+                            i2 += 1u64
+                        }
                     }
                 }
                 r += 1u64
