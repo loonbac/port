@@ -703,3 +703,27 @@ test "row_signature_tracks_every_segment_input" (seed: u64, mut t: std.Tape) {
     policy2.highlight_opacity = 0.9
     assert port.ui.term_view.row_signature(row, 10u64, .None, 0u64, policy2) != base
 }
+
+test "hud_bytes_formats_mib_kib_and_bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.term_view.hud_bytes(0u64) == "0 B"
+    assert port.ui.term_view.hud_bytes(512u64) == "512 B"
+    assert port.ui.term_view.hud_bytes(1024u64) == "1.0 KiB"
+    assert port.ui.term_view.hud_bytes(1536u64) == "1.5 KiB"
+    assert port.ui.term_view.hud_bytes(1048576u64) == "1.0 MiB"
+    assert port.ui.term_view.hud_bytes(1572864u64) == "1.5 MiB"
+}
+
+test "hud_lines_match_rust_paint_debug_format" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let stats = port.term_core.overlay.Stats { columns: 190u64, rows: 54u64, pending_bytes: 2048u64, dropped_bytes: 0u64, images: 2u64, scrollback: 12345u64, alternate: true }
+    let lines = port.ui.term_view.hud_lines(stats)
+    assert lines.len() == 5u64
+    assert lines[0] == "grid 190x54"
+    assert lines[1] == "pending 2.0 KiB"
+    assert lines[2] == "dropped 0 B"
+    assert lines[3] == "images 2"
+    assert lines[4] == "scroll 12345 alt"
+}

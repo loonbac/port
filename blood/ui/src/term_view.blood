@@ -196,6 +196,63 @@ priv fn sig_mix(h: u64, v: u64) -> u64 {
     std.u64.wrapping_mul(h ^ v, 1099511628211u64)
 }
 
+/// Byte-count format for the debug HUD (`1.5 MiB`, `512 B`), matching the
+/// Rust PORT paint_debug format.
+pub fn hud_bytes(value: u64) -> str {
+    let kib: u64 = 1024u64
+    let mib: u64 = 1048576u64
+    if value >= mib {
+        let whole = value / mib
+        let tenth = (value % mib) * 10u64 / mib
+        let out = ""
+        std.text.push_u64(mut out, whole)
+        out.push(".")
+        std.text.push_u64(mut out, tenth)
+        out.push(" MiB")
+        return out
+    }
+    if value >= kib {
+        let whole = value / kib
+        let tenth = (value % kib) * 10u64 / kib
+        let out = ""
+        std.text.push_u64(mut out, whole)
+        out.push(".")
+        std.text.push_u64(mut out, tenth)
+        out.push(" KiB")
+        return out
+    }
+    let out = ""
+    std.text.push_u64(mut out, value)
+    out.push(" B")
+    out
+}
+
+/// The five HUD lines for OSC 556 overlay stats (Rust paint_debug format).
+pub fn hud_lines(stats: port.term_core.overlay.Stats) -> Vec<str> {
+    let lines: Vec<str> = []
+    let l0 = "grid "
+    std.text.push_u64(mut l0, stats.columns)
+    l0.push("x")
+    std.text.push_u64(mut l0, stats.rows)
+    lines.push(l0)
+    let l1 = "pending "
+    l1.push(hud_bytes(stats.pending_bytes))
+    lines.push(l1)
+    let l2 = "dropped "
+    l2.push(hud_bytes(stats.dropped_bytes))
+    lines.push(l2)
+    let l3 = "images "
+    std.text.push_u64(mut l3, stats.images)
+    lines.push(l3)
+    let l4 = "scroll "
+    std.text.push_u64(mut l4, stats.scrollback)
+    if stats.alternate {
+        l4.push(" alt")
+    }
+    lines.push(l4)
+    lines
+}
+
 /// FNV-1a signature over every input `row_segments_with_policy` reads:
 /// run texts/styles/widths, columns, cursor cell on this row, selection
 /// span, and the policy's highlight inputs. Equal signatures must yield

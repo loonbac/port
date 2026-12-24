@@ -496,6 +496,48 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             }
             j += 1u64
         }
+        // Debug overlay (OSC 556): grid lines + HUD, painted last.
+        if s.frame.debug.flags.any() {
+            let dbg = s.frame.debug
+            v.stack("dbg", ui.Box { w: .Fixed { pt: row_w }, h: .Fixed { pt: m.cell_height * s.frame.rows.len().to_f32() }, gap: 0.0, style: clip_st }) { mut v =>
+            if dbg.flags.grid {
+                let line_fill = ui.Color.srgb(0x3a, 0x3a, 0x46, 0.7)
+                let gc = 0u64
+                while gc <= s.frame.columns {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(m.cell_width * gc.to_f32(), 0.0, 1.0, m.cell_height * s.frame.rows.len().to_f32()), fill: line_fill })
+                    gc += 1u64
+                }
+                let gr = 0u64
+                while gr <= s.frame.rows.len() {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, m.cell_height * gr.to_f32(), row_w, 1.0), fill: line_fill })
+                    gr += 1u64
+                }
+            }
+            if dbg.flags.hud {
+                let lines = port.ui.term_view.hud_lines(dbg.stats)
+                let widest = lines[0].len()
+                for line in lines {
+                    if line.len() > widest {
+                        widest = line.len()
+                    }
+                }
+                let pad = 6.0f32
+                let box_w = widest.to_f32() * m.cell_width + pad * 2.0
+                let box_h = m.cell_height * lines.len().to_f32() + pad * 2.0
+                let box_x = row_w - box_w - pad
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box_x, pad, box_w, box_h), fill: ui.Color.srgb(0x10, 0x10, 0x18, 0.85) })
+                let li = 0u64
+                while li < lines.len() {
+                    let _ = v.paint_text(lines[li], ui.PaintText {
+                        at: ui.Rect.new(box_x + pad, pad + pad + m.cell_height * li.to_f32(), box_w - pad * 2.0, m.cell_height),
+                        color: ui.Color.srgb(0xff, 0xff, 0xff, 1.0),
+                        font: ui.Font.sized(ap.font_size, s.face),
+                    })
+                    li += 1u64
+                }
+            }
+            }
+        }
     }
 }
 
