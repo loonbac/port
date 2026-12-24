@@ -6,24 +6,26 @@
 //!   exits 0/1 exactly like `blood/app/src/main.blood`; `.RunTerminal` opens
 //!   the window.
 //! - Terminal state: one `port.term_core.session.SessionManager` (PTY + VT +
-//!   frame) lives in a `std.hot` box handle because `ui.app.run` requires
-//!   `S: Storable` and a linear manager cannot be moved through the runner.
-//!   The handle is a plain `u64`; the box is consumed with `box_into_inner`
-//!   and `SessionManager.close_all()` on every exit path.
+//!   frame) lives in a `std.hot` box handle; the handle is a plain `u64` and
+//!   the box is consumed with `box_into_inner` and `SessionManager.close_all()`
+//!   on every exit path.
 //! - Draw: `draw(state, mut v)` is pure and renders the cached active-session
 //!   `Frame` as one `v.row` per terminal row, one `v.text` per styled segment
 //!   (per-run styles from `term_view.row_segments`, cursor cell swapped/marked,
 //!   plain-styled spacer padded to `frame.columns`).
-//! - Input: a root `View.on_input` handler packs keys as `Msg.Key(u32)`, text
-//!   as `Msg.Text(str)`, wheel as `Msg.Wheel(i64)` (sign flipped to terminal
-//!   scroll: positive = up into history), and pointer press/move/release as
-//!   `Msg.SelectStart/SelectUpdate/SelectEnd` (1-based cell from
-//!   `term_view.pointer_cell`). `on` decodes keys with `port.term_core.input.encode`
-//!   and writes them to the active session, scrolls via `SessionManager.wheel`,
-//!   and drives `SessionManager.select_start/select_update/selected_text`.
-//!   Gap vs bterm: `pkg/ui/terminal` is not used, so there is no IME preedit/commit,
-//!   mouse reporting, or clipboard copy (selection text is read but not copied:
-//!   `Window.clipboard_write` needs a `ui.Window` handle `update` does not receive).
+//! - Input (L32): the window runs the direct bterm-style loop (`Window.open`
+//!   + `Scene.open` + `poll_window`), not `ui.app.Runner`: `routes.blood`
+//!   projects only `.Button | .Scroll` nodes into the Control lane, so a plain
+//!   col never becomes a control and the Runner's focused-control routing
+//!   never delivered `.Input.Key`/`.Text` to the col's `on_input`. Raw host
+//!   events are decoded directly instead: key/text via
+//!   `term_view.key_from_host` -> `port.term_core.input.encode` -> PTY write,
+//!   wheel via `term_view.wheel_lines`, and pointer press/move/release drive
+//!   `SessionManager.select_start/select_update/selected_text` with the
+//!   release copied to the clipboard via `Window.clipboard_write`. The PTY is
+//!   pumped on a ~16 ms clock; each loop pass steps and presents the scene.
+//!   Gap vs bterm: `pkg/ui/terminal` is not used, so there is no IME preedit
+//!   and no mouse reporting to the PTY (mouse only drives local selection).
 
 namespace port.ui.main
 
@@ -41,8 +43,11 @@ pub enum Msg {
     Quit
 }
 
-/// Runner state. Only the box handle and the cached frame cross into
-/// `ui.app.run`; `SessionManager` itself stays in the hot box.
+/// PTY pump cadence: the frame refresh that feeds the VT from the PTY.
+priv const PUMP_INTERVAL_NS: u64 = 16_000_000u64
+
+/// Loop state. Only the box handle and the cached frame cross into the scene
+/// callbacks; `SessionManager` itself stays in the hot box.
 pub struct AppState {
     session: u64
     frame: port.term_core.frame.Frame
@@ -53,10 +58,15 @@ priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
     port.term_core.pty.PtyConfig.default()
 }
 
-/// Terminal cell under a pointer event, using the shared metrics and padding.
-priv fn cell_at(e: ui.InputEvent) -> port.term_core.session_selection.CellPos {
+/// Terminal cell under a logical point, using the shared metrics and padding.
+priv fn cell_at_xy(x: f32, y: f32) -> port.term_core.session_selection.CellPos {
     let m = port.app.metrics.Metrics.new(port.ui.term_view.FONT_SIZE_PT, port.ui.term_view.PAD_PT)
-    port.ui.term_view.pointer_cell(e.x, e.y, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+    port.ui.term_view.pointer_cell(x, y, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+}
+
+/// Terminal cell under a scene input event.
+priv fn cell_at(e: ui.InputEvent) -> port.term_core.session_selection.CellPos {
+    cell_at_xy(e.x, e.y)
 }
 
 /// Root `View.on_input` handler: turns focused key/text events into `Msg.Key`,
@@ -140,12 +150,11 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             r += 1u64
         }
     }
-    // Register the terminal node as a press control (focusable) and as an input
-    // handler. on_click makes it a control so Cmds.focus/Effect.Focus and
-    // focused_input_target() can resolve it; on_input captures keys/text/wheel
-    // and pointer selection. Without the control, focused_input_target() only
-    // matches controls or offscreen focused_input, so keys never route to the
-    // col and Tick-driven cmds.focus(ui.key("term")) is a no-op.
+    // on_input keeps the scene-routed pointer/wheel handler for inputs that do
+    // reach the view tree; keys do NOT route through it (a col never becomes a
+    // control, so the runner's focused-control routing never fired — see the
+    // module header). The direct loop decodes raw host events instead. on_click
+    // marks the node a press control so pointer presses still capture here.
     v.on_click(Msg.Tick)
     v.on_input(|move e| on_term_input(move e))
 }
@@ -158,8 +167,7 @@ priv fn refresh_frame(session: u64) -> port.term_core.frame.Frame needs { pty.Pt
     frame
 }
 
-priv fn send_key(session: u64, packed: u32) needs { pty.PtySys, std.os.Libc } {
-    let .Some(core_key) = port.ui.term_view.core_key_from_packed(packed) else { return }
+priv fn send_key(session: u64, core_key: port.term_core.input.Key) needs { pty.PtySys, std.os.Libc } {
     let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
     let mode = mgr.cursor_key_mode()
     if port.term_core.input.encode(core_key, mode) is .Some(bytes) {
@@ -194,21 +202,24 @@ priv fn select_end(session: u64) -> str {
     text
 }
 
-priv fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     match move msg {
         .Tick => {
             s.frame = refresh_frame(s.session)
-            cmds.focus(ui.key("term"))
         }
         .Key(packed) => {
-            send_key(s.session, packed)
+            if port.ui.term_view.core_key_from_packed(packed) is .Some(core_key) {
+                send_key(s.session, core_key)
+            }
             s.frame = refresh_frame(s.session)
         }
         .Text(text) => {
             let packed_keys: Vec<u32> = []
             port.ui.term_view.pack_text_into(mut packed_keys, text, ui.Mods {})
             for i in 0..packed_keys.len() {
-                send_key(s.session, packed_keys[i])
+                if port.ui.term_view.core_key_from_packed(packed_keys[i]) is .Some(core_key) {
+                    send_key(s.session, core_key)
+                }
             }
             s.frame = refresh_frame(s.session)
         }
@@ -230,15 +241,15 @@ priv fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { pty.P
         .SelectEnd => {
             if s.dragging {
                 s.dragging = false
-                // Clipboard write needs `ui.WindowHost` and a window handle,
-                // which `update` does not receive; the selected text is read
-                // here and the copy is deferred until the runner exposes one.
+                // The direct loop copies on release via Window.clipboard_write;
+                // scene-routed ends read the text only.
                 let _ = select_end(s.session)
                 s.frame = refresh_frame(s.session)
             }
         }
         .Quit => cmds.quit()
     }
+    cmds
 }
 
 priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
@@ -270,9 +281,87 @@ priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     code
 }
 
-/// Drives the pkg/ui runner: the shell declares the window and a 16 ms timer
-/// (`Msg.Tick`) that pumps the PTY; `on` refreshes the cached frame and sends
-/// keystrokes to the active session. Returns 2 when the window cannot open.
+/// Decodes one raw host event into PTY input / selection / resize, bypassing
+/// the scene's focused-control routing (a plain col never becomes a control,
+/// so key/text must be decoded from the HostEvent directly). `sh` is used for
+/// the clipboard copy on selection release.
+priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, sh: ui.Window) needs { std.sys.Env, std.sys.Fs, std.os.Libc, pty.PtySys, ui.WindowHost } {
+    if ev.kind == ui.engine.EV_RESIZE {
+        let w = ev.a.to_f32() / 16.0
+        let h = ev.b.to_f32() / 16.0
+        scene.input_with(mut s, ui.Input.Resize { width: w, height: h }, draw, on)
+        let grid = port.ui.term_view.grid_for_window(w, h)
+        let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
+        let _ = try { mgr.resize(grid)?; true } catch { _ => false }
+        std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
+        s.frame = refresh_frame(s.session)
+        return
+    }
+    if ev.kind == ui.engine.EV_KEY {
+        if port.ui.term_view.key_from_host(ui.engine.EV_KEY, ev.mods, ev.a, ev.b) is .Some(core_key) {
+            send_key(s.session, core_key)
+            s.frame = refresh_frame(s.session)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_TEXT {
+        if port.ui.term_view.key_from_host(ui.engine.EV_TEXT, ev.mods, 0, ev.b) is .Some(core_key) {
+            send_key(s.session, core_key)
+            s.frame = refresh_frame(s.session)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_COMMIT {
+        // IME commit: `mods` is a flag word (COMMIT_COMPOSED/MOD_REPEAT), not
+        // modifier bits, so it is not passed through.
+        if port.ui.term_view.key_from_host(ui.engine.EV_TEXT, 0u32, 0, ev.b) is .Some(core_key) {
+            send_key(s.session, core_key)
+            s.frame = refresh_frame(s.session)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_DOWN {
+        // `mods` bits 16..17 carry the button (0 = Left).
+        let btn = (ev.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
+        if btn == 0u32 {
+            let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+            s.dragging = true
+            select_start(s.session, cell.column, cell.row)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_MOVE {
+        if s.dragging {
+            let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+            select_update(s.session, cell.column, cell.row)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_UP {
+        let btn = (ev.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
+        if btn == 0u32 {
+            if s.dragging {
+                s.dragging = false
+                let text = select_end(s.session)
+                if text.len() > 0u64 {
+                    let _ = ui.Window.clipboard_write(sh, text)
+                }
+            }
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        // Content-motion sign: +b is content down, the terminal wants the flip.
+        let dy = 0.0 - ev.b.to_f32() / 16.0
+        let lines = port.ui.term_view.wheel_lines(dy)
+        if lines != 0i64 {
+            send_wheel(s.session, lines)
+            s.frame = refresh_frame(s.session)
+        }
+        return
+    }
+}
+
 /// Loads the native font config from the default PORT config file.
 /// Missing file or missing section falls back to defaults (no hard failure).
 priv fn load_font() -> port.plugin_api.native.Font needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -290,43 +379,78 @@ priv fn load_font() -> port.plugin_api.native.Font needs { std.sys.Env, std.sys.
     }
 }
 
+/// Drives the window directly (bterm-style, no `ui.app.Runner`): poll host
+/// events, decode keys/text/wheel/pointer into the PTY or selection, pump the
+/// PTY every ~16 ms, and step+present the scene. Returns 2 when the window
+/// cannot open. Binds the configured font family to FACE_MONO and the first
+/// configured fallback to the Nerd-fallback slot 255 (see the vendored
+/// `linux/text_linux.c` patch) plus the inert FACE_USER binding.
 priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
-    defer r.close()
-    r.set_idle_wait_ms(16u64)
     let font = load_font()
     let family = match font.family {
         .Some(f) => f.clone(),
         .None => port.plugin_api.native.DEFAULT_FAMILY.clone(),
     }
-    r.font(ui.FACE_MONO, family, 0u8)
+    let sh = ui.Window.open(port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H, "PORT", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        return 2u8
+    }
+    defer sh.close()
+    let _ = sh.font(ui.FACE_MONO, family, 0u8)
     if font.fallbacks is .Some(fallbacks) {
-        if fallbacks.len() > 0 {
-            r.font(ui.FACE_USER, fallbacks[0].clone(), 0u8)
+        if fallbacks.len() > 0u64 {
+            let _ = sh.font(ui.FACE_USER, fallbacks[0].clone(), 0u8)
+            let _ = sh.font(255u8, fallbacks[0].clone(), 0u8)
         }
     }
-    let code = 0u8
-    let first = true
+    let scene = ui.Scene.open<Msg>(512u64, port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H)
+    defer scene.close()
+    // First frame before the first poll so the window never shows empty.
+    state.frame = refresh_frame(state.session)
+    scene.invalidate()
+    let kind0 = scene.step_host_with(state, mut sh, draw)
+    let _ = sh.present(mut scene, kind0, scene.wants_frame())
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+    let last_tick_ns: u64 = std.sys.Clock.now()
     let running = true
     while running {
-        running = r.next(
-            mut state,
-            { _s, mut sh => {
-                sh.window(ui.app.MAIN, "PORT", port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H)
-                sh.every("tick", std.time.millis(16), Msg.Tick)
-            } },
-            { _w, s, mut v => draw(s, mut v) },
-            on,
-        )
-        if first {
-            first = false
-            if !r.is_open(ui.app.MAIN) {
-                code = 2u8
-                break
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ns: u64 = now_ns - last_tick_ns
+        let wait_ms: u64 = if elapsed_ns >= PUMP_INTERVAL_NS {
+            0u64
+        } else {
+            let rem_ns: u64 = PUMP_INTERVAL_NS - elapsed_ns
+            let rem_ms: u64 = (rem_ns + 999_999u64) / 1_000_000u64
+            if rem_ms > 16u64 { 16u64 } else { rem_ms }
+        }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        let count: u64 = sh.poll_window(wait_ms, mut into, mut scene, ui.OutlineText {})
+        let i: u64 = 0
+        while i < count {
+            let ev = ev_buf.get(i)
+            if ev.kind == ui.engine.EV_QUIT {
+                running = false
+            } else {
+                handle_host_event(mut state, ev, mut scene, sh)
             }
+            i += 1u64
+        }
+        if !running {
+            break
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns - last_tick_ns >= PUMP_INTERVAL_NS {
+            last_tick_ns = now_ns
+            state.frame = refresh_frame(state.session)
+            scene.invalidate()
+        }
+        let kind = scene.step_host_with(state, mut sh, draw)
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
         }
     }
-    code
+    0u8
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Host } {

@@ -372,6 +372,11 @@ static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
                 struct xkb_keymap *map = NULL;
                 if (memchr(str, '\0', (size_t)size) != NULL) {
                     map = xkb_keymap_new_from_string(s->xkb_ctx, str, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+                } else {
+                    // Some compositors (e.g. niri) map the keymap without a trailing NUL byte;
+                    // refusing it left xkb_st unset and silently dropped every key press. Read
+                    // the exact byte range instead of requiring a terminated string.
+                    map = xkb_keymap_new_from_buffer(s->xkb_ctx, str, (size_t)size, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
                 }
                 munmap(str, size);
                 if (map) {

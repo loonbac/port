@@ -225,6 +225,10 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     }
     t->atlas_full = true;
     t->faces[face] = found;
+    // PORT (blood/ui): slot 255 is the app-registered Nerd-glyph fallback; aim the single
+    // text fallback face at it too. Guarded on found.set so a failed lookup never clobbers
+    // the working DejaVu/Noto default fallback with an unset face.
+    if (face == 255u && found.set) t->fallback = found;
     return found.set;
 }
 
