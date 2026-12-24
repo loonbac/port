@@ -417,10 +417,12 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                         while i2 < segs.len() {
                             let seg = segs[i2]
                             let p = port.ui.term_view.segment_placement(seg.col, seg.cols, m.cell_width)
-                            let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(p.x, 0.0, p.w, m.cell_height),
-                                fill: port.ui.term_view.rgb_to_ui(seg.style.bg),
-                            })
+                            if seg.style.bg != ap.background {
+                                let _ = v.paint_rect(ui.PaintRect {
+                                    at: ui.Rect.new(p.x, 0.0, p.w, m.cell_height),
+                                    fill: port.ui.term_view.rgb_to_ui(seg.style.bg),
+                                })
+                            }
                             i2 += 1u64
                         }
                         // Underlines: a proportional rect under the glyphs
@@ -1146,6 +1148,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
     let last_tick_ns: u64 = std.sys.Clock.now()
     let pump_interval_ns = PUMP_INTERVAL_NS
     let pump_saturated = false
+    let last_present_ns = 0u64
     let running = true
     while running {
         let now_ns: u64 = std.sys.Clock.now()
@@ -1232,10 +1235,19 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                 }
             }
         }
-        sync_frame_images(mut sh, mut state)
-        let kind = scene.step_host_with(state, mut sh, draw)
-        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
-            let _ = sh.present(mut scene, kind, scene.wants_frame())
+        // Present at most every ~8ms unless host events arrived this
+        // iteration (input/resize always present immediately): during
+        // floods the display cannot show intermediate frames anyway,
+        // and each step re-encodes every mark.
+        let now_step_ns: u64 = std.sys.Clock.now()
+        let present_due = last_present_ns == 0u64 || now_step_ns - last_present_ns >= 8_000_000u64 || count > 0u64
+        if present_due {
+            sync_frame_images(mut sh, mut state)
+            let kind = scene.step_host_with(state, mut sh, draw)
+            if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+            }
+            last_present_ns = std.sys.Clock.now()
         }
     }
     0u8
