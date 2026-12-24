@@ -50,13 +50,17 @@ jobs:
           # `decode_png` (enlaza contra pkg/ui) y para que el binario de humo
           # pueda cargarse si alguna vez se ejecuta algo más que `--version`.
           # Ubuntu 24.04 trae clang 18: no soporta `#embed` (C23) que usa
-          # `pkg/ui/linux/shaders_wgsl.h`; los pasos de Blood corren bajo
-          # `nix shell nixpkgs#clang` (21) más abajo.
+          # `pkg/ui/linux/shaders_wgsl.h`; se instala clang 20 de apt.llvm.org.
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ca-certificates curl nix-bin \
+            clang-20 lld-20 ca-certificates curl \
             libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 \
             libxcb1 libxcb-xkb1 libxcb-randr0 \
             libharfbuzz0b libfreetype6 libfontconfig1 libvulkan1
+          sudo ln -sf "$(command -v clang-20)" /usr/local/bin/clang
+          sudo ln -sf "$(command -v ld.lld-20)" /usr/local/bin/ld.lld
 
       - name: Instalar Blood 0.0.19
         run: |
@@ -78,17 +82,20 @@ jobs:
       - name: Validar workspace Blood
         run: |
           set -euo pipefail
-          nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#clang nixpkgs#lld -c bash -c '
-            export BLOOD_CC="$(command -v clang)"
-            cd blood
-            blood pkg lock
-            blood pkg fetch
-            blood check
-            blood test
-          '
+          export BLOOD_CC="$(command -v clang-20)"
+          export PATH="$HOME/.local/blood:$PATH"
+          cd blood
+          blood pkg lock
+          blood pkg fetch
+          blood check
+          blood test
 
       - name: Compilar y probar binario de humo
         run: |
           set -euo pipefail
-          nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#clang nixpkgs#lld -c bash scripts/build-blood.sh /tmp/port-blood-smoke
+          export BLOOD_CC="$(command -v clang-20)"
+          export PATH="$HOME/.local/blood:$PATH"
+          sudo ln -sf "$(command -v clang-20)" /usr/local/bin/clang
+          sudo ln -sf "$(command -v ld.lld-20)" /usr/local/bin/ld.lld
+          bash scripts/build-blood.sh /tmp/port-blood-smoke
           LD_LIBRARY_PATH="$GITHUB_WORKSPACE/blood/vendor/ui/pkg/ui/linux/third_party/libs" /tmp/port-blood-smoke --version
