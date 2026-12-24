@@ -660,6 +660,25 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
     uint64_t ts = mono_ns();
     if (compose_key(s, sym, mods, is_repeat, ts)) return;
+    // PORT patch: both-shifts chord -> synthetic EV_KEY (a=0xF8FE) the
+    // application can bind (plugin menu). Any intervening non-shift key
+    // press breaks the chord; repeats never re-fire it.
+    {
+        bool is_sl = sym == XKB_KEY_Shift_L;
+        bool is_sr = sym == XKB_KEY_Shift_R;
+        if (is_sl) s->shift_l_seen = true;
+        if (is_sr) s->shift_r_seen = true;
+        if (s->shift_l_seen && s->shift_r_seen && !is_repeat) {
+            s->shift_l_seen = false;
+            s->shift_r_seen = false;
+            push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = 0xF8FE, .t_ns = ts });
+            return;
+        }
+        if (!is_sl && !is_sr) {
+            s->shift_l_seen = false;
+            s->shift_r_seen = false;
+        }
+    }
     int32_t named = named_key_code(sym);
     // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
     // and nowhere else.
