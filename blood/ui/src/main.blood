@@ -574,12 +574,12 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                     for cmd in cmds {
                         match cmd {
                             .Rect { x, y, w, h, color } => {
-                                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ui.Color.srgb(port.hot_plugins.paint.red_of(color), port.hot_plugins.paint.green_of(color), port.hot_plugins.paint.blue_of(color), port.hot_plugins.paint.alpha_of(color)) })
+                                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + port.ui.term_view.PAD_PT, y + port.ui.term_view.PAD_PT, w, h), fill: ui.Color.srgb(port.hot_plugins.paint.red_of(color), port.hot_plugins.paint.green_of(color), port.hot_plugins.paint.blue_of(color), port.hot_plugins.paint.alpha_of(color)) })
                             }
                             .Text { x, y, text, color } => {
                                 let tw = (text.len() + 2u64).to_f32() * m.cell_width
                                 let _ = v.paint_text(text, ui.PaintText {
-                                    at: ui.Rect.new(x, y, tw, m.cell_height),
+                                    at: ui.Rect.new(x + port.ui.term_view.PAD_PT, y + port.ui.term_view.PAD_PT, tw, m.cell_height),
                                     color: ui.Color.srgb(port.hot_plugins.paint.red_of(color), port.hot_plugins.paint.green_of(color), port.hot_plugins.paint.blue_of(color), port.hot_plugins.paint.alpha_of(color)),
                                     font: ui.Font.sized(ap.font_size, s.face),
                                 })
