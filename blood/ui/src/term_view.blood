@@ -340,6 +340,58 @@ pub fn pack_text_into(mut out: Vec<u32>, text: str, mods: ui.Mods) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Image placement helpers (T6 polish slice 2)
+// ---------------------------------------------------------------------------
+
+/// Placement of one frame image in logical points relative to the terminal node origin.
+@derive(Eq, Copy)
+pub struct ImageRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// True when an image belongs to the behind-text layer (kitty z < 0).
+pub fn image_is_behind(z: i32) -> bool {
+    z < 0
+}
+
+/// Logical-point rectangle for a placed image, anchored at the grid origin
+/// (padding + column/row * cell metrics). Negative rows are preserved so the
+/// view can clip them.
+pub fn image_rect(column: u64, row: i32, columns: u64, rows: u64, pad_pt: f32, cell_w: f32, cell_h: f32) -> port.ui.term_view.ImageRect {
+    let x = pad_pt + (column.to_f32() * cell_w)
+    let y = pad_pt + (row.to_f32() * cell_h)
+    let w = columns.to_f32() * cell_w
+    let h = rows.to_f32() * cell_h
+    port.ui.term_view.ImageRect { x, y, w, h }
+}
+
+/// FNV-1a mix step for a u64 value.
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    std.u64.wrapping_mul(x, 1099511628211u64)
+}
+
+/// Stable-ish content hash for an RGBA image buffer: mixes id, dimensions, byte
+/// length and a sparse sample so unchanged uploads can be skipped.
+pub fn rgba_cache_hash(id: u32, width: u64, height: u64, data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv_mix_u64(h, id.to_u64())
+    h = fnv_mix_u64(h, width)
+    h = fnv_mix_u64(h, height)
+    h = fnv_mix_u64(h, data.len())
+    let step: u64 = if data.len() > 64u64 { data.len() / 64u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < data.len() {
+        h = fnv_mix_u64(h, data[i].to_u64())
+        i += step
+    }
+    h
+}
+
 /// Resolve the configured font family, falling back to `default_name`.
 pub fn resolve_family_name(configured: Option<str>, default_name: str) -> str {
     match configured {

@@ -327,3 +327,41 @@ test "resolve_family_name_prefers_configured" (seed: u64, mut t: std.Tape) {
     assert port.ui.term_view.resolve_family_name(.Some("Obel Mono"), "Default") == "Obel Mono"
     assert port.ui.term_view.resolve_family_name(.None, "FiraCode Nerd Font Mono") == "FiraCode Nerd Font Mono"
 }
+
+test "image_rect_maps_cell_to_logical_points" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let r = port.ui.term_view.image_rect(2u64, 3, 4u64, 2u64, 10.0, 8.0, 16.0)
+    assert r.x == 26.0
+    assert r.y == 58.0
+    assert r.w == 32.0
+    assert r.h == 32.0
+}
+
+test "image_rect_preserves_negative_row_origin" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let r = port.ui.term_view.image_rect(0u64, -2, 1u64, 1u64, 10.0, 8.0, 16.0)
+    assert r.x == 10.0
+    assert r.y == -22.0
+}
+
+test "image_is_behind_only_for_negative_z" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.term_view.image_is_behind(-1)
+    assert !port.ui.term_view.image_is_behind(0)
+    assert !port.ui.term_view.image_is_behind(1)
+}
+
+test "rgba_cache_hash_changes_with_content_and_id" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let a: [u8] = [1u8, 2u8, 3u8, 4u8]
+    let b: [u8] = [1u8, 2u8, 3u8, 5u8]
+    let ha = port.ui.term_view.rgba_cache_hash(7u32, 1u64, 1u64, a[0..4])
+    let hb = port.ui.term_view.rgba_cache_hash(7u32, 1u64, 1u64, b[0..4])
+    let hc = port.ui.term_view.rgba_cache_hash(8u32, 1u64, 1u64, a[0..4])
+    assert ha != hb
+    assert ha != hc
+}

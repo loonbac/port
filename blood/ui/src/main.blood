@@ -46,6 +46,16 @@ pub enum Msg {
 /// PTY pump cadence: the frame refresh that feeds the VT from the PTY.
 priv const PUMP_INTERVAL_NS: u64 = 16_000_000u64
 
+/// Uploaded GPU image keyed by terminal image id.
+@derive(Copy, Eq)
+priv struct CachedImage {
+    image_id: u32
+    hash: u64
+    width: u64
+    height: u64
+    ui_id: ui.ImageId
+}
+
 /// Loop state. Only the box handle and the cached frame cross into the scene
 /// callbacks; `SessionManager` itself stays in the hot box.
 pub struct AppState {
@@ -56,6 +66,7 @@ pub struct AppState {
     // bound, else the system mono slot (`Window.font` only registers faces
     // `ui.FACE_USER` and above, so `ui.FACE_MONO` itself cannot be rebound).
     face: u8
+    images: Vec<CachedImage>
 }
 
 priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
@@ -118,6 +129,58 @@ priv fn on_term_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
     .Pass
 }
 
+priv fn cached_ui_image(images: [CachedImage], image_id: u32, hash: u64, width: u64, height: u64) -> Option<ui.ImageId> {
+    let k = 0u64
+    while k < images.len() {
+        let c = images[k]
+        if c.image_id == image_id && c.hash == hash && c.width == width && c.height == height {
+            return .Some(c.ui_id)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+/// Upload RGBA frame images to the GPU and cache their ui.ImageId by (image id,
+/// content hash). Encoded PNG images are skipped (no pkg/ui PNG decode API).
+priv fn sync_frame_images(mut sh: ui.Window, mut s: AppState) needs { ui.WindowHost } {
+    let next: Vec<CachedImage> = []
+    for i in 0..s.frame.images.len() {
+        let placed = s.frame.images[i]
+        if placed.pixels is .Rgba { width, height, data } {
+            let hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
+            if cached_ui_image(s.images[0..s.images.len()], placed.image, hash, width, height) is .Some(id) {
+                next.push(CachedImage { image_id: placed.image, hash, width, height, ui_id: id })
+            } else {
+                let ui_id = sh.upload_image(data[0..data.len()], width, height)
+                if !ui_id.is_none() {
+                    next.push(CachedImage { image_id: placed.image, hash, width, height, ui_id })
+                }
+            }
+        }
+        // Encoded(Png): no pkg/ui PNG decode API; skip (gap documented in L35).
+    }
+    // Release GPU images no longer referenced by this frame.
+    let k = 0u64
+    while k < s.images.len() {
+        let old = s.images[k]
+        let keep = false
+        let j = 0u64
+        while j < next.len() {
+            let n = next[j]
+            if n.ui_id.raw == old.ui_id.raw {
+                keep = true
+            }
+            j += 1u64
+        }
+        if !keep {
+            sh.release_image(old.ui_id)
+        }
+        k += 1u64
+    }
+    s.images = next
+}
+
 priv fn draw(s: AppState, mut v: ui.View<Msg>) {
     let default_style = port.term_core.frame.Style.plain()
     let bg = port.ui.term_view.rgb_to_ui(default_style.bg)
@@ -128,39 +191,106 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         pad: ui.Insets.all(port.ui.term_view.PAD_PT),
         font: ui.Font.sized(port.ui.term_view.FONT_SIZE_PT, s.face),
     })
-    v.col("term", ui.Box {
-        style: root_style,
-        w: .Fill,
-        h: .Fill,
-        gap: 0.0,
-    }) { mut v =>
-        let r: u64 = 0
-        while r < s.frame.rows.len() {
-            let row = s.frame.rows[r]
-            let segs = port.ui.term_view.row_segments(row, s.frame.columns, s.frame.cursor, r)
-            let row_key = "row"
-            std.text.push_u64(mut row_key, r)
-            v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
-                let i = 0u64
-                while i < segs.len() {
-                    let seg = segs[i]
-                    let seg_style = v.style(port.ui.term_view.style_to_ui(seg.style, s.face))
-                    let seg_key = "seg"
-                    std.text.push_u64(mut seg_key, i)
-                    v.text(seg_key, seg.text, seg_style)
-                    i += 1u64
+    let m = port.app.metrics.Metrics.new(port.ui.term_view.FONT_SIZE_PT, port.ui.term_view.PAD_PT)
+    v.zstack { mut v =>
+        // Behind-text images (z < 0), drawn before the text layer.
+        let i = 0u64
+        while i < s.frame.images.len() {
+            let placed = s.frame.images[i]
+            if port.ui.term_view.image_is_behind(placed.z) {
+                let hash: u64 = 0u64
+                let pw: u64 = 0u64
+                let ph: u64 = 0u64
+                let has_rgba = false
+                if placed.pixels is .Rgba { width, height, data } {
+                    hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
+                    pw = width
+                    ph = height
+                    has_rgba = true
+                }
+                if has_rgba {
+                    if cached_ui_image(s.images[0..s.images.len()], placed.image, hash, pw, ph) is .Some(ui_id) {
+                        let r = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+                        let key = "imgb"
+                        std.text.push_u64(mut key, placed.image.to_u64())
+                        key.push("-")
+                        std.text.push_u64(mut key, placed.placement.to_u64())
+                        let img_style = v.style(ui.Style { pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0, specified: true } })
+                        v.col(key, ui.Box { w: .Fill, h: .Fill, style: img_style }) { mut v =>
+                            let ik = "im"
+                            std.text.push_u64(mut ik, placed.image.to_u64())
+                            v.image(ik, ui.Size { w: r.w, h: r.h }, ui_id)
+                        }
+                    }
                 }
             }
-            r += 1u64
+            i += 1u64
+        }
+        // Text layer.
+        v.col("term", ui.Box {
+            style: root_style,
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+        }) { mut v =>
+            let r: u64 = 0
+            while r < s.frame.rows.len() {
+                let row = s.frame.rows[r]
+                let segs = port.ui.term_view.row_segments(row, s.frame.columns, s.frame.cursor, r)
+                let row_key = "row"
+                std.text.push_u64(mut row_key, r)
+                v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                    let i2 = 0u64
+                    while i2 < segs.len() {
+                        let seg = segs[i2]
+                        let seg_style = v.style(port.ui.term_view.style_to_ui(seg.style, s.face))
+                        let seg_key = "seg"
+                        std.text.push_u64(mut seg_key, i2)
+                        v.text(seg_key, seg.text, seg_style)
+                        i2 += 1u64
+                    }
+                }
+                r += 1u64
+            }
+        }
+        // Attach to the term col (last node before above-image layer) so the
+        // node is a press control and raw host events still route to it.
+        v.on_click(Msg.Tick)
+        v.on_input(|move e| on_term_input(move e))
+        // Above-text images (z >= 0), drawn after the text layer.
+        let j = 0u64
+        while j < s.frame.images.len() {
+            let placed = s.frame.images[j]
+            if !port.ui.term_view.image_is_behind(placed.z) {
+                let hash: u64 = 0u64
+                let pw: u64 = 0u64
+                let ph: u64 = 0u64
+                let has_rgba = false
+                if placed.pixels is .Rgba { width, height, data } {
+                    hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
+                    pw = width
+                    ph = height
+                    has_rgba = true
+                }
+                if has_rgba {
+                    if cached_ui_image(s.images[0..s.images.len()], placed.image, hash, pw, ph) is .Some(ui_id) {
+                        let r2 = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+                        let key = "imgf"
+                        std.text.push_u64(mut key, placed.image.to_u64())
+                        key.push("-")
+                        std.text.push_u64(mut key, placed.placement.to_u64())
+                        let img_style = v.style(ui.Style { pad: ui.Insets { left: r2.x, top: r2.y, right: 0.0, bottom: 0.0, specified: true } })
+                        v.col(key, ui.Box { w: .Fill, h: .Fill, style: img_style }) { mut v =>
+                            let ik = "im"
+                            std.text.push_u64(mut ik, placed.image.to_u64())
+                            v.image(ik, ui.Size { w: r2.w, h: r2.h }, ui_id)
+                        }
+                    }
+                }
+            }
+            j += 1u64
         }
     }
-    // on_input keeps the scene-routed pointer/wheel handler for inputs that do
-    // reach the view tree; keys do NOT route through it (a col never becomes a
-    // control, so the runner's focused-control routing never fired — see the
-    // module header). The direct loop decodes raw host events instead. on_click
-    // marks the node a press control so pointer presses still capture here.
-    v.on_click(Msg.Tick)
-    v.on_input(|move e| on_term_input(move e))
 }
 
 priv fn refresh_frame(session: u64) -> port.term_core.frame.Frame needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
@@ -278,7 +408,7 @@ priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
             return 1u8
         },
     }
-    let state = AppState { session, frame, dragging: false, face: ui.FACE_MONO }
+    let state = AppState { session, frame, dragging: false, face: ui.FACE_MONO, images: [] }
     let code = run_window(mut state)
     let closed = std.hot.box_into_inner<port.term_core.session.SessionManager>(session)
     closed.close_all()
@@ -289,7 +419,7 @@ priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
 /// the scene's focused-control routing (a plain col never becomes a control,
 /// so key/text must be decoded from the HostEvent directly). `sh` is used for
 /// the clipboard copy on selection release.
-priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, sh: ui.Window) needs { std.sys.Env, std.sys.Fs, std.os.Libc, pty.PtySys, ui.WindowHost } {
+priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { std.sys.Env, std.sys.Fs, std.os.Libc, pty.PtySys, ui.WindowHost } {
     if ev.kind == ui.engine.EV_RESIZE {
         let w = ev.a.to_f32() / 16.0
         let h = ev.b.to_f32() / 16.0
@@ -421,6 +551,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, s
     defer scene.close()
     // First frame before the first poll so the window never shows empty.
     state.frame = refresh_frame(state.session)
+    sync_frame_images(mut sh, mut state)
     scene.invalidate()
     let kind0 = scene.step_host_with(state, mut sh, draw)
     let _ = sh.present(mut scene, kind0, scene.wants_frame())
@@ -446,7 +577,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, s
             if ev.kind == ui.engine.EV_QUIT {
                 running = false
             } else {
-                handle_host_event(mut state, ev, mut scene, sh)
+                handle_host_event(mut state, ev, mut scene, mut sh)
             }
             i += 1u64
         }
@@ -459,6 +590,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, s
             state.frame = refresh_frame(state.session)
             scene.invalidate()
         }
+        sync_frame_images(mut sh, mut state)
         let kind = scene.step_host_with(state, mut sh, draw)
         if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
             let _ = sh.present(mut scene, kind, scene.wants_frame())
