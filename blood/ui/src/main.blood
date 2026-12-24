@@ -1556,8 +1556,24 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                 let synced = port.ui.hot_plugins.sync_all(move state.hot, state.hot_dir.clone(), rl.configs, state.host_hash)
                 state.hot = synced
             }
-            // Hot plugin tick hooks (and image mtime reload) before the
-            // pump, so a plugin can mutate its state first.
+        }
+        // Pump every iteration while data is flowing (poll wait is 0
+        // then); housekeeping above stays at the 16ms cadence, so a
+        // busy spin costs only the pump itself, like a reader thread.
+        let rounds = if pump_saturated { 64u64 } else { 8u64 }
+        let pump_status = pump_batch(state.session, rounds)
+        let pumped = pump_status != 0u64
+        pump_saturated = pump_status == 2u64
+        last_pumped = pumped
+        if pumped || appearance_changed {
+            state.frame = frame_only(state.session)
+            sync_title(mut state, mut sh)
+            scene.invalidate()
+        }
+        if full_due {
+            // Hot plugin ticks after the pump+frame rebuild, so plugins
+            // publish paint against the frame being presented this
+            // iteration and see fresh cursor/image state.
             if state.paint_box != 0u64 {
                 let ctx = std.hot.box_take<port.hot_plugins.paint.TickCtx>(state.paint_box)
                 ctx.info = port.hot_plugins.paint.FrameInfo {
@@ -1574,21 +1590,10 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             }
             let hot = port.ui.hot_plugins.tick_all(move state.hot, state.paint_box)
             state.hot = hot
-        }
-        // Pump every iteration while data is flowing (poll wait is 0
-        // then); housekeeping above stays at the 16ms cadence, so a
-        // busy spin costs only the pump itself, like a reader thread.
-        let rounds = if pump_saturated { 64u64 } else { 8u64 }
-        let pump_status = pump_batch(state.session, rounds)
-        let pumped = pump_status != 0u64
-        pump_saturated = pump_status == 2u64
-        last_pumped = pumped
-        if pumped || appearance_changed {
-            state.frame = frame_only(state.session)
-            sync_title(mut state, mut sh)
-            scene.invalidate()
-        }
-        if full_due {
+            if state.paint_box != 0u64 {
+                scene.invalidate()
+            }
+
             // Shell exit: reap exited sessions on the housekeeping
             // cadence; when the last session is gone (typing `exit`),
             // close the window through the same quit path as EV_QUIT
@@ -1611,6 +1616,9 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
         }
         let present_due = last_present_ns == 0u64 || now_step_ns - last_present_ns >= 8_000_000u64 || count > 0u64 || cmds_pending || trail_pending
         if present_due {
+            if cmds_pending || trail_pending {
+                scene.invalidate()
+            }
             sync_frame_images(mut sh, mut state)
             let kind = scene.step_host_with(state, mut sh, draw)
             if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
