@@ -700,11 +700,16 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-/// Rebuild the menu item list from the hot-plugins directory + config.
+/// Rebuild the menu item list from the hot-plugins directory, the installed
+/// registry manifests and the config: the unified plugin menu. One plugin
+/// type — any plugin may be hot, registry, or both; the union is
+/// deduplicated by id (hot row first) and ●/○ reads the same `enabled`
+/// blocks the hot gate uses. Config blocks without a plugin anywhere are
+/// not rows.
 priv fn menu_refresh(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
-    let items: Vec<MenuItem> = []
     let content = try { std.sys.Fs.read_text(port.plugin_api.config.ConfigFile.default_path())? } catch { _ => "" }
     let configs = port.plugin_api.config.ConfigFile.parse(content)
+    let hot_rows: Vec<port.ui.registry_wire.MenuRow> = []
     for c in port.ui.hot_plugins.scan_images(s.hot_dir.clone()) {
         let leaf = ""
         {
@@ -720,22 +725,23 @@ priv fn menu_refresh(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
             }
             leaf = path[slash..path.len()].clone()
         }
-        items.push(MenuItem { id: c.id.clone(), enabled: port.plugin_api.config.ConfigFile.is_enabled(configs, c.id.clone()), action: 0u8, source: "".clone(), file: leaf, sidecar: "".clone() })
+        hot_rows.push(port.ui.registry_wire.MenuRow { id: c.id.clone(), enabled: false, action: 0u8, source: "".clone(), file: leaf, sidecar: "".clone() })
     }
+    let manifest_ids: Vec<str> = []
+    for m in port.plugin_api.host.installed() {
+        manifest_ids.push(m.id.clone())
+    }
+    let market_rows: Vec<port.ui.registry_wire.MenuRow> = []
     for src in port.ui.marketplace.sources(configs) {
         for entry in port.ui.marketplace.read_manifest(src.name.clone()) {
-            let installed = false
-            for it in items {
-                if it.id == entry.id {
-                    installed = true
-                }
-            }
-            if !installed {
-                items.push(MenuItem { id: entry.id.clone(), enabled: false, action: 1u8, source: src.name.clone(), file: entry.file.clone(), sidecar: entry.sidecar.clone() })
-            }
+            market_rows.push(port.ui.registry_wire.MenuRow { id: entry.id.clone(), enabled: false, action: 1u8, source: src.name.clone(), file: entry.file.clone(), sidecar: entry.sidecar.clone() })
         }
     }
-    items.push(MenuItem { id: "+ add marketplace...".clone(), enabled: false, action: 2u8, source: "".clone(), file: "".clone(), sidecar: "".clone() })
+    let rows = port.ui.registry_wire.menu_rows(hot_rows, manifest_ids, market_rows, configs)
+    let items: Vec<MenuItem> = []
+    for r in rows {
+        items.push(MenuItem { id: r.id.clone(), enabled: r.enabled, action: r.action, source: r.source.clone(), file: r.file.clone(), sidecar: r.sidecar.clone() })
+    }
     s.menu_items = items
     if s.menu_items.len() == 0u64 {
         s.menu_sel = 0u64
@@ -756,8 +762,11 @@ priv fn menu_toggle(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
     // Disabling a marketplace-installed module removes its files, so it
     // stays gone across restarts instead of being reinstalled on boot
     // (reinstall is always an explicit Enter on the marketplace row).
+    // Only hot-installed rows carry the image file: a registry-only twin
+    // never has files deleted by the marketplace path (its executable is
+    // not a hot image the menu installed).
     let from_market = false
-    if !enabled && item.action == 0u8 {
+    if !enabled && item.action == 0u8 && item.file.len() > 0u64 {
         let content = try { std.sys.Fs.read_text(port.plugin_api.config.ConfigFile.default_path())? } catch { _ => "" }
         let configs = port.plugin_api.config.ConfigFile.parse(content)
         for src in port.ui.marketplace.sources(configs) {
@@ -1068,9 +1077,12 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             // file changed on disk and re-apply appearance + policy. (The
             // hot dylib tier ticks only on the direct loop: a scene callback
             // cannot capture the `std.mem.Arena` region the loader needs.)
-            if port.ui.registry_wire.reload_tick(s.registry, s.session) is .Some(rl) {
+            // Handles are plain u64s: cloned in, the reconciled set (if the
+            // file changed) comes back in rl.externals.
+            if port.ui.registry_wire.reload_tick(s.registry, s.session, s.externals.clone()) is .Some(rl) {
                 s.appearance = rl.appearance
                 s.mouse_policy = rl.policy
+                s.externals = rl.externals
             }
             s.frame = refresh_frame(s.session)
         }
@@ -1555,13 +1567,18 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             // Config watch + hot-tier re-gate: reload when the file changed
             // on disk, re-apply appearance + policy, and reconcile the hot
             // dylib set with the fresh config blocks.
-            if port.ui.registry_wire.reload_tick(state.registry, state.session) is .Some(rl) {
+            if port.ui.registry_wire.reload_tick(state.registry, state.session, state.externals.clone()) is .Some(rl) {
                 appearance_changed = true
                 state.appearance = rl.appearance
                 state.mouse_policy = rl.policy
                 // Effective font size may have changed: re-derive the measured
                 // metrics so text, image rects and pointer mapping stay one unit.
                 state.metrics = measured_metrics(sh, state.face, state.appearance.font_size)
+                // rl.externals is the reconciled registry tier (newly enabled
+                // started, disabled stopped+deregistered before the appearance
+                // above was composed); the hot tier below re-gates on the same
+                // blocks — one `enabled` per plugin drives both.
+                state.externals = rl.externals
                 let synced = port.ui.hot_plugins.sync_all(move state.hot, state.hot_dir.clone(), rl.configs, state.host_hash)
                 state.hot = synced
             }

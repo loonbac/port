@@ -116,3 +116,76 @@ test "ui_service_stub_publishes_nothing" (seed: u64, mut t: std.Tape) {
     assert port.plugin_api.services.Service.id(svc) == "port-ui"
     assert port.plugin_api.services.Service.actions(svc).len() == 0u64
 }
+
+test "menu_rows_unions_hot_and_registry_and_dedups_by_id" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    // Unified menu: one plugin type — a plugin may be hot, registry, or
+    // both; the menu lists the UNION deduplicated by id, hot rows first,
+    // and reads ●/○ from the same `enabled` blocks the hot gate uses.
+    let configs = Map.new()
+    let off = port.plugin_api.config.PluginConfig.new()
+    off.set_bool("enabled", false)
+    let _ = configs.put("shortcuts", off)
+    let hot: Vec<port.ui.registry_wire.MenuRow> = [
+        port.ui.registry_wire.MenuRow { id: "shortcuts", enabled: false, action: 0u8, source: "", file: "shortcuts.dylib", sidecar: "" },
+        port.ui.registry_wire.MenuRow { id: "smooth-cursor", enabled: false, action: 0u8, source: "", file: "smooth-cursor.dylib", sidecar: "" },
+    ]
+    let manifest_ids: Vec<str> = ["font", "font-zoom", "shortcuts"]
+    let rows = port.ui.registry_wire.menu_rows(hot, manifest_ids, [], configs)
+    // shortcuts (both tiers) is ONE row; font/font-zoom join as registry rows.
+    assert rows.len() == 5u64
+    assert rows[0].id == "shortcuts" && rows[0].action == 0u8
+    assert !(rows[0].enabled)
+    assert rows[0].file == "shortcuts.dylib"
+    assert rows[1].id == "smooth-cursor" && rows[1].enabled
+    assert rows[2].id == "font" && rows[2].enabled && rows[2].file == ""
+    assert rows[3].id == "font-zoom" && rows[3].enabled
+    assert rows[4].action == 2u8
+}
+
+test "menu_rows_keeps_marketplace_rows_only_when_not_installed" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let configs = Map.new()
+    let hot: Vec<port.ui.registry_wire.MenuRow> = [
+        port.ui.registry_wire.MenuRow { id: "shortcuts", enabled: false, action: 0u8, source: "", file: "shortcuts.dylib", sidecar: "" },
+    ]
+    let manifest_ids: Vec<str> = ["font"]
+    let market: Vec<port.ui.registry_wire.MenuRow> = [
+        port.ui.registry_wire.MenuRow { id: "transparency", enabled: false, action: 1u8, source: "obs", file: "transparency.dylib", sidecar: "transparency.dylib.state-abi.json" },
+        port.ui.registry_wire.MenuRow { id: "shortcuts", enabled: false, action: 1u8, source: "obs", file: "shortcuts.dylib", sidecar: "" },
+        port.ui.registry_wire.MenuRow { id: "font", enabled: false, action: 1u8, source: "obs", file: "font.dylib", sidecar: "" },
+    ]
+    let rows = port.ui.registry_wire.menu_rows(hot, manifest_ids, market, configs)
+    // shortcuts (hot) and font (registry) suppress their marketplace twins;
+    // only the uninstalled transparency row remains, then the add row.
+    assert rows.len() == 4u64
+    assert rows[0].id == "shortcuts" && rows[0].action == 0u8
+    assert rows[1].id == "font" && rows[1].action == 0u8
+    assert rows[2].id == "transparency" && rows[2].action == 1u8
+    assert rows[2].source == "obs" && rows[2].file == "transparency.dylib"
+    assert rows[2].sidecar == "transparency.dylib.state-abi.json"
+    assert rows[3].action == 2u8 && rows[3].id == "+ add marketplace..."
+}
+
+test "reconcile_plan_diffs_running_against_desired" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    // Reconcile set-diff: start = desired - running (desired order),
+    // stop = running - desired (running order).
+    let plan = port.ui.registry_wire.reconcile_plan(["font", "transparency"], ["transparency", "font-zoom"])
+    assert plan.start.len() == 1u64 && plan.start[0] == "font-zoom"
+    assert plan.stop.len() == 1u64 && plan.stop[0] == "font"
+    // No change reconciles to nothing.
+    let none = port.ui.registry_wire.reconcile_plan(["a", "b"], ["b", "a"])
+    assert none.start.len() == 0u64 && none.stop.len() == 0u64
+    // From an empty running set everything desired starts, in desired order.
+    let boot = port.ui.registry_wire.reconcile_plan([], ["font", "font-zoom"])
+    assert boot.start.len() == 2u64 && boot.start[0] == "font" && boot.start[1] == "font-zoom"
+    assert boot.stop.len() == 0u64
+    // To an empty desired set everything running stops, in running order.
+    let drop = port.ui.registry_wire.reconcile_plan(["b", "a"], [])
+    assert drop.stop.len() == 2u64 && drop.stop[0] == "b" && drop.stop[1] == "a"
+    assert drop.start.len() == 0u64
+}

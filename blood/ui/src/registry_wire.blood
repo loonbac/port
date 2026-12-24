@@ -214,42 +214,203 @@ pub fn apply_mouse_policy_to_session(session: u64, policy: port.term_core.sessio
 /// a failed removal leaves the linear value unconsumed). A plugin that
 /// fails to start is logged and skipped (Rust parity: the rest start
 /// anyway).
-pub fn start_externals(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>, configs: Map<str, port.plugin_api.config.PluginConfig>) -> Vec<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    let manifests = port.plugin_api.host.enabled_manifests(port.plugin_api.host.installed(), configs)
-    let handles: Vec<u64> = []
-    let declarations: Vec<port.plugin_api.host_process.ExternalDeclaration> = []
-    for m in manifests {
-        let started: Result<port.plugin_api.host_process.ExternalPlugin, port.plugin_api.host.PluginError> = try {
-            .Ok(port.plugin_api.host_process.ExternalPlugin.start(m.clone())?)
-        } catch {
-            err => .Err(err),
-        }
-        match started {
-            .Ok(plugin) => {
-                let configured = port.plugin_api.host_process.ExternalPlugin.configure_from_config(plugin, configs)
-                let decl = port.plugin_api.host_process.ExternalPlugin.declaration(configured)
-                match std.hot.try_box_new<port.plugin_api.host_process.ExternalPlugin>(move configured) {
-                    .Ok(handle) => {
-                        handles.push(handle)
-                        declarations.push(decl)
-                    }
-                    .Err(back) => {
-                        port.plugin_api.host_process.ExternalPlugin.abort(back)
-                        std.sys.Stdio.eprintln("plugin no cargado: no se pudo reservar estado para el proceso")
-                    }
+/// Starts one external plugin (process + handshake, then its config
+/// block) and boxes it with its declaration snapshot. A plugin that fails
+/// to start is logged (`plugin no cargado: ...`) and skipped (Rust parity:
+/// the rest start anyway). The one start sequence `start_externals` and
+/// `sync_externals` share.
+priv fn start_external(move m: port.plugin_sdk.protocol.PluginManifest, configs: Map<str, port.plugin_api.config.PluginConfig>) -> Option<(u64, port.plugin_api.host_process.ExternalDeclaration)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let started: Result<port.plugin_api.host_process.ExternalPlugin, port.plugin_api.host.PluginError> = try {
+        .Ok(port.plugin_api.host_process.ExternalPlugin.start(m)?)
+    } catch {
+        err => .Err(err),
+    }
+    match started {
+        .Ok(plugin) => {
+            let configured = port.plugin_api.host_process.ExternalPlugin.configure_from_config(plugin, configs)
+            let decl = port.plugin_api.host_process.ExternalPlugin.declaration(configured)
+            match std.hot.try_box_new<port.plugin_api.host_process.ExternalPlugin>(move configured) {
+                .Ok(handle) => .Some((handle, decl)),
+                .Err(back) => {
+                    port.plugin_api.host_process.ExternalPlugin.abort(back)
+                    std.sys.Stdio.eprintln("plugin no cargado: no se pudo reservar estado para el proceso")
+                    .None
                 }
             }
-            .Err(err) => {
-                let line = "plugin no cargado: "
-                line.push(port.plugin_api.host.PluginError.message(err))
-                std.sys.Stdio.eprintln(line)
-            }
+        }
+        .Err(err) => {
+            let line = "plugin no cargado: "
+            line.push(port.plugin_api.host.PluginError.message(err))
+            std.sys.Stdio.eprintln(line)
+            .None
         }
     }
-    // El registro compone la apariencia de ambas fuentes, así que recibe la
-    // lista de declaraciones vivas antes de que la ventana lea la primera.
-    port.plugin_api.registry.PluginRegistry.set_externals(mut r, declarations)
+}
+
+pub fn start_externals(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>, configs: Map<str, port.plugin_api.config.PluginConfig>) -> Vec<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    // At boot the running set is empty, so the reconcile plan starts every
+    // installed+enabled manifest — the same loop Rust's start-up ran.
+    let handles = sync_externals(mut r, [], configs)
     handles
+}
+
+/// One row of the unified plugin menu, as pure data: the window's `MenuItem`
+/// mirrors it (the namespaces stay one-way: main → registry_wire).
+/// `action`: 0 = installed plugin (hot or registry — Enter toggles),
+/// 1 = marketplace module (Enter installs), 2 = "+ add marketplace..."
+/// pseudo-item.
+pub struct MenuRow {
+    pub id: str
+    pub enabled: bool
+    pub action: u8
+    pub source: str
+    pub file: str
+    pub sidecar: str
+}
+
+/// The unified plugin menu rows: the UNION of the hot images and the
+/// installed registry manifests, deduplicated by plugin id (a plugin
+/// installed in both tiers is ONE row — hot row first, carrying its image
+/// file), then the marketplace offerings whose id is installed nowhere,
+/// then the "+ add marketplace..." pseudo-row. Row state (●/○) reads the
+/// same `enabled` blocks the hot gate uses; a plugin with no block counts
+/// as enabled. `hot` arrives with id+file set (enabled ignored),
+/// `manifest_ids` in `host.installed()` order, `market` flattened in
+/// source order.
+pub fn menu_rows(move hot: Vec<MenuRow>, move manifest_ids: Vec<str>, move market: Vec<MenuRow>, configs: Map<str, port.plugin_api.config.PluginConfig>) -> Vec<MenuRow> {
+    let out: Vec<MenuRow> = []
+    let seen: Vec<str> = []
+    for h in hot {
+        out.push(MenuRow { id: h.id.clone(), enabled: port.plugin_api.config.ConfigFile.is_enabled(configs, h.id.clone()), action: 0u8, source: "".clone(), file: h.file.clone(), sidecar: "".clone() })
+        seen.push(h.id.clone())
+    }
+    let mi = 0u64
+    while mi < manifest_ids.len() {
+        let id = manifest_ids[mi].clone()
+        if !contains_id(seen[0..seen.len()], id.clone()) {
+            out.push(MenuRow { id: id.clone(), enabled: port.plugin_api.config.ConfigFile.is_enabled(configs, id.clone()), action: 0u8, source: "".clone(), file: "".clone(), sidecar: "".clone() })
+            seen.push(id)
+        }
+        mi += 1u64
+    }
+    for mrow in market {
+        if !contains_id(seen[0..seen.len()], mrow.id.clone()) {
+            out.push(MenuRow { id: mrow.id.clone(), enabled: false, action: 1u8, source: mrow.source.clone(), file: mrow.file.clone(), sidecar: mrow.sidecar.clone() })
+            seen.push(mrow.id.clone())
+        }
+    }
+    out.push(MenuRow { id: "+ add marketplace...".clone(), enabled: false, action: 2u8, source: "".clone(), file: "".clone(), sidecar: "".clone() })
+    out
+}
+
+/// The set-diff between the running external ids and the desired
+/// (installed+enabled) ids: `start` = desired − running (in desired order),
+/// `stop` = running − desired (in running order). Pure; tests pin it.
+pub struct ReconcilePlan {
+    pub start: Vec<str>
+    pub stop: Vec<str>
+}
+
+pub fn reconcile_plan(move running: Vec<str>, move desired: Vec<str>) -> ReconcilePlan {
+    let start: Vec<str> = []
+    let si = 0u64
+    while si < desired.len() {
+        let id = desired[si].clone()
+        if !contains_id(running[0..running.len()], id.clone()) {
+            start.push(id)
+        }
+        si += 1u64
+    }
+    let stop: Vec<str> = []
+    let ti = 0u64
+    while ti < running.len() {
+        let id = running[ti].clone()
+        if !contains_id(desired[0..desired.len()], id.clone()) {
+            stop.push(id)
+        }
+        ti += 1u64
+    }
+    ReconcilePlan { start: start, stop: stop }
+}
+
+priv fn contains_id(ids: [str], id: str) -> bool {
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Reconciles the live external set with the installed+enabled manifests
+/// (the unified menu's registry half): starts the newly enabled, shuts down
+/// and deregisters the newly disabled, so an external's appearance
+/// contribution appears or disappears WITHOUT an app restart. Generic over
+/// manifests+configs — no per-plugin support: the desired set is exactly
+/// `enabled_manifests(installed(), configs)`. At boot (empty handles) it
+/// raises every enabled manifest, so this is also the start-up path
+/// (`load`); the same `enabled` block drives the hot tier and a hot+registry
+/// plugin is one toggle. The declaration removal is what actually drops a
+/// stopped external's contribution: the registry composes appearance from
+/// its `externals` snapshots, not from live processes. Returns the
+/// surviving handle set (receiver convention: the caller's registry place
+/// is written back, like every PluginRegistry method).
+pub fn sync_externals(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>, move handles: Vec<u64>, configs: Map<str, port.plugin_api.config.PluginConfig>) -> Vec<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let manifests = port.plugin_api.host.enabled_manifests(port.plugin_api.host.installed(), configs)
+    let desired_ids: Vec<str> = []
+    let di = 0u64
+    while di < manifests.len() {
+        desired_ids.push(manifests[di].id.clone())
+        di += 1u64
+    }
+    let running_ids: Vec<str> = []
+    for h in handles {
+        let p = std.hot.box_take<port.plugin_api.host_process.ExternalPlugin>(h)
+        running_ids.push(port.plugin_api.host_process.ExternalPlugin.manifest_of(p).id.clone())
+        std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move p)
+    }
+    let plan = reconcile_plan(running_ids, desired_ids)
+    // Stop the newly disabled processes; keep the rest.
+    let kept: Vec<u64> = []
+    for h in handles {
+        let p = std.hot.box_take<port.plugin_api.host_process.ExternalPlugin>(h)
+        let id = port.plugin_api.host_process.ExternalPlugin.manifest_of(p).id.clone()
+        if contains_id(plan.stop[0..plan.stop.len()], id) {
+            port.plugin_api.host_process.ExternalPlugin.shutdown(p)
+        } else {
+            std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move p)
+            kept.push(h)
+        }
+    }
+    // Deregister by the SAME id the declaration was registered under:
+    // keep the survivors in order, then start and register the newly
+    // enabled ones (appended in manifest order, like the boot loop did).
+    let decls: Vec<port.plugin_api.host_process.ExternalDeclaration> = []
+    let ri = 0u64
+    while ri < r.externals.len() {
+        let d = r.externals[ri].clone()
+        if !contains_id(plan.stop[0..plan.stop.len()], d.id.clone()) {
+            decls.push(d)
+        }
+        ri += 1u64
+    }
+    let si = 0u64
+    while si < manifests.len() {
+        if contains_id(plan.start[0..plan.start.len()], manifests[si].id.clone()) {
+            match start_external(manifests[si].clone(), configs) {
+                .Some((handle, decl)) => {
+                    kept.push(handle)
+                    decls.push(decl)
+                }
+                .None => {},
+            }
+        }
+        si += 1u64
+    }
+    port.plugin_api.registry.PluginRegistry.set_externals(mut r, move decls)
+    kept
 }
 
 /// Shuts every live external down at window exit (Rust's `Arc` drop →
@@ -317,19 +478,25 @@ pub fn close_window(registry: u64) -> bool needs { std.sys.Clock, std.sys.Stdio 
 }
 
 /// What one config reload hands the window: the fresh appearance snapshot
-/// and the re-read plugin blocks (the hot dylib tier re-gates on them).
+/// and the re-read plugin blocks (the hot dylib tier re-gates on them),
+/// plus the reconciled external handle set — newly enabled externals
+/// started, disabled ones stopped and deregistered BEFORE the appearance
+/// above was composed, so the snapshot already reflects the toggle.
 pub struct Reloaded {
     pub appearance: AppliedAppearance
     pub policy: port.term_core.session_mouse.MousePolicy
     pub configs: Map<str, port.plugin_api.config.PluginConfig>
+    pub externals: Vec<u64>
 }
 
 /// Rust `spawn_config_watcher`'s per-tick half: reload the config when the
 /// file changed on disk (an lstat when nothing changed); when it did,
-/// recompute the appearance snapshot and re-apply the policy in force to
-/// the sessions. The fresh appearance and config blocks travel back so the
-/// window applies them.
-pub fn reload_tick(registry: u64, session: u64) -> Option<Reloaded> needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, pty.PtySys, std.os.Libc } {
+/// reconcile the live external set with the fresh blocks, then recompute
+/// the appearance snapshot (so a menu toggle applies without a restart) and
+/// re-apply the policy in force to the sessions. The fresh appearance,
+/// config blocks and external handles travel back so the window applies
+/// them.
+pub fn reload_tick(registry: u64, session: u64, move handles: Vec<u64>) -> Option<Reloaded> needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } {
     let r = std.hot.box_take<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry)
     let reloaded: bool = try {
         port.plugin_api.registry.PluginRegistry.reload_if_modified(mut r)?
@@ -340,12 +507,17 @@ pub fn reload_tick(registry: u64, session: u64) -> Option<Reloaded> needs { std.
         std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
         return .None
     }
+    // Reconcile BEFORE composing: the fresh blocks decide the live external
+    // set, and the appearance below must already reflect it (stopping the
+    // process alone would leave the declaration's contribution in place).
+    let fresh = r.last_configs.clone()
+    let handles = sync_externals(mut r, move handles, fresh)
     let ap = appearance_of(mut r)
     let policy = port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut r)
     let configs = r.last_configs.clone()
     std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
     apply_mouse_policy_to_session(session, policy)
-    .Some(Reloaded { appearance: ap, policy: policy, configs: configs })
+    .Some(Reloaded { appearance: ap, policy: policy, configs: configs, externals: handles })
 }
 
 /// Everything the window needs from the plugin side, loaded once at start
