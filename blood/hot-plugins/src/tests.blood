@@ -75,7 +75,7 @@ test "paint command box round-trips through std.hot" {
 
 /// The host-side TickCtx box itself must mint and round-trip.
 test "tickctx box mints and round-trips" {
-    let ctx = port.hot_plugins.paint.TickCtx { cmds: [], info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 45u64, cursor_col: 7u64, cursor_visible: true, display_offset: 0u64, cell_width: 9.6, cell_height: 21.0 } }
+    let ctx = port.hot_plugins.paint.TickCtx { cmds: [], info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 45u64, cursor_col: 7u64, cursor_visible: true, display_offset: 0u64, cell_width: 9.6, cell_height: 21.0 }, hide_cursor: false }
     let box = std.hot.box_new<port.hot_plugins.paint.TickCtx>(move ctx)
     defer std.hot.box_drop<port.hot_plugins.paint.TickCtx>(box)
     let got = std.hot.box_take<port.hot_plugins.paint.TickCtx>(box)

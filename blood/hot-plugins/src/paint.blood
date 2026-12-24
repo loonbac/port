@@ -45,6 +45,11 @@ pub struct FrameInfo {
 pub struct TickCtx {
     pub cmds: Vec<PaintCmd>
     pub info: FrameInfo
+    // Set by a tick hook that draws its own cursor: the host skips
+    // rendering the native cursor while this is true. Reset to false
+    // by the host before every tick round; a plugin that wants the
+    // native cursor suppressed sets it during its tick.
+    pub hide_cursor: bool
 }
 
 pub fn color(a: u8, r: u8, g: u8, b: u8) -> u32 {

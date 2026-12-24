@@ -386,6 +386,14 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         let ul = port.ui.term_view.underline_geometry(m.cell_height)
         // Per-row segments, cached by signature: clean rows during a
         // flood skip the pinned-split + selection/cursor re-derivation.
+        // A plugin painting its own cursor suppresses the native one
+        // for this frame (generic TickCtx.hide_cursor primitive).
+        let hide_cursor = if s.paint_box != 0u64 {
+            std.hot.try_with_box<port.hot_plugins.paint.TickCtx, bool>(s.paint_box, |c: port.hot_plugins.paint.TickCtx| -> bool { c.hide_cursor }) ?? false
+        } else {
+            false
+        }
+        let eff_cursor: Option<port.term_core.frame.Cursor> = if hide_cursor { .None } else { s.frame.cursor }
         let seg_rows: Vec<Vec<port.ui.term_view.Segment>> = []
         if s.seg_cache != 0u64 {
             let cache = std.hot.box_take<Vec<port.ui.term_view.SegCacheEntry>>(s.seg_cache)
@@ -400,11 +408,11 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             let ri = 0u64
             while ri < s.frame.rows.len() {
                 let row = s.frame.rows[ri]
-                let sig = port.ui.term_view.row_signature(row, s.frame.columns, s.frame.cursor, ri, s.mouse_policy)
+                let sig = port.ui.term_view.row_signature(row, s.frame.columns, eff_cursor, ri, s.mouse_policy)
                 if cache[ri].valid && cache[ri].sig == sig {
                     seg_rows.push(port.ui.term_view.clone_segments(cache[ri].segs))
                 } else {
-                    let segs = port.ui.term_view.row_segments_with_policy(row, s.frame.columns, s.frame.cursor, ri, s.mouse_policy)
+                    let segs = port.ui.term_view.row_segments_with_policy(row, s.frame.columns, eff_cursor, ri, s.mouse_policy)
                     cache[ri].sig = sig
                     cache[ri].valid = true
                     cache[ri].segs = port.ui.term_view.clone_segments(segs)
@@ -416,7 +424,7 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         } else {
             let ri = 0u64
             while ri < s.frame.rows.len() {
-                seg_rows.push(port.ui.term_view.row_segments_with_policy(s.frame.rows[ri], s.frame.columns, s.frame.cursor, ri, s.mouse_policy))
+                seg_rows.push(port.ui.term_view.row_segments_with_policy(s.frame.rows[ri], s.frame.columns, eff_cursor, ri, s.mouse_policy))
                 ri += 1u64
             }
         }
@@ -1181,7 +1189,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
     let host_hash = port.ui.hot_plugins.self_state_abi_hash()
     let hot = port.ui.hot_plugins.load_all(hot_dir.clone(), loaded.configs, host_hash)
     let paint_entries: Vec<port.hot_plugins.paint.PaintCmd> = []
-    let paint_ctx = port.hot_plugins.paint.TickCtx { cmds: paint_entries, info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 0u64, cursor_col: 0u64, cursor_visible: false, display_offset: 0u64, cell_width: 0.0, cell_height: 0.0 } }
+    let paint_ctx = port.hot_plugins.paint.TickCtx { cmds: paint_entries, info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 0u64, cursor_col: 0u64, cursor_visible: false, display_offset: 0u64, cell_width: 0.0, cell_height: 0.0 }, hide_cursor: false }
     let paint_box = match std.hot.try_box_new<port.hot_plugins.paint.TickCtx>(move paint_ctx) {
         .Ok(handle) => handle,
         .Err(_) => 0u64,
@@ -1586,6 +1594,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                     cell_width: state.metrics.cell_width,
                     cell_height: state.metrics.cell_height,
                 }
+                ctx.hide_cursor = false
                 std.hot.box_put<port.hot_plugins.paint.TickCtx>(state.paint_box, move ctx)
             }
             let hot = port.ui.hot_plugins.tick_all(move state.hot, state.paint_box)
