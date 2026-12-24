@@ -318,6 +318,15 @@ priv fn handle_osc_payload(mut s: ProgramStatusScanner) -> bool {
 /// Returns how many capability queries (`ESC ] 7501 ; ?`) were detected in
 /// this chunk so the terminal can reply with `PROGRAM_STATUS_RESPONSE`.
 pub fn ProgramStatusScanner.advance(mut s: ProgramStatusScanner, bytes: Vec<u8>) -> u64 {
+    // Fast path: in Ground with no ESC and no C1 OSC introducer byte the
+    // whole chunk is ordinary text and cannot contain a query.
+    if s.state is .Ground {
+        let has_esc = std.bytes.find_byte(bytes, 0u64, bytes.len(), 0x1bu8) < bytes.len()
+        let has_osc = std.bytes.find_byte(bytes, 0u64, bytes.len(), 0x9du8) < bytes.len()
+        if !has_esc && !has_osc {
+            return 0u64
+        }
+    }
     let queries = 0u64
     for i in 0..bytes.len() {
         let byte = bytes[i]

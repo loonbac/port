@@ -81,12 +81,7 @@ priv fn append_bytes(mut dest: Vec<u8>, src: [u8]) {
 }
 
 priv fn contains_escape(bytes: [u8]) -> bool {
-    for i in 0..bytes.len() {
-        if bytes[i] == 0x1bu8 {
-            return true
-        }
-    }
-    false
+    std.bytes.find_byte(bytes, 0u64, bytes.len(), 0x1bu8) < bytes.len()
 }
 
 priv fn slice_copy(bytes: [u8], start: u64, end: u64) -> Vec<u8> {
