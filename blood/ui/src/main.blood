@@ -22,8 +22,13 @@
 //!   `term_view.key_from_host` -> `port.term_core.input.encode` -> PTY write,
 //!   wheel via `term_view.wheel_lines`, and pointer press/move/release drive
 //!   `SessionManager.select_start/select_update/selected_text` with the
-//!   release copied to the clipboard via `Window.clipboard_write`. The PTY is
-//!   pumped on a ~16 ms clock; each loop pass steps and presents the scene.
+//!   release copied to the clipboard via `Window.clipboard_write`. The
+//!   clipboard edit chords (`Ctrl+Shift+C` / `Ctrl+Shift+V`) and middle-click
+//!   paste resolve through `port.app.keys.edit_action` BEFORE any PTY write
+//!   (Rust `app/input.rs` order), and IME commits (`EV_COMMIT`) are drained
+//!   via `ui.field_ime_text` into the same per-scalar text path as `Msg.Text`.
+//!   The PTY is pumped on a ~16 ms clock; each loop pass steps and presents
+//!   the scene.
 //! - Plugins (T6 registry slice): `run_terminal` builds the
 //!   `port.plugin_api.registry.PluginRegistry` through `registry_wire.load`
 //!   with the Rust composition (`main.rs` + `app/bootstrap.rs`): config
@@ -38,8 +43,10 @@
 //!   or the overlay canvas, deferred); the plugin-painted overlay hook and
 //!   the session lifecycle notifications (cwd/app/agent/frame) are not
 //!   wired in this slice. Gap vs bterm: `pkg/ui/terminal` is not used, so
-//!   there is no IME preedit and no mouse reporting to the PTY (mouse only
-//!   drives local selection).
+//!   there is no IME preedit rendering (commits ARE routed to the PTY via
+//!   `field_ime_text`; preedit text is ignored — showing it would need
+//!   synthetic cursor-cell segments) and no mouse reporting to the PTY (mouse
+//!   only drives local selection, copy and paste).
 //! - Hot dylib plugins (T9 slice, `port.ui.hot_plugins`): the window also
 //!   loads `*.dylib`/`*.so` code patches from the hot-plugins directory
 //!   (default `~/.local/share/port/hot-plugins/`, `PORT_HOT_PLUGINS_DIR`
@@ -407,6 +414,37 @@ priv fn select_end(session: u64) -> str {
     text
 }
 
+/// Copies the active session's selected text to the system clipboard
+/// (`Ctrl+Shift+C`; the selection-end copy in the direct loop reads the same
+/// text). No-op on empty text.
+priv fn copy_selection_text(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
+    let text = mgr.selected_text()
+    std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
+    if text.len() > 0u64 {
+        let _ = ui.Window.clipboard_write(sh, text)
+    }
+}
+
+/// Pastes the system clipboard into the active session (`Ctrl+Shift+V` and
+/// middle click). GAP (documented): the bracketed-paste path —
+/// `Session.paste`, which reads the VT's `bracketed_paste` mode — is not
+/// reachable through `SessionManager` (no paste forwarder, no public modes
+/// reader, and `vt.Event` carries no mode-change event), and term-core is
+/// outside this slice's edit surfaces, so the text is written WITHOUT
+/// bracketed wrapping (`paste_bytes(text, false)`): in shells with bracketed
+/// paste enabled a multi-line paste can execute lines immediately.
+priv fn paste_clipboard(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if ui.Window.clipboard_read(sh) is .Some(text) {
+        if text.len() > 0u64 {
+            let bytes = port.term_core.session_paste.paste_bytes(text, false)
+            let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
+            let _ = try { mgr.write(bytes)?; true } catch { _ => false }
+            std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
+        }
+    }
+}
+
 priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     match move msg {
         .Tick => {
@@ -542,7 +580,8 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
 /// Decodes one raw host event into PTY input / selection / resize, bypassing
 /// the scene's focused-control routing (a plain col never becomes a control,
 /// so key/text must be decoded from the HostEvent directly). `sh` is used for
-/// the clipboard copy on selection release.
+/// the clipboard copy on selection release, the `Ctrl+Shift+C`/`Ctrl+Shift+V`
+/// edit chords, middle-click paste, and the IME commit text.
 priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { port.hot_plugins.loader.Dl, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, std.mem.Arena } {
     if ev.kind == ui.engine.EV_RESIZE {
         let w = ev.a.to_f32() / 16.0
@@ -557,11 +596,23 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
     }
     if ev.kind == ui.engine.EV_KEY {
         if port.ui.term_view.key_from_host(ui.engine.EV_KEY, ev.mods, ev.a, ev.b) is .Some(core_key) {
-            // Hooks first: a hot dylib or a registry plugin that consumes
-            // the key keeps it from the PTY (Rust `app/input.rs`).
-            let packed = port.ui.term_view.packed_from_core_key(core_key)
-            route_packed_key(mut s, packed)
-            s.frame = refresh_frame(s.session)
+            // Copiar/pegar de PORT (`Ctrl+Shift+C` / `Ctrl+Shift+V`): van
+            // antes de cualquier ruta que mande bytes al PTY para que nunca
+            // lleguen a la shell (Rust `app/input.rs`, `edit_action`).
+            if port.app.keys.edit_action(core_key.clone()) is .Some(action) {
+                if action is .Copy {
+                    copy_selection_text(mut s, mut sh)
+                } else {
+                    paste_clipboard(mut s, mut sh)
+                }
+                s.frame = refresh_frame(s.session)
+            } else {
+                // Hooks first: a hot dylib or a registry plugin that consumes
+                // the key keeps it from the PTY (Rust `app/input.rs`).
+                let packed = port.ui.term_view.packed_from_core_key(core_key)
+                route_packed_key(mut s, packed)
+                s.frame = refresh_frame(s.session)
+            }
         }
         return
     }
@@ -575,21 +626,34 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
     }
     if ev.kind == ui.engine.EV_COMMIT {
         // IME commit: `mods` is a flag word (COMMIT_COMPOSED/MOD_REPEAT), not
-        // modifier bits, so it is not passed through.
-        if port.ui.term_view.key_from_host(ui.engine.EV_TEXT, 0u32, 0, ev.b) is .Some(core_key) {
-            let packed = port.ui.term_view.packed_from_core_key(core_key)
-            route_packed_key(mut s, packed)
+        // modifier bits. The committed UTF-8 text is queued in the host FIFO
+        // (`ev.b` only carries the FIRST scalar, which truncated multi-scalar
+        // commits): `field_ime_text` pops exactly one FIFO entry per
+        // EV_COMMIT event. Committed text rides the same per-scalar path as
+        // `Msg.Text` (pack_text_into -> per-scalar send).
+        let text = ui.field_ime_text(sh.host_handle(), ev)
+        if text.len() > 0u64 {
+            let packed_keys: Vec<u32> = []
+            port.ui.term_view.pack_text_into(mut packed_keys, text, ui.Mods {})
+            for i in 0..packed_keys.len() {
+                route_packed_key(mut s, packed_keys[i])
+            }
             s.frame = refresh_frame(s.session)
         }
         return
     }
     if ev.kind == ui.engine.EV_DOWN {
-        // `mods` bits 16..17 carry the button (0 = Left).
+        // `mods` bits 16..17 carry the button (0 = Left, 2 = Middle).
         let btn = (ev.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
         if btn == 0u32 {
             let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.appearance.font_size)
             s.dragging = true
             select_start(s.session, cell.column, cell.row)
+        }
+        if btn == 2u32 {
+            // Middle click pastes the clipboard (terminal convention).
+            paste_clipboard(mut s, mut sh)
+            s.frame = refresh_frame(s.session)
         }
         return
     }
