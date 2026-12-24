@@ -89,15 +89,110 @@ pub fn cursor_cell_style(style: port.term_core.frame.Style, shape: port.term_cor
     }
 }
 
+/// Style of a selected cell: blend the policy highlight color over the cell
+/// background at `highlight_opacity`, keeping the glyph color (Rust paint
+/// draws the highlight as a translucent quad over the row background, below
+/// the glyphs). Opacity is clamped to 0..=1.
+pub fn selection_cell_style(
+    style: port.term_core.frame.Style,
+    policy: port.term_core.session_mouse.MousePolicy,
+) -> port.term_core.frame.Style {
+    let a = if policy.highlight_opacity < 0.0 { 0.0f32 }
+        else if policy.highlight_opacity > 1.0 { 1.0f32 }
+        else { policy.highlight_opacity }
+    port.term_core.frame.Style {
+        fg: style.fg,
+        bg: port.term_core.frame.Rgb.new(
+            blend_channel(style.bg.r, policy.highlight.r, a),
+            blend_channel(style.bg.g, policy.highlight.g, a),
+            blend_channel(style.bg.b, policy.highlight.b, a),
+        ),
+        bold: style.bold,
+        italic: style.italic,
+        underline: style.underline,
+        reverse: style.reverse,
+    }
+}
+
+priv fn blend_channel(base: u8, over: u8, a: f32) -> u8 {
+    let v = base.to_f32() * (1.0f32 - a) + over.to_f32() * a
+    if v <= 0.0 { return 0u8 }
+    if v >= 255.0 { return 255u8 }
+    (v + 0.5f32).to_u8()
+}
+
+priv fn sort_cuts(mut cuts: Vec<u64>) {
+    let i = 1u64
+    while i < cuts.len() {
+        let v = cuts[i]
+        let j = i
+        while j > 0u64 && cuts[j - 1u64] > v {
+            cuts[j] = cuts[j - 1u64]
+            j -= 1u64
+        }
+        cuts[j] = v
+        i += 1u64
+    }
+}
+
+priv fn push_segment(mut out: Vec<port.ui.term_view.Segment>, text: str, style: port.term_core.frame.Style) {
+    if text.len() == 0u64 {
+        return
+    }
+    if out.len() > 0u64 {
+        let last = out.len() - 1u64
+        if out[last].style == style {
+            let combined = out[last].text.clone()
+            combined.push(text)
+            out[last] = port.ui.term_view.Segment { text: combined, style: style }
+            return
+        }
+    }
+    out.push(port.ui.term_view.Segment { text: text.clone(), style: style })
+}
+
+priv fn style_for_column(
+    base: port.term_core.frame.Style,
+    col: u64,
+    cur_col: Option<u64>,
+    cur_shape: port.term_core.frame.CursorShape,
+    selection: Option<port.term_core.frame.SelectionSpan>,
+    policy: port.term_core.session_mouse.MousePolicy,
+) -> port.term_core.frame.Style {
+    if cur_col is .Some(cc) {
+        if col == cc {
+            return cursor_cell_style(base, cur_shape)
+        }
+    }
+    if selection is .Some(span) {
+        if col >= span.start && col <= span.end {
+            return selection_cell_style(base, policy)
+        }
+    }
+    base
+}
+
 /// Split a row's runs into styled segments for pkg/ui, applying the cursor
-/// cell (when the cursor is visible, on this row, and not `Hidden`) and
-/// padding the row to `columns` cells with a plain-styled spacer segment.
-/// `pad_pt` is the terminal node's padding: pointer coordinates include it.
+/// cell (when the cursor is visible, on this row, and not `Hidden`), the
+/// row's selection span (policy highlight over the cell background) and
+/// padding the row to `columns` cells.
 pub fn row_segments(
     row: port.term_core.frame.Row,
     columns: u64,
     cursor: Option<port.term_core.frame.Cursor>,
     row_index: u64,
+) -> Vec<port.ui.term_view.Segment> {
+    row_segments_with_policy(row, columns, cursor, row_index, port.term_core.session_mouse.MousePolicy.default())
+}
+
+/// Same as `row_segments`, using the session's applied mouse policy for the
+/// selection highlight color and opacity.
+pub fn row_segments_with_policy(
+    row: port.term_core.frame.Row,
+    columns: u64,
+    cursor: Option<port.term_core.frame.Cursor>,
+    row_index: u64,
+    policy: port.term_core.session_mouse.MousePolicy,
 ) -> Vec<port.ui.term_view.Segment> {
     let out: Vec<port.ui.term_view.Segment> = []
     let cur_col: Option<u64> = .None
@@ -113,46 +208,55 @@ pub fn row_segments(
         let r = row.runs[i]
         let run_start = col
         let run_end = col + r.columns
+        let cuts: Vec<u64> = [run_start, run_end]
         if cur_col is .Some(cc) {
-            if cc >= run_start && cc < run_end {
-                let before = cc - run_start
-                let byte_start = byte_offset_for_column(r.text, before)
-                let byte_end = byte_offset_for_column(r.text, before + 1u64)
-                if byte_start > 0u64 {
-                    out.push(port.ui.term_view.Segment {
-                        text: r.text[0..byte_start].clone(),
-                        style: r.style,
-                    })
-                }
-                let cell_text = if byte_end > byte_start { r.text[byte_start..byte_end].clone() } else { " ".clone() }
-                out.push(port.ui.term_view.Segment {
-                    text: cell_text,
-                    style: cursor_cell_style(r.style, cur_shape),
-                })
-                if byte_end < r.text.len() {
-                    out.push(port.ui.term_view.Segment {
-                        text: r.text[byte_end..r.text.len()].clone(),
-                        style: r.style,
-                    })
-                }
-            } else if r.text.len() > 0u64 {
-                out.push(port.ui.term_view.Segment { text: r.text.clone(), style: r.style })
+            if cc > run_start && cc < run_end { cuts.push(cc) }
+            if cc + 1u64 > run_start && cc + 1u64 < run_end { cuts.push(cc + 1u64) }
+        }
+        if row.selection is .Some(sel) {
+            if sel.start > run_start && sel.start < run_end { cuts.push(sel.start) }
+            let after = sel.end + 1u64
+            if after > run_start && after < run_end { cuts.push(after) }
+        }
+        sort_cuts(mut cuts)
+        let k = 0u64
+        while k + 1u64 < cuts.len() {
+            let a = cuts[k]
+            let b = cuts[k + 1u64]
+            if b > a {
+                let byte_a = byte_offset_for_column(r.text, a - run_start)
+                let byte_b = byte_offset_for_column(r.text, b - run_start)
+                let piece = if byte_b > byte_a { r.text[byte_a..byte_b].clone() } else { "" }
+                let st = style_for_column(r.style, a, cur_col, cur_shape, row.selection, policy)
+                push_segment(mut out, piece, st)
             }
-        } else if r.text.len() > 0u64 {
-            out.push(port.ui.term_view.Segment { text: r.text.clone(), style: r.style })
+            k += 1u64
         }
         col = run_end
     }
     if col < columns {
-        let pad = columns - col
-        let spacer = ""
-        for _ in 0..pad {
-            spacer.push(" ")
+        let pad_start = col
+        let cuts: Vec<u64> = [pad_start, columns]
+        if row.selection is .Some(sel) {
+            if sel.start > pad_start && sel.start < columns { cuts.push(sel.start) }
+            let after = sel.end + 1u64
+            if after > pad_start && after < columns { cuts.push(after) }
         }
-        out.push(port.ui.term_view.Segment {
-            text: spacer,
-            style: port.term_core.frame.Style.plain(),
-        })
+        sort_cuts(mut cuts)
+        let k = 0u64
+        while k + 1u64 < cuts.len() {
+            let a = cuts[k]
+            let b = cuts[k + 1u64]
+            if b > a {
+                let piece = ""
+                for _ in a..b {
+                    piece.push(" ")
+                }
+                let st = style_for_column(port.term_core.frame.Style.plain(), a, cur_col, cur_shape, row.selection, policy)
+                push_segment(mut out, piece, st)
+            }
+            k += 1u64
+        }
     }
     out
 }
@@ -204,6 +308,85 @@ pub fn pointer_cell(x: f32, y: f32, pad_pt: f32, cell_width: f32, cell_height: f
     let col = ((x - pad_pt) / cw).floor().to_i32() + 1
     let row = ((y - pad_pt) / ch).floor().to_i32() + 1
     port.term_core.session_selection.CellPos.new(col, row)
+}
+
+/// Decode the mouse button from `HostEvent.mods` bits 16..17 (0 = Left,
+/// 1 = Right, 2 = Middle; 3 is an unmapped/navigation button).
+pub fn mouse_button_from_host(mods: u32) -> Option<port.term_core.session_mouse.MouseButton> {
+    let bits = (mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
+    if bits == 0u32 { return .Some(port.term_core.session_mouse.MouseButton.Left) }
+    if bits == 1u32 { return .Some(port.term_core.session_mouse.MouseButton.Right) }
+    if bits == 2u32 { return .Some(port.term_core.session_mouse.MouseButton.Middle) }
+    .None
+}
+
+/// Decode the SGR modifiers from `HostEvent.mods` low bits (Linux wire:
+/// bit 0 = Ctrl/MOD_PRIMARY, bit 1 = Shift, bit 2 = Alt).
+pub fn mouse_modifiers_from_host(mods: u32) -> port.term_core.session_mouse.MouseModifiers {
+    port.term_core.session_mouse.MouseModifiers {
+        shift: (mods & 2u32) != 0u32,
+        ctrl: (mods & 1u32) != 0u32,
+        alt: (mods & 4u32) != 0u32,
+    }
+}
+
+/// True when the Shift modifier bit is set in `HostEvent.mods`.
+pub fn shift_from_host(mods: u32) -> bool {
+    (mods & 2u32) != 0u32
+}
+
+/// Window in which consecutive presses count as multi-clicks (400 ms, matching
+/// pkg/ui and upstream bterm's `ClickTracker`).
+pub const CLICK_WINDOW_NS: u64 = 400_000_000u64
+/// Squared radius (4 pt) in which consecutive presses count as multi-clicks.
+pub const CLICK_RADIUS_SQ: f32 = 16.0f32
+
+/// Multi-click detector over monotonic nanoseconds: same button within 400 ms
+/// and 4 pt cycles 1 -> 2 -> 3 -> 1 (upstream bterm `ClickTracker` semantics).
+@derive(Copy, Eq)
+pub struct ClickTracker {
+    pub has_last: bool = false
+    pub last_button: u32 = 0u32
+    pub last_x: f32 = 0.0f32
+    pub last_y: f32 = 0.0f32
+    pub last_ns: u64 = 0u64
+    pub count: u32 = 0u32
+}
+
+pub fn ClickTracker.new() -> ClickTracker {
+    ClickTracker {}
+}
+
+/// Record one press and return the resulting click count (1, 2 or 3).
+pub fn ClickTracker.record(
+    mut tracker: ClickTracker,
+    button: u32,
+    x: f32,
+    y: f32,
+    now_ns: u64,
+) -> u64 {
+    let coords_ok = std.f32.is_finite(x) && std.f32.is_finite(y)
+    let same_button = tracker.has_last && tracker.last_button == button
+    let in_time = now_ns >= tracker.last_ns && (now_ns - tracker.last_ns) <= CLICK_WINDOW_NS
+    let in_radius = if same_button && coords_ok && std.f32.is_finite(tracker.last_x) && std.f32.is_finite(tracker.last_y) {
+        let dx = x - tracker.last_x
+        let dy = y - tracker.last_y
+        dx * dx + dy * dy <= CLICK_RADIUS_SQ
+    } else {
+        false
+    }
+    let next_count = if same_button && in_time && in_radius {
+        if tracker.count == 1u32 { 2u32 } else if tracker.count == 2u32 { 3u32 } else { 1u32 }
+    } else {
+        1u32
+    }
+    tracker.has_last = coords_ok
+    tracker.last_button = button
+    tracker.last_x = x
+    tracker.last_y = y
+    tracker.last_ns = now_ns
+    tracker.count = next_count
+    next_count.to_u64()
 }
 
 // ---------------------------------------------------------------------------

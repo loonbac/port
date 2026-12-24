@@ -320,6 +320,7 @@ pub fn close_window(registry: u64) -> bool needs { std.sys.Clock, std.sys.Stdio 
 /// and the re-read plugin blocks (the hot dylib tier re-gates on them).
 pub struct Reloaded {
     pub appearance: AppliedAppearance
+    pub policy: port.term_core.session_mouse.MousePolicy
     pub configs: Map<str, port.plugin_api.config.PluginConfig>
 }
 
@@ -344,7 +345,7 @@ pub fn reload_tick(registry: u64, session: u64) -> Option<Reloaded> needs { std.
     let configs = r.last_configs.clone()
     std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
     apply_mouse_policy_to_session(session, policy)
-    .Some(Reloaded { appearance: ap, configs })
+    .Some(Reloaded { appearance: ap, policy: policy, configs: configs })
 }
 
 /// Everything the window needs from the plugin side, loaded once at start

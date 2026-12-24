@@ -5,6 +5,23 @@
 
 namespace port.term_core.session_selection
 
+/// Selection granularity requested by a gesture (Rust `SelectionKind`).
+@derive(Eq, Copy)
+pub enum SelectionKind {
+    Char
+    Word
+    Line
+}
+
+/// Map a session selection kind to the VT grid's selection kind.
+pub fn SelectionKind.to_vt(kind: SelectionKind) -> vt.SelectionKind {
+    match kind {
+        .Char => vt.SelectionKind.Char
+        .Word => vt.SelectionKind.Word
+        .Line => vt.SelectionKind.Line
+    }
+}
+
 /// 1-based cell coordinate under the pointer, clamped to at least (1, 1)
 /// so SGR mouse reporting and viewport clamping stay valid.
 @derive(Eq, Copy)

@@ -11,7 +11,8 @@
 //!   on every exit path.
 //! - Draw: `draw(state, mut v)` is pure and renders the cached active-session
 //!   `Frame` as one `v.row` per terminal row, one `v.text` per styled segment
-//!   (per-run styles from `term_view.row_segments`, cursor cell swapped/marked,
+//!   (per-run styles from `term_view.row_segments_with_policy`, cursor cell
+//!   swapped/marked, selection span highlighted with the policy color/opacity,
 //!   plain-styled spacer padded to `frame.columns`).
 //! - Input (L32): the window runs the direct bterm-style loop (`Window.open`
 //!   + `Scene.open` + `sh.poll`), not `ui.app.Runner`: `routes.blood`
@@ -20,9 +21,13 @@
 //!   never delivered `.Input.Key`/`.Text` to the col's `on_input`. Raw host
 //!   events are decoded directly instead: key/text via
 //!   `term_view.key_from_host` -> `port.term_core.input.encode` -> PTY write,
-//!   wheel via `term_view.wheel_lines`, and pointer press/move/release drive
-//!   `SessionManager.select_start/select_update/selected_text` with the
-//!   release copied to the clipboard via `Window.clipboard_write`. The
+//!   wheel via `term_view.wheel_lines` (forwarded when the program reports
+//!   mouse, Shift returns to local scrollback), and pointer press/move/release
+//!   go to `SessionManager.mouse_press/mouse_release/mouse_motion` when the
+//!   program enabled mouse reporting and Shift is not held; otherwise they
+//!   drive local selection with click-count granularity (char/word/line via
+//!   `port.app.mouse.selection_kind_for_click_count`) and copy on release only
+//!   when `should_copy_on_select` says so. The
 //!   clipboard edit chords (`Ctrl+Shift+C` / `Ctrl+Shift+V`) and middle-click
 //!   paste resolve through `port.app.keys.edit_action` BEFORE any PTY write
 //!   (Rust `app/input.rs` order), and IME commits (`EV_COMMIT`) are drained
@@ -45,8 +50,8 @@
 //!   wired in this slice. Gap vs bterm: `pkg/ui/terminal` is not used, so
 //!   there is no IME preedit rendering (commits ARE routed to the PTY via
 //!   `field_ime_text`; preedit text is ignored — showing it would need
-//!   synthetic cursor-cell segments) and no mouse reporting to the PTY (mouse
-//!   only drives local selection, copy and paste).
+//!   synthetic cursor-cell segments). Mouse reporting to programs, selection
+//!   granularity and highlight are wired (T6 L58).
 //! - Images (T6 polish): RGBA and PNG-encoded kitty images are decoded (PNG
 //!   via `pkg/image` through `term_view.decode_png`) and uploaded to the GPU
 //!   with a content-hash upload cache; decode failures skip the image
@@ -77,8 +82,8 @@ pub enum Msg {
     Tick
     Key(u32)
     Text(str)
-    Wheel(i64)
-    SelectStart(u16, u16)
+    Wheel(i64, bool)
+    SelectStart(u16, u16, u64, bool)
     SelectUpdate(u16, u16)
     SelectEnd
     Quit
@@ -106,8 +111,12 @@ pub struct AppState {
     registry: u64
     externals: Vec<u64>
     appearance: port.ui.registry_wire.AppliedAppearance
+    mouse_policy: port.term_core.session_mouse.MousePolicy
     frame: port.term_core.frame.Frame
     dragging: bool
+    program_button: Option<port.term_core.session_mouse.MouseButton>
+    pointer_cell: port.term_core.session_selection.CellPos
+    clicks: port.ui.term_view.ClickTracker
     // Draw face: the app-registered family slot when the configured family
     // bound, else the system mono slot (`Window.font` only registers faces
     // `ui.FACE_USER` and above, so `ui.FACE_MONO` itself cannot be rebound).
@@ -166,14 +175,14 @@ priv fn on_term_input(move e: ui.InputEvent, font_size: f32) -> ui.Reply<Msg> {
         if lines == 0i64 {
             return .Pass
         }
-        return .Send(Msg.Wheel(lines))
+        return .Send(Msg.Wheel(lines, e.mods.shift))
     }
-    if e.kind is .Down { button, clicks: _ } {
+    if e.kind is .Down { button, clicks } {
         // Left press captures the pointer (focus + drag selection); other
         // buttons are ignored so key/text events keep routing here.
         if button is .Left {
             let cell = cell_at(e, font_size)
-            return .Send(Msg.SelectStart(cell.column, cell.row))
+            return .Send(Msg.SelectStart(cell.column, cell.row, clicks.to_u64(), e.mods.shift))
         }
         return .Take
     }
@@ -345,7 +354,7 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             let r: u64 = 0
             while r < s.frame.rows.len() {
                 let row = s.frame.rows[r]
-                let segs = port.ui.term_view.row_segments(row, s.frame.columns, s.frame.cursor, r)
+                let segs = port.ui.term_view.row_segments_with_policy(row, s.frame.columns, s.frame.cursor, r, s.mouse_policy)
                 let row_key = "row"
                 std.text.push_u64(mut row_key, r)
                 v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
@@ -438,16 +447,21 @@ priv fn route_packed_key(mut s: AppState, packed: u32) needs { port.hot_plugins.
     }
 }
 
-priv fn send_wheel(session: u64, lines: i64) needs { pty.PtySys, std.os.Libc } {
+priv fn send_wheel(session: u64, lines: i64, cell: port.term_core.session_selection.CellPos, shift: bool) needs { pty.PtySys, std.os.Libc } {
     let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
-    let cell = port.term_core.session_selection.CellPos.new(1, 1)
-    let _ = mgr.wheel(lines, cell, false)
+    let _ = mgr.wheel(lines, cell, shift)
     std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
 }
 
 priv fn select_start(session: u64, column: u16, row: u16) {
     let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
     mgr.select_start(port.term_core.session_selection.CellPos { column: column, row: row })
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+}
+
+priv fn select_start_kind(session: u64, column: u16, row: u16, kind: port.term_core.session_selection.SelectionKind) {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    mgr.select_start_kind(port.term_core.session_selection.CellPos { column: column, row: row }, kind)
     std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
 }
 
@@ -462,6 +476,50 @@ priv fn select_end(session: u64) -> str {
     let text = mgr.selected_text()
     std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
     text
+}
+
+priv fn session_has_selection(session: u64) -> bool {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let has = mgr.has_selection()
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    has
+}
+
+priv fn mouse_press(session: u64, button: port.term_core.session_mouse.MouseButton, cell: port.term_core.session_selection.CellPos, mods: port.term_core.session_mouse.MouseModifiers) -> bool needs { pty.PtySys, std.os.Libc } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let consumed = mgr.mouse_press(button, cell, mods)
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    consumed
+}
+
+priv fn mouse_release(session: u64, button: port.term_core.session_mouse.MouseButton, cell: port.term_core.session_selection.CellPos, mods: port.term_core.session_mouse.MouseModifiers) -> bool needs { pty.PtySys, std.os.Libc } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let consumed = mgr.mouse_release(button, cell, mods)
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    consumed
+}
+
+priv fn mouse_motion(session: u64, cell: port.term_core.session_selection.CellPos, held: Option<port.term_core.session_mouse.MouseButton>, mods: port.term_core.session_mouse.MouseModifiers) -> bool needs { pty.PtySys, std.os.Libc } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let consumed = mgr.mouse_motion(cell, held, mods)
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    consumed
+}
+
+priv fn button_id(button: port.term_core.session_mouse.MouseButton) -> u32 {
+    match button {
+        .Left => 0u32,
+        .Middle => 1u32,
+        .Right => 2u32,
+    }
+}
+
+priv fn selection_kind_of(pick: port.app.mouse.SelectionPick) -> port.term_core.session_selection.SelectionKind {
+    match pick {
+        .Simple => port.term_core.session_selection.SelectionKind.Char,
+        .Word => port.term_core.session_selection.SelectionKind.Word,
+        .Line => port.term_core.session_selection.SelectionKind.Line,
+    }
 }
 
 /// Copies the active session's selected text to the system clipboard
@@ -503,6 +561,7 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             // cannot capture the `std.mem.Arena` region the loader needs.)
             if port.ui.registry_wire.reload_tick(s.registry, s.session) is .Some(rl) {
                 s.appearance = rl.appearance
+                s.mouse_policy = rl.policy
             }
             s.frame = refresh_frame(s.session)
         }
@@ -528,13 +587,19 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             }
             s.frame = refresh_frame(s.session)
         }
-        .Wheel(lines) => {
-            send_wheel(s.session, lines)
+        .Wheel(lines, shift) => {
+            send_wheel(s.session, lines, s.pointer_cell, shift)
             s.frame = refresh_frame(s.session)
         }
-        .SelectStart(column, row) => {
-            s.dragging = true
-            select_start(s.session, column, row)
+        .SelectStart(column, row, clicks, shift) => {
+            if shift && session_has_selection(s.session) {
+                s.dragging = true
+                select_update(s.session, column, row)
+            } else {
+                s.dragging = true
+                let pick = port.app.mouse.selection_kind_for_click_count(clicks, s.mouse_policy)
+                select_start_kind(s.session, column, row, selection_kind_of(pick))
+            }
             s.frame = refresh_frame(s.session)
         }
         .SelectUpdate(column, row) => {
@@ -593,7 +658,8 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
     }
     // La primera sesión nace con la política vigente, no con su default
     // interno: el registro ya compone la lista de externos vivos.
-    mgr.set_mouse_policy(port.ui.registry_wire.mouse_policy_of(loaded.registry))
+    let mouse_policy = port.ui.registry_wire.mouse_policy_of(loaded.registry)
+    mgr.set_mouse_policy(mouse_policy)
     let frame = mgr.frame()
     let session = match std.hot.try_box_new<port.term_core.session.SessionManager>(move mgr) {
         .Ok(handle) => handle,
@@ -615,7 +681,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
     let hot_dir = port.ui.hot_plugins.hot_plugins_dir()
     let host_hash = port.ui.hot_plugins.self_state_abi_hash()
     let hot = port.ui.hot_plugins.load_all(hot_dir.clone(), loaded.configs, host_hash)
-    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, frame, dragging: false, face: ui.FACE_MONO, metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash }
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash }
     let code = run_window(mut state)
     // Unload every hot image now that the window closed (before the process
     // may continue on other paths).
@@ -692,36 +758,78 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
         return
     }
     if ev.kind == ui.engine.EV_DOWN {
-        // `mods` bits 16..17 carry the button (0 = Left, 2 = Middle).
-        let btn = (ev.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
-        if btn == 0u32 {
-            let cell = cell_at_xy_m(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.metrics)
-            s.dragging = true
-            select_start(s.session, cell.column, cell.row)
-        }
-        if btn == 2u32 {
-            // Middle click pastes the clipboard (terminal convention).
-            paste_clipboard(mut s, mut sh)
-            s.frame = refresh_frame(s.session)
+        let x = ev.a.to_f32() / 16.0
+        let y = ev.b.to_f32() / 16.0
+        let cell = cell_at_xy_m(x, y, s.metrics)
+        s.pointer_cell = cell
+        if port.ui.term_view.mouse_button_from_host(ev.mods) is .Some(button) {
+            let mods = port.ui.term_view.mouse_modifiers_from_host(ev.mods)
+            // Program mouse reporting wins when enabled and Shift is not held
+            // (the Session policy implements the Shift escape hatch).
+            if mouse_press(s.session, button, cell, mods) {
+                s.program_button = .Some(button)
+                s.dragging = false
+                return
+            }
+            if button is .Left {
+                if mods.shift && session_has_selection(s.session) {
+                    // Shift-click extends the existing selection, keeping its
+                    // granularity (upstream bterm PointerDown shift branch).
+                    s.dragging = true
+                    select_update(s.session, cell.column, cell.row)
+                } else {
+                    let now_ns = if ev.t_ns != 0u64 { ev.t_ns } else { std.sys.Clock.now() }
+                    let click_count = s.clicks.record(button_id(button), x, y, now_ns)
+                    let pick = port.app.mouse.selection_kind_for_click_count(click_count, s.mouse_policy)
+                    s.dragging = true
+                    select_start_kind(s.session, cell.column, cell.row, selection_kind_of(pick))
+                }
+                s.frame = refresh_frame(s.session)
+            } else if button is .Middle {
+                // Middle click pastes the clipboard when the program did not
+                // consume the gesture (terminal convention).
+                paste_clipboard(mut s, mut sh)
+                s.frame = refresh_frame(s.session)
+            }
         }
         return
     }
     if ev.kind == ui.engine.EV_MOVE {
-        if s.dragging {
-            let cell = cell_at_xy_m(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.metrics)
-            select_update(s.session, cell.column, cell.row)
+        let cell = cell_at_xy_m(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.metrics)
+        s.pointer_cell = cell
+        let mods = port.ui.term_view.mouse_modifiers_from_host(ev.mods)
+        if s.program_button is .Some(held) {
+            let _ = mouse_motion(s.session, cell, .Some(held), mods)
+            return
         }
+        if s.dragging {
+            select_update(s.session, cell.column, cell.row)
+            s.frame = refresh_frame(s.session)
+            return
+        }
+        // Any-event mode (1003) forwards bare motion; other modes reject it.
+        let _ = mouse_motion(s.session, cell, .None, mods)
         return
     }
     if ev.kind == ui.engine.EV_UP {
-        let btn = (ev.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
-        if btn == 0u32 {
-            if s.dragging {
+        let cell = cell_at_xy_m(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.metrics)
+        s.pointer_cell = cell
+        if port.ui.term_view.mouse_button_from_host(ev.mods) is .Some(button) {
+            let mods = port.ui.term_view.mouse_modifiers_from_host(ev.mods)
+            if s.program_button is .Some(held) {
+                if held == button {
+                    let _ = mouse_release(s.session, button, cell, mods)
+                    s.program_button = .None
+                    return
+                }
+            }
+            if button is .Left && s.dragging {
                 s.dragging = false
                 let text = select_end(s.session)
-                if text.len() > 0u64 {
+                if port.app.mouse.should_copy_on_select(s.mouse_policy, text.len() > 0u64) {
                     let _ = ui.Window.clipboard_write(sh, text)
                 }
+                s.frame = refresh_frame(s.session)
             }
         }
         return
@@ -731,7 +839,7 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
         let dy = 0.0 - ev.b.to_f32() / 16.0
         let lines = port.ui.term_view.wheel_lines(dy)
         if lines != 0i64 {
-            send_wheel(s.session, lines)
+            send_wheel(s.session, lines, s.pointer_cell, port.ui.term_view.shift_from_host(ev.mods))
             s.frame = refresh_frame(s.session)
         }
         return
@@ -849,6 +957,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             // dylib set with the fresh config blocks.
             if port.ui.registry_wire.reload_tick(state.registry, state.session) is .Some(rl) {
                 state.appearance = rl.appearance
+                state.mouse_policy = rl.policy
                 let synced = port.ui.hot_plugins.sync_all(move state.hot, state.hot_dir.clone(), rl.configs, state.host_hash)
                 state.hot = synced
             }

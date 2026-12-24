@@ -325,3 +325,52 @@ test "mouse policy is stored and returned" {
         let _ = s.kill_and_close()
     }
 }
+
+test "session forwards press and release to a program with mouse reports" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            mouse_reporting_shell(false),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        let _ = pump_until_quiet(mut s, 20, 1000)
+        let sin_mods = port.term_core.session_mouse.MouseModifiers {}
+        let celda = cell(5, 3)
+        assert s.mouse_press(.Left, celda, sin_mods)
+        let text = pump_until_quiet(mut s, 20, 1000)
+        assert text.contains("^[[<0;5;3M")
+        assert s.mouse_release(.Left, celda, sin_mods)
+        let text2 = pump_until_quiet(mut s, 20, 1000)
+        assert text2.contains("^[[<0;5;3m")
+        let _ = s.kill_and_close()
+    }
+}
+
+test "session does not forward press when shift selects" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            mouse_reporting_shell(false),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        let _ = pump_until_quiet(mut s, 20, 1000)
+        let con_shift = port.term_core.session_mouse.MouseModifiers { shift: true }
+        assert !s.mouse_press(.Left, cell(5, 3), con_shift)
+        let text = pump_until_quiet(mut s, 20, 1000)
+        assert !text.contains("^[[<0;")
+        let _ = s.kill_and_close()
+    }
+}
+
+test "session forwards drag motion only while a button is held" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let script = "stty raw -echo; printf '\\033[?1002h\\033[?1006h'; cat -v"
+        let cfg = port.term_core.pty.PtyConfig { command: "/bin/sh", args: ["-c", script], cwd: .None, env: [] }
+        let s = port.term_core.session.Session.spawn(cfg, port.term_core.session.GridSize.new(60, 6))?
+        let _ = pump_until_quiet(mut s, 20, 1000)
+        let sin_mods = port.term_core.session_mouse.MouseModifiers {}
+        assert !s.mouse_motion(cell(4, 2), .None, sin_mods)
+        assert s.mouse_motion(cell(4, 2), .Some(.Left), sin_mods)
+        let text = pump_until_quiet(mut s, 20, 1000)
+        assert text.contains("^[[<32;4;2M")
+        let _ = s.kill_and_close()
+    }
+}

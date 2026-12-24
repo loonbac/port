@@ -418,3 +418,101 @@ test "decode_png_reads_the_live_kitty_fixture" {
     assert img.data.len() == 4096u64
     assert img.data[0] == 0u8 && img.data[1] == 200u8 && img.data[2] == 80u8 && img.data[3] == 255u8
 }
+
+test "click_tracker_cycles_single_double_triple_within_window" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let tr = port.ui.term_view.ClickTracker.new()
+    assert tr.record(0u32, 10.0, 20.0, 1_000_000_000u64) == 1u64
+    assert tr.record(0u32, 11.0, 21.0, 1_100_000_000u64) == 2u64
+    assert tr.record(0u32, 12.0, 22.0, 1_200_000_000u64) == 3u64
+    assert tr.record(0u32, 12.0, 22.0, 1_300_000_000u64) == 1u64
+}
+
+test "click_tracker_resets_on_time_radius_or_button_change" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let tr = port.ui.term_view.ClickTracker.new()
+    assert tr.record(0u32, 10.0, 20.0, 1_000_000_000u64) == 1u64
+    assert tr.record(0u32, 10.0, 20.0, 1_500_000_000u64) == 1u64
+    assert tr.record(0u32, 10.0, 20.0, 1_550_000_000u64) == 2u64
+    assert tr.record(0u32, 20.0, 20.0, 1_600_000_000u64) == 1u64
+    assert tr.record(1u32, 20.0, 20.0, 1_650_000_000u64) == 1u64
+}
+
+test "mouse_button_and_modifiers_decode_host_bits" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.term_view.mouse_button_from_host(0u32) is .Some(.Left)
+    assert port.ui.term_view.mouse_button_from_host(1u32 << ui.engine.BUTTON_SHIFT) is .Some(.Right)
+    assert port.ui.term_view.mouse_button_from_host(2u32 << ui.engine.BUTTON_SHIFT) is .Some(.Middle)
+    assert port.ui.term_view.mouse_button_from_host(3u32 << ui.engine.BUTTON_SHIFT) is .None
+    let mods = port.ui.term_view.mouse_modifiers_from_host(1u32 | 2u32 | 4u32)
+    assert mods.ctrl && mods.shift && mods.alt
+    let none = port.ui.term_view.mouse_modifiers_from_host(0u32)
+    assert !none.ctrl && !none.shift && !none.alt
+    assert port.ui.term_view.shift_from_host(2u32)
+    assert !port.ui.term_view.shift_from_host(1u32)
+}
+
+test "selection_cell_style_blends_highlight_over_background" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let base = port.term_core.frame.Style {
+        fg: port.term_core.frame.Rgb.new(1u8, 2u8, 3u8),
+        bg: port.term_core.frame.Rgb.new(0u8, 0u8, 0u8),
+        bold: true,
+        italic: false,
+        underline: false,
+        reverse: false,
+    }
+    let policy = port.term_core.session_mouse.MousePolicy {
+        highlight: port.term_core.frame.Rgb.new(100u8, 200u8, 40u8),
+        highlight_opacity: 0.5,
+        ..port.term_core.session_mouse.MousePolicy.default()
+    }
+    let sel = port.ui.term_view.selection_cell_style(base, policy)
+    assert sel.fg == base.fg
+    assert sel.bold
+    assert sel.bg == port.term_core.frame.Rgb.new(50u8, 100u8, 20u8)
+}
+
+test "row_segments_with_policy_highlights_selected_columns" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let row = port.term_core.frame.Row {
+        runs: [run("abcd", plain)],
+        selection: .Some(port.term_core.frame.SelectionSpan { start: 1u64, end: 2u64 }),
+    }
+    let policy = port.term_core.session_mouse.MousePolicy {
+        highlight: port.term_core.frame.Rgb.new(255u8, 0u8, 0u8),
+        highlight_opacity: 1.0,
+        ..port.term_core.session_mouse.MousePolicy.default()
+    }
+    let segs = port.ui.term_view.row_segments_with_policy(row, 4u64, .None, 0u64, policy)
+    assert segs.len() == 3u64
+    assert segs[0].text == "a" && segs[0].style == plain
+    assert segs[1].text == "bc"
+    assert segs[1].style.bg == port.term_core.frame.Rgb.new(255u8, 0u8, 0u8)
+    assert segs[2].text == "d" && segs[2].style == plain
+}
+
+test "row_segments_with_policy_highlights_padding_for_line_selection" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let row = port.term_core.frame.Row {
+        runs: [run("ab", plain)],
+        selection: .Some(port.term_core.frame.SelectionSpan { start: 0u64, end: 4u64 }),
+    }
+    let policy = port.term_core.session_mouse.MousePolicy {
+        highlight: port.term_core.frame.Rgb.new(255u8, 0u8, 0u8),
+        highlight_opacity: 1.0,
+        ..port.term_core.session_mouse.MousePolicy.default()
+    }
+    let segs = port.ui.term_view.row_segments_with_policy(row, 5u64, .None, 0u64, policy)
+    assert segs.len() == 1u64
+    assert segs[0].text == "ab   "
+    assert segs[0].style.bg == port.term_core.frame.Rgb.new(255u8, 0u8, 0u8)
+}

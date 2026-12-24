@@ -51,3 +51,29 @@ test "session_manager_forwards_scroll_and_selection" {
         m.close_all()
     }
 }
+
+test "selection kind maps to the vt grid kind" {
+    assert port.term_core.session_selection.SelectionKind.to_vt(.Char) is vt.SelectionKind.Char
+    assert port.term_core.session_selection.SelectionKind.to_vt(.Word) is vt.SelectionKind.Word
+    assert port.term_core.session_selection.SelectionKind.to_vt(.Line) is vt.SelectionKind.Line
+}
+
+test "session word and line selections expand and update preserves kind" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let script = "stty raw -echo; printf 'hello world\\nsecond line\\n'; sleep 5"
+        let cfg = port.term_core.pty.PtyConfig { command: "/bin/sh", args: ["-c", script], cwd: .None, env: [] }
+        let s = port.term_core.session.Session.spawn(cfg, port.term_core.session.GridSize.new(40, 6))?
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 1000)
+        s.select_start_kind(port.term_core.session_selection.CellPos.new(8, 1), .Word)
+        assert s.has_selection()
+        assert s.selected_text() == "world"
+        s.select_update(port.term_core.session_selection.CellPos.new(3, 1))
+        assert s.selected_text() == "hello world"
+        s.select_start_kind(port.term_core.session_selection.CellPos.new(1, 1), .Line)
+        let line = s.selected_text()
+        assert line.contains("hello world")
+        s.clear_selection()
+        assert !s.has_selection()
+        let _ = s.kill_and_close()
+    }
+}
