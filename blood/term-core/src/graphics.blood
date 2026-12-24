@@ -28,11 +28,23 @@ pub enum GraphicsEvent {
     Kitty(Vec<u8>)
 }
 
+/// One detected stream piece in arrival order: ordinary bytes or a graphics
+/// sequence. Lets consumers apply cursor-affecting plain bytes and graphics
+/// placement in exactly the order the program emitted them.
+@derive(Eq)
+pub enum GraphicsSegment {
+    Plain(Vec<u8>)
+    Sixel(Image)
+    Kitty(Vec<u8>)
+}
+
 /// Result of processing a byte block with the `Scanner`.
 @derive(Eq)
 pub struct Scan {
     pub plain: Vec<u8>
     pub events: Vec<GraphicsEvent>
+    /// `plain` and `events` concatenated in stream order.
+    pub segments: Vec<GraphicsSegment>
 }
 
 /// Maximum number of bytes accumulated in an incomplete sequence (32 MiB).
@@ -118,14 +130,22 @@ priv fn is_digit(b: u8) -> bool {
 pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
     // Fast path: in Ground with no ESC the whole block is text.
     if s.state is .Ground && !contains_escape(bytes) {
+        let plain = slice_copy(bytes, 0, bytes.len())
+        let segments: Vec<GraphicsSegment> = []
+        if plain.len() > 0 {
+            segments.push(.Plain(plain.clone()))
+        }
         return Scan {
-            plain: slice_copy(bytes, 0, bytes.len()),
+            plain: plain,
             events: [],
+            segments: segments,
         }
     }
 
     let plain: Vec<u8> = []
     let events: Vec<GraphicsEvent> = []
+    let segments: Vec<GraphicsSegment> = []
+    let seg_start: u64 = 0
 
     for i in 0..bytes.len() {
         let byte = bytes[i]
@@ -176,7 +196,12 @@ pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
                     s.pending.push('\\')
                     if parse_sixel_dcs(s.pending) is .Some(sixel_body) {
                         if port.term_core.graphics_sixel.decode(sixel_body) is .Some(img) {
+                            if plain.len() > seg_start {
+                                segments.push(.Plain(slice_copy(plain, seg_start, plain.len())))
+                            }
+                            segments.push(.Sixel(img.clone()))
                             events.push(.Sixel(img))
+                            seg_start = plain.len()
                         }
                     } else {
                         append_bytes(mut plain, s.pending)
@@ -220,7 +245,12 @@ pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
                     let plen = s.pending.len()
                     if plen >= 4 && s.pending[2] == 'G' {
                         let copy = slice_copy(s.pending, 2, plen - 2)
+                        if plain.len() > seg_start {
+                            segments.push(.Plain(slice_copy(plain, seg_start, plain.len())))
+                        }
+                        segments.push(.Kitty(copy.clone()))
                         events.push(.Kitty(copy))
+                        seg_start = plain.len()
                     } else {
                         append_bytes(mut plain, s.pending)
                     }
@@ -247,7 +277,11 @@ pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
         }
     }
 
-    Scan { plain: plain, events: events }
+    if plain.len() > seg_start {
+        segments.push(.Plain(slice_copy(plain, seg_start, plain.len())))
+    }
+
+    Scan { plain: plain, events: events, segments: segments }
 }
 
 /// Number of bytes currently retained in the pending sequence buffer.

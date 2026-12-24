@@ -1,0 +1,164 @@
+//! Kitty placement semantics end to end (L72): a fastfetch-style logo stream
+//! (image `c=40,r=18` emitted between text lines) must anchor at the cursor
+//! position AFTER the plain bytes that precede the APC, and must advance the
+//! cursor to the image's LAST row (matching the vendored vt: feed.blood moves
+//! `cursor_dy - 1` rows down). Those two semantics together make the image
+//! render vertically centered against the text block, as in other terminals.
+
+namespace port.term_core.session_graphics_l72_probe_tests
+
+priv const TINY_PNG_B64: str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP4z8DwHwyBNBgAAEnICff5q7YNAAAAAElFTkSuQmCC"
+
+priv fn raw_cat() -> port.term_core.pty.PtyConfig {
+    // `-icrnl -onlcr` keeps the pty line discipline from rewriting CR/LF:
+    // with the defaults, ICRNL turns the input CR into NL and the echoed
+    // stream doubles every line advance.
+    let script = "stty -icanon -echo -icrnl -onlcr 2>/dev/null; cat"
+    port.term_core.pty.PtyConfig {
+        command: "/bin/sh",
+        args: ["-c", script],
+        cwd: .None,
+        env: [],
+    }
+}
+
+/// Real fastfetch kitty-direct stream shape: `\r\n`, image transmit+display
+/// (40 cols x 18 rows), `\r\n`, up 19 (= text rows - 1), 20 text lines at
+/// column 42, trailing `\r\n`.
+priv fn fastfetch_stream() -> str {
+    let stream = fastfetch_prefix()
+    stream.push(fastfetch_rest())
+    stream
+}
+
+priv fn fastfetch_prefix() -> str {
+    "\x1b[m\r\n"
+}
+
+priv fn fastfetch_rest() -> str {
+    let apc = "\x1b_Ga=T,f=100,t=d,c=40,r=18;${TINY_PNG_B64}\x1b\\"
+    let rest = apc
+    rest.push("\r\n\x1b[19A\x1b[42C")
+    rest.push("LINE-01")
+    let i = 0u64
+    while i < 19u64 {
+        rest.push("\r\n\x1b[42CLINE-XX")
+        i += 1u64
+    }
+    rest.push("\r\n")
+    rest
+}
+
+/// `img=<row>;first=<first text row>;last=<last text row>` for the frame.
+priv fn layout_summary(mut s: port.term_core.session.Session) -> str needs { std.sys.Fs } {
+    let frame = s.frame()
+    let summary = "img="
+    std.text.push_i64(mut summary, frame.images[0].row.to_i64())
+    summary.push(";first=")
+    let first_row = -1i64
+    let last_row = -1i64
+    let r = 0u64
+    while r < frame.rows.len() {
+        let row_text = ""
+        for k in 0..frame.rows[r].runs.len() {
+            row_text.push(frame.rows[r].runs[k].text)
+        }
+        if row_text.contains("LINE") {
+            if first_row < 0 { first_row = r.to_i64() }
+            last_row = r.to_i64()
+        }
+        r += 1u64
+    }
+    std.text.push_i64(mut summary, first_row)
+    summary.push(";last=")
+    std.text.push_i64(mut summary, last_row)
+    summary
+}
+
+test "fastfetch kitty logo centers against its text" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            raw_cat(),
+            port.term_core.session.GridSize.new(100, 40),
+        )?
+        std.time.sleep(std.time.millis(300))
+        let _ = s.pump()
+        let bytes = std.bytes.of_str(fastfetch_stream())
+        let _ = try { s.write(bytes)? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 1000)
+        // 20 text rows around an 18-row image: one free row above and one
+        // below the image (kitty centering), never the image above the text.
+        let layout = layout_summary(mut s)
+        let _ = s.kill_and_close()
+        assert layout == "img=1;first=0;last=19"
+    }
+}
+
+test "kitty placement anchors after preceding plain bytes in one chunk" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let whole = port.term_core.session.Session.spawn(
+            raw_cat(),
+            port.term_core.session.GridSize.new(100, 40),
+        )?
+        std.time.sleep(std.time.millis(300))
+        let _ = whole.pump()
+        let bytes = std.bytes.of_str(fastfetch_stream())
+        let _ = try { whole.write(bytes)? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut whole, 20, 1000)
+        let whole_layout = layout_summary(mut whole)
+        let _ = whole.kill_and_close()
+        // The identical stream split so the `\r\n` prefix reaches the terminal
+        // in an earlier read must land in the same place.
+        let split = port.term_core.session.Session.spawn(
+            raw_cat(),
+            port.term_core.session.GridSize.new(100, 40),
+        )?
+        std.time.sleep(std.time.millis(300))
+        let _ = split.pump()
+        let prefix_bytes = std.bytes.of_str(fastfetch_prefix())
+        let _ = try { split.write(prefix_bytes)? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut split, 20, 500)
+        let rest_bytes = std.bytes.of_str(fastfetch_rest())
+        let _ = try { split.write(rest_bytes)? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut split, 20, 1000)
+        let split_layout = layout_summary(mut split)
+        let _ = split.kill_and_close()
+        assert whole_layout == split_layout
+        assert whole_layout == "img=1;first=0;last=19"
+    }
+}
+
+test "kitty image leaves the cursor on the image's last row" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            raw_cat(),
+            port.term_core.session.GridSize.new(100, 40),
+        )?
+        std.time.sleep(std.time.millis(300))
+        let _ = s.pump()
+        // `\r\n` then the image, then a marker with no line advance: the
+        // marker must print on the image's LAST row (row 1 + 18 - 1 = 18),
+        // matching the vendored vt (`cursor_dy - 1` rows down), so the
+        // program's own following `\r\n`+`ESC[<n>A` arithmetic centers it.
+        let stream = "\r\n\x1b_Ga=T,f=100,t=d,c=40,r=18;${TINY_PNG_B64}\x1b\\MARK"
+        let bytes = std.bytes.of_str(stream)
+        let _ = try { s.write(bytes)? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 1000)
+        let frame = s.frame()
+        let marker_row = -1i64
+        let r = 0u64
+        while r < frame.rows.len() {
+            let row_text = ""
+            for k in 0..frame.rows[r].runs.len() {
+                row_text.push(frame.rows[r].runs[k].text)
+            }
+            if row_text.contains("MARK") {
+                marker_row = r.to_i64()
+            }
+            r += 1u64
+        }
+        let img_row = frame.images[0].row.to_i64()
+        let _ = s.kill_and_close()
+        assert marker_row == img_row + 17
+    }
+}

@@ -124,7 +124,11 @@ struct StoredPlacement {
 pub struct Effect {
     /// Bytes the program asked to receive back.
     pub reply: Option<Vec<u8>> = .None
-    /// Rows the cursor moves down after painting.
+    /// Rows the cursor moves down after painting. Kitty leaves the cursor on
+    /// the image's LAST row (display height - 1), matching the vendored vt
+    /// (`feed.blood` moves `cursor_dy - 1` rows); the program's own following
+    /// CRLF then starts below the image, which is what fastfetch's centering
+    /// arithmetic (CRLF + `ESC[<n>A`) relies on.
     pub rows: u64 = 0
 }
 
@@ -514,7 +518,8 @@ priv fn transmit(
             rows_val,
         )
         if !no_cursor {
-            effect.rows = rows_val ?? ceil_rows(s, px_height)
+            let advance = rows_val ?? ceil_rows(s, px_height)
+            effect.rows = std.u64.saturating_sub(advance, 1)
         }
     }
     // Only commands that carry an id get a response (reference gate: no

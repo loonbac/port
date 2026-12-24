@@ -331,6 +331,27 @@ pub fn Session.frame(mut s: Session) -> port.term_core.frame.Frame needs { std.s
     frame
 }
 
+/// Scroll-adjusted origin for graphics anchoring at the current cursor
+/// position: tracks scrollback growth first, then snapshots the cursor. Read
+/// once per graphics event, in stream order, so placements anchor where the
+/// program emitted them even when plain bytes moved the cursor earlier in the
+/// same pump chunk.
+priv fn Session.graphics_origin(mut s: Session) -> port.term_core.graphics_store.Origin {
+    let sb = s.term.scrollback_len()
+    if sb > s.last_history {
+        s.line_origin += (sb - s.last_history).to_i64()
+    }
+    s.last_history = sb
+    let cursor = s.term.cursor()
+    let is_alt = s.term.modes().screen is .Alternate
+    port.term_core.graphics_store.Origin {
+        line: s.line_origin + cursor.row.to_i64(),
+        row: cursor.row,
+        column: cursor.col,
+        alternate: is_alt,
+    }
+}
+
 /// Pump up to `SESSION_PUMP_BUDGET_BYTES` from the PTY into the scanner and VT model.
 pub fn Session.pump(
     mut s: Session,
@@ -343,69 +364,57 @@ pub fn Session.pump(
 
     let scan = s.graphics_scanner.advance(bytes)
     let reply: Vec<u8> = []
-    if scan.events.len() > 0 {
-        let modes = s.term.modes()
-        let is_alt = modes.screen is .Alternate
-        let cursor = s.term.cursor()
-        let sb = s.term.scrollback_len()
-        if sb > s.last_history {
-            s.line_origin += (sb - s.last_history).to_i64()
-        }
-        s.last_history = sb
-        let origin = port.term_core.graphics_store.Origin {
-            line: s.line_origin + cursor.row.to_i64(),
-            row: cursor.row,
-            column: cursor.col,
-            alternate: is_alt,
-        }
-        for i in 0..scan.events.len() {
-            match scan.events[i] {
-                .Sixel(image) => {
-                    let moved = s.graphics.add_sixel(image.clone(), origin)
-                    if moved > 0 {
-                        let crlf: Vec<u8> = []
-                        for _ in 0..moved {
-                            crlf.push('\r')
-                            crlf.push('\n')
-                        }
-                        s.term.feed(crlf)
-                    }
-                }
-                .Kitty(payload) => {
-                    let owned_payload = payload.clone()
-                    let command = port.term_core.graphics_kitty.Command.parse(owned_payload)
-                    let effect = s.graphics.apply(command, origin)
-                    if effect.reply is .Some(resp) {
+    let alt_before = s.term.modes().screen is .Alternate
+    for i in 0..scan.segments.len() {
+        match scan.segments[i] {
+            .Plain(seg) => {
+                let queries = s.program_scanner.advance(seg)
+                if queries > 0 {
+                    let resp = bytes_from_str(port.term_core.program_status.PROGRAM_STATUS_RESPONSE)
+                    for _ in 0..queries {
                         for j in 0..resp.len() {
                             reply.push(resp[j])
                         }
                     }
-                    if effect.rows > 0 {
-                        let crlf: Vec<u8> = []
-                        for _ in 0..effect.rows {
-                            crlf.push('\r')
-                            crlf.push('\n')
-                        }
-                        s.term.feed(crlf)
+                }
+                let clears = plain_erase_display_screens(seg, alt_before)
+                s.term.feed(seg)
+                for j in 0..clears.len() {
+                    s.graphics.clear_screen(clears[j])
+                }
+                alt_before = s.term.modes().screen is .Alternate
+            }
+            .Sixel(image) => {
+                let origin = s.graphics_origin()
+                let moved = s.graphics.add_sixel(image.clone(), origin)
+                if moved > 0 {
+                    let crlf: Vec<u8> = []
+                    for _ in 0..moved {
+                        crlf.push('\r')
+                        crlf.push('\n')
                     }
+                    s.term.feed(crlf)
                 }
             }
-        }
-    }
-
-    if scan.plain.len() > 0 {
-        let queries = s.program_scanner.advance(scan.plain)
-        if queries > 0 {
-            let resp = bytes_from_str(port.term_core.program_status.PROGRAM_STATUS_RESPONSE)
-            for _ in 0..queries {
-                let _ = try { s.pty.write(resp)? } catch { _ => {} }
+            .Kitty(payload) => {
+                let origin = s.graphics_origin()
+                let owned_payload = payload.clone()
+                let command = port.term_core.graphics_kitty.Command.parse(owned_payload)
+                let effect = s.graphics.apply(command, origin)
+                if effect.reply is .Some(resp) {
+                    for j in 0..resp.len() {
+                        reply.push(resp[j])
+                    }
+                }
+                if effect.rows > 0 {
+                    let crlf: Vec<u8> = []
+                    for _ in 0..effect.rows {
+                        crlf.push('\r')
+                        crlf.push('\n')
+                    }
+                    s.term.feed(crlf)
+                }
             }
-        }
-        let alt_before = s.term.modes().screen is .Alternate
-        let clears = plain_erase_display_screens(scan.plain, alt_before)
-        s.term.feed(scan.plain)
-        for i in 0..clears.len() {
-            s.graphics.clear_screen(clears[i])
         }
     }
 
