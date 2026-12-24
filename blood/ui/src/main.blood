@@ -112,6 +112,12 @@ priv struct CachedImage {
 pub struct MenuItem {
     pub id: str
     pub enabled: bool
+    // 0 = installed hot plugin (Enter toggles), 1 = marketplace module
+    // (Enter installs), 2 = "+ add marketplace..." pseudo-item.
+    pub action: u8
+    pub source: str
+    pub file: str
+    pub sidecar: str
 }
 
 pub struct AppState {
@@ -150,6 +156,8 @@ pub struct AppState {
     menu_open: bool
     menu_sel: u64
     menu_items: Vec<MenuItem>
+    menu_input: bool
+    menu_input_text: str
 }
 
 priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
@@ -557,7 +565,7 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, row_w, grid_h), fill: ui.Color.srgb(0x00, 0x00, 0x00, 0.55) })
             v.stack("menu", ui.Box { w: .Fixed { pt: row_w }, h: .Fixed { pt: grid_h }, gap: 0.0, style: clip_st }) { mut v =>
                 let pad = 6.0f32
-                let footer = "up/down navigate - enter toggle - esc close"
+                let footer = if s.menu_input { "enter add - esc cancel" } else { "up/down navigate - enter toggle - esc close" }
                 let widest = 7u64
                 let mi0 = 0u64
                 while mi0 < s.menu_items.len() {
@@ -571,7 +579,8 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                     widest = footer.len()
                 }
                 let box_w = (widest.to_f32() + 2.0) * m.cell_width + pad * 2.0
-                let line_count = if s.menu_items.len() == 0u64 { 3u64 } else { s.menu_items.len() + 2u64 }
+                let base_lines = if s.menu_items.len() == 0u64 { 3u64 } else { s.menu_items.len() + 2u64 }
+                let line_count = if s.menu_input { base_lines + 1u64 } else { base_lines }
                 let box_h = m.cell_height * line_count.to_f32() + pad * 2.0
                 let box_x = (row_w - box_w) / 2.0
                 let box_y = (grid_h - box_h) / 2.0
@@ -600,10 +609,23 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                     if mi == s.menu_sel {
                         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box_x + 1.0, iy, box_w - 2.0, m.cell_height), fill: ui.Color.srgb(0x1f, 0x6f, 0xeb, 0.35) })
                     }
-                    let label = if item.enabled { "● " } else { "○ " }
-                    label.push(item.id.clone())
+                    let label = ""
+                    if item.action == 1u8 {
+                        label = "↓ "
+                        label.push(item.id.clone())
+                        label.push(" (")
+                        label.push(item.source.clone())
+                        label.push(")")
+                    } else if item.action == 2u8 {
+                        label = item.id.clone()
+                    } else {
+                        label = if item.enabled { "● " } else { "○ " }
+                        label.push(item.id.clone())
+                    }
                     let colr = if mi == s.menu_sel {
                         ui.Color.srgb(0xff, 0xff, 0xff, 1.0)
+                    } else if item.action != 0u8 {
+                        ui.Color.srgb(0x58, 0xa6, 0xff, 1.0)
                     } else if item.enabled {
                         ui.Color.srgb(0xc9, 0xd1, 0xd9, 1.0)
                     } else {
@@ -615,6 +637,18 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                         font: ui.Font.sized(ap.font_size, s.face),
                     })
                     mi += 1u64
+                }
+                if s.menu_input {
+                    let input_idx = if s.menu_items.len() == 0u64 { 2u64 } else { 1u64 + s.menu_items.len() }
+                    let iy2 = box_y + pad + m.cell_height * input_idx.to_f32()
+                    let text = "url: "
+                    text.push(s.menu_input_text.clone())
+                    text.push("_")
+                    let _ = v.paint_text(text, ui.PaintText {
+                        at: ui.Rect.new(box_x + pad, iy2, box_w - pad * 2.0, m.cell_height),
+                        color: ui.Color.srgb(0xff, 0xff, 0xff, 1.0),
+                        font: ui.Font.sized(ap.font_size, s.face),
+                    })
                 }
                 let fy = box_y + pad + m.cell_height * (line_count - 1u64).to_f32()
                 let _ = v.paint_text(footer, ui.PaintText {
@@ -633,8 +667,36 @@ priv fn menu_refresh(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
     let content = try { std.sys.Fs.read_text(port.plugin_api.config.ConfigFile.default_path())? } catch { _ => "" }
     let configs = port.plugin_api.config.ConfigFile.parse(content)
     for c in port.ui.hot_plugins.scan_images(s.hot_dir.clone()) {
-        items.push(MenuItem { id: c.id.clone(), enabled: port.plugin_api.config.ConfigFile.is_enabled(configs, c.id.clone()) })
+        let leaf = ""
+        {
+            let path = c.path.clone()
+            let slash = 0u64
+            let ci = 0u64
+            while ci < path.len() {
+                let pc = path.byte(ci)
+                if pc == 47u8 {
+                    slash = ci + 1u64
+                }
+                ci += 1u64
+            }
+            leaf = path[slash..path.len()].clone()
+        }
+        items.push(MenuItem { id: c.id.clone(), enabled: port.plugin_api.config.ConfigFile.is_enabled(configs, c.id.clone()), action: 0u8, source: "".clone(), file: leaf, sidecar: "".clone() })
     }
+    for src in port.ui.marketplace.sources(configs) {
+        for entry in port.ui.marketplace.read_manifest(src.name.clone()) {
+            let installed = false
+            for it in items {
+                if it.id == entry.id {
+                    installed = true
+                }
+            }
+            if !installed {
+                items.push(MenuItem { id: entry.id.clone(), enabled: false, action: 1u8, source: src.name.clone(), file: entry.file.clone(), sidecar: entry.sidecar.clone() })
+            }
+        }
+    }
+    items.push(MenuItem { id: "+ add marketplace...".clone(), enabled: false, action: 2u8, source: "".clone(), file: "".clone(), sidecar: "".clone() })
     s.menu_items = items
     if s.menu_items.len() == 0u64 {
         s.menu_sel = 0u64
@@ -649,13 +711,86 @@ priv fn menu_toggle(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
     if s.menu_items.len() == 0u64 {
         return
     }
-    let item = s.menu_items[s.menu_sel]
+    let item = MenuItem { id: s.menu_items[s.menu_sel].id.clone(), enabled: s.menu_items[s.menu_sel].enabled, action: s.menu_items[s.menu_sel].action, source: s.menu_items[s.menu_sel].source.clone(), file: s.menu_items[s.menu_sel].file.clone(), sidecar: s.menu_items[s.menu_sel].sidecar.clone() }
     let enabled = !item.enabled
     let _ = try { port.plugin_api.config.ConfigFile.set_enabled(port.plugin_api.config.ConfigFile.default_path(), item.id.clone(), enabled)? } catch { _ => {} }
+    // Disabling a marketplace-installed module removes its files, so it
+    // stays gone across restarts instead of being reinstalled on boot
+    // (reinstall is always an explicit Enter on the marketplace row).
+    let from_market = false
+    if !enabled && item.action == 0u8 {
+        let content = try { std.sys.Fs.read_text(port.plugin_api.config.ConfigFile.default_path())? } catch { _ => "" }
+        let configs = port.plugin_api.config.ConfigFile.parse(content)
+        for src in port.ui.marketplace.sources(configs) {
+            for entry in port.ui.marketplace.read_manifest(src.name.clone()) {
+                if entry.id == item.id {
+                    from_market = true
+                }
+            }
+        }
+    }
+    if from_market {
+        let img = port.ui.marketplace.concat(s.hot_dir.clone(), port.ui.marketplace.concat("/", item.file.clone()))
+        let side = port.ui.marketplace.concat(img.clone(), ".state-abi.json")
+        let _ = try { let _r = std.sys.Fs.remove(img)?; } catch { _ => {} }
+        let _ = try { let _r = std.sys.Fs.remove(side)?; } catch { _ => {} }
+        menu_refresh(mut s)
+        return
+    }
     s.menu_items[s.menu_sel].enabled = enabled
 }
 
-priv fn menu_key(mut s: AppState, key: port.term_core.input.Key) needs { std.sys.Fs, std.sys.Env } {
+/// Install one marketplace module into the hot dir and load it now.
+priv fn menu_install(mut s: AppState, item: MenuItem) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, port.hot_plugins.loader.Dl, std.mem.Arena } {
+    let entry = port.ui.marketplace.ModuleEntry { id: item.id.clone(), file: item.file.clone(), sidecar: item.sidecar.clone() }
+    let _ = try { port.plugin_api.config.ConfigFile.set_enabled(port.plugin_api.config.ConfigFile.default_path(), item.id.clone(), true)? } catch { _ => {} }
+    if port.ui.marketplace.install_module(item.source.clone(), entry, s.hot_dir.clone()) {
+        let content = try { std.sys.Fs.read_text(port.plugin_api.config.ConfigFile.default_path())? } catch { _ => "" }
+        let configs = port.plugin_api.config.ConfigFile.parse(content)
+        s.hot = port.ui.hot_plugins.sync_all(move s.hot, s.hot_dir.clone(), configs, s.host_hash)
+    }
+    menu_refresh(mut s)
+}
+
+/// Persist a new marketplace source (name derived from the URL) and
+/// clone it; failures are silent (no manifest -> no modules listed).
+priv fn menu_confirm_add(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let url = s.menu_input_text.clone()
+    s.menu_input = false
+    s.menu_input_text = ""
+    if url.len() == 0u64 {
+        return
+    }
+    let name = port.ui.marketplace.source_name_from_url(url.clone())
+    let path = port.plugin_api.config.ConfigFile.default_path()
+    let content = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+    let configs = port.plugin_api.config.ConfigFile.parse(content)
+    let block = configs.remove("marketplaces") ?? port.plugin_api.config.PluginConfig.new()
+    block.set(name.clone(), url.clone())
+    let _ = try { port.plugin_api.config.ConfigFile.save_plugin(path, "marketplaces", block)? } catch { _ => {} }
+    let _ = port.ui.marketplace.clone_source(name, url)
+    menu_refresh(mut s)
+}
+
+priv fn menu_key(mut s: AppState, key: port.term_core.input.Key) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, port.hot_plugins.loader.Dl, std.mem.Arena } {
+    if s.menu_input {
+        if key.key == "Escape" {
+            s.menu_input = false
+            return
+        }
+        if key.key == "Enter" {
+            menu_confirm_add(mut s)
+            return
+        }
+        if key.key == "BackSpace" {
+            let t = s.menu_input_text.clone()
+            if t.len() > 0u64 {
+                s.menu_input_text = t[0u64..t.len() - 1u64].clone()
+            }
+            return
+        }
+        return
+    }
     if key.key == "Escape" {
         s.menu_open = false
         return
@@ -673,7 +808,15 @@ priv fn menu_key(mut s: AppState, key: port.term_core.input.Key) needs { std.sys
         return
     }
     if key.key == "Enter" {
-        menu_toggle(mut s)
+        let item = MenuItem { id: s.menu_items[s.menu_sel].id.clone(), enabled: s.menu_items[s.menu_sel].enabled, action: s.menu_items[s.menu_sel].action, source: s.menu_items[s.menu_sel].source.clone(), file: s.menu_items[s.menu_sel].file.clone(), sidecar: s.menu_items[s.menu_sel].sidecar.clone() }
+        if item.action == 1u8 {
+            menu_install(mut s, item)
+        } else if item.action == 2u8 {
+            s.menu_input = true
+            s.menu_input_text = ""
+        } else {
+            menu_toggle(mut s)
+        }
     }
 }
 
@@ -1013,7 +1156,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
         .Ok(handle) => handle,
         .Err(_) => 0u64,
     }
-    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, menu_open: false, menu_sel: 0u64, menu_items: [] }
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, menu_open: false, menu_sel: 0u64, menu_items: [], menu_input: false, menu_input_text: "" }
     let code = run_window(mut state)
     // Unload every hot image now that the window closed (before the process
     // may continue on other paths).
@@ -1084,6 +1227,11 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
     if ev.kind == ui.engine.EV_TEXT {
         if port.ui.term_view.key_from_host(ui.engine.EV_TEXT, ev.mods, 0, ev.b) is .Some(core_key) {
             if s.menu_open {
+                if s.menu_input {
+                    s.menu_input_text.push(core_key.key.clone())
+                    scene.invalidate()
+                    return
+                }
                 if core_key.key == "j" {
                     if s.menu_sel + 1u64 < s.menu_items.len() {
                         s.menu_sel += 1u64
