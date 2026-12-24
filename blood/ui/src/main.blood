@@ -107,6 +107,13 @@ priv struct CachedImage {
 /// callbacks; the `SessionManager`, the plugin registry and the live
 /// external plugins stay in hot boxes. Hot dylib images (T9) are plain
 /// values (the loader entry is not linear) and travel in `hot`.
+/// One row of the plugin menu (both-shifts chord): a discovered hot image
+/// and its config-enabled state.
+pub struct MenuItem {
+    pub id: str
+    pub enabled: bool
+}
+
 pub struct AppState {
     session: u64
     registry: u64
@@ -139,6 +146,10 @@ pub struct AppState {
     // Per-row segment cache (hot-box handle, 0 = disabled): clean rows
     // skip re-deriving segments every frame (L81).
     seg_cache: u64
+    // Plugin menu (both shifts): modal list of discovered hot images.
+    menu_open: bool
+    menu_sel: u64
+    menu_items: Vec<MenuItem>
 }
 
 priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
@@ -541,6 +552,128 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             }
             }
         }
+        if s.menu_open {
+            let grid_h = m.cell_height * s.frame.rows.len().to_f32()
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, row_w, grid_h), fill: ui.Color.srgb(0x00, 0x00, 0x00, 0.55) })
+            v.stack("menu", ui.Box { w: .Fixed { pt: row_w }, h: .Fixed { pt: grid_h }, gap: 0.0, style: clip_st }) { mut v =>
+                let pad = 6.0f32
+                let footer = "up/down navigate - enter toggle - esc close"
+                let widest = 7u64
+                let mi0 = 0u64
+                while mi0 < s.menu_items.len() {
+                    let need = 2u64 + s.menu_items[mi0].id.len()
+                    if need > widest {
+                        widest = need
+                    }
+                    mi0 += 1u64
+                }
+                if footer.len() > widest {
+                    widest = footer.len()
+                }
+                let box_w = (widest.to_f32() + 2.0) * m.cell_width + pad * 2.0
+                let line_count = if s.menu_items.len() == 0u64 { 3u64 } else { s.menu_items.len() + 2u64 }
+                let box_h = m.cell_height * line_count.to_f32() + pad * 2.0
+                let box_x = (row_w - box_w) / 2.0
+                let box_y = (grid_h - box_h) / 2.0
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box_x, box_y, box_w, box_h), fill: ui.Color.srgb(0x10, 0x10, 0x18, 0.92) })
+                let border = ui.Color.srgb(0x3a, 0x3a, 0x46, 1.0)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box_x, box_y, box_w, 1.0), fill: border })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box_x, box_y + box_h - 1.0, box_w, 1.0), fill: border })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box_x, box_y, 1.0, box_h), fill: border })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box_x + box_w - 1.0, box_y, 1.0, box_h), fill: border })
+                let _ = v.paint_text("Plugins", ui.PaintText {
+                    at: ui.Rect.new(box_x + pad, box_y + pad, box_w - pad * 2.0, m.cell_height),
+                    color: ui.Color.srgb(0xff, 0xff, 0xff, 1.0),
+                    font: ui.Font.sized(ap.font_size, s.face),
+                })
+                if s.menu_items.len() == 0u64 {
+                    let _ = v.paint_text("(no plugins found)", ui.PaintText {
+                        at: ui.Rect.new(box_x + pad, box_y + pad + m.cell_height, box_w - pad * 2.0, m.cell_height),
+                        color: ui.Color.srgb(0x8b, 0x94, 0x9e, 1.0),
+                        font: ui.Font.sized(ap.font_size, s.face),
+                    })
+                }
+                let mi = 0u64
+                while mi < s.menu_items.len() {
+                    let item = s.menu_items[mi]
+                    let iy = box_y + pad + m.cell_height * (1u64 + mi).to_f32()
+                    if mi == s.menu_sel {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box_x + 1.0, iy, box_w - 2.0, m.cell_height), fill: ui.Color.srgb(0x1f, 0x6f, 0xeb, 0.35) })
+                    }
+                    let label = if item.enabled { "● " } else { "○ " }
+                    label.push(item.id.clone())
+                    let colr = if mi == s.menu_sel {
+                        ui.Color.srgb(0xff, 0xff, 0xff, 1.0)
+                    } else if item.enabled {
+                        ui.Color.srgb(0xc9, 0xd1, 0xd9, 1.0)
+                    } else {
+                        ui.Color.srgb(0x8b, 0x94, 0x9e, 1.0)
+                    }
+                    let _ = v.paint_text(label, ui.PaintText {
+                        at: ui.Rect.new(box_x + pad, iy, box_w - pad * 2.0, m.cell_height),
+                        color: colr,
+                        font: ui.Font.sized(ap.font_size, s.face),
+                    })
+                    mi += 1u64
+                }
+                let fy = box_y + pad + m.cell_height * (line_count - 1u64).to_f32()
+                let _ = v.paint_text(footer, ui.PaintText {
+                    at: ui.Rect.new(box_x + pad, fy, box_w - pad * 2.0, m.cell_height),
+                    color: ui.Color.srgb(0x8b, 0x94, 0x9e, 1.0),
+                    font: ui.Font.sized(ap.font_size, s.face),
+                })
+            }
+        }
+    }
+}
+
+/// Rebuild the menu item list from the hot-plugins directory + config.
+priv fn menu_refresh(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    let items: Vec<MenuItem> = []
+    let content = try { std.sys.Fs.read_text(port.plugin_api.config.ConfigFile.default_path())? } catch { _ => "" }
+    let configs = port.plugin_api.config.ConfigFile.parse(content)
+    for c in port.ui.hot_plugins.scan_images(s.hot_dir.clone()) {
+        items.push(MenuItem { id: c.id.clone(), enabled: port.plugin_api.config.ConfigFile.is_enabled(configs, c.id.clone()) })
+    }
+    s.menu_items = items
+    if s.menu_items.len() == 0u64 {
+        s.menu_sel = 0u64
+    } else if s.menu_sel >= s.menu_items.len() {
+        s.menu_sel = s.menu_items.len() - 1u64
+    }
+}
+
+/// Toggle the selected plugin in config (persisted via set_enabled;
+/// the reload tick applies it live through the normal sync path).
+priv fn menu_toggle(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    if s.menu_items.len() == 0u64 {
+        return
+    }
+    let item = s.menu_items[s.menu_sel]
+    let enabled = !item.enabled
+    let _ = try { port.plugin_api.config.ConfigFile.set_enabled(port.plugin_api.config.ConfigFile.default_path(), item.id.clone(), enabled)? } catch { _ => {} }
+    s.menu_items[s.menu_sel].enabled = enabled
+}
+
+priv fn menu_key(mut s: AppState, key: port.term_core.input.Key) needs { std.sys.Fs, std.sys.Env } {
+    if key.key == "Escape" {
+        s.menu_open = false
+        return
+    }
+    if key.key == "Up" {
+        if s.menu_sel > 0u64 {
+            s.menu_sel -= 1u64
+        }
+        return
+    }
+    if key.key == "Down" {
+        if s.menu_sel + 1u64 < s.menu_items.len() {
+            s.menu_sel += 1u64
+        }
+        return
+    }
+    if key.key == "Enter" {
+        menu_toggle(mut s)
     }
 }
 
@@ -880,7 +1013,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
         .Ok(handle) => handle,
         .Err(_) => 0u64,
     }
-    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache }
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, menu_open: false, menu_sel: 0u64, menu_items: [] }
     let code = run_window(mut state)
     // Unload every hot image now that the window closed (before the process
     // may continue on other paths).
@@ -905,8 +1038,29 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
         s.frame = refresh_frame(s.session)
         return
     }
+    if s.menu_open && ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_TEXT {
+        return
+    }
     if ev.kind == ui.engine.EV_KEY {
+        if ev.a == 0xF8FE {
+            // Both-shifts chord (synthetic code from the vendor shell):
+            // toggle the plugin menu.
+            if s.menu_open {
+                s.menu_open = false
+            } else {
+                s.menu_open = true
+                s.menu_sel = 0u64
+                menu_refresh(mut s)
+            }
+            scene.invalidate()
+            return
+        }
         if port.ui.term_view.key_from_host(ui.engine.EV_KEY, ev.mods, ev.a, ev.b) is .Some(core_key) {
+            if s.menu_open {
+                menu_key(mut s, core_key.clone())
+                scene.invalidate()
+                return
+            }
             // Copiar/pegar de PORT (`Ctrl+Shift+C` / `Ctrl+Shift+V`): van
             // antes de cualquier ruta que mande bytes al PTY para que nunca
             // lleguen a la shell (Rust `app/input.rs`, `edit_action`).
@@ -929,10 +1083,26 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
     }
     if ev.kind == ui.engine.EV_TEXT {
         if port.ui.term_view.key_from_host(ui.engine.EV_TEXT, ev.mods, 0, ev.b) is .Some(core_key) {
+            if s.menu_open {
+                if core_key.key == "j" {
+                    if s.menu_sel + 1u64 < s.menu_items.len() {
+                        s.menu_sel += 1u64
+                    }
+                } else if core_key.key == "k" {
+                    if s.menu_sel > 0u64 {
+                        s.menu_sel -= 1u64
+                    }
+                }
+                scene.invalidate()
+                return
+            }
             let packed = port.ui.term_view.packed_from_core_key(core_key)
             route_packed_key(mut s, packed)
             s.frame = refresh_frame(s.session)
         }
+        return
+    }
+    if s.menu_open && ev.kind == ui.engine.EV_COMMIT {
         return
     }
     if ev.kind == ui.engine.EV_COMMIT {
