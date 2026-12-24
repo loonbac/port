@@ -23,8 +23,13 @@ pub fn rgb_to_ui(rgb: port.term_core.frame.Rgb) -> ui.Color {
 }
 
 /// Map a PORT frame style to a pkg/ui text style (foreground, background, the
-/// given font face). The face is the app-registered family slot when the
-/// configured family bound (see `main.blood run_window`), else the system mono.
+/// given font face) at the explicitly carried font size, so the text layout
+/// matches the face metrics measured at that same size — the ONE effective
+/// font size (appearance + plugin contributions) every draw path shares.
+/// There is deliberately no preset-size variant: a hardcoded size here drew
+/// 13 pt text on a 16 pt cell grid (the kitty/fastfetch overlap, L60/L61).
+/// The face is the app-registered family slot when the configured family
+/// bound (see `main.blood run_window`), else the system mono.
 ///
 /// Bold is selected at the face level (`face_for_style`): `run_window` binds the
 /// configured family's bold weight to `FACE_BOLD_USER` when pkg/ui's
@@ -36,17 +41,6 @@ pub fn rgb_to_ui(rgb: port.term_core.frame.Rgb) -> ui.Color {
 /// Underline is not a `ui.Style` decoration (no underline field in
 /// `ui.Style`/`ui.Font`): `draw` paints it as a proportional rect per
 /// underlined segment using `underline_geometry` below.
-pub fn style_to_ui(style: port.term_core.frame.Style, face: u8) -> ui.Style {
-    ui.Style {
-        color: .Some(rgb_to_ui(style.fg)),
-        bg: .Some(rgb_to_ui(style.bg)),
-        font: ui.Font.sized(FONT_SIZE_PT, face),
-    }
-}
-
-/// Same as `style_to_ui`, with the drawn font size carried explicitly so the
-/// text layout matches the face metrics measured at that same size (the
-/// fallback in `style_to_ui` is only the default 13 pt preset).
 pub fn style_to_ui_sized(style: port.term_core.frame.Style, face: u8, size_pt: f32) -> ui.Style {
     ui.Style {
         color: .Some(rgb_to_ui(style.fg)),
@@ -73,7 +67,7 @@ pub const FACE_BOLD_USER: u8 = 17u8
 
 /// Face slot for a run: the bold face when the run is bold and a distinct bold
 /// face was bound, otherwise the base face. Italic falls back to the base face
-/// (see `style_to_ui` for the pkg/ui API limitation).
+/// (see `style_to_ui_sized` for the pkg/ui API limitation).
 pub fn face_for_style(style: port.term_core.frame.Style, base_face: u8, bold_face: u8) -> u8 {
     if style.bold && bold_face != base_face {
         return bold_face
@@ -138,11 +132,6 @@ pub fn row_style(row: port.term_core.frame.Row) -> port.term_core.frame.Style {
         return row.runs[0].style
     }
     port.term_core.frame.Style.plain()
-}
-
-/// pkg/ui style for a row (convenience over `row_style` + `style_to_ui`).
-pub fn row_style_ui(row: port.term_core.frame.Row, face: u8) -> ui.Style {
-    style_to_ui(row_style(row), face)
 }
 
 // ---------------------------------------------------------------------------

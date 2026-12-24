@@ -60,6 +60,34 @@ test "applied_metrics_follow_effective_font_size" (seed: u64, mut t: std.Tape) {
     assert m.cell_width != default_m.cell_width
 }
 
+test "effective_font_size_is_one_source_for_metrics_and_text" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    // L61 regression: the drawn text size and the cell metrics must derive
+    // from the ONE effective font size (appearance + plugin contributions).
+    // The live split drew 13 pt preset text on a 16 pt (font-zoom) cell grid,
+    // so the kitty logo overran the text columns.
+    let bg = port.term_core.frame.Style.plain().bg
+    let plain = port.term_core.frame.Style.plain()
+    let ap16 = port.ui.registry_wire.apply_appearance(bg, 1.0, "Fira Code", 16.0, [])
+    let m16 = port.ui.registry_wire.applied_metrics(ap16.font_size)
+    let text16 = port.ui.term_view.style_to_ui_sized(plain, ui.FACE_USER, ap16.font_size)
+    assert ap16.font_size == 16.0
+    assert text16.font.size_pt == 16.0
+    assert m16.font_size == 16.0
+    assert m16.cell_width == port.app.metrics.Metrics.new(16.0, port.ui.term_view.PAD_PT).cell_width
+    let ap13 = port.ui.registry_wire.apply_appearance(bg, 1.0, "Fira Code", 13.0, [])
+    let m13 = port.ui.registry_wire.applied_metrics(ap13.font_size)
+    let text13 = port.ui.term_view.style_to_ui_sized(plain, ui.FACE_USER, ap13.font_size)
+    assert ap13.font_size == 13.0
+    assert text13.font.size_pt == 13.0
+    assert m13.font_size == 13.0
+    // 16 vs 13 really differ on both sides (the split hid while the text side
+    // collapsed onto a hardcoded preset instead of the appearance size).
+    assert m16.cell_width != m13.cell_width
+    assert text16.font.size_pt != text13.font.size_pt
+}
+
 test "fallback_to_bind_takes_first_or_none" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t

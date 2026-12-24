@@ -367,7 +367,7 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                     while i2 < segs.len() {
                         let seg = segs[i2]
                         let face = port.ui.term_view.face_for_style(seg.style, s.face, s.bold_face)
-                        let seg_style = v.style(port.ui.term_view.style_to_ui(seg.style, face))
+                        let seg_style = v.style(port.ui.term_view.style_to_ui_sized(seg.style, face, ap.font_size))
                         let seg_key = "seg"
                         std.text.push_u64(mut seg_key, i2)
                         if seg.style.underline {

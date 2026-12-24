@@ -90,7 +90,7 @@ test "row_style_uses_first_run_or_plain" (seed: u64, mut t: std.Tape) {
     assert port.ui.term_view.row_style(empty) == plain
 }
 
-test "style_to_ui_carries_fg_bg_and_mono_font" (seed: u64, mut t: std.Tape) {
+test "style_to_ui_sized_carries_fg_bg_and_mono_font" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t
     let style = port.term_core.frame.Style {
@@ -101,7 +101,8 @@ test "style_to_ui_carries_fg_bg_and_mono_font" (seed: u64, mut t: std.Tape) {
         underline: false,
         reverse: false,
     }
-    let out = port.ui.term_view.style_to_ui(style, ui.FACE_MONO)
+    let out = port.ui.term_view.style_to_ui_sized(style, ui.FACE_MONO, 16.0)
+    assert out.font.size_pt == 16.0
     let .Some(c) = out.color else { assert false; return }
     assert ui.linear_to_srgb_u8(c.r) == 200u8
     assert ui.linear_to_srgb_u8(c.g) == 100u8
@@ -113,11 +114,11 @@ test "style_to_ui_carries_fg_bg_and_mono_font" (seed: u64, mut t: std.Tape) {
     assert out.font.face == ui.FACE_MONO
 }
 
-test "style_to_ui_passes_registered_family_face_through" (seed: u64, mut t: std.Tape) {
+test "style_to_ui_sized_passes_registered_family_face_through" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t
     let style = port.term_core.frame.Style.plain()
-    let out = port.ui.term_view.style_to_ui(style, ui.FACE_USER)
+    let out = port.ui.term_view.style_to_ui_sized(style, ui.FACE_USER, 16.0)
     assert out.font.face == ui.FACE_USER
 }
 
@@ -558,7 +559,7 @@ test "row_segments_with_policy_highlights_padding_for_line_selection" (seed: u64
     assert segs[0].style.bg == port.term_core.frame.Rgb.new(255u8, 0u8, 0u8)
 }
 
-test "style_to_ui_maps_bold_to_bound_bold_face" (seed: u64, mut t: std.Tape) {
+test "style_to_ui_sized_maps_bold_to_bound_bold_face" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t
     let plain = port.term_core.frame.Style.plain()
@@ -572,7 +573,7 @@ test "style_to_ui_maps_bold_to_bound_bold_face" (seed: u64, mut t: std.Tape) {
     }
     assert port.ui.term_view.face_for_style(plain, ui.FACE_USER, port.ui.term_view.FACE_BOLD_USER) == ui.FACE_USER
     assert port.ui.term_view.face_for_style(bold, ui.FACE_USER, port.ui.term_view.FACE_BOLD_USER) == port.ui.term_view.FACE_BOLD_USER
-    let out = port.ui.term_view.style_to_ui(bold, port.ui.term_view.FACE_BOLD_USER)
+    let out = port.ui.term_view.style_to_ui_sized(bold, port.ui.term_view.FACE_BOLD_USER, 16.0)
     assert out.font.face == port.ui.term_view.FACE_BOLD_USER
     let italic = port.term_core.frame.Style {
         fg: plain.fg,
