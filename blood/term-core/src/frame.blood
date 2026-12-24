@@ -579,6 +579,211 @@ pub fn build(grid: GridSnapshot) -> Frame {
     }
 }
 
+/// Result of building one row: the row plus the cursor-run marker when
+/// the cursor cell was sealed into it.
+pub struct RowBuild {
+    pub row: Row
+    pub cursor_run: Option<CursorRun>
+}
+
+/// Build a single full row from its cells. Mirrors the per-row state of
+/// `build` exactly (span accumulation, wide-spacer skip, gap padding,
+/// same-style merge, cursor sealing); trimming is the caller's job
+/// because `build` trims after sealing every row.
+priv fn build_one_row(
+    cells: [GridCell],
+    row_index: i32,
+    cursor_row: i32,
+    cursor_col: u64,
+    show_cursor: bool,
+    selection: Option<GridSelection>,
+) -> RowBuild {
+    let runs: Vec<Run> = []
+    let span: Option<SelectionSpan> = .None
+    let last_column = 0u64
+    let sealed = false
+    let cursor_run: Option<CursorRun> = .None
+    for idx in 0..cells.len() {
+        let cell = cells[idx]
+        if selection is .Some(range) {
+            if selection_contains(range, cell.line, cell.column) {
+                let col = cell.column
+                if span is .Some(sp) {
+                    let ns = if col < sp.start { col } else { sp.start }
+                    let ne = if col > sp.end { col } else { sp.end }
+                    span = .Some(SelectionSpan { start: ns, end: ne })
+                } else {
+                    span = .Some(SelectionSpan { start: col, end: col })
+                }
+            }
+        }
+        if cell.flags.wide_char_spacer || cell.flags.leading_wide_char_spacer {
+            last_column += 1
+            continue
+        }
+        let style = style_of(cell.fg, cell.bg, cell.flags)
+        let cell_columns: u64 = if cell.flags.wide_char { 2 } else { 1 }
+        if cell.text == " " && style.bg == RGB_DEFAULT_BG && !style.underline && !style.reverse {
+            style.fg = RGB_DEFAULT_FG
+        }
+        let on_cursor = show_cursor && row_index == cursor_row && cell.column == cursor_col
+        if cell.column > last_column {
+            let gap = cell.column - last_column
+            append_spaces(mut runs, gap, sealed)
+            sealed = false
+        }
+        let merged = false
+        if !sealed && !on_cursor && runs.len() > 0 {
+            let last_idx = runs.len() - 1
+            if runs[last_idx].style == style {
+                runs[last_idx].text.push(cell.text)
+                runs[last_idx].columns += cell_columns
+                merged = true
+            }
+        }
+        if !merged {
+            runs.push(Run {
+                text: cell.text.clone(),
+                style: style,
+                columns: cell_columns,
+            })
+            if on_cursor {
+                let r_u64: u64 = if row_index < 0 { 0 } else { row_index.to_u64() }
+                cursor_run = .Some(CursorRun {
+                    row: r_u64,
+                    run_index: runs.len() - 1,
+                })
+                sealed = true
+            } else {
+                sealed = false
+            }
+        }
+        last_column = cell.column + cell_columns
+    }
+    RowBuild {
+        row: Row { runs: runs, selection: span },
+        cursor_run: cursor_run,
+    }
+}
+
+pub fn clone_row(row: Row) -> Row {
+    let runs: Vec<Run> = []
+    for run in row.runs {
+        runs.push(Run {
+            text: run.text.clone(),
+            style: run.style,
+            columns: run.columns,
+        })
+    }
+    Row { runs: runs, selection: row.selection }
+}
+
+pub fn clone_rows(rows: [Row]) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for row in rows {
+        out.push(clone_row(row))
+    }
+    out
+}
+
+/// Selection span `build` would compute for one full row (cells in column
+/// order, line = viewport row), without building the row.
+priv fn row_span_for(selection: Option<GridSelection>, line: i32, columns: u64) -> Option<SelectionSpan> {
+    let span: Option<SelectionSpan> = .None
+    if selection is .Some(range) {
+        let col = 0u64
+        while col < columns {
+            if selection_contains(range, line, col) {
+                if span is .Some(sp) {
+                    let ns = if col < sp.start { col } else { sp.start }
+                    let ne = if col > sp.end { col } else { sp.end }
+                    span = .Some(SelectionSpan { start: ns, end: ne })
+                } else {
+                    span = .Some(SelectionSpan { start: col, end: col })
+                }
+            }
+            col += 1u64
+        }
+    }
+    span
+}
+
+/// Like `build_with`, but reuses previous frame rows whose RowKey is
+/// unchanged and whose selection/cursor context is identical. Rows
+/// touched by the cursor are always rebuilt (their sealed run index
+/// depends on the cursor column). Falls back to `build_with` when the
+/// grid is not a full rows×columns cell matrix.
+pub fn build_with_cached(
+    grid: GridSnapshot,
+    images: Vec<port.term_core.graphics_store.PlacedImage>,
+    prev_rows: Vec<Row>,
+    prev_keys: Vec<Option<vt.RowKey>>,
+    keys: Vec<Option<vt.RowKey>>,
+    prev_cursor_run: Option<CursorRun>,
+) -> Frame {
+    let rows_count = grid.rows
+    let columns = grid.columns
+    if grid.cells.len() != rows_count * columns {
+        return build_with(grid, images)
+    }
+    let reuse = prev_rows.len() == rows_count && prev_keys.len() == rows_count && keys.len() == rows_count
+    let display_offset = grid.display_offset
+    let show_cursor = grid.cursor.show
+    let cursor_row_i32 = grid.cursor.line + display_offset.to_i32()
+    let cursor_col = grid.cursor.column
+    let rows: Vec<Row> = []
+    let cursor_run: Option<CursorRun> = .None
+    for r in 0..rows_count {
+        let row_index = r.to_i32() + display_offset.to_i32()
+        let on_cursor = show_cursor && row_index == cursor_row_i32 && !(grid.cursor.shape is .Hidden)
+        let prev_on_cursor = prev_cursor_run is .Some(pcr) && pcr.row == r
+        let valid = false
+        if reuse && !on_cursor && !prev_on_cursor {
+            if keys[r] is .Some(k) && prev_keys[r] is .Some(pk) && pk == k {
+                if prev_rows[r].selection == row_span_for(grid.selection, r.to_i32(), columns) {
+                    valid = true
+                }
+            }
+        }
+        if valid {
+            rows.push(clone_row(prev_rows[r]))
+            continue
+        }
+        let start = r * columns
+        let built = build_one_row(grid.cells[start..start + columns], row_index, cursor_row_i32, cursor_col, show_cursor, grid.selection)
+        let row = built.row
+        let protected: Option<u64> = if built.cursor_run is .Some(cr) { .Some(cr.run_index) } else { .None }
+        trim_trailing_blanks(mut row, protected)
+        if built.cursor_run is .Some(cr) {
+            cursor_run = .Some(cr)
+        }
+        rows.push(row)
+    }
+    let cursor: Option<Cursor> = if show_cursor {
+        if cursor_row_i32 < 0 || cursor_row_i32.to_u64() >= rows_count {
+            .None
+        } else {
+            .Some(Cursor {
+                row: cursor_row_i32.to_u64(),
+                column: cursor_col,
+                shape: grid.cursor.shape,
+                visible: grid.cursor.shape != .Hidden,
+            })
+        }
+    } else {
+        .None
+    }
+    Frame {
+        rows: rows,
+        columns: columns,
+        cursor: cursor,
+        cursor_run: cursor_run,
+        display_offset: display_offset,
+        images: images.clone(),
+        debug: port.term_core.overlay.State {},
+    }
+}
+
 /// Build a frame and attach visible inline images.
 pub fn build_with(grid: GridSnapshot, images: Vec<port.term_core.graphics_store.PlacedImage>) -> Frame {
     let frame = build(grid)

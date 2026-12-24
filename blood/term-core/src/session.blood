@@ -42,6 +42,10 @@ pub struct Session {
     row_keys: Vec<Option<vt.RowKey>>
     row_cells: Vec<Vec<port.term_core.frame.GridCell>>
     ascii_chars: Vec<str>
+    // Previous frame rows for build_with_cached reuse (L85).
+    frame_rows_cache: Vec<port.term_core.frame.Row>
+    frame_keys_cache: Vec<Option<vt.RowKey>>
+    frame_cursor_run_cache: Option<port.term_core.frame.CursorRun>
 }
 
 pub const SESSION_PUMP_BUDGET_BYTES: u64 = 1024 * 1024
@@ -72,6 +76,9 @@ pub fn Session.spawn(
         row_keys: [],
         row_cells: [],
         ascii_chars: [],
+        frame_rows_cache: [],
+        frame_keys_cache: [],
+        frame_cursor_run_cache: .None,
     }
 }
 
@@ -460,7 +467,15 @@ pub fn Session.frame(mut s: Session) -> port.term_core.frame.Frame needs { std.s
     let is_alt = modes.screen is .Alternate
     let rows = s.term.rows()
     let images = s.graphics.visible(s.line_origin, rows, is_alt)
-    let frame = port.term_core.frame.build_with(snap, images)
+    let prev_rows = move s.frame_rows_cache
+    s.frame_rows_cache = []
+    let prev_keys = move s.frame_keys_cache
+    s.frame_keys_cache = []
+    let prev_cursor_run = s.frame_cursor_run_cache
+    let frame = port.term_core.frame.build_with_cached(snap, images, prev_rows, prev_keys, s.row_keys, prev_cursor_run)
+    s.frame_rows_cache = port.term_core.frame.clone_rows(frame.rows)
+    s.frame_keys_cache = s.row_keys.clone()
+    s.frame_cursor_run_cache = frame.cursor_run
     let flags = s.program_scanner.overlay()
     let stats = if flags.any() {
         port.term_core.overlay.Stats {

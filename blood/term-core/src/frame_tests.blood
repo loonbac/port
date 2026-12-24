@@ -391,3 +391,60 @@ test "selection_span_follows_viewport_scroll" {
     assert frame.rows[0].selection == .None
     assert frame.rows[1].selection == .Some(port.term_core.frame.SelectionSpan { start: 2, end: 4 })
 }
+
+priv fn rowkey(id: u64, gen: u32) -> vt.RowKey {
+    vt.RowKey.new(vt.RowId.new(id), vt.RowGen.new(gen))
+}
+
+priv fn assert_same_frame(a: port.term_core.frame.Frame, b: port.term_core.frame.Frame) {
+    assert a.rows.len() == b.rows.len()
+    assert a.columns == b.columns
+    assert a.cursor == b.cursor
+    assert a.cursor_run == b.cursor_run
+    for r in 0..a.rows.len() {
+        assert a.rows[r].selection == b.rows[r].selection
+        let ra = painted_runs(a, r)
+        let rb = painted_runs(b, r)
+        assert ra.len() == rb.len()
+        for k in 0..ra.len() {
+            assert ra[k].text == rb[k].text
+            assert ra[k].style == rb[k].style
+            assert ra[k].columns == rb[k].columns
+        }
+    }
+}
+
+test "cached_build_matches_build_with" {
+    let grid = make_empty_grid(6, 3)
+    put_ascii(mut grid, 0, 0, "hola", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    put_ascii(mut grid, 1, 1, "xy", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    grid.selection = .Some(port.term_core.frame.GridSelection { start_line: 0, start_col: 1, end_line: 1, end_col: 2 })
+    grid.cursor.line = 1
+    grid.cursor.column = 3
+    grid.cursor.show = true
+    let keys: Vec<Option<vt.RowKey>> = [.Some(rowkey(1, 1)), .Some(rowkey(2, 1)), .Some(rowkey(3, 1))]
+    let cached = port.term_core.frame.build_with_cached(grid, [], [], [], keys, .None)
+    let fresh = port.term_core.frame.build_with(grid, [])
+    assert_same_frame(cached, fresh)
+}
+
+test "cached_build_reuses_unchanged_rows_and_rebuilds_changed" {
+    let grid1 = make_empty_grid(6, 3)
+    put_ascii(mut grid1, 0, 0, "hola", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    put_ascii(mut grid1, 1, 0, "xy", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    grid1.cursor.show = false
+    let keys1: Vec<Option<vt.RowKey>> = [.Some(rowkey(1, 1)), .Some(rowkey(2, 1)), .Some(rowkey(3, 1))]
+    let prev = port.term_core.frame.build_with(grid1, [])
+    let grid2 = make_empty_grid(6, 3)
+    put_ascii(mut grid2, 0, 0, "hola", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    put_ascii(mut grid2, 1, 0, "zz", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    grid2.cursor.show = false
+    let keys2: Vec<Option<vt.RowKey>> = [.Some(rowkey(1, 1)), .Some(rowkey(2, 2)), .Some(rowkey(3, 1))]
+    let cached = port.term_core.frame.build_with_cached(grid2, [], prev.rows, keys1, keys2, prev.cursor_run)
+    let fresh = port.term_core.frame.build_with(grid2, [])
+    assert_same_frame(cached, fresh)
+    let runs0 = painted_runs(cached, 0)
+    assert runs0[0].text == "hola"
+    let runs1 = painted_runs(cached, 1)
+    assert runs1[0].text == "zz"
+}
