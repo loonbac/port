@@ -272,6 +272,11 @@ test "default_cell_background_maps_to_default_bg" {
     }
 }
 
+test "default_background_is_black" {
+    assert port.term_core.frame.RGB_DEFAULT_BG == port.term_core.frame.Rgb.new(0u8, 0u8, 0u8)
+    assert port.term_core.frame.Style.plain().bg == port.term_core.frame.Rgb.new(0u8, 0u8, 0u8)
+}
+
 test "explicit_sgr_background_still_maps" {
     provide { pty.PtySys, std.os.Libc, std.sys.Host } {
         let cfg = port.term_core.pty.PtyConfig {

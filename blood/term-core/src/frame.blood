@@ -25,8 +25,9 @@ pub fn Rgb.new(r: u8, g: u8, b: u8) -> Rgb {
 /// Default text foreground color.
 pub const RGB_DEFAULT_FG: Rgb = Rgb { r: 0xc9u8, g: 0xd1u8, b: 0xd9u8 }
 
-/// Default background color.
-pub const RGB_DEFAULT_BG: Rgb = Rgb { r: 0x0du8, g: 0x11u8, b: 0x17u8 }
+/// Default background color: black, like any terminal out of the box.
+/// A theme or plugin may still override it explicitly.
+pub const RGB_DEFAULT_BG: Rgb = Rgb { r: 0x00u8, g: 0x00u8, b: 0x00u8 }
 
 /// Style of a contiguous text run.
 @derive(Eq, Copy)
