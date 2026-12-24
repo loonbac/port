@@ -75,6 +75,90 @@ pub fn Session.spawn(
     }
 }
 
+/// Drop provably overwritten progress output from a plain segment
+/// (velocitty RingPreparserOverwrite analogue, conservative subset).
+///
+/// Only pure-ASCII segments without ESC are considered. Within a line
+/// that starts right after a CRLF (known column 0), when the text after
+/// the last `\r` is at least as long as every earlier `\r`-separated run
+/// on that line, the earlier cycles are fully overwritten by the final
+/// one, so feeding just `\r` + tail lands identical cells. Anything else
+/// (ESC present, tabs, non-ASCII, first line of the segment, tail not
+/// covering, trailing `\r`) returns `.None` and the segment feeds as-is.
+pub fn prune_overwritten_plain(bytes: [u8]) -> Option<Vec<u8>> {
+    let has_cr = false
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 0x1bu8 || b >= 0x80u8 {
+            return .None
+        }
+        if b == 13u8 {
+            has_cr = true
+        } else if b < 0x20u8 && b != 9u8 && b != 10u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    if !has_cr {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let changed = false
+    let line_start = 0u64
+    let pos = 0u64
+    while pos <= bytes.len() {
+        if pos == bytes.len() || bytes[pos] == 10u8 {
+            let line_end = pos
+            let after_crlf = line_start >= 2u64 && bytes[line_start - 2u64] == 13u8 && bytes[line_start - 1u64] == 10u8
+            let emit_from = line_start
+            if after_crlf {
+                // Locate the last CR in this line and the longest run between CRs.
+                let last_cr = line_start
+                let found_cr = false
+                let max_run = 0u64
+                let run_start = line_start
+                let j = line_start
+                let has_tab = false
+                while j < line_end {
+                    if bytes[j] == 9u8 {
+                        has_tab = true
+                    }
+                    if bytes[j] == 13u8 {
+                        if j - run_start > max_run {
+                            max_run = j - run_start
+                        }
+                        run_start = j + 1u64
+                        last_cr = j
+                        found_cr = true
+                    }
+                    j += 1u64
+                }
+                let tail_len = line_end - run_start
+                if found_cr && !has_tab && tail_len > 0u64 && tail_len >= max_run {
+                    out.push(13u8)
+                    emit_from = run_start
+                    changed = true
+                }
+            }
+            let k = emit_from
+            while k < line_end {
+                out.push(bytes[k])
+                k += 1u64
+            }
+            if pos < bytes.len() {
+                out.push(10u8)
+            }
+            line_start = pos + 1u64
+        }
+        pos += 1u64
+    }
+    if !changed {
+        return .None
+    }
+    .Some(out)
+}
+
 /// Ordered list of screens (alternate flag) targeted by CSI erase-display
 /// (`ESC [ 2 J` or `ESC [ 3 J`, tolerating intermediate bytes before `J`) in
 /// `bytes`, attributed to the screen active at each ED's position in the byte
@@ -435,7 +519,12 @@ pub fn Session.pump(
     for i in 0..scan.segments.len() {
         match scan.segments[i] {
             .Plain(seg) => {
-                let queries = s.program_scanner.advance(seg)
+                let pruned_opt = prune_overwritten_plain(seg)
+                let feed_seg = seg.clone()
+                if pruned_opt is .Some(pruned) {
+                    feed_seg = pruned
+                }
+                let queries = s.program_scanner.advance(feed_seg)
                 if queries > 0 {
                     let resp = bytes_from_str(port.term_core.program_status.PROGRAM_STATUS_RESPONSE)
                     for _ in 0..queries {
@@ -444,8 +533,8 @@ pub fn Session.pump(
                         }
                     }
                 }
-                let clears = plain_erase_display_screens(seg, alt_before)
-                s.term.feed(seg)
+                let clears = plain_erase_display_screens(feed_seg, alt_before)
+                s.term.feed(feed_seg)
                 for j in 0..clears.len() {
                     s.graphics.clear_screen(clears[j])
                 }

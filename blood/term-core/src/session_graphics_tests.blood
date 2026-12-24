@@ -97,6 +97,31 @@ test "an id-less kitty transmit writes nothing to the pty" {
     }
 }
 
+test "progress overwrites prune to the final covering run" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("stty -icrnl -ocrnl;")?
+        let _ = try { s.write("0123456789\rABCDE\rXYZZY\nsecond\rSECOND!\n")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 50, 900)
+        let text = port.term_core.session_test_helpers.text_of(mut s)
+        // Tail shorter than the longest run: prefix cells survive (no prune).
+        assert text.contains("XYZZY56789")
+        // Tail covers all prior runs: only the final run is on the line.
+        assert text.contains("SECOND!")
+        let _ = s.kill_and_close()
+    }
+}
+
+test "segments with escapes are never pruned" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("stty -icrnl -ocrnl;")?
+        let _ = try { s.write("\x1b[31m0123456789\rABC\rXYZZY\n")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 50, 900)
+        let text = port.term_core.session_test_helpers.text_of(mut s)
+        assert text.contains("XYZZY56789")
+        let _ = s.kill_and_close()
+    }
+}
+
 test "deleting an image removes it from the frame" {
     provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
         let s = started("")?
