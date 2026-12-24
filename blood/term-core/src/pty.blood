@@ -194,9 +194,10 @@ pub fn Pty.drain_available(mut p: Pty) needs { pty.PtySys, std.os.Libc } {
         return
     }
     let zero = std.time.nanos(0u64)
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
     let rounds = 0u64
     while rounds < 64u64 {
-        let buf = std.bytes.Bytes.with_capacity(65536u64)
+        buf.clear()
         let n = try {
             p.inner.read_within(mut buf, zero)?
         } catch {

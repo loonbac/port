@@ -469,6 +469,33 @@ priv fn refresh_frame(session: u64) -> port.term_core.frame.Frame needs { pty.Pt
     frame
 }
 
+/// Pump the session up to `max_rounds` budgets in one box session and
+/// report whether the active session changed. Batching lets a flood
+/// drain several MiB before the caller rebuilds the frame once.
+priv fn pump_batch(session: u64, max_rounds: u64) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let changed = false
+    let i = 0u64
+    while i < max_rounds {
+        if mgr.pump() {
+            changed = true
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    changed
+}
+
+/// Rebuild the active frame without pumping (the tick already pumped).
+priv fn frame_only(session: u64) -> port.term_core.frame.Frame needs { std.sys.Fs } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let frame = mgr.frame()
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    frame
+}
+
 /// Active-session VT title (OSC 0/2 Title event stored by the pump).
 priv fn session_title(session: u64) -> str {
     let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
@@ -1067,7 +1094,9 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             // Config watch + hot-tier re-gate: reload when the file changed
             // on disk, re-apply appearance + policy, and reconcile the hot
             // dylib set with the fresh config blocks.
+            let appearance_changed = false
             if port.ui.registry_wire.reload_tick(state.registry, state.session) is .Some(rl) {
+                appearance_changed = true
                 state.appearance = rl.appearance
                 state.mouse_policy = rl.policy
                 // Effective font size may have changed: re-derive the measured
@@ -1080,8 +1109,15 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             // pump, so a plugin can mutate its state first.
             let hot = port.ui.hot_plugins.tick_all(move state.hot)
             state.hot = hot
-            state.frame = refresh_frame(state.session)
-            sync_title(mut state, mut sh)
+            // Batch the pump (up to 8 budgets) and rebuild the frame
+            // once; skip rebuild + invalidate entirely on idle ticks
+            // (nothing changed = no pixels to repaint).
+            let pumped = pump_batch(state.session, 8u64)
+            if pumped || appearance_changed {
+                state.frame = frame_only(state.session)
+                sync_title(mut state, mut sh)
+                scene.invalidate()
+            }
             // Shell exit: reap exited sessions every tick; when the last
             // session is gone (typing `exit`), close the window through the
             // same quit path as EV_QUIT (hot plugins unload after the loop).
@@ -1090,7 +1126,6 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                     running = false
                 }
             }
-            scene.invalidate()
         }
         sync_frame_images(mut sh, mut state)
         let kind = scene.step_host_with(state, mut sh, draw)
