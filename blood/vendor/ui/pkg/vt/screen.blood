@@ -121,6 +121,7 @@ pub struct Screen {
     priv sc_ids: [u16; 8],
     priv sc_page_id: u32,
     priv sc_page_epoch: u64,
+    priv compress_work: Option<CompressWork>,
 }
 
 pub fn Screen.new(rows: u64, cols: u64, max_bytes: u64, has_scrollback: bool, initial_row_id: u64) -> Screen {
@@ -174,6 +175,7 @@ pub fn Screen.new(rows: u64, cols: u64, max_bytes: u64, has_scrollback: bool, in
         sc_ids: [0u16; 8],
         sc_page_id: 0u32,
         sc_page_epoch: 0u64,
+        compress_work: .None,
     }
     s.mark_all_dirty()
     s

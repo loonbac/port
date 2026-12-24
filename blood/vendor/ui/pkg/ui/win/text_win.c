@@ -1208,8 +1208,13 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
                 float a = glyphs[i].adv;
-                if (w + a > box_w && i > start) break;
-                if ((glyphs[i].u16_cluster & UI_CLUSTER_SPACE) != 0u) brk = i;
+                bool space = (glyphs[i].u16_cluster & UI_CLUSTER_SPACE) != 0u;
+                if (w + a > box_w && i > start) {
+                    // HostText.wrap consumes the first space if none in this run fit.
+                    if (space && brk != i - 1u) brk = i;
+                    break;
+                }
+                if (space) brk = i;
                 w += a;
                 i++;
             }

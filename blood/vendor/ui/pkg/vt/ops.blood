@@ -2457,6 +2457,7 @@ priv fn set_dec_mode(mut s: Screen, mut modes: Modes, mut sink: TermSink, pixel_
                 sink.action = .ResetInactiveMargins { include_vertical: false }
             }
         },
+        80u64 => { modes.sixel_display = on },
         1004u64 => { modes.focus_events = on },
         1005u64 | 1006u64 | 1015u64 | 1016u64 => { modes.set_mouse_encoding_bit(mode, on) },
         1007u64 => { modes.alt_scroll = on },
@@ -2520,6 +2521,7 @@ priv fn query_dec_mode(modes: Modes, mode: u64) -> DecrqmStatus {
         25u64 => DecrqmStatus.from_bool(modes.cursor_visible),
         47u64 | 1047u64 | 1049u64 => DecrqmStatus.from_bool(modes.screen is .Alternate),
         69u64 => DecrqmStatus.from_bool(modes.left_right_margin),
+        80u64 => DecrqmStatus.from_bool(modes.sixel_display),
         1004u64 => DecrqmStatus.from_bool(modes.focus_events),
         1005u64 | 1006u64 | 1015u64 | 1016u64 => DecrqmStatus.from_bool(modes.has_mouse_encoding_bit(mode)),
         1007u64 => DecrqmStatus.from_bool(modes.alt_scroll),
@@ -2531,6 +2533,27 @@ priv fn query_dec_mode(modes: Modes, mode: u64) -> DecrqmStatus {
         9001u64 => DecrqmStatus.from_bool(modes.win32_input),
         _ => .Unknown,
     }
+}
+
+priv fn query_ansi_mode(modes: Modes, mode: u64) -> DecrqmStatus {
+    match mode {
+        4u64 => DecrqmStatus.from_bool(modes.insert_mode),
+        8u64 => DecrqmStatus.from_bool(modes.bidi_implicit),
+        20u64 => DecrqmStatus.from_bool(modes.newline_mode),
+        _ => .Unknown,
+    }
+}
+
+priv fn push_decrqm_reply(mut sink: TermSink, is_private: bool, mode: u64, status: DecrqmStatus) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x1Bu8)
+    b.push_str(if is_private { "[?" } else { "[" })
+    b.push_u64(mode)
+    b.push_byte(';')
+    b.push_u64(status.code())
+    b.push_byte('$')
+    b.push_byte('y')
+    sink.push_event(.Reply(move b))
 }
 
 @inline(always)
@@ -2688,6 +2711,7 @@ priv fn screen_soft_reset(mut s: Screen, mut modes: Modes) {
     s.cursor.blink = false
     s.cursor.shape = .Block
     modes.insert_mode = false
+    modes.bidi_implicit = true
     modes.origin = false
     modes.autowrap = true
     modes.app_cursor = false
@@ -2752,16 +2776,7 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
             sink.push_event(.Reply(move b))
         } else if csi.inter_len == 1u8 && csi.intermediates[0u64] == '$' && final_b == 'p' {
             let mode: u64 = csi.primary_val(0u64, 0u64)
-            let state: u64 = query_dec_mode(modes, mode).code()
-            let b: std.bytes.Bytes = std.bytes.Bytes.new()
-            b.push_byte(0x1Bu8)
-            b.push_str("[?")
-            b.push_u64(mode)
-            b.push_byte(';')
-            b.push_u64(state)
-            b.push_byte('$')
-            b.push_byte('y')
-            sink.push_event(.Reply(move b))
+            push_decrqm_reply(mut sink, true, mode, query_dec_mode(modes, mode))
         }
         return
     }
@@ -2833,6 +2848,9 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
         } else if inter == '!' && final_b == 'p' {
             screen_soft_reset(mut s, mut modes)
             sink.action = .ResetInactiveMargins { include_vertical: true }
+        } else if inter == '$' && final_b == 'p' {
+            let mode: u64 = csi.primary_val(0u64, 0u64)
+            push_decrqm_reply(mut sink, false, mode, query_ansi_mode(modes, mode))
         } else if inter == 0x27u8 && (final_b == '}' || final_b == '~') {
             // DECIC (`CSI Pn ' }`) and DECDC (`CSI Pn ' ~`).
             let left: u64 = s.effective_left(modes)
@@ -3099,6 +3117,7 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
                 if !csi.is_sub(i) {
                     let m: u64 = csi.param(i, 0u64)
                     if m == 4u64 { modes.insert_mode = on }
+                    else if m == 8u64 { modes.bidi_implicit = on }
                     else if m == 20u64 { modes.newline_mode = on }
                 }
                 i += 1u64
@@ -3655,9 +3674,41 @@ priv fn op_dispatch_osc_ext(mut sink: TermSink, mut palette: Palette, cmd: u64, 
     }
 }
 
-/// Resize `s` to `(new_rows, new_cols)` preserving recent rows (crop/pad; full
-/// soft-wrap reflow is scheduled for M2).
+/// How `screen_resize_with_scroll` updates `s.scroll_offset` before materializing cold pages.
+@derive(Copy, Eq)
+priv enum ResizeScrollPolicy {
+    /// Keep `s.scroll_offset` unchanged, clamping it to the new scrollback length.
+    ClampOffset,
+    /// When scrolled back on a scrollback-enabled screen, keep the old top visible row pinned at
+    /// the top of the viewport after accounting for cropped oldest rows.
+    AnchorTop,
+}
+
+/// Result of `screen_resize_with_scroll` bundling the cursor/mark mapping with the retained row count.
+@derive(Copy, Eq)
+priv struct ResizeResult {
+    priv map: ResizeMap,
+    priv kept_rows: u64,
+}
+
+/// Resize `s` to `(new_rows, new_cols)` preserving recent rows (crop/pad; soft-wrap reflow lives
+/// in `screen_reflow_resize`). Same-width resizes adjust `s.pages` in place when `max_pages` is
+/// unchanged, screens with `!has_scrollback` keep `head_skip == 0`, and appended rows fit without
+/// changing eviction, keeping older cold pages compressed.
 pub fn screen_resize(mut s: Screen, new_rows_in: u64, new_cols_in: u64, modes: Modes) -> ResizeMap {
+    screen_resize_with_scroll(mut s, new_rows_in, new_cols_in, modes, .ClampOffset).map
+}
+
+/// Internal entry point shared by `screen_resize` and `rf_height_only_resize`.
+/// Computes the trimmed end once and installs the final `s.scroll_offset` before materializing any
+/// newly exposed protected cold pages.
+priv fn screen_resize_with_scroll(
+    mut s: Screen,
+    new_rows_in: u64,
+    new_cols_in: u64,
+    modes: Modes,
+    scroll_policy: ResizeScrollPolicy,
+) -> ResizeResult {
     if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
     let new_rows: u64 = clamp_dim(new_rows_in, MIN_DIM, MAX_ROWS)
     let new_cols: u64 = clamp_dim(new_cols_in, MIN_DIM, MAX_COLS)
@@ -3665,40 +3716,38 @@ pub fn screen_resize(mut s: Screen, new_rows_in: u64, new_cols_in: u64, modes: M
     let old_cols: u64 = s.cols
     let old_total: u64 = s.pages.total_rows
     let old_sb_len: u64 = if old_total > old_rows { old_total - old_rows } else { 0u64 }
+    let old_scroll_offset: u64 = s.scroll_offset
+    let old_top_abs: u64 = if old_scroll_offset >= old_sb_len { 0u64 } else { old_sb_len - old_scroll_offset }
     if new_rows == old_rows && new_cols == old_cols {
-        return ResizeMap { old_sb: old_sb_len, src_start: 0u64, new_sb: old_sb_len, old_cols }
-    }
-    if s.pages.cold_count > 0u64 {
-        s.pages.materialize_all()
+        return ResizeResult {
+            map: ResizeMap { old_sb: old_sb_len, src_start: 0u64, new_sb: old_sb_len, old_cols },
+            kept_rows: old_total,
+        }
     }
     let copy_cols: u64 = if new_cols < old_cols { new_cols } else { old_cols }
     let width_changed: bool = new_cols != old_cols
-    let next_id: u64 = s.pages.next_row_id
-    let fresh: PageList = PageList.new(
-        new_rows,
-        new_cols,
-        s.max_bytes,
-        s.has_scrollback,
-        next_id,
-    )
+    let old_cur_row: u64 = if s.cursor.row >= old_rows { old_rows - 1u64 } else { s.cursor.row }
     let copy_end: u64 = old_total
-    let min_keep_cursor: u64 = old_sb_len + s.cursor.row + 1u64
     if new_rows < old_rows {
         let min_keep_rows: u64 = old_sb_len + new_rows
+        let min_keep_cursor: u64 = old_sb_len + old_cur_row + 1u64
         while copy_end > min_keep_rows && copy_end > min_keep_cursor {
+            page_list_ensure_row_live(mut s.pages, copy_end - 1u64)
             if !page_list_row_has_no_text(s.pages, copy_end - 1u64) { break }
             copy_end -= 1u64
         }
     }
+    let (new_rows_cap, new_max_pages, new_max_total_rows) =
+        page_list_limits(new_rows, new_cols, s.max_bytes, s.has_scrollback)
     let pad_bottom: u64 = if s.has_scrollback && new_rows > old_rows && old_sb_len > 0u64 && s.cursor.row + 1u64 < old_rows {
         new_rows - old_rows
     } else {
         0u64
     }
     let keep_total: u64 = if s.has_scrollback {
-        let phys_cap: u64 = fresh.max_pages * fresh.rows_cap
-        let cap_rows: u64 = if fresh.max_total_rows > 0u64 && fresh.max_total_rows < phys_cap {
-            fresh.max_total_rows
+        let phys_cap: u64 = new_max_pages * new_rows_cap
+        let cap_rows: u64 = if new_max_total_rows > 0u64 && new_max_total_rows < phys_cap {
+            new_max_total_rows
         } else {
             phys_cap
         }
@@ -3708,136 +3757,161 @@ pub fn screen_resize(mut s: Screen, new_rows_in: u64, new_cols_in: u64, modes: M
         if copy_end < new_rows { copy_end } else { new_rows }
     }
     let target_total: u64 = keep_total + pad_bottom
-    if s.has_scrollback && target_total > new_rows {
-        let extra: u64 = target_total - new_rows
+    let final_total: u64 = if target_total > new_rows { target_total } else { new_rows }
+    let append_n: u64 = final_total - keep_total
+    let src_start: u64 = copy_end - keep_total
+    let head_skip_after: u64 = (s.pages.head_skip + src_start) % s.pages.rows_cap
+    // Screens with `!has_scrollback` rely on `head_skip == 0` for the deferred-scroll fast path.
+    let keeps_zero_head_skip: bool = src_start == 0u64 || s.has_scrollback
+    let can_in_place: bool = !width_changed
+        && new_max_pages == s.pages.max_pages
+        && keeps_zero_head_skip
+        && (append_n == 0u64 || head_skip_after + final_total <= new_max_pages * new_rows_cap)
+    if can_in_place {
+        page_list_drop_newest(mut s.pages, copy_end)
+        s.pages.drop_oldest(keep_total)
+        page_list_refresh_permuted(mut s.pages)
+        s.pages.max_total_rows = new_max_total_rows
         let k: u64 = 0u64
-        while k < extra {
-            let _ = fresh.append_blank_row(0u64)
+        while k < append_n {
+            let _ = s.pages.append_blank_row(0u64)
             k += 1u64
         }
-        if fresh.total_rows < target_total {
-            let avail: u64 = if fresh.total_rows > pad_bottom { fresh.total_rows - pad_bottom } else { fresh.total_rows }
-            if avail < keep_total { keep_total = avail }
+    } else {
+        if s.pages.cold_count > 0u64 {
+            s.pages.materialize_all()
         }
-    }
-    let src_start: u64 = if copy_end > keep_total { copy_end - keep_total } else { 0u64 }
-    let src_count: u64 = copy_end - src_start
-    let dst_count: u64 = if src_count > fresh.total_rows { fresh.total_rows } else { src_count }
-    let i: u64 = 0u64
-    while i < dst_count {
-        copy_row_between(mut fresh, i, s.pages, src_start + i, copy_cols, 0u64, width_changed)
-        if width_changed && copy_cols > 0u64 {
-            let dloc: RowLoc = fresh.locate(i)
-            let dpid: u64 = dloc.page_id.to_u64()
-            let edge_off: u64 = dloc.cell_off + copy_cols - 1u64
-            let edge_raw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, edge_off)
-            let edge_wb: u64 = Cell.from_raw(edge_raw).width_bits()
-            let clear_edge: bool = edge_wb == WIDE_HEAD || (copy_cols < old_cols && edge_wb == WIDE_PRIMARY)
-            let cleared_any: bool = false
-            if clear_edge {
-                if (edge_raw & CELL_HYPERLINK_BIT) != 0u64 {
-                    fresh.pages[dpid].links.unbind(edge_off.to_u32())
-                }
-                std.buf.set<u64>(mut fresh.pages[dpid].cells, edge_off, 0u64)
-                cleared_any = true
+        let next_id: u64 = s.pages.next_row_id
+        let fresh: PageList = PageList.new(
+            new_rows,
+            new_cols,
+            s.max_bytes,
+            s.has_scrollback,
+            next_id,
+        )
+        if s.has_scrollback && target_total > new_rows {
+            let extra: u64 = target_total - new_rows
+            let k: u64 = 0u64
+            while k < extra {
+                let _ = fresh.append_blank_row(0u64)
+                k += 1u64
             }
-            let drip: u64 = dloc.row_in_page.to_u64()
-            let dm: RowMeta = std.buf.get<RowMeta>(fresh.pages[dpid].meta, drip)
-            let clear_wrap: bool = new_cols > old_cols
-            if cleared_any || copy_cols < old_cols || (clear_wrap && (dm.flags & ROW_WRAP) != 0u16) {
-                let uc: u64 = dm.used_cols.to_u64()
-                if cleared_any || copy_cols < old_cols {
-                    while uc > 0u64 && std.buf.get<u64>(fresh.pages[dpid].cells, dloc.cell_off + uc - 1u64) == 0u64 {
-                        uc -= 1u64
+        }
+        let i: u64 = 0u64
+        while i < keep_total {
+            copy_row_between(mut fresh, i, s.pages, src_start + i, copy_cols, 0u64, width_changed)
+            if width_changed && copy_cols > 0u64 {
+                let dloc: RowLoc = fresh.locate(i)
+                let dpid: u64 = dloc.page_id.to_u64()
+                let edge_off: u64 = dloc.cell_off + copy_cols - 1u64
+                let edge_raw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, edge_off)
+                let edge_wb: u64 = Cell.from_raw(edge_raw).width_bits()
+                let clear_edge: bool = edge_wb == WIDE_HEAD || (copy_cols < old_cols && edge_wb == WIDE_PRIMARY)
+                let cleared_any: bool = false
+                if clear_edge {
+                    if (edge_raw & CELL_HYPERLINK_BIT) != 0u64 {
+                        fresh.pages[dpid].links.unbind(edge_off.to_u32())
                     }
+                    std.buf.set<u64>(mut fresh.pages[dpid].cells, edge_off, 0u64)
+                    cleared_any = true
                 }
-                std.buf.set<RowMeta>(mut fresh.pages[dpid].meta, drip, RowMeta {
-                    id: dm.id,
-                    gen: dm.gen,
-                    flags: if clear_wrap { dm.flags & ~ROW_WRAP } else { dm.flags },
-                    used_cols: uc.to_u16(),
-                })
-            }
-            if s.has_double_width {
-                let dm2: RowMeta = std.buf.get<RowMeta>(fresh.pages[dpid].meta, drip)
-                if dm2.is_double_width() {
-                    let eff: u64 = line_size_effective_cols(new_cols, dm2.line_size())
-                    if eff < new_cols {
-                        if (dm2.flags & ROW_HAS_WIDE) != 0u16 {
-                            let eraw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, dloc.cell_off + eff)
-                            if Cell.from_raw(eraw).width_bits() == WIDE_TAIL {
-                                let poff: u64 = dloc.cell_off + eff - 1u64
-                                let praw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, poff)
-                                if (praw & CELL_HYPERLINK_BIT) != 0u64 {
-                                    fresh.pages[dpid].links.unbind(poff.to_u32())
-                                }
-                                std.buf.set<u64>(mut fresh.pages[dpid].cells, poff, 0u64)
-                            }
+                let drip: u64 = dloc.row_in_page.to_u64()
+                let dm: RowMeta = std.buf.get<RowMeta>(fresh.pages[dpid].meta, drip)
+                let clear_wrap: bool = new_cols > old_cols
+                if cleared_any || copy_cols < old_cols || (clear_wrap && (dm.flags & ROW_WRAP) != 0u16) {
+                    let uc: u64 = dm.used_cols.to_u64()
+                    if cleared_any || copy_cols < old_cols {
+                        while uc > 0u64 && std.buf.get<u64>(fresh.pages[dpid].cells, dloc.cell_off + uc - 1u64) == 0u64 {
+                            uc -= 1u64
                         }
-                        if (dm2.flags & ROW_HAS_HYPERLINK) != 0u16 {
-                            fresh.pages[dpid].links.unbind_range((dloc.cell_off + eff).to_u32(), (dloc.cell_off + new_cols).to_u32())
-                        }
-                        fill_u64_range(mut fresh.pages[dpid].cells, dloc.cell_off + eff, new_cols - eff, 0u64)
-                    }
-                    if eff > 0u64 && (dm2.flags & ROW_HAS_WIDE) != 0u16 {
-                        let hoff: u64 = dloc.cell_off + eff - 1u64
-                        let hraw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, hoff)
-                        if Cell.from_raw(hraw).width_bits() == WIDE_HEAD {
-                            if (hraw & CELL_HYPERLINK_BIT) != 0u64 {
-                                fresh.pages[dpid].links.unbind(hoff.to_u32())
-                            }
-                            std.buf.set<u64>(mut fresh.pages[dpid].cells, hoff, 0u64)
-                        }
-                    }
-                    let uc2: u64 = dm2.used_cols.to_u64()
-                    if uc2 > eff { uc2 = eff }
-                    while uc2 > 0u64 && std.buf.get<u64>(fresh.pages[dpid].cells, dloc.cell_off + uc2 - 1u64) == 0u64 {
-                        uc2 -= 1u64
                     }
                     std.buf.set<RowMeta>(mut fresh.pages[dpid].meta, drip, RowMeta {
-                        id: dm2.id,
-                        gen: dm2.gen,
-                        flags: dm2.flags & ~ROW_WRAP,
-                        used_cols: uc2.to_u16(),
+                        id: dm.id,
+                        gen: dm.gen,
+                        flags: if clear_wrap { dm.flags & ~ROW_WRAP } else { dm.flags },
+                        used_cols: uc.to_u16(),
                     })
                 }
-            }
-        }
-        i += 1u64
-    }
-    // If height shrunk, the final retained row may end with a WideHead whose continuation was dropped.
-    if dst_count > 0u64 {
-        let last_loc: RowLoc = fresh.locate(dst_count - 1u64)
-        let lpid: u64 = last_loc.page_id.to_u64()
-        let loff: u64 = last_loc.cell_off + new_cols - 1u64
-        let lraw: u64 = std.buf.get<u64>(fresh.pages[lpid].cells, loff)
-        let lrip: u64 = last_loc.row_in_page.to_u64()
-        let lm: RowMeta = std.buf.get<RowMeta>(fresh.pages[lpid].meta, lrip)
-        let is_wh: bool = Cell.from_raw(lraw).width_bits() == WIDE_HEAD
-        if is_wh || (lm.flags & ROW_WRAP) != 0u16 {
-            let luc: u64 = lm.used_cols.to_u64()
-            if is_wh {
-                if (lraw & CELL_HYPERLINK_BIT) != 0u64 {
-                    fresh.pages[lpid].links.unbind(loff.to_u32())
-                }
-                std.buf.set<u64>(mut fresh.pages[lpid].cells, loff, 0u64)
-                if luc >= new_cols {
-                    luc = new_cols - 1u64
-                    while luc > 0u64 && std.buf.get<u64>(fresh.pages[lpid].cells, last_loc.cell_off + luc - 1u64) == 0u64 {
-                        luc -= 1u64
+                if s.has_double_width {
+                    let dm2: RowMeta = std.buf.get<RowMeta>(fresh.pages[dpid].meta, drip)
+                    if dm2.is_double_width() {
+                        let eff: u64 = line_size_effective_cols(new_cols, dm2.line_size())
+                        if eff < new_cols {
+                            if (dm2.flags & ROW_HAS_WIDE) != 0u16 {
+                                let eraw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, dloc.cell_off + eff)
+                                if Cell.from_raw(eraw).width_bits() == WIDE_TAIL {
+                                    let poff: u64 = dloc.cell_off + eff - 1u64
+                                    let praw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, poff)
+                                    if (praw & CELL_HYPERLINK_BIT) != 0u64 {
+                                        fresh.pages[dpid].links.unbind(poff.to_u32())
+                                    }
+                                    std.buf.set<u64>(mut fresh.pages[dpid].cells, poff, 0u64)
+                                }
+                            }
+                            if (dm2.flags & ROW_HAS_HYPERLINK) != 0u16 {
+                                fresh.pages[dpid].links.unbind_range((dloc.cell_off + eff).to_u32(), (dloc.cell_off + new_cols).to_u32())
+                            }
+                            fill_u64_range(mut fresh.pages[dpid].cells, dloc.cell_off + eff, new_cols - eff, 0u64)
+                        }
+                        if eff > 0u64 && (dm2.flags & ROW_HAS_WIDE) != 0u16 {
+                            let hoff: u64 = dloc.cell_off + eff - 1u64
+                            let hraw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, hoff)
+                            if Cell.from_raw(hraw).width_bits() == WIDE_HEAD {
+                                if (hraw & CELL_HYPERLINK_BIT) != 0u64 {
+                                    fresh.pages[dpid].links.unbind(hoff.to_u32())
+                                }
+                                std.buf.set<u64>(mut fresh.pages[dpid].cells, hoff, 0u64)
+                            }
+                        }
+                        let uc2: u64 = dm2.used_cols.to_u64()
+                        if uc2 > eff { uc2 = eff }
+                        while uc2 > 0u64 && std.buf.get<u64>(fresh.pages[dpid].cells, dloc.cell_off + uc2 - 1u64) == 0u64 {
+                            uc2 -= 1u64
+                        }
+                        std.buf.set<RowMeta>(mut fresh.pages[dpid].meta, drip, RowMeta {
+                            id: dm2.id,
+                            gen: dm2.gen,
+                            flags: dm2.flags & ~ROW_WRAP,
+                            used_cols: uc2.to_u16(),
+                        })
                     }
                 }
             }
-            std.buf.set<RowMeta>(mut fresh.pages[lpid].meta, lrip, RowMeta {
-                id: lm.id,
-                gen: wrap_add_u32(lm.gen, 1u32),
-                flags: lm.flags & ~ROW_WRAP,
-                used_cols: luc.to_u16(),
-            })
+            i += 1u64
         }
+        fresh.decode_failures = s.pages.decode_failures
+        s.pages = move fresh
     }
-    fresh.decode_failures = s.pages.decode_failures
-    s.pages = move fresh
+    // If height shrunk, the final retained row may end with a WideHead whose continuation was dropped.
+    page_list_ensure_row_live(mut s.pages, keep_total - 1u64)
+    let last_loc: RowLoc = s.pages.locate(keep_total - 1u64)
+    let lpid: u64 = last_loc.page_id.to_u64()
+    let loff: u64 = last_loc.cell_off + new_cols - 1u64
+    let lraw: u64 = std.buf.get<u64>(s.pages.pages[lpid].cells, loff)
+    let lrip: u64 = last_loc.row_in_page.to_u64()
+    let lm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[lpid].meta, lrip)
+    let is_wh: bool = Cell.from_raw(lraw).width_bits() == WIDE_HEAD
+    if is_wh || (lm.flags & ROW_WRAP) != 0u16 {
+        let luc: u64 = lm.used_cols.to_u64()
+        if is_wh {
+            if (lraw & CELL_HYPERLINK_BIT) != 0u64 {
+                s.pages.pages[lpid].links.unbind(loff.to_u32())
+            }
+            std.buf.set<u64>(mut s.pages.pages[lpid].cells, loff, 0u64)
+            if luc >= new_cols {
+                luc = new_cols - 1u64
+                while luc > 0u64 && std.buf.get<u64>(s.pages.pages[lpid].cells, last_loc.cell_off + luc - 1u64) == 0u64 {
+                    luc -= 1u64
+                }
+            }
+        }
+        std.buf.set<RowMeta>(mut s.pages.pages[lpid].meta, lrip, RowMeta {
+            id: lm.id,
+            gen: wrap_add_u32(lm.gen, 1u32),
+            flags: lm.flags & ~ROW_WRAP,
+            used_cols: luc.to_u16(),
+        })
+    }
     if width_changed {
         s.reflow_gen = wrap_add_u64(s.reflow_gen, 1u64)
     }
@@ -3851,7 +3925,26 @@ pub fn screen_resize(mut s: Screen, new_rows_in: u64, new_cols_in: u64, modes: M
     s.scroll_left = 0u64
     s.scroll_right = new_cols - 1u64
     let sb: u64 = s.scrollback_len()
-    if s.scroll_offset > sb { s.scroll_offset = sb }
+    match scroll_policy {
+        .ClampOffset => {
+            if s.scroll_offset > sb { s.scroll_offset = sb }
+        },
+        .AnchorTop => {
+            if old_scroll_offset > 0u64 && s.has_scrollback {
+                if old_top_abs < src_start {
+                    s.scroll_offset = sb
+                } else {
+                    let mapped_top: u64 = old_top_abs - src_start
+                    s.scroll_offset = if mapped_top >= sb { 0u64 } else { sb - mapped_top }
+                }
+            } else if s.scroll_offset > sb {
+                s.scroll_offset = sb
+            }
+        },
+    }
+    if s.pages.cold_count > 0u64 {
+        s.materialize_viewport()
+    }
     let rmap: ResizeMap = ResizeMap { old_sb: old_sb_len, src_start, new_sb: sb, old_cols }
     s.cursor.row = remap_row(s.cursor.row, new_rows, rmap)
     let cur_sz: LineSize = if s.has_double_width { screen_row_line_size(s, s.cursor.row) } else { .Single }
@@ -3899,7 +3992,7 @@ pub fn screen_resize(mut s: Screen, new_rows_in: u64, new_cols_in: u64, modes: M
     s.all_dirty = false
     s.mark_all_dirty()
     let _ = modes.autowrap
-    rmap
+    ResizeResult { map: rmap, kept_rows: keep_total }
 }
 
 /// Erase every row of `s` using its current BCE background color (matching `libghostty-vt` 1.1.0).

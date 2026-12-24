@@ -45,7 +45,7 @@ pub enum Msg {
 }
 
 @derive(Copy)
-priv struct ChatItem { num: u64, user: bool, tall: bool, alpha: ui.motion.Track, lift: ui.motion.Track }
+priv struct ChatItem { num: u64, user: bool, tall: bool, alpha: ui.motion.Track, lift: ui.motion.Track, carry_h: f32 = 0.0 }
 
 @derive(Copy)
 priv struct DiscRow { open: bool, body_h: f32, h: ui.motion.Track, alpha: ui.motion.Track }
@@ -175,16 +175,77 @@ priv fn Lab.chat_content_h(s: Lab) -> f32 {
     h
 }
 
+priv fn chat_row_laid_h(shown: ui.engine.Shown, num: u64, base: f32) -> (f32, bool) {
+    if find_tag(shown, "cm-${num}") is .Some(ri) && ri < shown.laid.len() {
+        let got = shown.laid[ri].h
+        if std.f32.is_finite(got) && got > 0.0 { return (got, true) }
+    }
+    (base, false)
+}
+
+/// Laid-out height of `chat-content` summed from its unclamped `cm-*` row rects (its own rect is
+/// capped to the 256 pt viewport by the enclosing `Stack`), falling back to nominal row heights.
+priv fn chat_content_h_in(s: Lab, shown: ui.engine.Shown) -> f32 {
+    let h: f32 = 16.0 + 70.0
+    for i in 0..s.chat.len() {
+        let m = s.chat[i]
+        let base: f32 = if m.tall { 56.0 } else { 36.0 }
+        let (rh, _) = chat_row_laid_h(shown, m.num, base)
+        h = h + rh
+        if i + 1 < s.chat.len() { h = h + 8.0 }
+    }
+    h
+}
+
+/// Reconciles each newly laid-out row's height against the nominal carry shift once (preserving
+/// spring velocity) so older rows stay anchored on frame 1, and clamps stored scroll after
+/// widening. Returns true when state changed so the caller can invalidate the readout text.
+priv fn reconcile_chat(mut app: Lab, now: u64, shown: ui.engine.Shown, ch: f32) -> bool {
+    let extra_sum: f32 = 0.0
+    for i in 0..app.chat.len() {
+        let m = app.chat[i]
+        if m.carry_h <= 0.0 { continue }
+        let base: f32 = if m.tall { 56.0 } else { 36.0 }
+        let (got, found) = chat_row_laid_h(shown, m.num, base)
+        if !found { continue }
+        extra_sum = extra_sum + (got - m.carry_h)
+        app.chat[i] = ChatItem { carry_h: 0.0, ..m }
+    }
+    let dirty = false
+    if extra_sum.abs() > 0.01 && app.carry.is_active(now) {
+        let cc = ui.motion.Curve.resolve(.Spring(ui.motion.REFLOW.enter), app.pref, .Geometry, .None)
+        app.carry.shift(extra_sum, cc, now, 0.01)
+        dirty = true
+    }
+    let max_s = ui.nonneg_f32(ch - 256.0)
+    if app.chat_scroll > max_s {
+        app.chat_scroll = max_s
+        dirty = true
+    }
+    dirty
+}
+
+priv fn chat_max_scroll_in(s: Lab, shown: ui.engine.Shown) -> f32 { ui.nonneg_f32(chat_content_h_in(s, shown) - 256.0) }
 priv fn Lab.chat_max_scroll(s: Lab) -> f32 { ui.nonneg_f32(s.chat_content_h() - 256.0) }
 priv fn lab_chat_content_h(s: Lab) -> f32 { s.chat_content_h() }
 priv fn lab_chat_max_scroll(s: Lab) -> f32 { s.chat_max_scroll() }
+priv fn lab_push_chat(mut s: Lab, user: bool, body: str, now: u64) { s.push_chat(user, body, now) }
+
+priv fn clear_chat_carry(mut s: Lab) {
+    for i in 0..s.chat.len() {
+        if s.chat[i].carry_h != 0.0 { s.chat[i] = ChatItem { carry_h: 0.0, ..s.chat[i] } }
+    }
+}
 
 priv fn Lab.push_chat(mut s: Lab, user: bool, body: str, now: u64) {
     let tall = !user && s.carry_tall
-    let row_h: f32 = (if tall { 56.0 } else { 36.0 }) + 8.0
+    let base_h: f32 = if tall { 56.0 } else { 36.0 }
+    let row_h: f32 = base_h + 8.0
     // Visually transparent at 8/10-bit yet > 0 so a11y exposes new rows before the first fade tick.
     let a = ui.motion.Track.rest(if s.carry_on { 0.0001 } else { 1.0 })
     let l = ui.motion.Track.rest(if s.carry_on { 18.0 } else { 0.0 })
+    let was_active = s.carry.is_active(now)
+    if !s.carry_on || !was_active { clear_chat_carry(mut s) }
     s.chat_scroll = 0.0
     if s.carry_on {
         let cc = ui.motion.Curve.resolve(.Spring(ui.motion.REFLOW.enter), s.pref, .Geometry, .None)
@@ -194,9 +255,11 @@ priv fn Lab.push_chat(mut s: Lab, user: bool, body: str, now: u64) {
     } else {
         s.carry.snap(0.0)
     }
+    let keep_carry = s.carry_on && s.carry.is_active(now)
+    if !keep_carry && was_active { clear_chat_carry(mut s) }
     let n = s.next_chat; s.next_chat = n + 1
     let label = if body.len() > 0 { body.clone() } else if user { "Message #${n} sent" } else { "Assistant reply #${n} settled." }
-    s.chat.push(ChatItem { num: n, user, tall, alpha: a, lift: l })
+    s.chat.push(ChatItem { num: n, user, tall, alpha: a, lift: l, carry_h: if keep_carry { base_h } else { 0.0 } })
     s.chat_body.push(label)
     if s.chat.len() > 24 {
         let trim: Vec<ChatItem> = []; let ttxt: Vec<str> = []
@@ -688,7 +751,7 @@ priv fn shift_sub(decl: ui.engine.Decl, mut shown: ui.engine.Shown, tag: str, dy
     changed
 }
 
-priv fn project_lab(app: Lab, now: u64, mut w: ui.Scene<Msg>, mut sh: ui.Window, kind: ui.engine.FrameKind, reused_pose: bool) {
+priv fn project_lab(mut app: Lab, now: u64, mut w: ui.Scene<Msg>, mut sh: ui.Window, kind: ui.engine.FrameKind, reused_pose: bool) {
     if kind is .Idle { return }
     let decl = w.slab.v.decl
     let shifted = false
@@ -697,7 +760,9 @@ priv fn project_lab(app: Lab, now: u64, mut w: ui.Scene<Msg>, mut sh: ui.Window,
         if find_tag(w.slab.shown, "chat-vp") is .Some(vi) && vi < w.slab.shown.presented.len() {
             let vr = w.slab.shown.presented[vi].inset(0.5)
             let rad: [f32; 4] = [9.5, 9.5, 9.5, 9.5]
-            let dy = 256.0 - app.chat_content_h() + app.carry.sample(now).x + app.chat_scroll
+            let ch = chat_content_h_in(app, w.slab.shown)
+            if reconcile_chat(mut app, now, w.slab.shown, ch) { w.invalidate() }
+            let dy = 256.0 - ch + app.carry.sample(now).x + app.chat_scroll
             if shift_sub(decl, mut w.slab.shown, "chat-content", dy, vr, rad, false) { shifted = true }
             for m in app.chat {
                 let ly = m.lift.sample(now).x
@@ -747,9 +812,9 @@ priv fn step_lab_deferred(mut w: ui.Scene<Msg>, app: Lab, mut sh: ui.Window) -> 
     (kind, w.hover_fast_hits != fast0)
 }
 
-priv fn finish_lab_step(app: Lab, mut w: ui.Scene<Msg>, mut sh: ui.Window, kind: ui.engine.FrameKind, reused_pose: bool) -> u64 {
+priv fn finish_lab_step(mut app: Lab, mut w: ui.Scene<Msg>, mut sh: ui.Window, kind: ui.engine.FrameKind, reused_pose: bool) -> u64 {
     if !(kind is .Idle) {
-        project_lab(app, app.clock.now_ns(), mut w, mut sh, kind, reused_pose)
+        project_lab(mut app, app.clock.now_ns(), mut w, mut sh, kind, reused_pose)
     }
     w.frames
 }
@@ -802,9 +867,11 @@ priv fn try_stage_scroll(mut app: Lab, shown: ui.engine.Shown, now: u64, has_ptr
         let next = clamp_sticky(cur - delta_y.to_f32() / 16.0)
         if next != cur { app.sticky_track.snap(next); return true }
     } else if app.page is .Carry && ptr_in_tag(shown, "chat-vp", px, py) {
-        let max_s = app.chat_max_scroll()
-        let next = std.num.max<f32>(0.0, std.num.min<f32>(max_s, app.chat_scroll + delta_y.to_f32() / 16.0))
-        if next != app.chat_scroll { app.chat_scroll = next; return true }
+        let max_s = chat_max_scroll_in(app, shown)
+        let cur = std.num.max<f32>(0.0, std.num.min<f32>(max_s, app.chat_scroll))
+        let next = std.num.max<f32>(0.0, std.num.min<f32>(max_s, cur + delta_y.to_f32() / 16.0))
+        app.chat_scroll = next
+        if (next - cur).abs() > 0.0001 { return true }
     }
     false
 }
@@ -830,8 +897,8 @@ priv fn sync_clock(mut app: Lab, raw_ns: u64, mut w: ui.Scene<Msg>) -> u64 {
     now
 }
 
-/// Native entry point (wire `provide { ui.WindowHost }` from a root entry while `pkg/ui/examples/package.blood` pins `entry: "ui.smoke.main"`).
-pub fn main() -> u8 needs { ui.WindowHost } { ui.motion_lab.run() }
+/// The executable entry: `blood run ui.motion_lab.main`.
+pub fn main() -> u8 { provide { ui.WindowHost } { ui.motion_lab.run() } }
 
 /// Opens Motion Lab and drives every track through `ui.motion.Clock`.
 pub fn run() -> u8 needs { ui.WindowHost } {
@@ -856,8 +923,8 @@ pub fn run() -> u8 needs { ui.WindowHost } {
             if !(k2 is .Idle) { init = init.join(k2); init_reused = r2 }
         }
     }
+    let last_proj_frame = finish_lab_step(mut app, mut w, mut sh, init, init_reused)
     let last_tick = !(init is .Idle) && !app.clock.is_frozen() && (w.wants_frame() || app.needs_tick())
-    let last_proj_frame = finish_lab_step(app, mut w, mut sh, init, init_reused)
     if !(init is .Idle) {
         let _ = sh.present(mut w, init, last_tick)
     }
@@ -901,8 +968,8 @@ pub fn run() -> u8 needs { ui.WindowHost } {
             let need_rearm = modal_ran || (n == 0u64 && saw_live_tick && last_tick && pre_active)
             if !saw_live_tick || !last_tick || saw_tick || had_discrete || need_rearm || sh.has_pending_submit() || pre_active != last_tick {
                 let (kind, reused_pose) = step_lab_deferred(mut w, app, mut sh)
+                last_proj_frame = finish_lab_step(mut app, mut w, mut sh, kind, reused_pose)
                 let tick_active = !app.clock.is_frozen() && (w.wants_frame() || app.needs_tick())
-                last_proj_frame = finish_lab_step(app, mut w, mut sh, kind, reused_pose)
                 if !(kind is .Idle) || sh.has_pending_submit() {
                     let _ = sh.present(mut w, kind, tick_active); last_tick = tick_active
                 } else if tick_active != last_tick || (need_rearm && tick_active) {

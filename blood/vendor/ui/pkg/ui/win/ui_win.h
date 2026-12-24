@@ -183,6 +183,11 @@ bool     ui_gpu_save_png(UiGpu *g, const char *path);
 // DirectComposition hook: returns IDXGISwapChain3* (opaque void*) and monotonic generation.
 void    *ui_gpu_swapchain(UiGpu *g);
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g);
+// Frame-latency waitable swapchain hook: returns the DXGI waitable HANDLE (opaque void*) while
+// the next onscreen present still needs to consume a semaphore token (else NULL when headless,
+// device-lost, non-waitable, or already acquired), and marks that token acquired after a wait.
+void    *ui_gpu_frame_latency_handle(const UiGpu *g);
+void     ui_gpu_note_frame_latency_ready(UiGpu *g);
 // Diagnostics & DXGI_ERROR_DEVICE_REMOVED recovery hook.
 bool     ui_gpu_is_warp(const UiGpu *g);
 uint64_t ui_gpu_device_removed_count(const UiGpu *g);

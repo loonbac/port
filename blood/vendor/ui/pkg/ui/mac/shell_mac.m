@@ -2553,12 +2553,10 @@ uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     BORROW_SHELL(s, host);
     if (!s || light > 1uLL) return 0;
     s->theme_light = (light != 0uLL);
+    s->glass.appearance = s->theme_light ? GlassAppearance_Light : GlassAppearance_Dark;
     if (s->headless || !s->window) return 1;
-    bool glass_active = clamp01(s->glass.glass_opacity) > 0.002 || clamp01(s->glass.frost_opacity) > 0.002;
-    if (!glass_active) {
-        @autoreleasepool {
-            if (apply_appearance(s, s->theme_light)) [s->window invalidateShadow];
-        }
+    @autoreleasepool {
+        if (apply_appearance(s, s->theme_light)) [s->window invalidateShadow];
     }
     return 1;
 }
@@ -3830,29 +3828,53 @@ uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
     return 0u;
 }
 
+static bool mac_frame_intersects_visible_screens(NSRect want, const NSRect *visible_frames, size_t count) {
+    if (!visible_frames || count == 0u) return false;
+    CGFloat min_w = want.size.width < 32.0 ? want.size.width : 32.0;
+    CGFloat min_h = want.size.height < 24.0 ? want.size.height : 24.0;
+    if (!(min_w > 0.0 && min_h > 0.0)) return false;
+    for (size_t i = 0u; i < count; i++) {
+        NSRect inter = NSIntersectionRect(want, visible_frames[i]);
+        if (inter.size.width >= min_w && inter.size.height >= min_h) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool mac_frame_on_any_screen(NSRect want) {
+    for (NSScreen *scr in [NSScreen screens]) {
+        NSRect vf = scr.visibleFrame;
+        if (mac_frame_intersects_visible_screens(want, &vf, 1u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
     BORROW_SHELL(s, host);
     if (!s || !isfinite(x) || !isfinite(y)) return 0u;
-    s->has_origin = true;
-    s->win_x = x;
-    s->win_y = y;
-    if (s->headless || !s->window) return 1u;
+    if (s->headless || !s->window) {
+        s->has_origin = true;
+        s->win_x = x;
+        s->win_y = y;
+        return 1u;
+    }
+    bool moved = false;
     @autoreleasepool {
         NSRect cur = s->window.frame;
         NSRect want = NSMakeRect((CGFloat)x, (CGFloat)y, cur.size.width, cur.size.height);
-        bool on_any_screen = false;
-        for (NSScreen *scr in [NSScreen screens]) {
-            NSRect inter = NSIntersectionRect(want, scr.visibleFrame);
-            if (inter.size.width >= 32.0 && inter.size.height >= 24.0) {
-                on_any_screen = true;
-                break;
-            }
-        }
-        if (on_any_screen) {
+        if (mac_frame_on_any_screen(want)) {
             [s->window setFrameOrigin:NSMakePoint((CGFloat)x, (CGFloat)y)];
+            NSPoint actual = s->window.frame.origin;
+            s->has_origin = true;
+            s->win_x = (float)actual.x;
+            s->win_y = (float)actual.y;
+            moved = true;
         }
     }
-    return 1u;
+    return moved ? 1u : 0u;
 }
 
 static float clamp_min_dim_pt(float v) {
@@ -4945,6 +4967,8 @@ bool ui_shell_test_icon_ready_wake(void);
 bool ui_shell_test_ime_repeat(void);
 bool ui_shell_test_modal_present_no_glyph_budget(void);
 uint32_t ui_shell_test_hotkey_sig(uint64_t host);
+bool ui_shell_test_frame_intersects_screens(NSRect want, const NSRect *visible_frames, size_t count);
+bool ui_shell_test_stored_origin(uint64_t host, float *x_out, float *y_out);
 bool ui_metal_test_budget_active_for_live(UiMetal *m);
 void ui_metal_test_set_glyph_budget(UiMetal *m, uint32_t min_per_frame, uint64_t budget_ns, bool force);
 bool ui_metal_test_glyph_budget_short(UiMetal *m);
@@ -4972,6 +4996,18 @@ uint32_t ui_shell_test_hotkey_sig(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s) return 0u;
     return atomic_load_explicit(&s->hotkey_sig, memory_order_acquire);
+}
+
+bool ui_shell_test_frame_intersects_screens(NSRect want, const NSRect *visible_frames, size_t count) {
+    return mac_frame_intersects_visible_screens(want, visible_frames, count);
+}
+
+bool ui_shell_test_stored_origin(uint64_t host, float *x_out, float *y_out) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->has_origin) return false;
+    if (x_out) *x_out = s->win_x;
+    if (y_out) *y_out = s->win_y;
+    return true;
 }
 
 uint32_t ui_shell_test_pack_wheel_mods(uint64_t flags, uint64_t phase, uint64_t momentum_phase, bool precise) {

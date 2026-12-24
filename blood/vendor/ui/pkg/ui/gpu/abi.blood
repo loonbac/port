@@ -245,6 +245,15 @@ pub const QUAD_FIELD_MARK: u32 = 64u32
 /// Bit 2 in `TextRun.align`: vertically center single-line text on its cap height (`text-box-trim` / `cap alphabetic`),
 /// and center short horizontally-centered runs on their inked glyph path bounds instead of em-box bearings.
 pub const RUN_TRIM_CAP: u8 = 4u8
+/// Height-to-size multiplier above which a `TextRun` without `RUN_TRIM_CAP` wraps onto multiple lines.
+pub const RUN_WRAP_HEIGHT_RATIO: f32 = 2.2
+
+/// True when a `TextRun` with `align`, `size_pt`, and `rect_h` takes the wrapped multiline path.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn text_run_is_wrapped(align: u8, size_pt: f32, rect_h: f32) -> bool {
+    (align & RUN_TRIM_CAP) == 0u8 && std.f32.is_finite(rect_h) && rect_h > size_pt * RUN_WRAP_HEIGHT_RATIO
+}
 /// Bit 3 in `TextRun.align`: when set (always paired with `RUN_CLIP_INDEX`), `clip` lane 0 holds
 /// the bit-cast `u32` clip slot (`0..fb_cn`, or `NO_CLIP` when unclipped) and lane 1 holds the
 /// bit-cast `u32` draw band (`0..=255`). Matches `UI_RUN_BANDED` in `ui_clips.h`.
@@ -665,10 +674,10 @@ pub const IMAGE_EXTERNAL: u32 = 2147483648u32
 /// External texture slots are 1 through this (`UI_MAX_EXTERNAL` in `ui_host_abi.h`).
 pub const MAX_EXTERNAL: u32 = 64u32
 
-/// A numbered slot an app binds a live texture to: pixels it uploads every frame with
-/// `MacShell.upload_external`, or, from its own native code, an `id<MTLTexture>`, a
-/// `CVPixelBufferRef` or an `IOSurfaceRef` through `blood_mac_set_external_texture`. An image box
-/// shows it through `ImageId.external`; a slot nothing is bound to draws nothing.
+/// A numbered slot for a live texture. An image box names it with `ImageId.external`;
+/// an unbound slot draws nothing. Use `Window.upload_external` for pixels or, on macOS,
+/// `Window.bind_external` for an `id<MTLTexture>`, `CVPixelBufferRef` or `IOSurfaceRef`.
+/// Calling `blood_mac_set_external_texture` directly bypasses the window's render queue.
 @derive(Eq, Show, Copy)
 pub struct ExternalSlot { raw: u32 }
 

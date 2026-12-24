@@ -1,11 +1,11 @@
-/// `ui.examples`: runnable desktop showcase (`ui.smoke.main`), motion lab, and settings profile
-/// benchmark for `ui`. Kept as a nested package so external projects depending on `ui` do not
-/// fetch or check root-only `provide { ui.WindowHost }` example entries.
+/// `ui.examples`: three programs for `ui` (`ui.smoke.main`, `ui.checklist.main` and
+/// `ui.motion_lab.main`, so no default `entry`) and a settings profile benchmark. Kept as a nested
+/// package so external projects depending on `ui` do not fetch or check root-only
+/// `provide { ui.WindowHost }` example entries.
 Package {
     name: "ui.examples"
     caps: []
     test_caps: [.Env, .Stdio]
-    entry: "ui.smoke.main"
     deps: [
         Dep { name: "ui", allow_ffi: true },
         Dep { name: "ui.tokens" },

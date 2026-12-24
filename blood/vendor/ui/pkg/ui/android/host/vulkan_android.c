@@ -1,7 +1,7 @@
-// C23 Vulkan 1.1 `VK_KHR_android_surface` quad renderer for `ui.android`.
+// C23 Vulkan 1.1 `VK_KHR_android_surface` renderer for `ui.android`.
 //
 // Loads `libvulkan.so` lazily on `create` (no link-time `-lvulkan` or Vulkan prototypes),
-// unpacks 80-byte `QuadInst` records via portable IEEE-754 binary16 decoding (avoiding
+// unpacks geometry records via portable IEEE-754 binary16 decoding (avoiding
 // soft-float `__gnu_h2f_ieee` on API 28 and GPU float16 extensions) into 144-byte
 // per-instance `VkQuadGpu` vertices, and draws them with embedded Vulkan 1.1 SPIR-V.
 //
@@ -11,7 +11,7 @@
 //   `acquire_fence` (paired with `vkAcquireNextImageKHR` so recovery/teardown never
 //   destroy `image_available` while an async acquire signal is pending), and persistently
 //   mapped host-visible/coherent vertex buffer.
-// - Scratch partitioning, vertex buffer growth, and quad upload happen after
+// - Scratch partitioning, vertex buffer growth, and scene upload happen after
 //   `vkWaitForFences(in_flight)` and before `vkAcquireNextImageKHR`, so OOM never strands
 //   an acquired image or semaphore.
 // - `in_flight` is reset only immediately before `vkQueueSubmit`, after command recording
@@ -22,7 +22,7 @@
 // - `VK_ERROR_DEVICE_LOST` (or a failed `vkDeviceWaitIdle` during mid-flight recovery) is
 //   latched terminally so subsequent `present` calls return 0 without incrementing
 //   `dropped_frames` or rescheduling vsync retries.
-// - `BLOOD_VK_MAX_TEXT_PREPARE_FAILS` (3) consecutive non-`DEVICE_LOST` `blood_vk_text_prepare` failures latch `text_disabled` and fall through to quad-only rendering without incrementing `dropped_frames` on or after the degrading frame; any successful `blood_vk_text_prepare` emitting `total_quads > 0` resets the counter.
+// - `BLOOD_VK_MAX_TEXT_PREPARE_FAILS` (3) consecutive non-`DEVICE_LOST` `blood_vk_text_prepare` failures latch `text_disabled` and fall through to geometry-only rendering without incrementing `dropped_frames` on or after the degrading frame; any successful `blood_vk_text_prepare` emitting `total_quads > 0` resets the counter.
 // - `window` is retained by the host across `create..destroy` per `android_renderer.h`.
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -50,6 +50,9 @@
 #include <vulkan/vulkan.h>
 
 #include "../../ui_clips.h"
+#include "../../ui_icons.h"
+#include "image_store.h"
+#include "text_atlas_android.h"
 #include "shaders_spv.h"
 #include "vulkan_text_android.h"
 
@@ -143,7 +146,10 @@ typedef struct BloodVkFrame {
     VkBuffer vb;
     VkDeviceMemory vb_mem;
     void *vb_mapped;
-    uint32_t vb_capacity;
+    uint32_t vb_capacity, pixel_capacity;
+    VkDescriptorSet pixel_set;
+    uint64_t generation;
+    uint32_t offsets[ANDROID_IMAGE_SLOTS];
     bool acquire_fence_pending;
 } BloodVkFrame;
 
@@ -172,6 +178,9 @@ struct BloodAndroidRenderer {
     VkFence *images_in_flight;
     VkRenderPass render_pass;
     VkPipelineLayout pipeline_layout;
+    VkDescriptorSetLayout pixel_layout;
+    VkDescriptorPool pixel_pool;
+    const AndroidImages *images;
     VkPipeline pipeline;
     BloodVkText *text_pass;
     QuadInst *quad_scratch;
@@ -278,18 +287,16 @@ static bool vk_pick_pre_transform(
     return false;
 }
 
-// On VK_KHR_android_surface, concrete currentExtent is in logical window coordinates and
-// must be swapped into panel-physical coordinates when preTransform rotates by 90/270 deg.
+// Match the window size used for layout, even if currentExtent still reports the
+// previous size. A quarter-turn pre-transform swaps the buffer axes.
 static VkExtent2D vk_pick_extent(
     const VkSurfaceCapabilitiesKHR *caps, VkSurfaceTransformFlagBitsKHR transform,
     uint32_t width_px, uint32_t height_px) {
-    bool have_cur = caps->currentExtent.width != UINT32_MAX && caps->currentExtent.height != UINT32_MAX;
-    uint32_t log_w = have_cur ? caps->currentExtent.width : width_px;
-    uint32_t log_h = have_cur ? caps->currentExtent.height : height_px;
-    if (log_w == 0u || log_h == 0u) return (VkExtent2D){ 0u, 0u };
+    if (!width_px || !height_px || !caps->currentExtent.width || !caps->currentExtent.height)
+        return (VkExtent2D){ 0u, 0u };
     bool swap_axes = vk_transform_swaps_axes(transform);
-    uint32_t phys_w = swap_axes ? log_h : log_w;
-    uint32_t phys_h = swap_axes ? log_w : log_h;
+    uint32_t phys_w = swap_axes ? height_px : width_px;
+    uint32_t phys_h = swap_axes ? width_px : height_px;
     return (VkExtent2D){
         vk_clamp_u32(phys_w, caps->minImageExtent.width, caps->maxImageExtent.width),
         vk_clamp_u32(phys_h, caps->minImageExtent.height, caps->maxImageExtent.height),
@@ -384,7 +391,9 @@ static uint32_t vk_unpack_quads(
         vk_unpack_f16x4(g->fill, &q[i].fill);
         vk_unpack_f16x4(g->second_ink, &q[i].second_ink);
         vk_unpack_f16x4(g->shadow, &q[i].shadow);
-        g->meta[0] = q[i].kind;
+        // Custom desktop materials (kind >= 64) fall back to a solid quad.
+        // They must never select an internal geometry or pixel-buffer operation.
+        g->meta[0] = q[i].kind < 64 ? q[i].kind : 0;
         g->meta[1] = flags;
         g->pad[0] = 0u;
         g->pad[1] = 0u;
@@ -701,7 +710,7 @@ static bool vk_ensure_pipeline(BloodAndroidRenderer *r, VkFormat view_fmt) {
         }
 #if defined(__ANDROID__)
         __android_log_print(ANDROID_LOG_WARN, BLOOD_VK_LOG_TAG,
-            "failed to rebuild Vulkan text pipeline; continuing in quad-only mode");
+            "failed to rebuild Vulkan text pipeline; continuing in geometry-only mode");
 #endif
     }
     return true;
@@ -893,6 +902,30 @@ static bool vk_check_suboptimal(BloodAndroidRenderer *r) {
     return false;
 }
 
+static bool vk_create_pixel_sets(BloodAndroidRenderer *r) {
+    VkDescriptorSetLayoutBinding binding = { .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
+    VkDescriptorSetLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1, .pBindings = &binding };
+    VkDescriptorSetLayout layout_tmp = VK_NULL_HANDLE;
+    if (r->vk.CreateDescriptorSetLayout(r->device, &layout, NULL, &layout_tmp) != VK_SUCCESS) return false;
+    r->pixel_layout = layout_tmp;
+    VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, BLOOD_VK_FRAMES };
+    VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = BLOOD_VK_FRAMES, .poolSizeCount = 1, .pPoolSizes = &size };
+    VkDescriptorPool pool_tmp = VK_NULL_HANDLE;
+    if (r->vk.CreateDescriptorPool(r->device, &pool, NULL, &pool_tmp) != VK_SUCCESS) return false;
+    r->pixel_pool = pool_tmp;
+    VkDescriptorSetAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = r->pixel_pool, .descriptorSetCount = 1, .pSetLayouts = &r->pixel_layout };
+    for (uint32_t i = 0; i < BLOOD_VK_FRAMES; i++) {
+        VkDescriptorSet alloc_tmp = VK_NULL_HANDLE;
+        if (r->vk.AllocateDescriptorSets(r->device, &alloc, &alloc_tmp) != VK_SUCCESS) return false;
+        r->frames[i].pixel_set = alloc_tmp;
+    }
+    return true;
+}
+
 static bool vk_create_frames(BloodAndroidRenderer *r) {
     const VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex = r->queue_family };
     const VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
@@ -921,6 +954,11 @@ static bool vk_create_frames(BloodAndroidRenderer *r) {
     return true;
 }
 
+// The stable partitions reuse this allocation one geometry type at a time.
+static_assert(sizeof(TriInst) <= sizeof(QuadInst) && _Alignof(TriInst) <= _Alignof(QuadInst));
+static_assert(sizeof(ImageInst) <= sizeof(QuadInst) && _Alignof(ImageInst) <= _Alignof(QuadInst));
+static_assert(sizeof(StrokeInst) <= sizeof(QuadInst) && _Alignof(StrokeInst) <= _Alignof(QuadInst));
+
 static bool vk_ensure_scratch(BloodAndroidRenderer *r, uint32_t needed) {
     if (needed == 0u || needed <= r->quad_scratch_cap) return true;
     if (needed > BLOOD_VK_MAX_QUADS) return false;
@@ -947,12 +985,15 @@ static void vk_destroy_vb(const BloodAndroidRenderer *r, BloodVkFrame *f) {
 }
 
 static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t needed) {
-    if (needed == 0u || needed <= f->vb_capacity) return true;
+    uint32_t pixels = r->images ? r->images->bytes : 0;
+    if (needed == 0 || (needed <= f->vb_capacity && pixels <= f->pixel_capacity)) return true;
+    uint32_t prefix = f->pixel_capacity ? f->pixel_capacity : 16;
+    while (prefix < pixels) prefix *= 2;
     if (needed > BLOOD_VK_MAX_QUADS) return false;
     uint32_t cap = f->vb_capacity == 0u ? BLOOD_VK_INITIAL_QUADS : f->vb_capacity;
     while (cap < needed) cap = cap > BLOOD_VK_MAX_QUADS / 2u ? BLOOD_VK_MAX_QUADS : cap * 2u;
 
-    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)cap * sizeof(VkQuadGpu), .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = prefix + (VkDeviceSize)cap * sizeof(VkQuadGpu), .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
     VkBuffer buf_tmp = VK_NULL_HANDLE;
     VkResult rc = r->vk.CreateBuffer(r->device, &bci, NULL, &buf_tmp);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
@@ -987,12 +1028,107 @@ static bool vk_ensure_vb(BloodAndroidRenderer *r, BloodVkFrame *f, uint32_t need
     }
     vk_destroy_vb(r, f);
     f->vb = buf; f->vb_mem = mem; f->vb_mapped = mapped_tmp; f->vb_capacity = cap;
+    f->pixel_capacity = prefix;
+    f->generation = 0;
+    VkDescriptorBufferInfo info = { .buffer = buf, .range = prefix };
+    VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = f->pixel_set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &info };
+    r->vk.UpdateDescriptorSets(r->device, 1, &write, 0, NULL);
     return true;
+}
+
+// The fence protects both the packed RGBA8 prefix and the instance data that
+// follows it. A fresh renderer or buffer starts with no uploaded generation.
+static void vk_upload_images(BloodVkFrame *f, const AndroidImages *images) {
+    if (!images || f->generation == images->generation) return;
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i < ANDROID_IMAGE_SLOTS; i++) {
+        AndroidImage image = images->slots[i];
+        if (!image.rgba) continue;
+        f->offsets[i] = offset / 4;
+        memcpy((uint8_t *)f->vb_mapped + offset, image.rgba, android_image_bytes(image));
+        offset += android_image_bytes(image);
+    }
+    f->generation = images->generation;
+}
+
+enum { RECT, TRIANGLE, IMAGE, STROKE, DRAW_TYPES };
+typedef struct VkDraws {
+    uint32_t first[DRAW_TYPES];
+    uint32_t counts[DRAW_TYPES][BLOOD_VK_TEXT_BUCKETS];
+} VkDraws;
+
+// Additional kinds use the existing instance layout. Only the vertex shader
+// interprets rect as two vertices for triangles, or control points for strokes.
+enum { VK_TRI = 100, VK_IMAGE = 101, VK_STROKE = 102 };
+
+static void vk_set_clip(VkQuadGpu *g, const ClipRect *clips, uint32_t ix) {
+    if (ix == UI_NO_CLIP) return;
+    memcpy(g->clip, &clips[ix].rect, sizeof(g->clip));
+    memcpy(g->clip_radii, &clips[ix].radii, sizeof(g->clip_radii));
+}
+
+static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws *draws,
+    const QuadInst *q, uint32_t nq, const TriInst *tri, uint32_t nt, const ImageInst *images,
+    uint32_t nm, const StrokeInst *lines, uint32_t nl, const ClipRect *clips, uint32_t nc) {
+    VkQuadGpu *dst = (VkQuadGpu *)((uint8_t *)f->vb_mapped + f->pixel_capacity);
+    uint32_t base, ov;
+    void *scratch = r->quad_scratch;
+    ui_partition_quads_banded(q, nq, nc, scratch, nq, &base, NULL, NULL, &ov, NULL, NULL);
+    uint32_t n = vk_unpack_quads(dst, scratch, base + ov, clips, nc, draws->counts[RECT]);
+    draws->first[TRIANGLE] = n;
+    ui_partition_tris_banded(tri, nt, nc, scratch, nt, &base, NULL, NULL, &ov, NULL, NULL);
+    const TriInst *tris = scratch;
+    for (uint32_t i = 0; i < base + ov; i++) {
+        const TriInst *t = &tris[i];
+        VkQuadGpu *g = &dst[n++];
+        *g = (VkQuadGpu){ .meta = { VK_TRI }, .rect = { t->a[0], t->a[1], t->b[0], t->b[1] },
+                          .radii = { t->c[0], t->c[1] } };
+        vk_unpack_f16x4(g->fill, &t->ink_a);
+        vk_unpack_f16x4(g->second_ink, &t->ink_b);
+        vk_unpack_f16x4(g->shadow, &t->ink_c);
+        vk_set_clip(g, clips, t->meta[0]);
+        draws->counts[TRIANGLE][(i < base ? 0 : 256) + ui_tri_band(t)]++;
+    }
+    draws->first[IMAGE] = n;
+    ui_partition_images_banded(images, nm, nc, scratch, nm, &base, NULL, NULL, &ov, NULL, NULL);
+    const ImageInst *sorted = scratch;
+    for (uint32_t i = 0; i < base + ov; i++) {
+        const ImageInst *m = &sorted[i];
+        if (!r->images || !m->image || m->image > ANDROID_IMAGE_SLOTS) continue;
+        uint32_t ix = m->image - 1;
+        AndroidImage image = r->images->slots[ix];
+        if (!image.rgba) continue;
+        VkQuadGpu *g = &dst[n++];
+        *g = (VkQuadGpu){ .meta = { VK_IMAGE, f->offsets[ix] }, .border = { image.width, image.height } };
+        memcpy(g->rect, &m->rect, sizeof(g->rect));
+        memcpy(g->radii, &m->uv, sizeof(g->radii));
+        vk_unpack_f16x4(g->fill, &m->tint);
+        if (m->flags & UI_FLAG_CLIP_INDEX) vk_set_clip(g, clips, m->flags >> 16);
+        else memcpy(g->clip, &m->clip, sizeof(g->clip));
+        draws->counts[IMAGE][(i < base ? 0 : 256) + ui_draw_band(m->flags)]++;
+    }
+    draws->first[STROKE] = n;
+    ui_partition_strokes_banded(lines, nl, nc, scratch, nl, &base, NULL, NULL, &ov, NULL, NULL);
+    const StrokeInst *strokes = scratch;
+    for (uint32_t i = 0; i < base + ov; i++) {
+        const StrokeInst *line = &strokes[i];
+        VkQuadGpu *g = &dst[n++];
+        *g = (VkQuadGpu){ .meta = { VK_STROKE, line->meta[2] }, .shadow = { line->meta[1], line->meta[3] } };
+        memcpy(g->rect, &line->ctrl, sizeof(g->rect));
+        memcpy(g->radii, &line->end_w, sizeof(g->radii));
+        vk_unpack_f16x4(g->border, &line->arc);
+        vk_unpack_f16x4(g->fill, &line->ink);
+        vk_set_clip(g, clips, line->meta[0]);
+        draws->counts[STROKE][(i < base ? 0 : 256) + ui_stroke_band(line)]++;
+    }
+    return n;
 }
 
 static bool vk_record_frame(
     BloodAndroidRenderer *r, const BloodVkFrame *f, uint32_t frame_idx, uint32_t img_idx,
-    uint32_t draw_nq, const uint32_t quad_bands[BLOOD_VK_TEXT_BUCKETS],
+    uint32_t draw_nq, VkDraws *draws,
     const BloodVkTextFramePrep *tprep) {
     const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VkResult rc = r->vk.ResetCommandPool(r->device, f->cmd_pool, 0u);
@@ -1017,18 +1153,22 @@ static bool vk_record_frame(
         uint32_t rot = vk_transform_rot_bits(r->pre_transform);
         const VkQuadPushConstants pc = { { vp_w, vp_h }, s, rot };
         const BloodVkTextPush tpc = { { vp_w, vp_h }, s, rot };
-        const VkDeviceSize off = 0u;
-        uint32_t bound = 0u, q_off = 0u, t_off = 0u;
+        const VkDeviceSize off = f->pixel_capacity;
+        uint32_t bound = 0u, t_off = 0u;
         for (uint32_t b = 0u; b < BLOOD_VK_TEXT_BUCKETS; b++) {
-            if (quad_bands[b] > 0u) {
+            for (uint32_t type = 0; type < DRAW_TYPES; type++) {
+                uint32_t count = draws->counts[type][b];
+                if (!count) continue;
                 if (bound != 1u) {
                     r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipeline);
                     r->vk.CmdPushConstants(f->cmd_buf, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
                     r->vk.CmdBindVertexBuffers(f->cmd_buf, 0u, 1u, &f->vb, &off);
+                    r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        r->pipeline_layout, 0, 1, &f->pixel_set, 0, NULL);
                     bound = 1u;
                 }
-                r->vk.CmdDraw(f->cmd_buf, 6u, quad_bands[b], 0u, q_off);
-                q_off += quad_bands[b];
+                r->vk.CmdDraw(f->cmd_buf, type == TRIANGLE ? 3 : 6, count, 0, draws->first[type]);
+                draws->first[type] += count;
             }
             if (tprep->band_counts[b] > 0u) {
                 if (bound != 2u) {
@@ -1144,6 +1284,8 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
             r->text_pass = NULL;
             vk_destroy_swapchain(r);
             if (r->pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL) r->vk.DestroyPipeline(r->device, r->pipeline, NULL);
+            if (r->pixel_pool) r->vk.DestroyDescriptorPool(r->device, r->pixel_pool, NULL);
+            if (r->pixel_layout) r->vk.DestroyDescriptorSetLayout(r->device, r->pixel_layout, NULL);
             if (r->pipeline_layout != VK_NULL_HANDLE && r->vk.DestroyPipelineLayout != NULL) r->vk.DestroyPipelineLayout(r->device, r->pipeline_layout, NULL);
             if (r->render_pass != VK_NULL_HANDLE && r->vk.DestroyRenderPass != NULL) r->vk.DestroyRenderPass(r->device, r->render_pass, NULL);
             for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
@@ -1202,13 +1344,13 @@ static BloodAndroidRenderer *blood_vk_create(ANativeWindow *window, uint32_t w_p
         .enabledExtensionCount = r->has_mutable_swapchain ? 3u : 1u, .ppEnabledExtensionNames = k_dev_exts,
     };
     const VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(VkQuadPushConstants) };
-    const VkPipelineLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1u, .pPushConstantRanges = &pcr };
+    const VkPipelineLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &r->pixel_layout, .pushConstantRangeCount = 1u, .pPushConstantRanges = &pcr };
     VkDevice dev_tmp = VK_NULL_HANDLE;
     if (r->vk.CreateDevice(r->phys_device, &dci, NULL, &dev_tmp) != VK_SUCCESS) goto fail;
     r->device = dev_tmp;
     if (!vk_load_device(r)) goto fail;
     r->vk.GetDeviceQueue(r->device, r->queue_family, 0u, &r->queue);
-    if (!vk_create_frames(r)) goto fail;
+    if (!vk_create_frames(r) || !vk_create_pixel_sets(r)) goto fail;
     VkPipelineLayout layout_tmp = VK_NULL_HANDLE;
     if (r->vk.CreatePipelineLayout(r->device, &lci, NULL, &layout_tmp) != VK_SUCCESS) goto fail;
     r->pipeline_layout = layout_tmp;
@@ -1229,7 +1371,7 @@ static BloodAndroidRenderer *blood_vk_create(ANativeWindow *window, uint32_t w_p
 #if defined(__ANDROID__)
         if (r->text_pass == NULL) {
             __android_log_print(ANDROID_LOG_WARN, BLOOD_VK_LOG_TAG,
-                "failed to initialize Vulkan text pass; continuing in quad-only mode");
+                "failed to initialize Vulkan text pass; continuing in geometry-only mode");
         }
 #endif
     }
@@ -1245,12 +1387,106 @@ static void blood_vk_resize(BloodAndroidRenderer *r, uint32_t w_px, uint32_t h_p
     if (r->text_pass != NULL && !r->text_disabled) blood_vk_text_set_scale(r->text_pass, scale);
 }
 
+// Use the same Unicode fallback as Linux. Rasterize at the current display scale
+// through Paint, so a density change invalidates symbols along with regular text.
+static bool vk_icon_run(BloodAndroidRenderer *r, const IconRun *ic, const uint8_t *bytes,
+    uint64_t nb, uint32_t nc, TextRun *tr, const char **glyph) {
+    uint8_t kind = ic->kind & UI_ICON_KIND_MASK;
+    if (kind == UI_ICON_PREWARM || !ic->rgba[3] || !ic->byte_len ||
+        (uint64_t)ic->byte_off + ic->byte_len > nb || ic->byte_len > BLOOD_ANDROID_ATLAS_MAX_KEY_BYTES ||
+        !vk_finite4((const float *)&ic->rect) || ic->rect[2] <= 1 || ic->rect[3] <= 1) return false;
+    *tr = (TextRun){ .rect = ic->rect, .clip = ic->clip, .align = 1u | UI_RUN_TRIM_CAP,
+                     .byte_off = ic->byte_off, .byte_len = ic->byte_len };
+    if (ic->kind & UI_ICON_OVERLAY) tr->align |= 0x80u;
+    if (ic->kind & UI_ICON_CLIP_INDEX) {
+        uint32_t ix;
+        memcpy(&ix, &ic->clip, sizeof(ix));
+        if (ix >= nc) return false;
+        tr->align |= UI_RUN_CLIP_INDEX;
+    }
+    memcpy(tr->rgba, ic->rgba, 4);
+    if ((kind != UI_ICON_SYMBOL || (ic->weight & UI_ICON_MULTICOLOR)) &&
+        !(tr->rgba[0] | tr->rgba[1] | tr->rgba[2])) memset(tr->rgba, 128, 3);
+
+    const uint8_t *name = bytes + ic->byte_off;
+    *glyph = NULL;
+    if (kind == UI_ICON_FILE) {
+        *glyph = ui_icon_is_folder(name, ic->byte_len) ? "■" : "□";
+    } else if (kind == UI_ICON_SYMBOL && name[0] < 128 && !ui_is_ascii_keycap(name, ic->byte_len)) {
+        *glyph = ui_lookup_symbol(name, ic->byte_len);
+    }
+    if (*glyph) tr->byte_len = (uint32_t)strlen(*glyph);
+    float side = fminf(ic->rect[2], ic->rect[3]);
+    float pt = side * (kind == UI_ICON_EMOJI ? 0.65f : 0.8f);
+    if (kind == UI_ICON_SYMBOL && ic->size_milli) pt = fminf(ic->size_milli / 16.0f, side * 0.95f);
+    pt = fminf(pt, 4095.9375f);
+    float advance = blood_vk_text_measure(r->text_pass, *glyph ? (const uint8_t *)*glyph : name,
+                                          tr->byte_len, pt, 0, NULL, 0);
+    if (advance > side) pt *= side * 0.96f / advance;
+    tr->size_milli = (uint16_t)lroundf(fmaxf(pt, 1.0f) * 16);
+    return true;
+}
+
+static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint32_t ni,
+    const TextRun *runs, uint32_t nr, const uint8_t *bytes, uint64_t nb, const ClipRect *clips,
+    uint32_t nc, BloodVkTextFramePrep *prep) {
+    // Leave caller text intact when there is no room for the icon prefix.
+    if (!icons || !ni || !bytes || nb > 16u * 1024u * 1024u || (nr && !runs) ||
+        nr >= BLOOD_ANDROID_ATLAS_MAX_RUNS) {
+        return blood_vk_text_prepare(r->text_pass, r->frame_index, runs, nr, bytes, nb, clips, nc, prep);
+    }
+    if (ni > BLOOD_ANDROID_ATLAS_MAX_RUNS - nr) ni = BLOOD_ANDROID_ATLAS_MAX_RUNS - nr;
+    TextRun *merged = malloc((ni + nr) * sizeof(TextRun));
+    uint8_t *text = malloc(nb + ni * 4u);
+    uint32_t cap = nc + ni < UI_CLIP_CAP ? nc + ni : UI_CLIP_CAP;
+    ClipRect *slots = malloc(cap * sizeof(ClipRect));
+    bool ok = false;
+    if (!merged || !text || !slots) goto done;
+    memcpy(text, bytes, nb);
+    if (nc) memcpy(slots, clips, nc * sizeof(ClipRect));
+    uint32_t count = 0, used = nc;
+    uint64_t len = nb;
+    for (uint32_t i = 0; i < ni; i++) {
+        TextRun tr;
+        const char *glyph;
+        if (!vk_icon_run(r, &icons[i], bytes, nb, nc, &tr, &glyph)) continue;
+        uint32_t band = ui_icon_band(&icons[i]);
+        if (band) {
+            uint32_t slot = UI_NO_CLIP;
+            if (tr.align & UI_RUN_CLIP_INDEX) {
+                memcpy(&slot, &tr.clip, sizeof(slot));
+            } else if (tr.clip[0] || tr.clip[1] || tr.clip[2] || tr.clip[3]) {
+                if (used == cap) continue;
+                slot = used++;
+                slots[slot] = (ClipRect){ .rect = tr.clip };
+            }
+            tr.align |= UI_RUN_BANDED | UI_RUN_CLIP_INDEX;
+            uint32_t lanes[4] = { slot, band };
+            memcpy(&tr.clip, lanes, sizeof(lanes));
+        }
+        if (glyph) {
+            if (tr.byte_len > 4) continue;
+            tr.byte_off = (uint32_t)len;
+            memcpy(text + len, glyph, tr.byte_len);
+            len += tr.byte_len;
+        }
+        merged[count++] = tr;
+    }
+    if (nr) memcpy(merged + count, runs, nr * sizeof(TextRun));
+    ok = blood_vk_text_prepare(r->text_pass, r->frame_index, merged, count + nr, text, len, slots, used, prep);
+done:
+    free(slots);
+    free(text);
+    free(merged);
+    return ok;
+}
+
 static uint64_t blood_vk_present(
     BloodAndroidRenderer *r, const QuadInst *q, uint32_t nq, const TriInst *tri, uint32_t nt,
     const IconRun *icons, uint32_t ni, const TextRun *runs, uint32_t nr, const uint8_t *bytes,
     uint64_t nb, const StrokeInst *lines, uint32_t nl, const ImageInst *images, uint32_t nm,
     const ClipRect *clips, uint32_t nc, bool offscreen) {
-    (void)tri; (void)nt; (void)icons; (void)ni; (void)lines; (void)nl; (void)images; (void)nm;
+    if ((nt && !tri) || (nm && !images) || (nl && !lines)) return 0;
     if (r == NULL || offscreen || r->device_lost || (nq > 0u && q == NULL)) return 0uLL;
 
     struct timespec t0 = { 0 };
@@ -1279,19 +1515,21 @@ static uint64_t blood_vk_present(
 
     // Partition, grow, and upload before acquiring so OOM never strands an acquired image or semaphore.
     uint32_t fb_cn = (clips == NULL) ? 0u : (nc > UI_CLIP_CAP ? UI_CLIP_CAP : nc);
-    uint32_t quad_bands[BLOOD_VK_TEXT_BUCKETS] = { 0 };
-    uint32_t draw_nq = 0u;
-    if (dst_cap > 0u) {
-        if (!vk_ensure_scratch(r, dst_cap)) goto drop;
-        uint32_t base_n = 0u, ov_n = 0u;
-        ui_partition_quads_banded(q, nq, fb_cn, r->quad_scratch, dst_cap, &base_n, NULL, NULL, &ov_n, NULL, NULL);
-        uint32_t part_nq = base_n + ov_n;
-        if (!vk_ensure_vb(r, f, part_nq)) goto drop;
-        if (part_nq > 0u) draw_nq = vk_unpack_quads((VkQuadGpu *)f->vb_mapped, r->quad_scratch, part_nq, clips, fb_cn, quad_bands);
+    VkDraws draws = {0};
+    nq = dst_cap;
+    if (nt > BLOOD_VK_MAX_QUADS - nq) nt = BLOOD_VK_MAX_QUADS - nq;
+    if (nm > BLOOD_VK_MAX_QUADS - nq - nt) nm = BLOOD_VK_MAX_QUADS - nq - nt;
+    if (nl > BLOOD_VK_MAX_QUADS - nq - nt - nm) nl = BLOOD_VK_MAX_QUADS - nq - nt - nm;
+    uint32_t total = nq + nt + nm + nl;
+    uint32_t draw_nq = 0;
+    if (total) {
+        if (!vk_ensure_scratch(r, total) || !vk_ensure_vb(r, f, total)) goto drop;
+        if (nm) vk_upload_images(f, r->images);
+        draw_nq = vk_pack_scene(r, f, &draws, q, nq, tri, nt, images, nm, lines, nl, clips, fb_cn);
     }
     BloodVkTextFramePrep tprep = { 0 };
     if (r->text_pass != NULL && !r->text_disabled) {
-        bool text_ok = blood_vk_text_prepare(r->text_pass, r->frame_index, runs, nr, bytes, nb, clips, nc, &tprep);
+        bool text_ok = vk_prepare_text(r, icons, ni, runs, nr, bytes, nb, clips, fb_cn, &tprep);
         if (tprep.device_lost) {
             r->device_lost = true;
             goto drop;
@@ -1303,7 +1541,7 @@ static uint64_t blood_vk_present(
                 r->text_disabled = true;
 #if defined(__ANDROID__)
                 __android_log_print(ANDROID_LOG_WARN, BLOOD_VK_LOG_TAG,
-                    "Vulkan text prepare failed %u consecutive times; continuing in quad-only mode",
+                    "Vulkan text prepare failed %u consecutive times; continuing in geometry-only mode",
                     r->text_prepare_fails);
 #endif
             } else {
@@ -1347,7 +1585,7 @@ static uint64_t blood_vk_present(
     }
     r->images_in_flight[img_idx] = f->in_flight;
 
-    if (!vk_record_frame(r, f, r->frame_index, img_idx, draw_nq, quad_bands, &tprep)) {
+    if (!vk_record_frame(r, f, r->frame_index, img_idx, draw_nq, &draws, &tprep)) {
         (void)vk_recover_sync(r, f, false);
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
@@ -1421,6 +1659,14 @@ static bool blood_vk_font_metrics(BloodAndroidRenderer *r, float size_pt, uint32
 
 static uint64_t blood_vk_dropped_frames(BloodAndroidRenderer *r) { return r != NULL ? r->dropped_frames : 0uLL; }
 
+static void blood_vk_set_fonts(BloodAndroidRenderer *r, struct BloodAndroidFonts *fonts) {
+    blood_vk_text_set_fonts(r->text_pass, fonts);
+}
+
+static void blood_vk_set_images(BloodAndroidRenderer *r, const AndroidImages *images) {
+    r->images = images;
+}
+
 static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
     .create = blood_vk_create,
     .resize = blood_vk_resize,
@@ -1430,6 +1676,8 @@ static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
     .font_metrics = blood_vk_font_metrics,
     .dropped_frames = blood_vk_dropped_frames,
     .on_activity_create = blood_vk_on_activity_create,
+    .set_fonts = blood_vk_set_fonts,
+    .set_images = blood_vk_set_images,
 };
 
 BLOOD_ANDROID_EXPORT const BloodAndroidRendererOps *blood_android_vulkan_renderer_ops(void) {

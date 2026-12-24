@@ -136,7 +136,7 @@ priv fn sl_word_class(s: Screen, mut cache: PageReadCache, abs_row: u64, col: u6
     if cp == 0u32 {
         return 3u64
     }
-    if cp == 32u32 || cp == 9u32 || cp < 32u32 {
+    if cp <= 32 {
         return 0u64
     }
     let is_word: bool = (cp >= 48u32 && cp <= 57u32)
@@ -423,8 +423,10 @@ priv fn sl_extract(s: Screen, sel: Selection, palette: Palette, html: bool) -> s
                 out.push_byte(10u8)
             }
         }
-        let meta_wrapped: bool = cm_cache_row_meta(mut cache, s.pages, row).is_wrapped()
-        let (rc0_in, rc1) = sl_row_span(kind, s.cols, start_row, start_col, end_row, end_col, row)
+        let meta: RowMeta = cm_cache_row_meta(mut cache, s.pages, row)
+        let meta_wrapped: bool = meta.is_wrapped()
+        let row_cols: u64 = line_size_effective_cols(s.cols, meta.line_size())
+        let (rc0_in, rc1) = sl_row_span(kind, row_cols, start_row, start_col, end_row, end_col, row)
         let rc0: u64 = sl_align_left(s, mut cache, row, rc0_in)
         if rc1 >= rc0 {
             let keep_wrap_spaces: bool = !is_block && row < end_row && meta_wrapped
@@ -447,11 +449,14 @@ priv fn sl_extract(s: Screen, sel: Selection, palette: Palette, html: bool) -> s
                             open_span = false
                         }
                         if !open_span && !st.is_default() {
-                            out.push_str("<span style=\"")
-                            out.push_str(sl_build_style_css(st, palette))
-                            out.push_str("\">")
-                            open_span = true
-                            run_style = st
+                            let css = sl_build_style_css(st, palette)
+                            if css.len() > 0 {
+                                out.push_str("<span style=\"")
+                                out.push_str(css)
+                                out.push_str("\">")
+                                open_span = true
+                                run_style = st
+                            }
                         }
                     }
                     sl_append_cell(mut out, s, mut cache, row, c, html)

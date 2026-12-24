@@ -7,7 +7,7 @@
 //!
 //! # Adaptations from Rust
 //!
-//! - Blood 0.0.19 traits are strictly pure (an impl body may not call
+//! - Blood 0.0.19+ traits are strictly pure (an impl body may not call
 //!   capability-bearing functions) and there are no trait objects, so Rust's
 //!   `Option<&dyn Hook>` accessors become presence flags (`has_*`) plus the
 //!   hook methods flattened onto the `Plugin` trait. Each flag mirrors the
@@ -23,7 +23,7 @@
 //!   hands the plugin value over and stores the mutated value back.
 //! - The trait is generic over `S`, the type of the services the plugin
 //!   publishes (`Vec<S>`). The parameter is unbounded because bounded generic
-//!   traits are refused in Blood 0.0.19; the registry bounds `S: Service` at
+//!   traits are refused in Blood 0.0.19+; the registry bounds `S: Service` at
 //!   every use.
 //! - Rust's `catch_unwind` panic isolation has no Blood equivalent; hooks
 //!   run unguarded (noted in `health.blood` too).

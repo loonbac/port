@@ -128,6 +128,8 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 // QuadInst.flags, ImageInst.flags and StrokeInst.meta[2]: this bit puts the instance on the overlay layer.
 #define UI_FLAG_OVERLAY 4u
 #define UI_ATLAS_DIM    2048u
+// The most pixels a side the Linux host asks a GPU for, in an image or a window.
+#define UI_MAX_IMAGE_DIM 16384u
 #define UI_NO_CLIP      0xFFFFFFFFu
 
 // Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
@@ -150,8 +152,9 @@ UiText        *ui_text_create(float scale);
 void           ui_text_destroy(UiText *t);
 // A changed backing scale starts the atlas and every sized face over.
 void           ui_text_set_scale(UiText *t, float scale);
-// Starts the atlas over when the last frame filled it; call before a frame's first shape.
-void           ui_text_begin_frame(UiText *t);
+// Starts the atlas over, and answers true, when a glyph has not fit or the scale or a face has changed
+// since the last call; every glyph shaped before it must be shaped again.
+bool           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 // Shapes the runs of one layer into glyphs from out[start], each glyph clipped by a rect this
 // appends to clips; answers how many glyphs it wrote.
@@ -201,7 +204,13 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx);
 uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
+// The most pixels a side this GPU makes an image or a window; UI_MAX_IMAGE_DIM before there is one.
+uint32_t ui_gpu_max_dim(const UiGpu *g);
+// Called once after the native backend chooses an alpha-capable window, before first present.
+void     ui_gpu_enable_transparency(UiGpu *g);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
+// The next frame builds a new swapchain, even at the same size.
+void     ui_gpu_retire_swapchain(UiGpu *g);
 // Every slice is copied inside the call; answers the encode and submit time in microseconds.
 uint64_t ui_gpu_render(
     UiGpu *g,
@@ -224,6 +233,10 @@ uint64_t ui_gpu_render_scene(
     const ClipRect *clips, uint32_t clip_count,
     float sidebar_w_pt
 );
+// Marks the first 'count' TextRuns passed to the next ui_gpu_render_scene call as lowered
+// IconRuns: caller runs still shape first for MAX_GLYPHS priority, while the icon glyphs draw
+// before caller glyphs within each layer and draw band. Consumed even on early return.
+void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);

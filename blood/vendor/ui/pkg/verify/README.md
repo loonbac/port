@@ -1,4 +1,4 @@
-# pkg/verify: stateful model-based testing, exhaustive checking, and conformance
+# verify
 
 Pure Blood verification library (`caps: []`; `test_caps: [.Clock, .Env, .Stdio]` for its own test
 batch). Bind a model once with `verify.spec<M, S, A>(model)` and drive every engine as a method on

@@ -11,8 +11,8 @@ namespace ui
 /// (Metal, Linux, and Windows), `fade_y` feathers the top and bottom of the
 /// stationary clip by that many points. Pass zero at rest for pixel-exact type.
 pub fn View.slide_text<Msg>(mut v: View<Msg>, dx: f32, dy: f32, fade_y: f32) -> bool {
-    if v.decl.len() == 0 { return false }
-    let i = v.decl.len() - 1
+    let .Some(node) = last_scoped_node(v) else { return false }
+    let i = node.to_u64()
     if !(v.decl.kind[i] is .Text) { return false }
     if !(std.f32.is_finite(dx) && std.f32.is_finite(dy) && std.f32.is_finite(fade_y) && fade_y >= 0.0) { return false }
     let count = v.decl.slides.len()

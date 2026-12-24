@@ -1,4 +1,4 @@
-# `ui.inbox`
+# ui.inbox
 
 Pure-Blood, renderer-free generational ticket table for async host completions (`caps: []`, zero OS dependencies).
 

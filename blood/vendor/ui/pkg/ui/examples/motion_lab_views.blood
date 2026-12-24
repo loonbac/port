@@ -41,6 +41,7 @@ priv fn draw_carry(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui
     let cp = s.carry.sample(now)
     let st_shell = stage_shell(mut v, 0.0)
     let rim = ui.GlassRim { width: 0.75, glow_spread: 8.0, glow: 0.07, sheen: 0.85, corner: 0.3, wash: 0.04 }
+    let bubble_max_w: f32 = 440.0
     let u_txt = txt_st(mut v, c_ink(), 12.5, ui.FACE_REGULAR)
     let a_txt = txt_st(mut v, c_sec(), 12.0, ui.FACE_REGULAR)
     let a_sub = txt_st(mut v, c_muted(), 11.0, ui.FACE_REGULAR)
@@ -56,12 +57,12 @@ priv fn draw_carry(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui
                 let m = s.chat[i]; let label = s.chat_body[i]
                 let mh: f32 = if m.tall { 56.0 } else { 36.0 }
                 let a = ui.clamp01(m.alpha.sample(now).x)
-                v.row("m${m.num}", ui.Box { w: .Fill, h: .Fixed(mh), justify: if m.user { .End } else { .Start }, align: .Center }) { v =>
+                v.row("m${m.num}", ui.Box { w: .Fill, h: .Hug, min_h: mh, justify: if m.user { .End } else { .Start }, align: .Center }) { v =>
                     v.shared("cm-${m.num}")
                     if m.user {
-                        v.row("b", ui.Box { style: v.style(ui.Style { bg: .Some(c_accent()), radius: 16.0, opacity: a, pad: ui.Insets.xy(13.0, 0.0) }), w: .Hug, h: .Fixed(32.0), align: .Center }) { v => v.text("t", label, u_txt) }
+                        v.row("b", ui.Box { style: v.style(ui.Style { bg: .Some(c_accent()), radius: 16.0, opacity: a, pad: ui.Insets.xy(13.0, 7.0) }), w: .Hug, max_w: bubble_max_w, h: .Hug, min_h: 32.0, align: .Center }) { v => v.text("t", label, u_txt) }
                     } else {
-                        v.col("b", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x232325u32, 1.0)), border: .Some(c_line()), border_w: 0.5, radius: 12.0, opacity: a, pad: ui.Insets.xy(12.0, 0.0) }), w: .Hug, max_w: 440.0, h: .Fixed(mh), justify: .Center, gap: 2.0 }) { v =>
+                        v.col("b", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x232325u32, 1.0)), border: .Some(c_line()), border_w: 0.5, radius: 12.0, opacity: a, pad: ui.Insets.xy(12.0, 7.0) }), w: .Hug, max_w: bubble_max_w, h: .Hug, min_h: mh, justify: .Center, gap: 2.0 }) { v =>
                             v.text("t", label, a_txt)
                             if m.tall { v.text("s", "Older rows glide up by +64 pt on one REFLOW spring.", a_sub) }
                         }

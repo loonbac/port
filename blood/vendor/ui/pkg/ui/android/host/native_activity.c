@@ -35,6 +35,8 @@
 
 #include "../AndroidApp.h"
 #include "android_renderer.h"
+#include "image_store.h"
+#include "font_assets.h"
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
@@ -66,6 +68,15 @@
 _Static_assert(sizeof(uintptr_t) >= sizeof(uint64_t), "frame token requires 64-bit uintptr_t");
 _Static_assert(UI_MAX_WINDOWS >= 1u, "UI_MAX_WINDOWS must be >= 1");
 _Static_assert(UI_MAX_WINDOWS <= 0xFFFFu, "UI_MAX_WINDOWS must be <= 0xFFFF");
+_Static_assert(BLOOD_ANDROID_REQ_DRAGGING == 16u, "BLOOD_ANDROID_REQ_DRAGGING must be bit 4 (16u)");
+_Static_assert(
+    (BLOOD_ANDROID_REQ_DRAGGING &
+     (BLOOD_ANDROID_REQ_WANTS_FRAME | BLOOD_ANDROID_REQ_WANTS_KEYBOARD |
+      BLOOD_ANDROID_REQ_SNAPSHOT | BLOOD_ANDROID_REQ_HANDLED)) == 0u,
+    "BLOOD_ANDROID_REQ_DRAGGING must not overlap bits 0..3");
+_Static_assert(
+    BLOOD_ANDROID_REQ_DRAGGING < (1u << BLOOD_ANDROID_EDITOR_BYTES_SHIFT),
+    "BLOOD_ANDROID_REQ_DRAGGING must fit below editor byte budget shift");
 
 typedef struct BloodAndroidRetiredNode {
     BloodAndroidRenderer           *renderer;
@@ -103,8 +114,14 @@ typedef struct BloodAndroidHost {
     float                       origin_x_dp;
     float                       origin_y_dp;
     float                       previous_y_dp;
+    AndroidImages               images;
+    BloodAndroidFonts           fonts;
     bool                        has_renderer;
     bool                        dragging;
+    // `grabbed`: EV_DOWN returned BLOOD_ANDROID_REQ_DRAGGING (active View.on_drag).
+    // `sliding`: sideways movement locked this touch to the control instead of scrolling.
+    bool                        grabbed;
+    bool                        sliding;
     bool                        configured;
     bool                        configure_pending;
     bool                        blur_pending;
@@ -130,6 +147,15 @@ typedef struct BloodAndroidHost {
     uint64_t                    keyboard_dismiss_seq;
     // Snapshotted at AMOTION_EVENT_ACTION_DOWN; deliberately not reset by blood_android_reset_pointer (which runs right before EV_UP).
     uint64_t                    tap_keyboard_dismiss_seq;
+    // BLOOD_ANDROID_REQ_HANDLED from the latest BLOOD_ANDROID_EV_KEY.
+    bool                        key_handled;
+    // The app used the current Back press, so its repeats and UP stay away from Android too.
+    bool                        back_captured;
+#ifdef BLOOD_ANDROID_VIEW
+    // Local references borrowed only during the JNI tick call.
+    JNIEnv                     *view_env;
+    jbooleanArray               surface_live;
+#endif
 } BloodAndroidHost;
 
 static void blood_android_pin(BloodAndroidHost *host);
@@ -475,6 +501,7 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
             free(host->saved_state);
             host->saved_state = NULL;
             host->saved_state_len = 0;
+            for (uint32_t id = 1; id <= ANDROID_IMAGE_SLOTS; id++) android_image_release(&host->images, id);
             free(host);
             return false;
         }
@@ -528,6 +555,8 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
 static void blood_android_reset_pointer(BloodAndroidHost *host) {
     host->active_pointer_id = -1;
     host->dragging = false;
+    host->grabbed = false;
+    host->sliding = false;
 }
 
 // Returns +1 to call showSoftInput, -1 to call hideSoftInput, or 0 for no-op.
@@ -590,22 +619,130 @@ static int blood_android_pending_keyboard_action(const BloodAndroidHost *host) {
         host->stopped);
 }
 
+static bool blood_android_jni_clear_exception(JNIEnv *env) {
+    if (!(*env)->ExceptionCheck(env)) return false;
+    (*env)->ExceptionClear(env);
+    return true;
+}
+
+static void blood_android_jni_delete_local(JNIEnv *env, jobject object) {
+    if (object != NULL) (*env)->DeleteLocalRef(env, object);
+}
+
+static jmethodID blood_android_jni_method(
+    JNIEnv *env, jobject object, const char *name, const char *signature) {
+    jclass clazz = (*env)->GetObjectClass(env, object);
+    if (blood_android_jni_clear_exception(env) || clazz == NULL) {
+        blood_android_jni_delete_local(env, clazz);
+        return NULL;
+    }
+    jmethodID method = (*env)->GetMethodID(env, clazz, name, signature);
+    bool failed = blood_android_jni_clear_exception(env) || method == NULL;
+    blood_android_jni_delete_local(env, clazz);
+    return failed ? NULL : method;
+}
+
+static JNIEnv *blood_android_jni_env(ANativeActivity *activity, bool *attached) {
+    *attached = false;
+    if (activity->env != NULL) return activity->env;
+    JavaVM *vm = activity->vm;
+    if (vm == NULL) return NULL;
+    void *raw = NULL;
+    jint rc = (*vm)->GetEnv(vm, &raw, JNI_VERSION_1_6);
+    if (rc == JNI_OK) return (JNIEnv *)raw;
+    if (rc != JNI_EDETACHED) return NULL;
+    JNIEnv *env = NULL;
+    if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return NULL;
+    if (env == NULL) {
+        (void)(*vm)->DetachCurrentThread(vm);
+        return NULL;
+    }
+    *attached = true;
+    return env;
+}
+
+// NativeActivity's content view is not the input method's served view. Request the IME
+// on the window DecorView instead, and use its window token when hiding.
+static bool blood_android_jni_keyboard(ANativeActivity *activity, JNIEnv *env, bool show) {
+    bool ok = false;
+    jobject imm = NULL;
+    jobject window = NULL;
+    jobject decor = NULL;
+    jobject token = NULL;
+    jstring service = NULL;
+    jmethodID method = blood_android_jni_method(
+        env, activity->clazz, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    if (method == NULL) goto done;
+    service = (*env)->NewStringUTF(env, "input_method");
+    if (blood_android_jni_clear_exception(env) || service == NULL) goto done;
+    imm = (*env)->CallObjectMethod(env, activity->clazz, method, service);
+    if (blood_android_jni_clear_exception(env) || imm == NULL) goto done;
+
+    method = blood_android_jni_method(
+        env, activity->clazz, "getWindow", "()Landroid/view/Window;");
+    if (method == NULL) goto done;
+    window = (*env)->CallObjectMethod(env, activity->clazz, method);
+    if (blood_android_jni_clear_exception(env) || window == NULL) goto done;
+    method = blood_android_jni_method(env, window, "getDecorView", "()Landroid/view/View;");
+    if (method == NULL) goto done;
+    decor = (*env)->CallObjectMethod(env, window, method);
+    if (blood_android_jni_clear_exception(env) || decor == NULL) goto done;
+
+    if (show) {
+        method = blood_android_jni_method(
+            env, imm, "showSoftInput", "(Landroid/view/View;I)Z");
+        if (method == NULL) goto done;
+        jboolean shown = (*env)->CallBooleanMethod(env, imm, method, decor, (jint)0);
+        if (blood_android_jni_clear_exception(env)) goto done;
+        ok = shown == JNI_TRUE;
+    } else {
+        method = blood_android_jni_method(
+            env, decor, "getWindowToken", "()Landroid/os/IBinder;");
+        if (method == NULL) goto done;
+        token = (*env)->CallObjectMethod(env, decor, method);
+        if (blood_android_jni_clear_exception(env) || token == NULL) goto done;
+        method = blood_android_jni_method(
+            env, imm, "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z");
+        if (method == NULL) goto done;
+        jboolean hidden = (*env)->CallBooleanMethod(env, imm, method, token, (jint)0);
+        if (blood_android_jni_clear_exception(env)) goto done;
+        ok = hidden == JNI_TRUE;
+    }
+
+done:
+    blood_android_jni_delete_local(env, token);
+    blood_android_jni_delete_local(env, decor);
+    blood_android_jni_delete_local(env, window);
+    blood_android_jni_delete_local(env, imm);
+    blood_android_jni_delete_local(env, service);
+    return ok;
+}
+
 // Caller must hold a pin on `host`. Returns true if showSoftInput or hideSoftInput ran.
 static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
     int act = blood_android_pending_keyboard_action(host);
     if (act == 0) return false;
-    host->keyboard_open = (act > 0);
     host->keyboard_retry_show = false;
     if (act > 0) {
         host->keyboard_shown_in_tap = true;
     }
     ANativeActivity *activity = host->activity;
     host->keyboard_sync_in_flight = true;
-    if (act > 0) {
+    bool attached = false;
+    JNIEnv *env = activity->clazz != NULL ? blood_android_jni_env(activity, &attached) : NULL;
+    bool shown = true;
+    if (env != NULL) {
+        shown = blood_android_jni_keyboard(activity, env, act > 0);
+        if (attached) (void)(*activity->vm)->DetachCurrentThread(activity->vm);
+    } else if (act > 0) {
         ANativeActivity_showSoftInput(activity, ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT);
     } else {
         ANativeActivity_hideSoftInput(activity, ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY);
     }
+    host->keyboard_open = act > 0 ? shown : false;
+    // A rejected request stays retryable through wants_keyboard on the next focus
+    // callback instead of leaving keyboard_open latched to a keyboard never shown.
+    host->keyboard_retry_show = act > 0 && !shown;
     host->keyboard_sync_in_flight = false;
     return true;
 }
@@ -661,6 +798,8 @@ static bool blood_android_dispatch_pinned(
         host->trapped = true;
         host->wants_frame = false;
         host->retry = false;
+        host->grabbed = false;
+        host->sliding = false;
         host->configure_pending = false;
         host->configure_force_resize = false;
         host->blur_pending = false;
@@ -672,11 +811,29 @@ static bool blood_android_dispatch_pinned(
         return true;
     }
 
+    if (kind == BLOOD_ANDROID_EV_KEY) {
+        host->key_handled = (req & BLOOD_ANDROID_REQ_HANDLED) != 0u;
+    }
+
     if (host->stopped || !host->configured ||
         host->window == NULL || host->window_gen != wgen) {
         host->wants_frame = false;
         host->retry = false;
+        host->grabbed = false;
+        host->sliding = false;
         return true;
+    }
+
+    if (kind == BLOOD_ANDROID_EV_DOWN && host->active_pointer_id >= 0) {
+        host->grabbed = (req & BLOOD_ANDROID_REQ_DRAGGING) != 0u;
+        if (!host->grabbed) {
+            host->sliding = false;
+        }
+    } else if (kind == BLOOD_ANDROID_EV_BLUR || kind == BLOOD_ANDROID_EV_UP ||
+               kind == BLOOD_ANDROID_EV_RESIZE || kind == BLOOD_ANDROID_EV_SCROLL ||
+               host->active_pointer_id < 0) {
+        host->grabbed = false;
+        host->sliding = false;
     }
 
     bool new_wants_keyboard = (req & BLOOD_ANDROID_REQ_WANTS_KEYBOARD) != 0u;
@@ -934,6 +1091,8 @@ static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool f
         node->renderer = r;
         node->window = win;
         node->ops = ops;
+        if (ops.set_fonts) ops.set_fonts(r, &host->fonts);
+        if (ops.set_images) ops.set_images(r, &host->images);
         host->renderer = r;
         host->renderer_ops = ops;
         host->renderer_retire_node = node;
@@ -1025,6 +1184,16 @@ done:
 
 // --- WindowHost ABI bridge (matching pkg/ui/ios/BloodViewController.m) ---
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_font(
+    uint64_t host, uint64_t face, const uint8_t *path, uint64_t len, uint64_t style) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    jobject context = s->activity ? s->activity->clazz : s->fonts.context;
+    bool ok = blood_android_font_asset(&s->fonts, context, face, path, len, style);
+    (void)blood_android_unpin(s);
+    return ok;
+}
+
 BLOOD_ANDROID_EXPORT float blood_ui_measure_text(
     uint64_t host,
     const uint8_t *text_ptr,
@@ -1049,6 +1218,23 @@ BLOOD_ANDROID_EXPORT float blood_ui_measure_text(
     return width;
 }
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_image(uint64_t host, uint64_t id,
+    const uint8_t *rgba, uint64_t len, uint64_t w, uint64_t h) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    uint32_t result = android_image_put(&s->images, id, rgba, len, w, h);
+    (void)blood_android_unpin(s);
+    return result;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_image_release(uint64_t host, uint64_t id) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    uint64_t result = android_image_release(&s->images, id);
+    (void)blood_android_unpin(s);
+    return result;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     uint64_t host,
     float size_pt,
@@ -1066,6 +1252,32 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
         if (r_ops.font_metrics(r, size_pt, (uint32_t)face, m)) {
             memcpy(out_ptr, m, sizeof(m));
             written = 4uLL;
+        }
+    }
+    (void)blood_android_unpin(s);
+    return written;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(
+    uint64_t host,
+    DisplayMetrics *out_ptr,
+    uint64_t out_len) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return 0uLL;
+    uint64_t written = 0uLL;
+    if (out_ptr != NULL && out_len >= 1uLL && s->configured &&
+        !s->stopped && !s->trapped && isfinite(s->scale) && s->scale > 0.0f) {
+        float w_dp = (float)s->width_px / s->scale;
+        float h_dp = (float)s->height_px / s->scale;
+        if (isfinite(w_dp) && isfinite(h_dp) && w_dp > 0.0f && h_dp > 0.0f) {
+            DisplayMetrics dm;
+            memset(&dm, 0, sizeof(dm));
+            dm.frame = (blood_f32x4){ 0.0f, 0.0f, w_dp, h_dp };
+            dm.visible = dm.frame;
+            dm.scale = s->scale;
+            dm.flags = UI_DISPLAY_IS_PRIMARY | UI_DISPLAY_TOP_LEFT_ORIGIN;
+            memcpy(out_ptr, &dm, sizeof(dm));
+            written = 1uLL;
         }
     }
     (void)blood_android_unpin(s);
@@ -1134,6 +1346,19 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
             goto done;
         }
     }
+#ifdef BLOOD_ANDROID_VIEW
+    if (s->view_env && !s->surface_live) goto done;
+    JNIEnv *env = s->view_env;
+    if (s->surface_live) {
+        if ((*env)->MonitorEnter(env, s->surface_live) != JNI_OK) goto done;
+        jboolean live = JNI_FALSE;
+        (*env)->GetBooleanArrayRegion(env, s->surface_live, 0, 1, &live);
+        // BloodView clears BUSY after the enclosing tick returns.
+        if (live) (*env)->SetBooleanArrayRegion(env, s->surface_live, 1, 1, &live);
+        (*env)->MonitorExit(env, s->surface_live);
+        if (!live) goto done;
+    }
+#endif
     us = r_ops.present(
         r,
         quads_ptr,
@@ -1225,24 +1450,33 @@ static bool blood_android_track_touch(
     if (!isfinite(x_dp) || !isfinite(y_dp)) return true;
     int32_t ptr_id = host->active_pointer_id;
     uint64_t wgen = host->window_gen;
-    if (!host->dragging &&
-        hypotf(x_dp - host->origin_x_dp, y_dp - host->origin_y_dp) > BLOOD_ANDROID_DRAG_SLOP_DP) {
-        host->dragging = true;
-        if (!blood_android_dispatch_pinned(
-                host,
-                BLOOD_ANDROID_EV_BLUR,
-                0u,
-                blood_android_fixed16_dp(host->origin_x_dp),
-                blood_android_fixed16_dp(host->origin_y_dp),
-                now_ns,
-                NULL,
-                0,
-                false)) {
-            return false;
-        }
-        if (blood_android_input_valid(token, queue, qgen) == NULL ||
-            host->active_pointer_id != ptr_id || host->window_gen != wgen) {
-            return false;
+    float dx_dp = x_dp - host->origin_x_dp;
+    float dy_dp = y_dp - host->origin_y_dp;
+    if (!host->dragging && !host->sliding &&
+        hypotf(dx_dp, dy_dp) > BLOOD_ANDROID_DRAG_SLOP_DP) {
+        // A sideways drag on a grabbed View.on_drag control belongs to the control;
+        // a vertical drag (or any drag on a non-draggable control) scrolls the list.
+        if (host->grabbed && fabsf(dx_dp) > fabsf(dy_dp)) {
+            host->sliding = true;
+        } else {
+            host->dragging = true;
+            host->grabbed = false;
+            if (!blood_android_dispatch_pinned(
+                    host,
+                    BLOOD_ANDROID_EV_BLUR,
+                    0u,
+                    blood_android_fixed16_dp(host->origin_x_dp),
+                    blood_android_fixed16_dp(host->origin_y_dp),
+                    now_ns,
+                    NULL,
+                    0,
+                    false)) {
+                return false;
+            }
+            if (blood_android_input_valid(token, queue, qgen) == NULL ||
+                host->active_pointer_id != ptr_id || host->window_gen != wgen) {
+                return false;
+            }
         }
     }
     if (host->dragging) {
@@ -1338,6 +1572,8 @@ static int blood_android_handle_motion(
             host->origin_y_dp = y_dp;
             host->previous_y_dp = y_dp;
             host->dragging = false;
+            host->grabbed = false;
+            host->sliding = false;
             host->keyboard_shown_in_tap = false;
             host->tap_keyboard_dismiss_seq = host->keyboard_dismiss_seq;
             if (!blood_android_dispatch_pinned(
@@ -1460,6 +1696,90 @@ static int blood_android_handle_motion(
     }
 }
 
+static uint32_t blood_android_map_mods(int32_t meta);
+
+// Android character key codes name the unshifted key. Keep this mapping ahead of the named-key
+// switch so ordinary text, shortcut chords, and releases all share one lowercase base key.
+static int32_t blood_android_base_character(int32_t key_code) {
+    if (key_code >= AKEYCODE_A && key_code <= AKEYCODE_Z) {
+        return 'a' + (key_code - AKEYCODE_A);
+    }
+    if (key_code >= AKEYCODE_0 && key_code <= AKEYCODE_9) {
+        return '0' + (key_code - AKEYCODE_0);
+    }
+    switch (key_code) {
+        case AKEYCODE_SPACE:         return UI_KEY_SPACE;
+        case AKEYCODE_GRAVE:         return '`';
+        case AKEYCODE_MINUS:         return '-';
+        case AKEYCODE_EQUALS:        return '=';
+        case AKEYCODE_LEFT_BRACKET:  return '[';
+        case AKEYCODE_RIGHT_BRACKET: return ']';
+        case AKEYCODE_BACKSLASH:     return '\\';
+        case AKEYCODE_SEMICOLON:     return ';';
+        case AKEYCODE_APOSTROPHE:    return '\'';
+        case AKEYCODE_SLASH:         return '/';
+        case AKEYCODE_COMMA:         return ',';
+        case AKEYCODE_PERIOD:        return '.';
+        case AKEYCODE_AT:            return '@';
+        case AKEYCODE_PLUS:          return '+';
+        case AKEYCODE_STAR:          return '*';
+        case AKEYCODE_POUND:         return '#';
+        default:                     return 0;
+    }
+}
+
+static int32_t blood_android_text_character(int32_t key_code, int32_t meta, int32_t base) {
+    bool shifted = (meta & AMETA_SHIFT_ON) != 0;
+    if (key_code >= AKEYCODE_A && key_code <= AKEYCODE_Z) {
+        bool caps = (meta & AMETA_CAPS_LOCK_ON) != 0;
+        return shifted != caps ? base - ('a' - 'A') : base;
+    }
+    if (!shifted) return base;
+    if (key_code >= AKEYCODE_0 && key_code <= AKEYCODE_9) {
+        static const char shifted_digits[] = ")!@#$%^&*(";
+        return shifted_digits[key_code - AKEYCODE_0];
+    }
+    switch (base) {
+        case '`':  return '~';
+        case '-':   return '_';
+        case '=':   return '+';
+        case '[':   return '{';
+        case ']':   return '}';
+        case '\\': return '|';
+        case ';':   return ':';
+        case '\'': return '"';
+        case '/':   return '?';
+        case ',':   return '<';
+        case '.':   return '>';
+        default:    return base;
+    }
+}
+
+static int blood_android_handle_character_key(
+    BloodAndroidHost *host, const AInputEvent *ev, uint32_t kind, int32_t base) {
+    int32_t key_code = AKeyEvent_getKeyCode(ev);
+    int32_t meta = AKeyEvent_getMetaState(ev);
+    uint32_t mods = blood_android_map_mods(meta);
+    if (kind == BLOOD_ANDROID_EV_KEY && AKeyEvent_getRepeatCount(ev) > 0) {
+        mods |= UI_MOD_REPEAT;
+    }
+    int32_t scan_code = AKeyEvent_getScanCode(ev);
+    uint64_t now_ns = blood_android_event_ns(AKeyEvent_getEventTime(ev));
+
+    // Space is a named key on every host. Other Ctrl/Meta/Alt chords are shortcuts, never text;
+    // their key is the lowercase unshifted character even when Shift is held.
+    bool shortcut = (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_OPT)) != 0u;
+    if (kind == BLOOD_ANDROID_EV_KEY_UP || base == UI_KEY_SPACE || shortcut) {
+        (void)blood_android_dispatch_pinned(
+            host, kind, mods, base, scan_code, now_ns, NULL, 0, false);
+    } else {
+        int32_t ch = blood_android_text_character(key_code, meta, base);
+        (void)blood_android_dispatch_pinned(
+            host, BLOOD_ANDROID_EV_TEXT, mods, 0, ch, now_ns, NULL, 0, false);
+    }
+    return 1;
+}
+
 static uint32_t blood_android_map_mods(int32_t meta) {
     uint32_t mods = 0u;
     // Match pkg/ui/window/core.blood (Ctrl -> UI_MOD_CMD, Meta -> UI_MOD_CTRL on non-Apple hosts).
@@ -1468,6 +1788,54 @@ static uint32_t blood_android_map_mods(int32_t meta) {
     if ((meta & AMETA_ALT_ON) != 0)   mods |= UI_MOD_OPT;
     if ((meta & AMETA_META_ON) != 0)  mods |= UI_MOD_CTRL;
     return mods;
+}
+
+static void blood_android_dispatch_key(
+    BloodAndroidHost *host, const AInputEvent *ev, uint32_t kind, int32_t wire_key) {
+    uint32_t mods = blood_android_map_mods(AKeyEvent_getMetaState(ev));
+    if (kind == BLOOD_ANDROID_EV_KEY && AKeyEvent_getRepeatCount(ev) > 0) {
+        mods |= UI_MOD_REPEAT;
+    }
+    int32_t scan_code = AKeyEvent_getScanCode(ev);
+    uint64_t now_ns = blood_android_event_ns(AKeyEvent_getEventTime(ev));
+    (void)blood_android_dispatch_pinned(
+        host, kind, mods, wire_key, scan_code, now_ns, NULL, 0, false);
+}
+
+// Back reaches the app as Escape on the first DOWN, and that reply settles the whole press:
+// Android goes back on an UP whose DOWN it also got, so DOWN, repeats and UP finish alike.
+// `deliver` is false when the host cannot dispatch; a new press is then left to Android.
+static int blood_android_handle_back(BloodAndroidHost *host, const AInputEvent *ev, bool deliver) {
+    int32_t action = AKeyEvent_getAction(ev);
+    if (action == AKEY_EVENT_ACTION_DOWN) {
+        if (AKeyEvent_getRepeatCount(ev) == 0) {
+            uint64_t qgen = host->input_queue_gen;
+            host->key_handled = false;
+            host->back_captured = false;
+            if (deliver) {
+                blood_android_dispatch_key(host, ev, BLOOD_ANDROID_EV_KEY, UI_KEY_ESCAPE);
+            }
+            if (host->input_queue != NULL && host->input_queue_gen == qgen && !host->trapped) {
+                host->back_captured = host->key_handled;
+            }
+        }
+        return host->back_captured ? 1 : 0;
+    }
+    if (action != AKEY_EVENT_ACTION_UP) return 0;
+    if (host->back_captured) {
+        host->back_captured = false;
+        if (deliver) {
+            blood_android_dispatch_key(host, ev, BLOOD_ANDROID_EV_KEY_UP, UI_KEY_ESCAPE);
+        }
+        return 1;
+    }
+    // System Back may dismiss the IME while focus remains (API 33+ predictive
+    // back and the IME collapse button bypass AInputQueue without a JNI
+    // WindowInsets.Type.ime() observer, and are recovered by tapping the editor).
+    if ((AKeyEvent_getFlags(ev) & AKEY_EVENT_FLAG_CANCELED) == 0) {
+        blood_android_note_back_dismiss(host);
+    }
+    return 0;
 }
 
 static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *ev) {
@@ -1481,10 +1849,18 @@ static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *e
         return 0;
     }
 
+    int32_t key_code = AKeyEvent_getKeyCode(ev);
+    int32_t base = blood_android_base_character(key_code);
+    if (base != 0) {
+        return blood_android_handle_character_key(host, ev, kind, base);
+    }
+
     int32_t wire_key = 0;
-    switch (AKeyEvent_getKeyCode(ev)) {
+    switch (key_code) {
         case AKEYCODE_ENTER:
-        case AKEYCODE_NUMPAD_ENTER: wire_key = UI_KEY_ENTER; break;
+        case AKEYCODE_NUMPAD_ENTER:
+        case AKEYCODE_DPAD_CENTER:
+        case AKEYCODE_BUTTON_A:     wire_key = UI_KEY_ENTER; break;
         case AKEYCODE_TAB:          wire_key = UI_KEY_TAB; break;
         case AKEYCODE_ESCAPE:       wire_key = UI_KEY_ESCAPE; break;
         case AKEYCODE_DEL:          wire_key = UI_KEY_BACKSPACE; break;
@@ -1492,26 +1868,13 @@ static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *e
         case AKEYCODE_DPAD_DOWN:    wire_key = UI_KEY_DOWN; break;
         case AKEYCODE_DPAD_LEFT:    wire_key = UI_KEY_LEFT; break;
         case AKEYCODE_DPAD_RIGHT:   wire_key = UI_KEY_RIGHT; break;
-        case AKEYCODE_BACK:
-            // System Back may dismiss the IME while focus remains (API 33+ predictive
-            // back and the IME collapse button bypass AInputQueue without a JNI
-            // WindowInsets.Type.ime() observer, and are recovered by tapping the editor).
-            if (action == AKEY_EVENT_ACTION_UP &&
-                (AKeyEvent_getFlags(ev) & AKEY_EVENT_FLAG_CANCELED) == 0) {
-                blood_android_note_back_dismiss(host);
-            }
-            return 0;
+        case AKEYCODE_BACK:         return blood_android_handle_back(host, ev, true);
         default:
             // Leave system keys (Home, Volume, etc.) unhandled for Android.
             return 0;
     }
 
-    uint32_t mods = blood_android_map_mods(AKeyEvent_getMetaState(ev));
-    int32_t scan_code = AKeyEvent_getScanCode(ev);
-    uint64_t now_ns = blood_android_event_ns(AKeyEvent_getEventTime(ev));
-    if (!blood_android_dispatch_pinned(host, kind, mods, wire_key, scan_code, now_ns, NULL, 0, false)) {
-        return 1;
-    }
+    blood_android_dispatch_key(host, ev, kind, wire_key);
     return 1;
 }
 
@@ -1546,8 +1909,9 @@ static int blood_android_on_input(int fd, int events, void *data) {
         if (host == NULL) return 0;
         if (ev == NULL) continue;
 
-        bool is_back_up = AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_KEY &&
-                          AKeyEvent_getKeyCode(ev) == AKEYCODE_BACK &&
+        bool is_back = AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_KEY &&
+                       AKeyEvent_getKeyCode(ev) == AKEYCODE_BACK;
+        bool is_back_up = is_back &&
                           AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_UP &&
                           (AKeyEvent_getFlags(ev) & AKEY_EVENT_FLAG_CANCELED) == 0;
 
@@ -1555,7 +1919,7 @@ static int blood_android_on_input(int fd, int events, void *data) {
         host = blood_android_input_valid(token, queue, qgen);
         if (host == NULL) return 0;
         if (pre != 0) {
-            if (is_back_up) {
+            if (is_back_up && !host->back_captured) {
                 blood_android_note_back_dismiss(host);
             }
             ev = NULL;
@@ -1566,10 +1930,8 @@ static int blood_android_on_input(int fd, int events, void *data) {
             host->event_in_flight || host->configure_in_flight ||
             host->draining_retired || !host->configured ||
             host->pending_input_event != NULL) {
-            if (is_back_up) {
-                blood_android_note_back_dismiss(host);
-            }
-            AInputQueue_finishEvent(queue, ev, 0);
+            int back_handled = is_back ? blood_android_handle_back(host, ev, false) : 0;
+            AInputQueue_finishEvent(queue, ev, back_handled);
             ev = NULL;
             if (blood_android_input_valid(token, queue, qgen) == NULL) return 0;
             continue;
@@ -1780,6 +2142,7 @@ static void blood_android_on_destroy(ANativeActivity *activity) {
     if (host == NULL) return;
     blood_android_pin(host);
     activity->instance = NULL;
+    blood_android_fonts_close(&host->fonts, activity->env);
     host->activity = NULL;
     blood_android_slot_release(host->frame_token);
     host->frame_token = 0uLL;
@@ -1809,6 +2172,7 @@ static void blood_android_on_destroy(ANativeActivity *activity) {
         ANativeWindow_release(old_win);
     }
     AInputQueue *queue = host->input_queue;
+    host->back_captured = false;
     if (queue != NULL) {
         host->input_queue = NULL;
         blood_android_next_gen(&host->input_queue_gen);
@@ -1925,6 +2289,7 @@ static void blood_android_on_input_queue_created(ANativeActivity *activity, AInp
     if (host->input_queue != NULL && host->input_queue != queue) {
         AInputQueue *old_queue = host->input_queue;
         host->input_queue = NULL;
+        host->back_captured = false;
         blood_android_next_gen(&host->input_queue_gen);
         blood_android_finish_pending_input(host, old_queue);
         AInputQueue_detachLooper(old_queue);
@@ -1933,6 +2298,7 @@ static void blood_android_on_input_queue_created(ANativeActivity *activity, AInp
             return;
         }
     }
+    host->back_captured = false;
     blood_android_next_gen(&host->input_queue_gen);
     host->input_queue = queue;
     if (host->looper == NULL) {
@@ -1957,6 +2323,7 @@ static void blood_android_on_input_queue_destroyed(ANativeActivity *activity, AI
         blood_android_pin(host);
         if (queue != NULL && host->input_queue == queue) {
             host->input_queue = NULL;
+            host->back_captured = false;
             blood_android_next_gen(&host->input_queue_gen);
             blood_android_finish_pending_input(host, queue);
         }
@@ -2072,3 +2439,7 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
         ops.on_activity_create(activity->vm);
     }
 }
+
+#ifdef BLOOD_ANDROID_VIEW
+#include "view_jni.inc"
+#endif

@@ -7,6 +7,11 @@ pub enum Pin { Start, Center, End }
 
 /// `at` is in local points. For Center and End, its position is an offset
 /// from the centered or trailing position within the presented group.
+/// `material` selects a registered custom fragment pipeline slot (`1..=ui.engine.MAX_MATERIALS`,
+/// encoded as `QUAD_MATERIAL_BASE + material` and emitted even when `fill` is transparent); `0`
+/// emits a plain `QUAD_RECT`, and values above `MAX_MATERIALS` are rejected. Unregistered
+/// slots (and backends without custom material pipelines) fall back to the default plain-rect
+/// shader (invisible when `fill` is transparent and no visible border is set).
 @derive(Copy)
 pub struct PaintRect {
     at: Rect
@@ -16,6 +21,7 @@ pub struct PaintRect {
     pin_y: Pin = .Start
     border_w: f32 = 0.0
     border_color: Color = Color.clear()
+    material: u32 = 0u32
 }
 
 @budget(max_heap_allocs: 0)
@@ -46,13 +52,26 @@ fn normalized_border(p: PaintRect) -> (f32, Color) {
     if bw > 0.0 && p.border_color.a > 0.0 { (bw, p.border_color) } else { (0.0, Color.clear()) }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn PaintRect.emits(p: PaintRect, border_w: f32) -> bool {
+    p.material <= ui.engine.MAX_MATERIALS && (p.fill.a > 0.0 || border_w > 0.0 || p.material > 0u32)
+}
+
 @budget(max_heap_allocs: 0)
 fn PaintRect.valid(p: PaintRect) -> bool {
-    p.radius >= 0.0 && p.radius <= PAINT_HALF_MAX && paint_bounds_ok(p.at)
-        && paint_color_ok(p.fill, 1.0) && paint_color_ok(p.border_color, 1.0)
+    p.material <= ui.engine.MAX_MATERIALS && p.radius >= 0.0 && p.radius <= PAINT_HALF_MAX
+        && paint_bounds_ok(p.at) && paint_color_ok(p.fill, 1.0) && paint_color_ok(p.border_color, 1.0)
 }
 
 namespace ui.engine
+
+/// True when `kind` addresses a valid custom fragment material slot (`1..=MAX_MATERIALS`).
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn is_material_kind(kind: u32) -> bool {
+    kind > QUAD_MATERIAL_BASE && kind <= QUAD_MATERIAL_BASE + MAX_MATERIALS
+}
 
 /// `own_clip` clips to the node's own outer rounded box even without `clip_children` (matching
 /// `gpu_encode`'s field text contract, so selection and caret marks never paint past the field's
@@ -61,7 +80,7 @@ namespace ui.engine
 @budget(max_heap_allocs: 0)
 fn emit_paint_rect(p: ui.PaintRect, i: u64, s: ui.engine.Shown, own_clip: bool, mut bands: DrawBands, mut fb: FrameBuffers) {
     let (border_w, border_col) = ui.normalized_border(p)
-    if !(p.fill.a > 0.0 || border_w > 0.0) { return }
+    if !p.emits(border_w) { return }
     let box = s.presented[i]
     let alpha = s.alpha[i]
     if !(box.w > 0.0 && box.h > 0.0 && alpha > 0.0 && alpha <= 1.0) { return }
@@ -82,7 +101,8 @@ fn emit_paint_rect(p: ui.PaintRect, i: u64, s: ui.engine.Shown, own_clip: bool, 
     // current band instead of bumping subsequent text runs past band 0.
     let flags = quad_band_flags(mut bands, s.style[i].overlay, rect, clip, !own_clip)
         | (if own_clip { ui.engine.QUAD_FIELD_MARK } else { 0u32 })
-    let q = quad(rect, clip, QUAD_RECT, flags, p.radius, border_w, p.fill, border_col, 0.0, 0.0, 0.0, alpha)
+    let kind = if p.material > 0u32 { QUAD_MATERIAL_BASE + p.material } else { QUAD_RECT }
+    let q = quad(rect, clip, kind, flags, p.radius, border_w, p.fill, border_col, 0.0, 0.0, 0.0, alpha)
     fb.quads.push(apply_quad_clip(q, clip, clip_r, mut fb))
 }
 
@@ -100,7 +120,7 @@ pub fn View.paint_rect<Msg>(mut v: View<Msg>, mark: ui.PaintRect) -> bool {
     // A zero-size or transparent mark still edits the outer group.
     v.memo_edit(node.to_u64())
     let (border_w, border_color) = normalized_border(mark)
-    if (mark.fill.a > 0.0 || border_w > 0.0) && mark.at.w > 0.0 && mark.at.h > 0.0 {
+    if mark.emits(border_w) && mark.at.w > 0.0 && mark.at.h > 0.0 {
         let norm = ui.PaintRect { border_w, border_color, ..mark }
         v.decl.paints.push(ui.engine.PaintAt { node, mark: norm })
     }

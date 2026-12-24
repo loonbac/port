@@ -226,38 +226,31 @@ priv fn add_site_counts(mut rt: ReachTracker, idx: u64, add_hits: u64, add_true:
     (new_hits, new_true)
 }
 
-/// Records an `Always` check: fails immediately when `cond` is false, and requires at least one
-/// evaluation when `check_all` / `assert_all` runs. Returns `cond`.
-pub fn ReachTracker.always(mut rt: ReachTracker, name: str, cond: bool) -> bool {
-    let .Some(idx) = ensure_site(mut rt, name, ReachKind.Always) else { return cond }
+priv fn record_always(mut rt: ReachTracker, name: str, kind: ReachKind, cond: bool) -> bool {
+    let .Some(idx) = ensure_site(mut rt, name, kind) else { return cond }
     let (hits, true_hits) = add_site_counts(mut rt, idx, 1u64, if cond { 1u64 } else { 0u64 })
-    let false_hits: u64 = hits - true_hits
     if !cond {
+        let false_hits: u64 = hits - true_hits
         note_immediate(mut rt, reach_fail(
             name,
-            ReachKind.Always,
-            "always '${name}' failed (true=${true_hits}, false=${false_hits})",
-            ReachBreach.Immediate,
+            kind,
+            "${reach_kind_name(kind)} '${name}' failed (true=${true_hits}, false=${false_hits})",
+            .Immediate,
         ))
     }
     cond
 }
 
+/// Records an `Always` check: fails immediately when `cond` is false, and requires at least one
+/// evaluation when `check_all` / `assert_all` runs. Returns `cond`.
+pub fn ReachTracker.always(mut rt: ReachTracker, name: str, cond: bool) -> bool {
+    record_always(mut rt, name, .Always, cond)
+}
+
 /// Records an `AlwaysOrUnreachable` check: fails immediately when `cond` is false, passes if never
 /// evaluated. Returns `cond`.
 pub fn ReachTracker.always_or_unreachable(mut rt: ReachTracker, name: str, cond: bool) -> bool {
-    let .Some(idx) = ensure_site(mut rt, name, ReachKind.AlwaysOrUnreachable) else { return cond }
-    let (hits, true_hits) = add_site_counts(mut rt, idx, 1u64, if cond { 1u64 } else { 0u64 })
-    let false_hits: u64 = hits - true_hits
-    if !cond {
-        note_immediate(mut rt, reach_fail(
-            name,
-            ReachKind.AlwaysOrUnreachable,
-            "always_or_unreachable '${name}' failed (true=${true_hits}, false=${false_hits})",
-            ReachBreach.Immediate,
-        ))
-    }
-    cond
+    record_always(mut rt, name, .AlwaysOrUnreachable, cond)
 }
 
 /// Records a `Sometimes` observation: never fails mid-trial, but fails at campaign end unless

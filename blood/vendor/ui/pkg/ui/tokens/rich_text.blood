@@ -195,7 +195,15 @@ pub struct RichLayout {
     priv scratch_word: Vec<PositionedRun>
     priv scratch_trunc: Vec<PositionedRun>
     priv scratch_bidi: Vec<PositionedRun>
-    priv scratch_dirs: Vec<i8>
+    priv scratch_levels: Vec<u8>
+    priv scratch_hard_break: Vec<bool>
+}
+
+/// Whether a finished line ended on a soft wrap or an explicit hard break (including end-of-document).
+@derive(Copy)
+priv enum BreakKind {
+    Soft
+    Hard
 }
 
 /// Pure text-measurement interface consumed by `layout_rich`.
@@ -373,7 +381,8 @@ pub fn RichLayout.new() -> RichLayout {
         scratch_word: Vec.new<PositionedRun>(),
         scratch_trunc: Vec.new<PositionedRun>(),
         scratch_bidi: Vec.new<PositionedRun>(),
-        scratch_dirs: Vec.new<i8>(),
+        scratch_levels: Vec.new<u8>(),
+        scratch_hard_break: Vec.new<bool>(),
     }
 }
 
@@ -388,7 +397,8 @@ pub fn RichLayout.clear(mut out: RichLayout) {
     out.scratch_word.clear()
     out.scratch_trunc.clear()
     out.scratch_bidi.clear()
-    out.scratch_dirs.clear()
+    out.scratch_levels.clear()
+    out.scratch_hard_break.clear()
 }
 
 // --- Internal state & helpers ---
@@ -870,18 +880,6 @@ priv fn position_line<M: RichMeasurer>(
     }
 }
 
-/// Reverses `v[lo..hi]` in place without allocating.
-priv fn reverse_runs(mut v: Vec<PositionedRun>, lo: u64, hi: u64) {
-    if hi <= lo + 1u64 { return }
-    let a: u64 = lo
-    let b: u64 = hi - 1u64
-    while a < b {
-        v.swap(a, b)
-        a += 1u64
-        b -= 1u64
-    }
-}
-
 /// Truncates the tail line's runs `out.runs[run_start..]` to fit `limit` under `overflow`.
 /// When `force_ellipsis` is true, always inserts an ellipsis (unless `overflow == .Clip` or
 /// `el_w > limit`, in which case it leaves the line empty and marks it truncated).
@@ -1002,7 +1000,7 @@ priv fn truncate_tail_runs<M: RichMeasurer>(
                 }
                 out.scratch_trunc.push(ellipsis)
                 let tn: u64 = out.scratch_trunc.len()
-                reverse_runs(mut out.scratch_trunc, 0u64, tn)
+                reverse_range(mut out.scratch_trunc, 0u64, tn)
             }
         }
         TextOverflow.EllipsisMiddle => {
@@ -1106,8 +1104,8 @@ priv fn truncate_tail_runs<M: RichMeasurer>(
                     // Scratch currently holds [tail_rev..., ellipsis, head_fwd...].
                     // Reversing head_fwd then the whole slice yields [head_fwd..., ellipsis, tail_fwd...].
                     let total_n: u64 = out.scratch_trunc.len()
-                    reverse_runs(mut out.scratch_trunc, head_start, total_n)
-                    reverse_runs(mut out.scratch_trunc, 0u64, total_n)
+                    reverse_range(mut out.scratch_trunc, head_start, total_n)
+                    reverse_range(mut out.scratch_trunc, 0u64, total_n)
                 }
             }
         }
@@ -1127,6 +1125,7 @@ priv fn finish_line<M: RichMeasurer>(
     mut out: RichLayout,
     mut st: LayoutState,
     clip_overflow: bool,
+    brk: BreakKind,
 ) {
     let line_ix: u32 = out.lines.len().to_u32()
     let trunc: bool = if clip_overflow {
@@ -1151,6 +1150,7 @@ priv fn finish_line<M: RichMeasurer>(
         fade_w,
     )
     out.lines.push(line)
+    out.scratch_hard_break.push(brk is .Hard)
     if trunc { out.truncated = true }
     out.total_width = max_i64(out.total_width, line.width)
     out.total_height = std.i64.saturating_add(out.total_height, line.height)
@@ -1209,17 +1209,17 @@ priv fn place_text_anywhere<M: RichMeasurer>(
             append_text_run(doc, measurer, mut out, mut st, item_ix, pos, fit_end, style_ix, fit_w)
             pos = fit_end
             if pos < end {
-                finish_line(doc, measurer, mut out, mut st, false)
+                finish_line(doc, measurer, mut out, mut st, false, .Soft)
             }
         } else if st.line_has_content {
-            finish_line(doc, measurer, mut out, mut st, false)
+            finish_line(doc, measurer, mut out, mut st, false, .Soft)
         } else {
             let one_end: u64 = next_scalar_end(doc.text, pos, end)
             let one_w: i64 = measure_slice(measurer, doc.text, pos, one_end, style)
             append_text_run(doc, measurer, mut out, mut st, item_ix, pos, one_end, style_ix, one_w)
             pos = one_end
             if pos < end {
-                finish_line(doc, measurer, mut out, mut st, false)
+                finish_line(doc, measurer, mut out, mut st, false, .Soft)
             }
         }
     }
@@ -1271,7 +1271,7 @@ priv fn flush_word<M: RichMeasurer>(
     }
     if st.line_has_content {
         out.scratch_ws.clear()
-        finish_line(doc, measurer, mut out, mut st, false)
+        finish_line(doc, measurer, mut out, mut st, false, .Soft)
     } else {
         out.scratch_ws.clear()
     }
@@ -1380,13 +1380,32 @@ priv fn doc_is_rtl(doc: RichDoc, dir: TextDirection) -> bool {
     }
 }
 
+/// Decodes the scalars of grapheme cluster `text[from..to]` into a packed UAX #9 class via `BidiCluster`.
+@budget(max_heap_allocs: 0)
+priv fn cluster_packed_bidi(text: str, from: u64, to: u64) -> u8 {
+    let bytes: [u8] = text
+    let cl: BidiCluster = BidiCluster.new()
+    let pos: u64 = from
+    while pos < to {
+        if bytes[pos] < 0x80u8 {
+            cl.push(bytes[pos].to_u32())
+            pos += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char_bounded(text, pos, to)
+            cl.push(d.c)
+            pos += if d.len == 0u64 || d.len > to - pos { 1u64 } else { d.len }
+        }
+    }
+    cl.finish()
+}
+
 /// Splits each laid-out RTL line at directional class boundaries and reorders its runs into
-/// visual left-to-right order (UAX #9 W4-W7/N1/N2/I2 + L2) under paragraph level 1, mirroring
-/// `TextAlign.Start`/`End`. Writes into `out.scratch_bidi` and swaps with `out.runs` so warm
-/// relayouts perform zero heap allocations.
-///
-/// Raw classes in `out.scratch_dirs` before W4-W7: `1` = R/AL, `-1` = L, `3` = EN, `6` = AN,
-/// `4` = ES (never coalesced), `7` = CS (never coalesced), `5` = ET, `0` = other neutral.
+/// visual left-to-right order via the shared `bidi.blood` UAX #9 resolver (`W1`–`W7`, `N1`–`N2`,
+/// `I2`, `L1`, `L2`) under paragraph level 1, mirroring `TextAlign.Start`/`End`. Segments each
+/// run into grapheme clusters via `std.text.cluster_bounded` so combining marks, variation
+/// selectors, and `ZWJ` clusters stay intact and are measured whole. Carries the previous strong
+/// class (`L`/`R`/`AL`) across soft wraps and resets to `R` on explicit line breaks. Writes into
+/// `out.scratch_bidi` and swaps with `out.runs` so warm relayouts perform zero heap allocations.
 priv fn reorder_all_lines_rtl<M: RichMeasurer>(
     doc: RichDoc,
     measurer: M,
@@ -1398,78 +1417,45 @@ priv fn reorder_all_lines_rtl<M: RichMeasurer>(
     let line_n: u64 = out.lines.len()
     out.scratch_bidi.clear()
     let total_w: i64 = 0i64
-    let prev_strong: i8 = 1i8
-    let prev_line_end: u64 = 0u64
+    let prev_strong: u8 = BIDI_R
     for li in 0..line_n {
         let line: RichLine = out.lines[li]
         let old_start: u64 = line.run_start.to_u64()
         let old_end: u64 = old_start + line.run_len.to_u64()
-        // Carry strong direction across soft wraps; reset on explicit paragraph breaks.
-        if li > 0u64 && (prev_line_end >= bytes.len() || bytes[prev_line_end] == '\n' || bytes[prev_line_end] == '\r') {
-            prev_strong = 1i8
+        // Carry strong direction across soft wraps; reset on explicit hard breaks.
+        if li > 0u64 && out.scratch_hard_break[li - 1u64] {
+            prev_strong = BIDI_R
         }
         let new_start: u64 = out.scratch_bidi.len()
-        out.scratch_dirs.clear()
-        let cur_line_end: u64 = prev_line_end
+        out.scratch_levels.clear()
         for ri in old_start..old_end {
             let r: PositionedRun = out.runs[ri]
             if r.is_atom || r.is_ellipsis || r.byte_len == 0u32 {
                 out.scratch_bidi.push(r)
-                out.scratch_dirs.push(0i8)
+                out.scratch_levels.push(BIDI_ON)
                 continue
             }
             let rs: u64 = r.byte_start.to_u64()
             let re: u64 = rs + r.byte_len.to_u64()
-            if re > cur_line_end { cur_line_end = re }
             let style: TextStyle = doc.styles[r.style_ix.to_u64()]
             let seg_start: u64 = rs
-            let seg_dir: i8 = 2i8
+            let seg_packed: u8 = BIDI_NONE
             let pos: u64 = rs
             while pos < re {
                 let ch: u8 = bytes[pos]
-                let (cls, step) = if ch < 0x80u8 {
-                    let sd: i8 = if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') {
-                        -1i8
-                    } else if ch >= '0' && ch <= '9' {
-                        3i8
-                    } else if ch == '+' || ch == '-' {
-                        4i8
-                    } else if ch == ',' || ch == '.' || ch == '/' || ch == ':' {
-                        7i8
-                    } else if ch == '#' || ch == '$' || ch == '%' {
-                        5i8
-                    } else {
-                        0i8
-                    }
-                    (sd, 1u64)
+                let cl_end_raw: u64 = std.text.cluster_bounded(doc.text, pos, re).end
+                let cl_end: u64 = if cl_end_raw > pos { cl_end_raw } else { pos + 1u64 }
+                let packed: u8 = if cl_end == pos + 1u64 && ch < 0x80u8 {
+                    bidi_pack_class(bidi_class(ch.to_u32()), false)
                 } else {
-                    let d: std.text.Decoded = std.text.decode_char_bounded(doc.text, pos, re)
-                    let st_len: u64 = if d.len == 0u64 { 1u64 } else { d.len }
-                    let bc: u8 = bidi_class(d.c)
-                    let sd: i8 = if bc == BIDI_R || bc == BIDI_AL {
-                        1i8
-                    } else if bc == BIDI_L {
-                        -1i8
-                    } else if bc == BIDI_EN {
-                        3i8
-                    } else if bc == BIDI_AN {
-                        6i8
-                    } else if bc == BIDI_ES {
-                        4i8
-                    } else if bc == BIDI_CS {
-                        7i8
-                    } else if bc == BIDI_ET {
-                        5i8
-                    } else if bc == BIDI_NSM || bc == BIDI_BN {
-                        if seg_dir != 2i8 { seg_dir } else { 0i8 }
-                    } else {
-                        0i8
-                    }
-                    (sd, st_len)
+                    cluster_packed_bidi(doc.text, pos, cl_end)
                 }
-                // Keep each ES/CS separator as a single-scalar segment so W4 only binds one between two digits.
-                let is_sep: bool = cls == 4i8 || cls == 7i8
-                if seg_dir != 2i8 && (cls != seg_dir || is_sep) {
+                // Keep each bare ES/CS separator as its own segment so W4 only binds one between two digits;
+                // ES/CS/WS with a trailing non-BN scalar are demoted to BIDI_ON by BidiCluster.
+                // Comparing full packed bytes also keeps isolate formatters (ON | L1) separate from plain ON.
+                let raw_cls: u8 = packed & BIDI_CLASS_MASK
+                let is_sep: bool = raw_cls == BIDI_ES || raw_cls == BIDI_CS
+                if seg_packed != BIDI_NONE && (packed != seg_packed || is_sep) {
                     let sw: i64 = measure_slice(measurer, doc.text, seg_start, pos, style)
                     out.scratch_bidi.push(PositionedRun {
                         byte_start: seg_start.to_u32(),
@@ -1477,11 +1463,11 @@ priv fn reorder_all_lines_rtl<M: RichMeasurer>(
                         width: sw,
                         ..r
                     })
-                    out.scratch_dirs.push(seg_dir)
+                    out.scratch_levels.push(seg_packed)
                     seg_start = pos
                 }
-                seg_dir = cls
-                pos += step
+                seg_packed = packed
+                pos = cl_end
             }
             if seg_start < re {
                 let sw: i64 = if seg_start == rs { r.width } else { measure_slice(measurer, doc.text, seg_start, re, style) }
@@ -1491,80 +1477,13 @@ priv fn reorder_all_lines_rtl<M: RichMeasurer>(
                     width: sw,
                     ..r
                 })
-                out.scratch_dirs.push(if seg_dir == 2i8 { 0i8 } else { seg_dir })
+                out.scratch_levels.push(seg_packed)
             }
         }
-        prev_line_end = cur_line_end
         let new_end: u64 = out.scratch_bidi.len()
         let len: u64 = new_end - new_start
-        // W4: a single ES between two ENs becomes EN; a single CS between two ENs or two ANs joins them.
-        if len >= 3u64 {
-            for wi in 1u64..(len - 1u64) {
-                let dc: i8 = out.scratch_dirs[wi]
-                let dp: i8 = out.scratch_dirs[wi - 1u64]
-                let dn: i8 = out.scratch_dirs[wi + 1u64]
-                if dc == 4i8 && dp == 3i8 && dn == 3i8 {
-                    out.scratch_dirs[wi] = 3i8
-                } else if dc == 7i8 && dp == dn && (dp == 3i8 || dp == 6i8) {
-                    out.scratch_dirs[wi] = dp
-                }
-            }
-        }
-        // W5: ET sequences adjacent to EN become EN (both forward and backward).
-        if len >= 2u64 {
-            for wi in 1u64..len {
-                if out.scratch_dirs[wi] == 5i8 && out.scratch_dirs[wi - 1u64] == 3i8 {
-                    out.scratch_dirs[wi] = 3i8
-                }
-            }
-            for wk in 1u64..len {
-                let wi: u64 = len - 1u64 - wk
-                if out.scratch_dirs[wi] == 5i8 && out.scratch_dirs[wi + 1u64] == 3i8 {
-                    out.scratch_dirs[wi] = 3i8
-                }
-            }
-        }
-        // W6 + W7 + collapse AN to level-2 digit class (3); track prev_strong across the line.
-        for wi in 0u64..len {
-            let dc: i8 = out.scratch_dirs[wi]
-            if dc == 4i8 || dc == 5i8 || dc == 7i8 {
-                out.scratch_dirs[wi] = 0i8
-            } else if dc == 1i8 {
-                prev_strong = 1i8
-            } else if dc == -1i8 {
-                prev_strong = -1i8
-            } else if dc == 3i8 && prev_strong == -1i8 {
-                out.scratch_dirs[wi] = -1i8
-            } else if dc == 6i8 {
-                out.scratch_dirs[wi] = 3i8
-            }
-        }
-        if len > 1u64 {
-            let i: u64 = 0u64
-            while i < len {
-                let di: i8 = out.scratch_dirs[i]
-                if di == -1i8 {
-                    let span_end: u64 = i + 1u64
-                    let j: u64 = span_end
-                    while j < len {
-                        let dj: i8 = out.scratch_dirs[j]
-                        if dj == 1i8 || dj == 3i8 { break }
-                        if dj == -1i8 { span_end = j + 1u64 }
-                        j += 1u64
-                    }
-                    reverse_runs(mut out.scratch_bidi, new_start + i, new_start + span_end)
-                    i = span_end
-                } else if di == 3i8 {
-                    let span_end: u64 = i + 1u64
-                    while span_end < len && out.scratch_dirs[span_end] == 3i8 { span_end += 1u64 }
-                    reverse_runs(mut out.scratch_bidi, new_start + i, new_start + span_end)
-                    i = span_end
-                } else {
-                    i += 1u64
-                }
-            }
-            reverse_runs(mut out.scratch_bidi, new_start, new_end)
-        }
+        prev_strong = bidi_resolve_implicit_from(mut out.scratch_levels, true, prev_strong)
+        bidi_reorder_by_levels(mut out.scratch_bidi, new_start, mut out.scratch_levels)
         let line_w: i64 = 0i64
         for ri in new_start..new_end {
             line_w = std.i64.saturating_add(line_w, clamp_nonneg(out.scratch_bidi[ri].width))
@@ -1649,7 +1568,7 @@ pub fn layout_rich<M: RichMeasurer>(
                             if found {
                                 st.empty_style_ix = span.style_ix
                                 if !st.line_has_content && reached_line_cap(out, mut st) { break }
-                                finish_line(doc, measurer, mut out, mut st, true)
+                                finish_line(doc, measurer, mut out, mut st, true, .Hard)
                                 st.pending_empty_line = true
                                 st.empty_style_ix = span.style_ix
                                 if reached_line_cap(out, mut st) { break }
@@ -1660,7 +1579,7 @@ pub fn layout_rich<M: RichMeasurer>(
                 }
             }
             if !st.had_more_lines && (st.line_has_content || st.pending_empty_line) {
-                finish_line(doc, measurer, mut out, mut st, true)
+                finish_line(doc, measurer, mut out, mut st, true, .Hard)
             }
         }
         TextWrap.Anywhere => {
@@ -1670,7 +1589,7 @@ pub fn layout_rich<M: RichMeasurer>(
                     RichItem.Atom { atom } => {
                         let w: i64 = clamp_nonneg(atom.width)
                         if st.line_has_content && std.i64.saturating_add(st.cur_w, w) > st.limit {
-                            finish_line(doc, measurer, mut out, mut st, false)
+                            finish_line(doc, measurer, mut out, mut st, false, .Soft)
                         }
                         if !st.line_has_content && reached_line_cap(out, mut st) { break }
                         append_atom_run(mut out, mut st, i.to_u32(), atom)
@@ -1687,7 +1606,7 @@ pub fn layout_rich<M: RichMeasurer>(
                             if found {
                                 st.empty_style_ix = span.style_ix
                                 if !st.line_has_content && reached_line_cap(out, mut st) { break }
-                                finish_line(doc, measurer, mut out, mut st, false)
+                                finish_line(doc, measurer, mut out, mut st, false, .Hard)
                                 st.pending_empty_line = true
                                 st.empty_style_ix = span.style_ix
                                 if reached_line_cap(out, mut st) { break }
@@ -1698,7 +1617,7 @@ pub fn layout_rich<M: RichMeasurer>(
                 }
             }
             if !st.had_more_lines && (st.line_has_content || st.pending_empty_line) {
-                finish_line(doc, measurer, mut out, mut st, false)
+                finish_line(doc, measurer, mut out, mut st, false, .Hard)
             }
         }
         TextWrap.Words => {
@@ -1717,7 +1636,7 @@ pub fn layout_rich<M: RichMeasurer>(
                         } else {
                             out.scratch_ws.clear()
                             if st.line_has_content {
-                                finish_line(doc, measurer, mut out, mut st, false)
+                                finish_line(doc, measurer, mut out, mut st, false, .Soft)
                             }
                             if reached_line_cap(out, mut st) { break }
                             append_atom_run(mut out, mut st, i.to_u32(), atom)
@@ -1772,7 +1691,7 @@ pub fn layout_rich<M: RichMeasurer>(
                                 }
                                 st.empty_style_ix = span.style_ix
                                 if !st.line_has_content && reached_line_cap(out, mut st) { break }
-                                finish_line(doc, measurer, mut out, mut st, false)
+                                finish_line(doc, measurer, mut out, mut st, false, .Hard)
                                 st.pending_empty_line = true
                                 st.empty_style_ix = span.style_ix
                                 if reached_line_cap(out, mut st) { break }
@@ -1798,7 +1717,7 @@ pub fn layout_rich<M: RichMeasurer>(
                 }
             }
             if !st.had_more_lines && (st.line_has_content || st.pending_empty_line) {
-                finish_line(doc, measurer, mut out, mut st, false)
+                finish_line(doc, measurer, mut out, mut st, false, .Hard)
             }
         }
     }

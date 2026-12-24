@@ -358,7 +358,7 @@ static bool desktop_scan_bracket_host(const uint8_t *ptr, size_t host_start, siz
     return true;
 }
 
-/* Validates `http://` / `https://` authority bytes using the same rules as `std.url.parse` so
+/* Validates `http://` / `https://` authority bytes using the same rules as `std.url.parse_view` so
  * direct C callers cannot slip duplicate `@`, out-of-range ports, malformed `%XX`, percent-encoded
  * forbidden/C1 host bytes, or invalid IP-literals past `NSURL`'s permissive parser. */
 static bool desktop_url_authority_valid(const uint8_t *ptr, size_t auth_start, size_t auth_end) {

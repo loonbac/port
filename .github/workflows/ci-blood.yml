@@ -8,7 +8,7 @@
 #  - `persist-credentials: false` en checkout
 #  - nunca `pull_request_target`
 #
-# Instala clang/lld y el release oficial de Blood 0.0.19 (verificado por
+# Instala clang/lld y el release oficial de Blood 0.0.22 (verificado por
 # sha256), valida el workspace `blood/` y compila el binario de humo.
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -62,19 +62,19 @@ jobs:
           sudo ln -sf "$(command -v clang-20)" /usr/local/bin/clang
           sudo ln -sf "$(command -v ld.lld-20)" /usr/local/bin/ld.lld
 
-      - name: Instalar Blood 0.0.19
+      - name: Instalar Blood 0.0.22
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/blood"
-          curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/blood-0.0.19.tar.gz \
-            https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
-          expected="$(printf '%s' 'HtnBoi8mpd4EkBoM0qxOXchvx03BFRIx0wzAH4ihucg=' | base64 -d | od -An -tx1 | tr -d ' \n')"
-          actual="$(sha256sum /tmp/blood-0.0.19.tar.gz | cut -d' ' -f1)"
+          curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/blood-0.0.22.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
+          expected="$(printf '%s' '8hiUUldZZ/ANdU6KnGfcapFfnY6BELZVFNz1JUfiC3s=' | base64 -d | od -An -tx1 | tr -d ' \n')"
+          actual="$(sha256sum /tmp/blood-0.0.22.tar.gz | cut -d' ' -f1)"
           if [ "$actual" != "$expected" ]; then
             echo "::error::sha256 de Blood no coincide: $actual != $expected"
             exit 1
           fi
-          tar -xzf /tmp/blood-0.0.19.tar.gz -C "$HOME/.local/blood"
+          tar -xzf /tmp/blood-0.0.22.tar.gz -C "$HOME/.local/blood"
           chmod +x "$HOME/.local/blood/blood" "$HOME/.local/blood/blood-dev"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
           "$HOME/.local/blood/blood" --version || true

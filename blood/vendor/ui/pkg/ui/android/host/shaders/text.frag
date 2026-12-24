@@ -14,6 +14,7 @@ layout(location = 4) flat in vec4 v_clip_radii;
 layout(location = 5) flat in vec3 v_fade;
 
 layout(set = 0, binding = 0) uniform sampler2D u_atlas;
+layout(set = 0, binding = 1) uniform sampler2D u_color;
 
 layout(location = 0) out vec4 out_color;
 
@@ -69,8 +70,12 @@ void main() {
             discard;
         }
     }
-    float glyph = textureLod(u_atlas, v_uv, 0.0).r;
-    vec4 col = vec4(max(v_color.rgb, vec3(0.0)), clamp(v_color.a, 0.0, 1.0)) * (glyph * cov);
+    vec4 col;
+    if (v_color.a < 0.0) {
+        col = textureLod(u_color, v_uv, 0.0) * (-v_color.a * cov);
+    } else {
+        col = v_color * (textureLod(u_atlas, v_uv, 0.0).r * cov);
+    }
     if (col.a <= 0.0005) {
         discard;
     }

@@ -137,14 +137,7 @@ fn role_tag(d: Decl, i: u64) -> Action {
 
 @budget(max_heap_allocs: 0)
 fn is_member_draggable(m: Membership, owner: ui.authority.Owner) -> bool {
-    if m.ids.len() > 0 && m.index.find(m.ids, ui.Id { bits: owner.key }) is .Some(i) && i < m.live_at.len() {
-        let slot = m.live_at[i]
-        if slot != NO_SLOT && slot.to_u64() < m.live.len() {
-            let item = m.live[slot.to_u64()]
-            return item.owner == owner && item.draggable && !item.disabled && !item.blocked
-        }
-    }
-    false
+    member(m, owner) is .Some(item) && item.draggable
 }
 
 /// Checks owner, window, epoch, Press action, enablement, and live draggable membership.
@@ -161,15 +154,32 @@ fn drag_grip_live(a: ui.authority.ControlRegistry, m: Membership, dg: DragGrip) 
 }
 
 @budget(max_heap_allocs: 0)
+priv fn member(m: Membership, owner: ui.authority.Owner) -> Option<Managed> {
+    if m.ids.is_empty() { return .None }
+    let i = m.index.find(m.ids, ui.Id { bits: owner.key })?
+    if i >= m.live_at.len() { return .None }
+    let slot = m.live_at[i]
+    if slot == NO_SLOT || slot.to_u64() >= m.live.len() { return .None }
+    let item = m.live[slot.to_u64()]
+    if item.owner == owner && !item.disabled && !item.blocked { .Some(item) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
 fn is_member_input_handler(m: Membership, owner: ui.authority.Owner) -> bool {
-    if m.ids.len() > 0 && m.index.find(m.ids, ui.Id { bits: owner.key }) is .Some(i) && i < m.live_at.len() {
-        let slot = m.live_at[i]
-        if slot != NO_SLOT && slot.to_u64() < m.live.len() {
-            let item = m.live[slot.to_u64()]
-            return item.owner == owner && item.input_handler && !item.disabled && !item.blocked
-        }
+    member(m, owner) is .Some(item) && item.input_handler
+}
+
+/// A lower hit may be an overlapping sibling. Only the picked control and
+/// its mounted parents share hover, even when the pointer routes are frozen.
+@budget(max_heap_allocs: 0)
+fn in_subtree(m: Membership, child: ui.authority.Owner, root: ui.authority.Owner) -> bool {
+    let cur = child
+    while cur != root {
+        let .Some(item) = member(m, cur) else { return false }
+        let .Some(parent) = item.parent else { return false }
+        cur = parent
     }
-    false
+    true
 }
 
 @budget(max_heap_allocs: 0)
@@ -615,6 +625,13 @@ pub fn Scene.release_unmounted<Msg>(mut w: Scene<Msg>) -> bool {
     }
     if w.eph.input_hover is .Some(ih) && !ui.engine.input_owner_live(w.authority, w.members, ih) {
         w.eph.input_hover = .None
+    }
+    let n = w.eph.input_ancestors.len()
+    while n > 0 {
+        n -= 1
+        if !ui.engine.input_owner_live(w.authority, w.members, w.eph.input_ancestors[n]) {
+            let _ = w.eph.input_ancestors.try_remove(n)
+        }
     }
     if w.eph.input_focused is .Some(ifo) && !ui.engine.input_owner_live(w.authority, w.members, ifo) {
         w.eph.input_focused = .None

@@ -55,7 +55,7 @@ pub enum ClosePolicy {
     Ask
 }
 
-/// How Runner reacts when no live windows remain after at least one window has opened (or when ClosePolicy.Ask intercepts closing the sole window under Ask). Shell.on_quit fires whenever the live window count drops to zero (including programmatic omission from shell) under LastWindowClosed or Ask, and on sole-window ClosePolicy.Ask EV_QUIT under Ask; Explicit never triggers on_quit on window close. Note (macOS): applicationShouldTerminate: / Cmd+Q and windowWillClose: currently emit the same EV_QUIT, so a window with Shell.on_close receives EV_QUIT first until the host event protocol distinguishes them.
+/// How Runner reacts when no live windows remain after at least one window has opened (or when ClosePolicy.Ask intercepts closing the sole window under Ask). Shell.on_quit fires whenever the live window count drops to zero (including programmatic omission from shell) under LastWindowClosed or Ask, and on sole-window ClosePolicy.Ask EV_QUIT under Ask; Explicit never triggers on_quit on window close. Note (macOS): applicationShouldTerminate: / Cmd+Q set ui.QUIT_APP on EV_QUIT.mods (UI_QUIT_APP in ui_host_abi.h) while window close leaves mods == 0, but Runner does not yet branch on ui.QUIT_APP, so a window with Shell.on_close still receives EV_QUIT first until Runner routes it separately.
 @derive(Copy, Eq, Show)
 pub enum QuitPolicy {
     /// Exit the runner loop once the last live window closes, or deliver `Shell.on_quit`

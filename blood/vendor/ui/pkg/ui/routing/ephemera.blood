@@ -131,9 +131,12 @@ pub struct Ephemera {
     press: ui.Id
     grip: Option<ui.authority.Pick> = .None
     grip_serial: u64 = 0
+    /// Deferred touch-down target on a plain text field held until tap release.
+    held_field_tap: Option<ui.authority.Pick> = .None
     drag: Option<ui.engine.DragGrip> = .None
     input_grip: Option<ui.engine.InputGrip> = .None
     input_hover: Option<ui.engine.InputTarget> = .None
+    input_ancestors: Vec<ui.engine.InputTarget> = []
     input_focused: Option<ui.engine.InputTarget> = .None
     input_focused_rect: ui.Rect = ui.Rect.zero()
     input_clicks: ui.engine.InputClickTracker = ui.engine.InputClickTracker {}
@@ -198,7 +201,10 @@ fn Ephemera.follow_pointer(mut e: ui.engine.Ephemera, ev: ui.Input, serial: u64)
             e.pointer = .Away
             return true
         }
-        .Cancel => e.pointer = .Away
+        .Cancel => {
+            e.pointer = .Away
+            e.held_field_tap = .None
+        }
         _ => ()
     }
     false
@@ -228,19 +234,50 @@ pub fn Ephemera.press_to(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
     if id.is_none() {
         e.grip = .None
         e.grip_serial = 0
+        if e.held_field_tap is .Some(_) {
+            e.held_field_tap = .None
+            if e.pointer is .Touches { .. } { e.pointer = .Away }
+        }
         e.drag = .None
     }
     moved
 }
 
-/// Clears transient `View.on_input` capture, hover, focus-tracking, and multi-click state.
+/// Keep a single primary handler for capture and remember enclosing handlers
+/// independently so moving between siblings doesn't leave their common path.
+fn Ephemera.track_ancestor(mut e: Ephemera, target: InputTarget) {
+    if !e.input_ancestors.contains(target) { e.input_ancestors.push(target) }
+}
+
+@budget(max_heap_allocs: 0)
+fn Ephemera.forget_ancestor(mut e: Ephemera, target: InputTarget) -> bool {
+    for i in 0..e.input_ancestors.len() {
+        if e.input_ancestors[i] == target {
+            let _ = e.input_ancestors.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+fn Ephemera.tracks_input(e: Ephemera, target: InputTarget) -> bool {
+    e.input_hover == .Some(target) || e.input_ancestors.contains(target)
+}
+
+/// Clears transient `View.on_input` capture, hover, focus-tracking, multi-click, and `held_field_tap` state.
 @budget(max_heap_allocs: 0)
 pub fn Ephemera.clear_input_state(mut e: ui.engine.Ephemera) {
     e.input_grip = .None
     e.input_hover = .None
+    e.input_ancestors.clear()
     e.input_focused = .None
     e.input_focused_rect = ui.Rect.zero()
     e.input_clicks.reset()
+    if e.held_field_tap is .Some(_) {
+        e.held_field_tap = .None
+        if e.pointer is .Touches { .. } { e.pointer = .Away }
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -343,10 +380,10 @@ pub fn Ephemera.begin_preedit(mut e: Ephemera, field: ui.Id, doc: ui.doc.Documen
     if field.is_none() || e.focus != field { return false }
     let start = std.num.min<u64>(selection.anchor, selection.caret)
     let end = std.num.max<u64>(selection.anchor, selection.caret)
-    if start != ui.doc.boundary(doc.text, start, .Before) || end != ui.doc.boundary(doc.text, end, .After) {
+    if start != ui.doc.boundary(doc.text(), start, .Before) || end != ui.doc.boundary(doc.text(), end, .After) {
         return false
     }
-    set_marked(mut e, field, utf8, cursor_start, cursor_end, doc.rev, start, end)
+    set_marked(mut e, field, utf8, cursor_start, cursor_end, doc.rev(), start, end)
 }
 
 /// Clear both the marked bytes and their range before a host sees the next
@@ -366,10 +403,10 @@ pub fn Ephemera.reconcile_preedit(mut e: Ephemera, field: ui.Id, doc: ui.doc.Doc
     delta: ui.doc.EditDelta) -> bool {
     let .Some(mark) = e.preedit else { return false }
     if mark.field != field || delta.rev <= mark.doc_rev { return false }
-    if mark.doc_rev != delta.rev - 1 || delta.rev != doc.rev || mark.start > mark.end {
+    if mark.doc_rev != delta.rev - 1 || delta.rev != doc.rev() || mark.start > mark.end {
         return e.cancel_preedit()
     }
-    if delta.at > doc.text.len || delta.inserted_len > doc.text.len - delta.at
+    if delta.at > doc.len() || delta.inserted_len > doc.len() - delta.at
         || delta.deleted_len > std.u64.MAX - delta.at { return e.cancel_preedit() }
     let extent = delta.at + delta.deleted_len
     let point = mark.start == mark.end
@@ -379,8 +416,8 @@ pub fn Ephemera.reconcile_preedit(mut e: Ephemera, field: ui.Id, doc: ui.doc.Doc
     let before = delta.at < mark.start || delta.at == mark.start && delta.deleted_len == 0
     let old = ui.doc.Selection { anchor: mark.start, caret: mark.end }
     let shifted = if before { ui.doc.remap_selection(old, delta) } else { old }
-    if ui.doc.boundary(doc.text, shifted.anchor, .Before) != shifted.anchor
-        || ui.doc.boundary(doc.text, shifted.caret, .After) != shifted.caret {
+    if ui.doc.boundary(doc.text(), shifted.anchor, .Before) != shifted.anchor
+        || ui.doc.boundary(doc.text(), shifted.caret, .After) != shifted.caret {
         return e.cancel_preedit()
     }
     e.preedit = .Some(Preedit { doc_rev: delta.rev, start: shifted.anchor, end: shifted.caret, ..mark })
@@ -498,4 +535,26 @@ pub fn Ephemera.pan(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f32, vi
     let y = ui.engine.band(ui.engine.unband(e.scroll_at(id, t_ns).x, top, view) + dy, top, view)
     let moving = if spring is .Some(_) { y } else { ui.engine.clamp(y, top) }
     scroll_set(mut e, id, ui.engine.Sprung.from(spring, ui.motion.Pose { x: moving, v: 0.0 }, ui.engine.clamp(y, top), t_ns, 0.01), t_ns)
+}
+
+/// After a layout, moves every scroll that comes to rest past the end of its content back to that
+/// end, as when the content got shorter or the viewport taller. A viewport with no inner size
+/// has no end to measure and keeps its offset. True when any scroll changed.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, laid: ui.engine.Laid, t_ns: u64) -> bool {
+    if e.scroll.len() == 0u64 { return false }
+    let changed = false
+    for i in 0..decl.len() {
+        if !(decl.kind[i] is ui.engine.Kind.Scroll) { continue }
+        let id = decl.id[i]
+        let slot = scroll_slot(e, id)
+        if slot == e.scroll.len() { continue }
+        let range = laid_scroll_range(decl, laid, i, id)
+        if range.height > 0.0 && e.scroll[slot].y.seg.target > range.most {
+            // A spring can be passing `most` right now, so its old target decides, not what it shows.
+            let _ = scroll_set(mut e, id, ui.engine.Sprung.rest(range.most), t_ns)
+            changed = true
+        }
+    }
+    changed
 }

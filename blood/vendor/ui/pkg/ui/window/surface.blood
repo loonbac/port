@@ -96,7 +96,7 @@ pub fn collect_surfaces(decl: ui.engine.Decl, mut shown: ui.engine.Shown) {
         if i >= n { continue }
         let rect = if finite_rect(shown.presented[i]) { shown.presented[i] } else { ui.Rect.zero() }
         let st = shown.style[i]
-        let clip = if finite_rect(shown.clip[i]) { shown.clip[i] } else { ui.engine.empty_clip() }
+        let clip = safe_clip(shown.clip[i])
         let alpha = shown.alpha[i]
         let radii = ui.CornerRadii.from_array(ui.engine.resolve_corner_radii(st, rect))
         let clipped = ui.engine.clip_to(clip, rect)
@@ -364,15 +364,15 @@ pub fn View.tris<Msg>(mut v: ui.View<Msg>, tris: [ui.engine.TriInst]) {
     }
 }
 
-/// Marks the node declared last with accessibility role `Role.Dialog`.
+/// Marks the target node (open container, just-closed container, or leaf) with accessibility role `Role.Dialog`.
 pub fn View.describe_dialog<Msg>(mut v: ui.View<Msg>) {
     let .Some(node) = last_scoped_node(v) else { return }
-    v.decl.marks.push(ui.engine.Mark {
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
         node
         is_dialog: true
         flags: 0u8
         value_at: 0u32
         value_len: 0u32
     })
-    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+    v.memo_edit(node.to_u64())
 }

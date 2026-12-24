@@ -21,7 +21,7 @@ layout(location = 1) flat out vec4 v_rect;
 layout(location = 2) flat out vec4 v_clip;
 layout(location = 3) flat out vec4 v_radii;
 layout(location = 4) flat out vec4 v_border;
-layout(location = 5) flat out vec4 v_fill;
+layout(location = 5) out vec4 v_fill;
 layout(location = 6) flat out vec4 v_second_ink;
 layout(location = 7) flat out vec4 v_shadow;
 layout(location = 8) flat out uvec2 v_meta;
@@ -39,6 +39,10 @@ const vec2 k_corners[6] = vec2[6](
     vec2(0.0, 1.0)
 );
 
+const uint TRIANGLE = 100u;
+const uint IMAGE = 101u;
+const uint STROKE = 102u;
+
 void main() {
     v_rect = in_rect;
     v_clip = in_clip;
@@ -50,22 +54,32 @@ void main() {
     v_meta = in_meta;
     v_clip_radii = in_clip_radii;
 
-    // Degenerate rect or vibrancy hole (kind == 1): clip off-screen.
-    if (!(in_rect.z > 0.0 && in_rect.w > 0.0) || in_meta.x == 1u) {
-        v_pt = vec2(0.0);
-        gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
-        return;
+    uint kind = in_meta.x;
+    vec2 pt;
+    if (kind == TRIANGLE) {
+        pt = gl_VertexIndex == 0 ? in_rect.xy : gl_VertexIndex == 1 ? in_rect.zw : in_radii.xy;
+        v_fill = gl_VertexIndex == 0 ? in_fill : gl_VertexIndex == 1 ? in_second_ink : in_shadow;
+    } else if (kind == STROKE) {
+        vec2 pad = vec2(in_radii.z + 2.0);
+        vec2 lo = min(in_rect.xy, min(in_rect.zw, in_radii.xy)) - pad;
+        vec2 hi = max(in_rect.xy, max(in_rect.zw, in_radii.xy)) + pad;
+        if (in_shadow.y == 2.0) {
+            lo = in_rect.xy - in_radii.x - pad;
+            hi = in_rect.xy + in_radii.x + pad;
+        }
+        pt = mix(lo, hi, k_corners[gl_VertexIndex]);
+    } else {
+        if (!(in_rect.z > 0.0 && in_rect.w > 0.0) || kind == 1u) {
+            v_pt = vec2(0.0);
+            gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+            return;
+        }
+        float pad = kind == IMAGE ? 0.0 : 1.5;
+        if (kind == 0u && in_shadow.x > 0.01 && in_shadow.w > 0.001) {
+            pad = in_shadow.x * 2.4 + abs(in_shadow.y) + max(in_shadow.z, 0.0) + 2.0;
+        }
+        pt = mix(in_rect.xy - pad, in_rect.xy + in_rect.zw + pad, k_corners[gl_VertexIndex]);
     }
-
-    // Only plain rects (kind == 0) cast a shadow; other kinds repurpose shadow lanes.
-    float pad = 1.5;
-    if (in_meta.x == 0u && in_shadow.x > 0.01 && in_shadow.w > 0.001) {
-        pad = in_shadow.x * 2.4 + abs(in_shadow.y) + max(in_shadow.z, 0.0) + 2.0;
-    }
-
-    vec2 lo = in_rect.xy - vec2(pad);
-    vec2 hi = in_rect.xy + in_rect.zw + vec2(pad);
-    vec2 pt = mix(lo, hi, k_corners[gl_VertexIndex]);
     vec2 vp = max(pc.viewport_dp, vec2(1.0));
 
     v_pt = pt;

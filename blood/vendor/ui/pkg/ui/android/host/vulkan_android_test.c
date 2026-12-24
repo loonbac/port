@@ -1,5 +1,6 @@
-// Host-runnable C23 unit tests for the Android Vulkan text pass (-DTEST_VK_TEXT) and
-// the Android Vulkan renderer present/resize/metrics paths (-DTEST_VK_RENDERER).
+// Host-runnable C23 unit tests for the Android JNI text backend (-DTEST_ANDROID_TEXT),
+// Vulkan text pass (-DTEST_VK_TEXT), and renderer present/resize/metrics paths
+// (-DTEST_VK_RENDERER).
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -18,7 +19,671 @@
         }                                                                    \
     } while (0)
 
-#if defined(TEST_VK_TEXT)
+#if defined(TEST_ANDROID_TEXT)
+
+#include <math.h>
+#include <stdarg.h>
+#include <jni.h>
+
+// Minimal host JNI implementation. The fake Paint models Android's non-linear hinted
+// advances without LINEAR_TEXT_FLAG and exact size-proportional advances with it.
+typedef struct FakeObject FakeObject;
+typedef FakeObject *jobject;
+typedef jobject jclass;
+typedef jobject jstring;
+typedef jobject jintArray;
+typedef int32_t jint;
+typedef int32_t jsize;
+typedef uint16_t jchar;
+typedef float jfloat;
+typedef uint8_t jboolean;
+typedef struct _jmethodID *jmethodID;
+typedef struct _jfieldID *jfieldID;
+typedef const struct JNINativeInterface_ *JNIEnv;
+
+#define JNI_FALSE 0u
+#define JNI_OK 0
+#define JNI_EDETACHED (-2)
+#define JNI_VERSION_1_6 0x00010006
+
+struct JNIInvokeInterface_ {
+    jint (*GetEnv)(JavaVM *, void **, jint);
+    jint (*AttachCurrentThread)(JavaVM *, JNIEnv **, void *);
+    jint (*DetachCurrentThread)(JavaVM *);
+};
+
+struct JNINativeInterface_ {
+    jint (*PushLocalFrame)(JNIEnv *, jint);
+    jobject (*PopLocalFrame)(JNIEnv *, jobject);
+    jint (*CallIntMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jboolean (*ExceptionCheck)(JNIEnv *);
+    void (*ExceptionClear)(JNIEnv *);
+    void (*DeleteLocalRef)(JNIEnv *, jobject);
+    void (*DeleteGlobalRef)(JNIEnv *, jobject);
+    jobject (*NewGlobalRef)(JNIEnv *, jobject);
+    jclass (*FindClass)(JNIEnv *, const char *);
+    jstring (*NewString)(JNIEnv *, const jchar *, jsize);
+    jmethodID (*GetMethodID)(JNIEnv *, jclass, const char *, const char *);
+    jmethodID (*GetStaticMethodID)(JNIEnv *, jclass, const char *, const char *);
+    jfieldID (*GetFieldID)(JNIEnv *, jclass, const char *, const char *);
+    jfieldID (*GetStaticFieldID)(JNIEnv *, jclass, const char *, const char *);
+    jobject (*NewObject)(JNIEnv *, jclass, jmethodID, ...);
+    void (*CallVoidMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jobject (*CallObjectMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jobject (*CallStaticObjectMethod)(JNIEnv *, jclass, jmethodID, ...);
+    jfloat (*CallFloatMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jobject (*GetStaticObjectField)(JNIEnv *, jclass, jfieldID);
+    jboolean (*IsSameObject)(JNIEnv *, jobject, jobject);
+    jfloat (*GetFloatField)(JNIEnv *, jobject, jfieldID);
+    jint (*GetIntField)(JNIEnv *, jobject, jfieldID);
+    jintArray (*NewIntArray)(JNIEnv *, jsize);
+    void (*GetIntArrayRegion)(JNIEnv *, jintArray, jsize, jsize, jint *);
+};
+
+#include "text_android.h"
+#include "text_android.c"
+
+typedef enum FakeKind {
+    FK_CLASS,
+    FK_PAINT,
+    FK_FONT_METRICS,
+    FK_TYPEFACE,
+    FK_RECT,
+    FK_BITMAP,
+    FK_CONFIG,
+    FK_CANVAS,
+    FK_STRING,
+    FK_INT_ARRAY,
+} FakeKind;
+
+typedef enum FakeMethod {
+    FM_PAINT_INIT = 1,
+    FM_PAINT_SET_COLOR,
+    FM_PAINT_SET_TEXT_SIZE,
+    FM_PAINT_SET_TYPEFACE,
+    FM_PAINT_SET_FEATURES,
+    FM_PAINT_MEASURE_TEXT,
+    FM_PAINT_GET_FONT_METRICS,
+    FM_PAINT_GET_TEXT_BOUNDS,
+    FM_FONT_METRICS_INIT,
+    FM_TYPEFACE_CREATE_WEIGHT,
+    FM_TYPEFACE_CREATE_FAMILY,
+    FM_RECT_INIT,
+    FM_BITMAP_CREATE,
+    FM_BITMAP_GET_PIXELS,
+    FM_BITMAP_RECYCLE,
+    FM_CANVAS_INIT,
+    FM_CANVAS_DRAW_TEXT,
+} FakeMethod;
+
+typedef enum FakeField {
+    FF_ASCENT = 1,
+    FF_DESCENT,
+    FF_LEADING,
+    FF_TF_DEFAULT,
+    FF_TF_SANS_SERIF,
+    FF_TF_MONOSPACE,
+    FF_RECT_LEFT,
+    FF_RECT_TOP,
+    FF_RECT_RIGHT,
+    FF_RECT_BOTTOM,
+    FF_CONFIG_ARGB_8888,
+} FakeField;
+
+struct FakeObject {
+    FakeKind kind;
+    uint32_t refs;
+    bool immortal;
+    union {
+        struct { jint flags; float size; } paint;
+        struct { jfloat ascent, descent, leading; } metrics;
+        struct { jint left, top, right, bottom; } rect;
+        struct { jint width, height; jint *pixels; } bitmap;
+        struct { FakeObject *bitmap; } canvas;
+        struct { jsize len; } string;
+        struct { jsize len; jint *values; } array;
+    } as;
+};
+
+static FakeObject g_paint_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_metrics_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_typeface_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_rect_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_bitmap_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_config_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_canvas_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_default_typeface = { .kind = FK_TYPEFACE, .immortal = true };
+static FakeObject g_sans_typeface = { .kind = FK_TYPEFACE, .immortal = true };
+static FakeObject g_mono_typeface = { .kind = FK_TYPEFACE, .immortal = true };
+static FakeObject g_argb_config = { .kind = FK_CONFIG, .immortal = true };
+static FakeObject *g_fake_paint = NULL;
+static JNIEnv g_fake_env;
+static jint g_created_paint_flags = 0;
+static jint g_bounds_left = 0;
+static jint g_bounds_right_overhang = 0;
+static int g_last_ink_x = -1;
+static jint g_ink_rgb = 0xffffff;
+static int g_live_objects = 0;
+static int g_width_calls = 0;
+
+static FakeObject *fake_new(FakeKind kind) {
+    FakeObject *o = (FakeObject *)calloc(1u, sizeof(*o));
+    if (o == NULL) return NULL;
+    o->kind = kind;
+    o->refs = 1u;
+    g_live_objects++;
+    return o;
+}
+
+static void fake_delete(JNIEnv *env, jobject obj) {
+    (void)env;
+    if (obj == NULL || obj->immortal) return;
+    if (obj->refs > 1u) {
+        obj->refs--;
+        return;
+    }
+    if (obj->kind == FK_BITMAP) free(obj->as.bitmap.pixels);
+    if (obj->kind == FK_INT_ARRAY) free(obj->as.array.values);
+    free(obj);
+    g_live_objects--;
+}
+
+static jboolean fake_ExceptionCheck(JNIEnv *env) {
+    (void)env;
+    return JNI_FALSE;
+}
+
+static void fake_ExceptionClear(JNIEnv *env) {
+    (void)env;
+}
+
+static jobject fake_NewGlobalRef(JNIEnv *env, jobject obj) {
+    (void)env;
+    if (obj != NULL && !obj->immortal) obj->refs++;
+    return obj;
+}
+
+static jclass fake_FindClass(JNIEnv *env, const char *name) {
+    (void)env;
+    if (strcmp(name, "android/graphics/Paint") == 0) return &g_paint_class;
+    if (strcmp(name, "android/graphics/Paint$FontMetrics") == 0) return &g_metrics_class;
+    if (strcmp(name, "android/graphics/Typeface") == 0) return &g_typeface_class;
+    if (strcmp(name, "android/graphics/Rect") == 0) return &g_rect_class;
+    if (strcmp(name, "android/graphics/Bitmap") == 0) return &g_bitmap_class;
+    if (strcmp(name, "android/graphics/Bitmap$Config") == 0) return &g_config_class;
+    if (strcmp(name, "android/graphics/Canvas") == 0) return &g_canvas_class;
+    return NULL;
+}
+
+static jstring fake_NewString(JNIEnv *env, const jchar *chars, jsize len) {
+    (void)env;
+    (void)chars;
+    FakeObject *s = fake_new(FK_STRING);
+    if (s != NULL) s->as.string.len = len;
+    return s;
+}
+
+static jmethodID fake_GetMethodID(
+    JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    (void)env;
+    (void)cls;
+    (void)sig;
+    FakeMethod id = 0;
+    if (strcmp(name, "<init>") == 0 && strcmp(sig, "(I)V") == 0) id = FM_PAINT_INIT;
+    else if (strcmp(name, "<init>") == 0 && strcmp(sig, "()V") == 0 && cls == &g_metrics_class) id = FM_FONT_METRICS_INIT;
+    else if (strcmp(name, "<init>") == 0 && strcmp(sig, "()V") == 0 && cls == &g_rect_class) id = FM_RECT_INIT;
+    else if (strcmp(name, "<init>") == 0) id = FM_CANVAS_INIT;
+    else if (strcmp(name, "setColor") == 0) id = FM_PAINT_SET_COLOR;
+    else if (strcmp(name, "setTextSize") == 0) id = FM_PAINT_SET_TEXT_SIZE;
+    else if (strcmp(name, "setTypeface") == 0) id = FM_PAINT_SET_TYPEFACE;
+    else if (strcmp(name, "setFontFeatureSettings") == 0) id = FM_PAINT_SET_FEATURES;
+    else if (strcmp(name, "measureText") == 0) id = FM_PAINT_MEASURE_TEXT;
+    else if (strcmp(name, "getFontMetrics") == 0) id = FM_PAINT_GET_FONT_METRICS;
+    else if (strcmp(name, "getTextBounds") == 0) id = FM_PAINT_GET_TEXT_BOUNDS;
+    else if (strcmp(name, "getPixels") == 0) id = FM_BITMAP_GET_PIXELS;
+    else if (strcmp(name, "recycle") == 0) id = FM_BITMAP_RECYCLE;
+    else if (strcmp(name, "drawText") == 0) id = FM_CANVAS_DRAW_TEXT;
+    return (jmethodID)(uintptr_t)id;
+}
+
+static jmethodID fake_GetStaticMethodID(
+    JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    (void)env;
+    (void)cls;
+    (void)name;
+    FakeMethod id = strcmp(sig, "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;") == 0
+        ? FM_BITMAP_CREATE
+        : (strstr(sig, "Ljava/lang/String;") != NULL ? FM_TYPEFACE_CREATE_FAMILY : FM_TYPEFACE_CREATE_WEIGHT);
+    return (jmethodID)(uintptr_t)id;
+}
+
+static jfieldID fake_GetFieldID(
+    JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    (void)env;
+    (void)cls;
+    (void)sig;
+    FakeField id = 0;
+    if (strcmp(name, "ascent") == 0) id = FF_ASCENT;
+    else if (strcmp(name, "descent") == 0) id = FF_DESCENT;
+    else if (strcmp(name, "leading") == 0) id = FF_LEADING;
+    else if (strcmp(name, "left") == 0) id = FF_RECT_LEFT;
+    else if (strcmp(name, "top") == 0) id = FF_RECT_TOP;
+    else if (strcmp(name, "right") == 0) id = FF_RECT_RIGHT;
+    else if (strcmp(name, "bottom") == 0) id = FF_RECT_BOTTOM;
+    return (jfieldID)(uintptr_t)id;
+}
+
+static jfieldID fake_GetStaticFieldID(
+    JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    (void)env;
+    (void)cls;
+    (void)sig;
+    FakeField id = 0;
+    if (strcmp(name, "DEFAULT") == 0) id = FF_TF_DEFAULT;
+    else if (strcmp(name, "SANS_SERIF") == 0) id = FF_TF_SANS_SERIF;
+    else if (strcmp(name, "MONOSPACE") == 0) id = FF_TF_MONOSPACE;
+    else if (strcmp(name, "ARGB_8888") == 0) id = FF_CONFIG_ARGB_8888;
+    return (jfieldID)(uintptr_t)id;
+}
+
+static jobject fake_NewObject(JNIEnv *env, jclass cls, jmethodID mid, ...) {
+    (void)env;
+    (void)cls;
+    va_list ap;
+    va_start(ap, mid);
+    FakeObject *o = NULL;
+    switch ((FakeMethod)(uintptr_t)mid) {
+        case FM_PAINT_INIT:
+            o = fake_new(FK_PAINT);
+            if (o != NULL) {
+                o->as.paint.flags = va_arg(ap, jint);
+                o->as.paint.size = 1.0f;
+                g_created_paint_flags = o->as.paint.flags;
+                g_fake_paint = o;
+            }
+            break;
+        case FM_FONT_METRICS_INIT: o = fake_new(FK_FONT_METRICS); break;
+        case FM_RECT_INIT: o = fake_new(FK_RECT); break;
+        case FM_CANVAS_INIT:
+            o = fake_new(FK_CANVAS);
+            if (o != NULL) o->as.canvas.bitmap = va_arg(ap, FakeObject *);
+            break;
+        default: break;
+    }
+    va_end(ap);
+    return o;
+}
+
+static float fake_measure(const FakeObject *paint, const FakeObject *string) {
+    float per_glyph = paint->as.paint.size * 0.52f;
+    if ((paint->as.paint.flags & BLOOD_PAINT_LINEAR_TEXT_FLAG) == 0) {
+        per_glyph = roundf(per_glyph);
+    }
+    return per_glyph * (float)string->as.string.len;
+}
+
+static void fake_text_bounds(const FakeObject *paint, const FakeObject *string, FakeObject *rect) {
+    rect->as.rect.left = g_bounds_left;
+    rect->as.rect.top = (jint)-ceilf(paint->as.paint.size * 0.75f);
+    rect->as.rect.right = (jint)ceilf(fake_measure(paint, string)) + g_bounds_right_overhang;
+    rect->as.rect.bottom = (jint)ceilf(paint->as.paint.size * 0.25f);
+}
+
+static jobject fake_CallStaticObjectMethod(JNIEnv *env, jclass cls, jmethodID mid, ...) {
+    (void)env;
+    (void)cls;
+    va_list ap;
+    va_start(ap, mid);
+    FakeObject *o = NULL;
+    if ((FakeMethod)(uintptr_t)mid == FM_BITMAP_CREATE) {
+        jint width = va_arg(ap, jint);
+        jint height = va_arg(ap, jint);
+        (void)va_arg(ap, jobject);
+        o = fake_new(FK_BITMAP);
+        if (o != NULL) {
+            o->as.bitmap.width = width;
+            o->as.bitmap.height = height;
+            o->as.bitmap.pixels = (jint *)calloc((size_t)width * (size_t)height, sizeof(jint));
+            if (o->as.bitmap.pixels == NULL) {
+                fake_delete(env, o);
+                o = NULL;
+            }
+        }
+    } else {
+        o = fake_new(FK_TYPEFACE);
+    }
+    va_end(ap);
+    return o;
+}
+
+static jobject applied;
+static int attempts;
+
+static jint reject_frame(JNIEnv *env, jint capacity) {
+    (void)env; (void)capacity;
+    attempts++;
+    return -1;
+}
+
+static jobject fake_CallObjectMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
+    (void)env;
+    (void)obj;
+    if ((uintptr_t)mid == FM_PAINT_SET_TYPEFACE) {
+        va_list ap;
+        va_start(ap, mid);
+        applied = va_arg(ap, jobject);
+        va_end(ap);
+    }
+    return &g_default_typeface;
+}
+
+static jobject fake_GetStaticObjectField(JNIEnv *env, jclass cls, jfieldID fid) {
+    (void)env;
+    (void)cls;
+    switch ((FakeField)(uintptr_t)fid) {
+        case FF_TF_DEFAULT: return &g_default_typeface;
+        case FF_TF_SANS_SERIF: return &g_sans_typeface;
+        case FF_TF_MONOSPACE: return &g_mono_typeface;
+        case FF_CONFIG_ARGB_8888: return &g_argb_config;
+        default: return NULL;
+    }
+}
+
+static jboolean fake_IsSameObject(JNIEnv *env, jobject a, jobject b) {
+    (void)env;
+    return a == b ? 1u : JNI_FALSE;
+}
+
+static void fake_draw_text(FakeObject *canvas, jstring string, float x, FakeObject *paint) {
+    FakeObject *bitmap = canvas->as.canvas.bitmap;
+    FakeObject bounds = { .kind = FK_RECT };
+    fake_text_bounds(paint, string, &bounds);
+    int x0 = (int)floorf(x + (float)bounds.as.rect.left);
+    int x1 = (int)ceilf(x + (float)bounds.as.rect.right);
+    g_last_ink_x = x1 - 1;
+    int clipped_x0 = x0 < 0 ? 0 : x0;
+    int clipped_x1 = x1 > bitmap->as.bitmap.width ? bitmap->as.bitmap.width : x1;
+    for (jint y = 0; y < bitmap->as.bitmap.height; ++y) {
+        for (int px = clipped_x0; px < clipped_x1; ++px) {
+            jint alpha = px == x1 - 1 ? 0x20000000 : 0x40000000;
+            bitmap->as.bitmap.pixels[(size_t)y * (size_t)bitmap->as.bitmap.width + (size_t)px] = alpha | g_ink_rgb;
+        }
+    }
+}
+
+static void fake_CallVoidMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
+    (void)env;
+    va_list ap;
+    va_start(ap, mid);
+    switch ((FakeMethod)(uintptr_t)mid) {
+        case FM_PAINT_SET_TEXT_SIZE:
+            obj->as.paint.size = (float)va_arg(ap, double);
+            break;
+        case FM_PAINT_GET_TEXT_BOUNDS: {
+            FakeObject *string = va_arg(ap, FakeObject *);
+            (void)va_arg(ap, jint);
+            (void)va_arg(ap, jint);
+            FakeObject *rect = va_arg(ap, FakeObject *);
+            fake_text_bounds(obj, string, rect);
+            break;
+        }
+        case FM_CANVAS_DRAW_TEXT: {
+            FakeObject *string = va_arg(ap, FakeObject *);
+            float x = (float)va_arg(ap, double);
+            (void)va_arg(ap, double);
+            FakeObject *paint = va_arg(ap, FakeObject *);
+            fake_draw_text(obj, string, x, paint);
+            break;
+        }
+        case FM_BITMAP_GET_PIXELS: {
+            FakeObject *array = va_arg(ap, FakeObject *);
+            jint offset = va_arg(ap, jint);
+            jint stride = va_arg(ap, jint);
+            (void)va_arg(ap, jint);
+            jint y = va_arg(ap, jint);
+            jint width = va_arg(ap, jint);
+            jint height = va_arg(ap, jint);
+            for (jint row = 0; row < height; ++row) {
+                for (jint col = 0; col < width; ++col) {
+                    array->as.array.values[offset + row * stride + col]
+                        = obj->as.bitmap.pixels[(y + row) * obj->as.bitmap.width + col];
+                }
+            }
+            break;
+        }
+        default: break;
+    }
+    va_end(ap);
+}
+
+static jfloat fake_CallFloatMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
+    (void)env;
+    va_list ap;
+    va_start(ap, mid);
+    jfloat result = 0.0f;
+    if ((FakeMethod)(uintptr_t)mid == FM_PAINT_MEASURE_TEXT) {
+        FakeObject *string = va_arg(ap, FakeObject *);
+        g_width_calls++;
+        result = fake_measure(obj, string);
+    } else if ((FakeMethod)(uintptr_t)mid == FM_PAINT_GET_FONT_METRICS) {
+        FakeObject *metrics = va_arg(ap, FakeObject *);
+        metrics->as.metrics.ascent = -obj->as.paint.size * 0.8f;
+        metrics->as.metrics.descent = obj->as.paint.size * 0.2f;
+        metrics->as.metrics.leading = 0.0f;
+    }
+    va_end(ap);
+    return result;
+}
+
+static jfloat fake_GetFloatField(JNIEnv *env, jobject obj, jfieldID fid) {
+    (void)env;
+    switch ((FakeField)(uintptr_t)fid) {
+        case FF_ASCENT: return obj->as.metrics.ascent;
+        case FF_DESCENT: return obj->as.metrics.descent;
+        case FF_LEADING: return obj->as.metrics.leading;
+        default: return 0.0f;
+    }
+}
+
+static jint fake_GetIntField(JNIEnv *env, jobject obj, jfieldID fid) {
+    (void)env;
+    switch ((FakeField)(uintptr_t)fid) {
+        case FF_RECT_LEFT: return obj->as.rect.left;
+        case FF_RECT_TOP: return obj->as.rect.top;
+        case FF_RECT_RIGHT: return obj->as.rect.right;
+        case FF_RECT_BOTTOM: return obj->as.rect.bottom;
+        default: return 0;
+    }
+}
+
+static jintArray fake_NewIntArray(JNIEnv *env, jsize len) {
+    (void)env;
+    FakeObject *array = fake_new(FK_INT_ARRAY);
+    if (array == NULL) return NULL;
+    array->as.array.len = len;
+    array->as.array.values = (jint *)calloc((size_t)len, sizeof(jint));
+    if (array->as.array.values == NULL) {
+        fake_delete(env, array);
+        return NULL;
+    }
+    return array;
+}
+
+static void fake_GetIntArrayRegion(
+    JNIEnv *env, jintArray array, jsize start, jsize len, jint *out) {
+    (void)env;
+    memcpy(out, array->as.array.values + start, (size_t)len * sizeof(jint));
+}
+
+static jint fake_GetEnv(JavaVM *vm, void **out, jint version) {
+    (void)vm;
+    (void)version;
+    *out = &g_fake_env;
+    return JNI_OK;
+}
+
+static jint fake_AttachCurrentThread(JavaVM *vm, JNIEnv **out, void *args) {
+    (void)vm;
+    (void)args;
+    *out = &g_fake_env;
+    return JNI_OK;
+}
+
+static jint fake_DetachCurrentThread(JavaVM *vm) {
+    (void)vm;
+    return JNI_OK;
+}
+
+static const struct JNINativeInterface_ g_fake_env_table = {
+    .ExceptionCheck = fake_ExceptionCheck,
+    .ExceptionClear = fake_ExceptionClear,
+    .DeleteLocalRef = fake_delete,
+    .DeleteGlobalRef = fake_delete,
+    .NewGlobalRef = fake_NewGlobalRef,
+    .PushLocalFrame = reject_frame,
+    .FindClass = fake_FindClass,
+    .NewString = fake_NewString,
+    .GetMethodID = fake_GetMethodID,
+    .GetStaticMethodID = fake_GetStaticMethodID,
+    .GetFieldID = fake_GetFieldID,
+    .GetStaticFieldID = fake_GetStaticFieldID,
+    .NewObject = fake_NewObject,
+    .CallVoidMethod = fake_CallVoidMethod,
+    .CallObjectMethod = fake_CallObjectMethod,
+    .CallStaticObjectMethod = fake_CallStaticObjectMethod,
+    .CallFloatMethod = fake_CallFloatMethod,
+    .GetStaticObjectField = fake_GetStaticObjectField,
+    .IsSameObject = fake_IsSameObject,
+    .GetFloatField = fake_GetFloatField,
+    .GetIntField = fake_GetIntField,
+    .NewIntArray = fake_NewIntArray,
+    .GetIntArrayRegion = fake_GetIntArrayRegion,
+};
+static const struct JNIInvokeInterface_ g_fake_vm_table = {
+    .GetEnv = fake_GetEnv,
+    .AttachCurrentThread = fake_AttachCurrentThread,
+    .DetachCurrentThread = fake_DetachCurrentThread,
+};
+static JavaVM g_fake_vm = &g_fake_vm_table;
+
+static bool nearf(float a, float b) {
+    return fabsf(a - b) <= 0.0002f;
+}
+
+static int run_android_text_tests(void) {
+    static const uint8_t sample[] = "Row number 3";
+    g_fake_env = &g_fake_env_table;
+    BloodAndroidText *text = blood_android_text_create(&g_fake_vm);
+    CHECK(text != NULL);
+    CHECK(g_created_paint_flags
+        == (BLOOD_PAINT_ANTI_ALIAS_FLAG | BLOOD_PAINT_LINEAR_TEXT_FLAG | BLOOD_PAINT_SUBPIXEL_TEXT_FLAG));
+
+    // The fake's hinted mode reproduces the original mismatch at 420 dpi (2.625x).
+    g_fake_paint->as.paint.flags &= ~BLOOD_PAINT_LINEAR_TEXT_FLAG;
+    float old_measure = blood_android_text_measure(text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u);
+    BloodAndroidTextBitmap old_bmp;
+    CHECK(blood_android_text_rasterize(
+        text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, 2.625f, UINT32_MAX, &old_bmp));
+    CHECK(old_bmp.advance_dp * 2.625f > old_measure * 2.625f + 1.0f);
+    blood_android_text_free_bitmap(&old_bmp);
+    /* Discard measurements made with deliberately different Paint flags. */
+    blood_android_text_destroy(text);
+    text = blood_android_text_create(&g_fake_vm);
+    CHECK(text != NULL);
+    CHECK((g_fake_paint->as.paint.flags & BLOOD_PAINT_LINEAR_TEXT_FLAG) != 0);
+
+    // A second frame reuses the quantized width. Changing the face, size,
+    // or even one byte must go back to Paint.
+    int calls = g_width_calls;
+    const uint8_t word[] = "one";
+    CHECK(blood_android_text_measure(text, word, 3, 14, 0, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, word, 3, 14.01f, 0, NULL, 0) > 0);
+    CHECK(g_width_calls == calls + 1);
+    CHECK(blood_android_text_measure(text, word, 3, 14, 1, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, word, 3, 15, 1, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, (const uint8_t *)"ony", 3, 15, 1, NULL, 0) > 0);
+    CHECK(g_width_calls == calls + 4);
+
+    const float scales[] = { 1.0f, 2.0f, 2.625f, 2.75f, 3.0f };
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
+        float scale = scales[i];
+        float measured = blood_android_text_measure(text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u);
+        BloodAndroidTextBitmap bmp;
+        CHECK(blood_android_text_rasterize(
+            text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, scale, UINT32_MAX, &bmp));
+        CHECK(bmp.alpha && !bmp.argb);
+        CHECK(nearf(measured, bmp.advance_dp));
+        CHECK(g_last_ink_x >= 0 && (uint32_t)g_last_ink_x < bmp.width);
+        // A TextRun using the measured advance as its tight right clip contains all ink.
+        float tight_clip_right = ceilf(measured * scale);
+        CHECK((float)g_last_ink_x < tight_clip_right);
+        CHECK(bmp.alpha[(size_t)(bmp.height / 2u) * bmp.width + bmp.width - 1u] == 0x20u);
+        blood_android_text_free_bitmap(&bmp);
+    }
+
+    g_ink_rgb = 0xffb520;
+    BloodAndroidTextBitmap emoji;
+    CHECK(blood_android_text_rasterize(
+        text, (const uint8_t *)"😀", 4u, 19.5f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &emoji));
+    CHECK(emoji.argb && !emoji.alpha);
+    CHECK(emoji.argb[(size_t)(emoji.height / 2u) * emoji.width] == 0x40ffb520u);
+    blood_android_text_free_bitmap(&emoji);
+    g_ink_rgb = 0xffffff;
+
+    // Italic-style negative left and positive right bearings must not trim either edge.
+    g_bounds_left = -1;
+    g_bounds_right_overhang = 2;
+    float measured = blood_android_text_measure(text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u);
+    BloodAndroidTextBitmap overhang;
+    CHECK(blood_android_text_rasterize(
+        text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, 2.625f, UINT32_MAX, &overhang));
+    CHECK(nearf(measured, overhang.advance_dp));
+    CHECK(overhang.offset_x == -1);
+    CHECK((uint32_t)g_last_ink_x == overhang.width - 1u);
+    CHECK(overhang.alpha[(size_t)(overhang.height / 2u) * overhang.width] != 0u);
+    CHECK(overhang.alpha[(size_t)(overhang.height / 2u) * overhang.width + overhang.width - 1u] == 0x20u);
+    blood_android_text_free_bitmap(&overhang);
+    g_bounds_left = 0;
+    g_bounds_right_overhang = 0;
+
+    // One failed resolve per asset. An unused slot must not enter JNI.
+    BloodAndroidFonts fonts = {0};
+    blood_android_text_set_fonts(text, &fonts);
+    CHECK(blood_android_font_asset(&fonts, &g_default_typeface, 16, sample, sizeof sample - 1, 1024 + 530));
+    CHECK(!blood_android_font_asset(&fonts, &g_default_typeface, 16, sample, sizeof sample - 1, 0));
+    CHECK(!blood_android_font_asset(&fonts, &g_default_typeface, 256, sample, sizeof sample - 1, 0));
+    CHECK(fonts.slots[16]->weight == 530 && fonts.slots[16]->italic);
+    CHECK(!blood_android_typeface(&g_fake_env, &fonts, 17) && attempts == 0);
+    float metrics[4];
+    CHECK(blood_android_text_font_metrics(text, 14, 16, metrics));
+    CHECK(applied == text->typefaces[0] && attempts == 1);
+    CHECK(!blood_android_typeface(&g_fake_env, &fonts, 16) && attempts == 1);
+
+    // Simulate a loaded asset. All three operations must select the same object.
+    jobject loaded = fake_new(FK_TYPEFACE);
+    fonts.slots[16]->typeface = loaded;
+    CHECK(blood_android_typeface(&g_fake_env, &fonts, 16) == loaded);
+    CHECK(blood_android_text_measure(text, sample, sizeof sample - 1, 14, 16, NULL, 0) > 0);
+    CHECK(applied == loaded);
+    applied = NULL;
+    CHECK(blood_android_text_font_metrics(text, 14, 16, metrics));
+    CHECK(applied == loaded);
+    applied = NULL;
+    CHECK(blood_android_text_rasterize(text, sample, sizeof sample - 1, 14, 16, NULL, 0, 1, UINT32_MAX, &overhang));
+    CHECK(applied == loaded);
+    blood_android_text_free_bitmap(&overhang);
+    blood_android_text_destroy(text);
+    blood_android_fonts_close(&fonts, &g_fake_env);
+    CHECK(g_live_objects == 0);
+    printf("vulkan_android_test[android-text]: ok\n");
+    return 0;
+}
+
+int main(void) {
+    return run_android_text_tests();
+}
+
+#elif defined(TEST_VK_TEXT)
 
 static bool g_fail_malloc = false;
 
@@ -137,6 +802,9 @@ static bool g_shape_ok = true;
 static uint32_t g_shape_base = 0u;
 static uint32_t g_shape_ov = 0u;
 static bool g_shape_emit = false;
+static BloodAndroidTextAtlas g_color;
+static bool g_color_enabled, g_color_dirty;
+static uint8_t g_color_pixels[256u * 256u * 4u];
 static int g_shape_calls = 0;
 static const TextRun *g_shape_runs = NULL;
 static uint32_t g_shape_run_count = 0u;
@@ -198,6 +866,10 @@ static bool f4_eq(const float a[4], const float b[4]) {
     return true;
 }
 
+void blood_android_text_set_fonts(BloodAndroidText *t, struct BloodAndroidFonts *fonts) {
+    (void)t; (void)fonts;
+}
+
 BloodAndroidText *blood_android_text_create(JavaVM *vm) {
     (void)vm;
     BloodAndroidText *t = calloc(1u, sizeof(*t));
@@ -242,8 +914,8 @@ bool blood_android_text_font_metrics(
 bool blood_android_text_rasterize(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len, float scale,
-    BloodAndroidTextBitmap *out) {
-    (void)family; (void)family_len;
+    uint32_t ink, BloodAndroidTextBitmap *out) {
+    (void)ink; (void)family; (void)family_len;
     g_rasterize_calls++;
     g_rasterize_t = t;
     g_rasterize_text = text;
@@ -266,6 +938,7 @@ bool blood_android_text_rasterize(
 void blood_android_text_free_bitmap(BloodAndroidTextBitmap *bmp) {
     if (bmp == NULL) return;
     free(bmp->alpha);
+    free(bmp->argb);
     memset(bmp, 0, sizeof(*bmp));
 }
 
@@ -344,6 +1017,7 @@ bool blood_android_text_atlas_shape(
         out[1].clip_radii[2] = 4.0f; out[1].clip_radii[3] = 5.0f;
         out[1].fade_y = 19.5f;
         out[1].fade_clip_y[0] = 20.5f; out[1].fade_clip_y[1] = 21.5f;
+        out[1].colored = g_color_enabled;
         out[1].overlay = 1u; out[1].band = 5u;
     }
     if (out_base_count != NULL) *out_base_count = g_shape_base;
@@ -351,9 +1025,21 @@ bool blood_android_text_atlas_shape(
     return true;
 }
 
+BloodAndroidTextAtlas *blood_android_text_atlas_color(BloodAndroidTextAtlas *a, uint32_t *height) {
+    (void)a;
+    *height = g_color_enabled ? 256u : 0u;
+    return g_color_enabled ? &g_color : NULL;
+}
+
 bool blood_android_text_atlas_take_dirty(
     BloodAndroidTextAtlas *a, uint32_t *out_y0, uint32_t *out_y1) {
-    (void)a;
+    if (a == &g_color) {
+        if (!g_color_dirty) return false;
+        *out_y0 = 0;
+        *out_y1 = 256;
+        g_color_dirty = false;
+        return true;
+    }
     g_take_dirty_calls++;
     if (!g_dirty_enabled) return false;
     if (out_y0 != NULL) *out_y0 = g_dirty_y0;
@@ -366,7 +1052,7 @@ const uint8_t *blood_android_text_atlas_pixels(
     const BloodAndroidTextAtlas *a, uint32_t *out_dim) {
     (void)a;
     if (out_dim != NULL) *out_dim = 256u;
-    return g_pixels_return;
+    return a == &g_color ? g_color_pixels : g_pixels_return;
 }
 
 uint64_t blood_android_text_atlas_generation(const BloodAndroidTextAtlas *a) {
@@ -787,7 +1473,7 @@ static int run_text_tests(void) {
     memset(&bmp, 0, sizeof(bmp));
     const uint8_t sample_text[2] = { 'h', 'i' };
     CHECK(g_atlas_create_src.rasterize(
-        g_atlas_create_src.ctx, sample_text, 2u, 14.0f, 2u, 1.25f, &bmp) == true);
+        g_atlas_create_src.ctx, sample_text, 2u, 14.0f, 2u, 1.25f, UINT32_MAX, &bmp) == true);
     CHECK(g_rasterize_calls == 1);
     CHECK(g_rasterize_t == fake_text);
     CHECK(g_rasterize_text == sample_text && g_rasterize_len == 2u);
@@ -987,8 +1673,8 @@ static int run_text_tests(void) {
     CHECK(g_take_dirty_calls == dirty_before);
 
     // 8. Non-empty quads with uninitialized atlas and no pending rows fails.
-    CHECK(vt->atlas_initialized == false);
-    CHECK(vt->pending_y0 == vt->dim && vt->pending_y1 == 0u);
+    CHECK(vt->mask.atlas_initialized == false);
+    CHECK(vt->mask.pending_y0 == vt->dim && vt->mask.pending_y1 == 0u);
     g_shape_base = 1u;
     g_shape_ov = 0u;
     g_dirty_enabled = false;
@@ -998,8 +1684,8 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_is_zero(&prep));
     CHECK(g_take_dirty_calls == dirty_before + 1);
-    CHECK(vt->atlas_initialized == false);
-    CHECK(vt->pending_y0 == vt->dim && vt->pending_y1 == 0u);
+    CHECK(vt->mask.atlas_initialized == false);
+    CHECK(vt->mask.pending_y0 == vt->dim && vt->mask.pending_y1 == 0u);
 
     // 9. Dirty-row clamp and retention across each failure path.
     g_shape_base = 1u;
@@ -1013,8 +1699,8 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_is_zero(&prep));
     CHECK(g_dirty_enabled == false);
-    CHECK(vt->pending_y0 == 10u && vt->pending_y1 == 256u);
-    CHECK(vt->atlas_initialized == false);
+    CHECK(vt->mask.pending_y0 == 10u && vt->mask.pending_y1 == 256u);
+    CHECK(vt->mask.atlas_initialized == false);
 
     g_pixels_return = g_pixels_data;
     g_create_buffer_rc = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1023,8 +1709,8 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_is_zero(&prep));
     CHECK(g_dirty_enabled == false);
-    CHECK(vt->pending_y0 == 10u && vt->pending_y1 == 256u);
-    CHECK(vt->frames[0].staging.buf == VK_NULL_HANDLE);
+    CHECK(vt->mask.pending_y0 == 10u && vt->mask.pending_y1 == 256u);
+    CHECK(vt->mask.staging[0].buf == VK_NULL_HANDLE);
     g_create_buffer_rc = VK_SUCCESS;
 
     g_alloc_rc = VK_ERROR_DEVICE_LOST;
@@ -1033,8 +1719,8 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_only_device_lost(&prep));
     CHECK(g_dirty_enabled == false);
-    CHECK(vt->pending_y0 == 10u && vt->pending_y1 == 256u);
-    CHECK(vt->frames[0].staging.buf == VK_NULL_HANDLE);
+    CHECK(vt->mask.pending_y0 == 10u && vt->mask.pending_y1 == 256u);
+    CHECK(vt->mask.staging[0].buf == VK_NULL_HANDLE);
     g_alloc_rc = VK_SUCCESS;
 
     int buf_calls_before = g_create_buffer_calls;
@@ -1045,10 +1731,10 @@ static int run_text_tests(void) {
     CHECK(prep_is_zero(&prep));
     CHECK(g_dirty_enabled == false);
     CHECK(g_create_buffer_calls == buf_calls_before + 2);
-    CHECK(vt->frames[0].staging.buf != VK_NULL_HANDLE);
-    CHECK(vt->frames[0].staging.mapped != NULL);
+    CHECK(vt->mask.staging[0].buf != VK_NULL_HANDLE);
+    CHECK(vt->mask.staging[0].mapped != NULL);
     CHECK(vt->frames[0].vb.buf == VK_NULL_HANDLE);
-    CHECK(vt->pending_y0 == 10u && vt->pending_y1 == 256u);
+    CHECK(vt->mask.pending_y0 == 10u && vt->mask.pending_y1 == 256u);
     g_create_buffer_fail_at = 0;
 
     g_map_rc = VK_ERROR_DEVICE_LOST;
@@ -1057,10 +1743,10 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_only_device_lost(&prep));
     CHECK(g_dirty_enabled == false);
-    CHECK(vt->frames[0].staging.buf != VK_NULL_HANDLE);
+    CHECK(vt->mask.staging[0].buf != VK_NULL_HANDLE);
     CHECK(vt->frames[0].vb.buf == VK_NULL_HANDLE);
-    CHECK(vt->pending_y0 == 10u && vt->pending_y1 == 256u);
-    CHECK(vt->atlas_initialized == false);
+    CHECK(vt->mask.pending_y0 == 10u && vt->mask.pending_y1 == 256u);
+    CHECK(vt->mask.atlas_initialized == false);
     g_map_rc = VK_SUCCESS;
     blood_vk_text_destroy(vt, true);
     CHECK(g_live_host_allocs == 0);
@@ -1074,8 +1760,8 @@ static int run_text_tests(void) {
     CHECK(g_text_create_calls == 4);
     CHECK(vtup != NULL && dl_up == false);
     CHECK(vtup->dim == 256u);
-    CHECK(vtup->pending_y0 == 256u && vtup->pending_y1 == 0u);
-    CHECK(vtup->atlas_initialized == false);
+    CHECK(vtup->mask.pending_y0 == 256u && vtup->mask.pending_y1 == 0u);
+    CHECK(vtup->mask.atlas_initialized == false);
 
     g_shape_ok = true;
     g_shape_base = 1u;
@@ -1095,11 +1781,11 @@ static int run_text_tests(void) {
     CHECK(prep.band_counts[3] == 1u);
     CHECK(prep.band_counts[256u + 5u] == 1u);
     CHECK(prep.device_lost == false);
-    CHECK(vtup->frames[0].staging.mapped != NULL);
+    CHECK(vtup->mask.staging[0].mapped != NULL);
     CHECK(vtup->frames[0].vb.mapped != NULL);
-    CHECK(memcmp(vtup->frames[0].staging.mapped,
+    CHECK(memcmp(vtup->mask.staging[0].mapped,
                  g_pixels_data + 4u * 256u, 4u * 256u) == 0);
-    CHECK(((uint8_t *)vtup->frames[0].staging.mapped)[4u * 256u] == 0xCCu);
+    CHECK(((uint8_t *)vtup->mask.staging[0].mapped)[4u * 256u] == 0xCCu);
     const VkTextQuadGpu *gpu = (const VkTextQuadGpu *)vtup->frames[0].vb.mapped;
     const float exp_rect0[4] = { 1.0f, 2.0f, 30.0f, 40.0f };
     const float exp_uv0[4] = { 0.125f, 0.25f, 0.375f, 0.5f };
@@ -1125,13 +1811,13 @@ static int run_text_tests(void) {
     CHECK(f4_eq(gpu[1].clip_radii, exp_rad1));
     CHECK(gpu[1].fade[0] == 19.5f && gpu[1].fade[1] == 20.5f);
     CHECK(gpu[1].fade[2] == 21.5f && gpu[1].pad == 0.0f);
-    CHECK(vtup->atlas_initialized == false);
-    CHECK(vtup->pending_y0 == 4u && vtup->pending_y1 == 8u);
+    CHECK(vtup->mask.atlas_initialized == false);
+    CHECK(vtup->mask.pending_y0 == 4u && vtup->mask.pending_y1 == 8u);
 
     // 11. Pending rows union before commit (asymmetric spans); record_upload keeps UNDEFINED.
     blood_vk_text_commit_submit(vtup, false);
-    CHECK(vtup->atlas_initialized == false);
-    CHECK(vtup->pending_y0 == 4u && vtup->pending_y1 == 8u);
+    CHECK(vtup->mask.atlas_initialized == false);
+    CHECK(vtup->mask.pending_y0 == 4u && vtup->mask.pending_y1 == 8u);
     g_shape_base = 1u;
     g_shape_ov = 1u;
     g_shape_emit = true;
@@ -1145,11 +1831,11 @@ static int run_text_tests(void) {
     CHECK(prep.has_upload == true);
     CHECK(prep.upload_y0 == 2u && prep.upload_y1 == 8u);
     CHECK(prep.total_quads == 2u);
-    CHECK(vtup->atlas_initialized == false);
-    CHECK(vtup->pending_y0 == 2u && vtup->pending_y1 == 8u);
-    CHECK(memcmp(vtup->frames[0].staging.mapped,
+    CHECK(vtup->mask.atlas_initialized == false);
+    CHECK(vtup->mask.pending_y0 == 2u && vtup->mask.pending_y1 == 8u);
+    CHECK(memcmp(vtup->mask.staging[0].mapped,
                  g_pixels_data + 2u * 256u, 6u * 256u) == 0);
-    CHECK(((uint8_t *)vtup->frames[0].staging.mapped)[6u * 256u] == 0xCCu);
+    CHECK(((uint8_t *)vtup->mask.staging[0].mapped)[6u * 256u] == 0xCCu);
 
     g_dirty_enabled = true;
     g_dirty_y0 = 6u;
@@ -1161,11 +1847,11 @@ static int run_text_tests(void) {
     CHECK(prep.has_upload == true);
     CHECK(prep.upload_y0 == 2u && prep.upload_y1 == 12u);
     CHECK(prep.total_quads == 2u);
-    CHECK(vtup->atlas_initialized == false);
-    CHECK(vtup->pending_y0 == 2u && vtup->pending_y1 == 12u);
-    CHECK(memcmp(vtup->frames[0].staging.mapped,
+    CHECK(vtup->mask.atlas_initialized == false);
+    CHECK(vtup->mask.pending_y0 == 2u && vtup->mask.pending_y1 == 12u);
+    CHECK(memcmp(vtup->mask.staging[0].mapped,
                  g_pixels_data + 2u * 256u, 10u * 256u) == 0);
-    CHECK(((uint8_t *)vtup->frames[0].staging.mapped)[10u * 256u] == 0xCCu);
+    CHECK(((uint8_t *)vtup->mask.staging[0].mapped)[10u * 256u] == 0xCCu);
 
     VkCommandBuffer cmd = FAKE_HANDLE(VkCommandBuffer, 77u);
     g_barrier_count = 0;
@@ -1173,8 +1859,8 @@ static int run_text_tests(void) {
     blood_vk_text_record_upload(vtup, cmd, 0u, 2u, 12u);
     CHECK(g_barrier_count == 2);
     CHECK(g_copy_valid == true);
-    CHECK(g_copy_src == vtup->frames[0].staging.buf);
-    CHECK(g_copy_dst == vtup->atlas_img);
+    CHECK(g_copy_src == vtup->mask.staging[0].buf);
+    CHECK(g_copy_dst == vtup->mask.atlas_img);
     CHECK(g_copy_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     CHECK(g_copy_region.imageOffset.x == 0);
     CHECK(g_copy_region.imageOffset.y == 2);
@@ -1192,13 +1878,13 @@ static int run_text_tests(void) {
     CHECK(g_barriers[1].newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     CHECK(g_barriers[1].srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
     CHECK(g_barriers[1].dstAccessMask == VK_ACCESS_SHADER_READ_BIT);
-    CHECK(vtup->atlas_initialized == false);
+    CHECK(vtup->mask.atlas_initialized == false);
 
     // 12. Commit clears pending rows and switches later barriers to read layout.
     blood_vk_text_commit_submit(vtup, true);
-    CHECK(vtup->atlas_initialized == true);
-    CHECK(vtup->pending_y0 == vtup->dim);
-    CHECK(vtup->pending_y1 == 0u);
+    CHECK(vtup->mask.atlas_initialized == true);
+    CHECK(vtup->mask.pending_y0 == vtup->dim);
+    CHECK(vtup->mask.pending_y1 == 0u);
 
     g_dirty_enabled = false;
     g_shape_base = 1u;
@@ -1212,8 +1898,8 @@ static int run_text_tests(void) {
     CHECK(prep.total_quads == 2u);
     CHECK(prep.band_counts[3] == 1u);
     CHECK(prep.band_counts[256u + 5u] == 1u);
-    CHECK(vtup->atlas_initialized == true);
-    CHECK(vtup->pending_y0 == vtup->dim && vtup->pending_y1 == 0u);
+    CHECK(vtup->mask.atlas_initialized == true);
+    CHECK(vtup->mask.pending_y0 == vtup->dim && vtup->mask.pending_y1 == 0u);
 
     g_dirty_enabled = true;
     g_dirty_y0 = 20u;
@@ -1224,9 +1910,9 @@ static int run_text_tests(void) {
     CHECK(prep.has_upload == true);
     CHECK(prep.upload_y0 == 20u && prep.upload_y1 == 24u);
     CHECK(g_dirty_enabled == false);
-    CHECK(vtup->atlas_initialized == true);
-    CHECK(vtup->pending_y0 == 20u && vtup->pending_y1 == 24u);
-    CHECK(memcmp(vtup->frames[0].staging.mapped,
+    CHECK(vtup->mask.atlas_initialized == true);
+    CHECK(vtup->mask.pending_y0 == 20u && vtup->mask.pending_y1 == 24u);
+    CHECK(memcmp(vtup->mask.staging[0].mapped,
                  g_pixels_data + 20u * 256u, 4u * 256u) == 0);
     g_barrier_count = 0;
     g_copy_valid = false;
@@ -1238,6 +1924,34 @@ static int run_text_tests(void) {
     CHECK(g_copy_valid == true);
     CHECK(g_copy_region.imageOffset.y == 20);
     CHECK(g_copy_region.imageExtent.height == 4u);
+
+    // Lazily attach the second plane. Color-only uploads survive a missed
+    // submit and keep mask and color quads in their original bands.
+    blood_vk_text_commit_submit(vtup, true);
+    CHECK(!vtup->color.atlas_img && !vtup->mixed_set && !vtup->color.staging[0].buf);
+    CHECK(g_live_host_allocs == 2);
+    g_color_enabled = g_color_dirty = true;
+    g_color_pixels[0] = 0x91;
+    g_create_buffer_fail_at = g_create_buffer_calls + 1;
+    CHECK(blood_vk_text_prepare(vtup, 0u, &g_run_zero, 2u, NULL, 0u, NULL, 0u, &prep));
+    CHECK(!prep.has_upload && gpu[0].color[3] > 0 && gpu[1].color[3] == 0);
+    g_create_buffer_fail_at = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        CHECK(blood_vk_text_prepare(vtup, 0u, &g_run_zero, 2u, NULL, 0u, NULL, 0u, &prep));
+        CHECK(prep.has_upload && prep.upload_y0 == 0 && prep.upload_y1 == 0);
+        CHECK(prep.band_counts[3] == 1 && prep.band_counts[261] == 1);
+        CHECK(vtup->mixed_set && vtup->mixed_set != vtup->desc_set);
+        CHECK(vtup->mask.atlas_initialized && !vtup->color.atlas_initialized);
+        CHECK(((uint8_t *)vtup->color.staging[0].mapped)[0] == 0x91);
+        CHECK(gpu[0].color[3] > 0 && gpu[1].color[3] == -0.8f);
+        g_barrier_count = 0;
+        blood_vk_text_record_upload(vtup, cmd, 0u, prep.upload_y0, prep.upload_y1);
+        CHECK(g_barrier_count == 2 && g_barriers[0].image == vtup->color.atlas_img);
+        CHECK(g_copy_region.imageExtent.height == 256u);
+    }
+    blood_vk_text_commit_submit(vtup, true);
+    CHECK(vtup->color.atlas_initialized && !vtup->color.pending_y1);
+    g_color_enabled = false;
 
     // 13. Pipeline rebuild device-lost latch; destroy order and GPU cleanup.
     g_seq = 0;
@@ -1257,7 +1971,7 @@ static int run_text_tests(void) {
     CHECK(g_destroy_shader_module_calls == 2);
     g_create_graphics_rc = VK_SUCCESS;
 
-    CHECK(g_live_host_allocs == 2);
+    CHECK(g_live_host_allocs == 3);
     int gpu_before = g_gpu_destroy_calls;
     blood_vk_text_destroy(vtup, true);
     CHECK(g_atlas_destroy_calls == 1);
@@ -1349,7 +2063,9 @@ static VkFramebuffer g_fbs[1];
 static VkImageView g_views[1];
 static VkSemaphore g_sems[1];
 static VkFence g_img_fences[1];
-static VkQuadGpu g_vb_storage[2][4];
+static VkQuadGpu g_vb_storage[2][9];
+static uint32_t draw_first[8], draw_vertices[8];
+static bool saw_icon;
 
 BloodVkText *blood_vk_text_create(
     JavaVM *vm, float scale, uint32_t max_image_dim_2d,
@@ -1374,6 +2090,10 @@ bool blood_vk_text_rebuild_pipeline(
     return false;
 }
 
+void blood_vk_text_set_fonts(BloodVkText *vt, struct BloodAndroidFonts *fonts) {
+    (void)vt; (void)fonts;
+}
+
 void blood_vk_text_set_scale(BloodVkText *vt, float scale) {
     (void)vt; (void)scale;
     g_set_scale_calls++;
@@ -1385,6 +2105,10 @@ bool blood_vk_text_prepare(
     BloodVkTextFramePrep *out) {
     (void)vt; (void)frame_idx; (void)runs; (void)nr;
     (void)bytes; (void)nb; (void)clips; (void)nc;
+    if (nr == 2 && runs[0].byte_len == 3 && runs[0].byte_off + 3 <= nb) {
+        saw_icon = !memcmp(bytes + runs[0].byte_off, "★", 3) && runs[1].byte_off == 0 &&
+            ui_run_band(runs) == 2 && nc == 2 && clips[1].rect[2] == 40;
+    }
     g_text_prepare_calls++;
     if (g_text_write_garbage && out != NULL) {
         out->has_upload = true;
@@ -1613,10 +2337,22 @@ static VKAPI_ATTR void VKAPI_CALL stub_DestroyPipeline(
     g_destroy_pipeline_calls++;
 }
 
+static VKAPI_ATTR void VKAPI_CALL stub_CmdBindDescriptorSets(
+    VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipelineLayout layout,
+    uint32_t first_set, uint32_t count, const VkDescriptorSet *sets,
+    uint32_t dyn_count, const uint32_t *dyn_offsets) {
+    (void)cmd; (void)bind_point; (void)layout; (void)first_set; (void)count;
+    (void)sets; (void)dyn_count; (void)dyn_offsets;
+}
+
 static VKAPI_ATTR void VKAPI_CALL stub_CmdDraw(
     VkCommandBuffer cmd, uint32_t vertex_count, uint32_t instance_count,
     uint32_t first_vertex, uint32_t first_instance) {
     (void)cmd; (void)first_vertex; (void)first_instance;
+    if (g_cmd_draw_calls < 8) {
+        draw_first[g_cmd_draw_calls] = first_instance;
+        draw_vertices[g_cmd_draw_calls] = vertex_count;
+    }
     g_cmd_draw_calls++;
     g_last_draw_vertices = vertex_count;
     g_last_draw_instances = instance_count;
@@ -1657,7 +2393,8 @@ static void init_renderer(struct BloodAndroidRenderer *r) {
         f->acquire_fence_pending = false;
         f->vb = FAKE_HANDLE(VkBuffer, 30u + i);
         f->vb_mapped = g_vb_storage[i];
-        f->vb_capacity = 4u;
+        f->vb_capacity = 8u;
+        f->pixel_capacity = sizeof(VkQuadGpu);
     }
     r->vk.WaitForFences = stub_WaitForFences;
     r->vk.ResetFences = stub_ResetFences;
@@ -1674,6 +2411,7 @@ static void init_renderer(struct BloodAndroidRenderer *r) {
     r->vk.CmdBindPipeline = stub_CmdBindPipeline;
     r->vk.CmdPushConstants = stub_CmdPushConstants;
     r->vk.CmdBindVertexBuffers = stub_CmdBindVertexBuffers;
+    r->vk.CmdBindDescriptorSets = stub_CmdBindDescriptorSets;
     r->vk.CmdDraw = stub_CmdDraw;
     r->vk.CreateRenderPass = stub_CreateRenderPass;
     r->vk.DestroyRenderPass = stub_DestroyRenderPass;
@@ -1811,7 +2549,7 @@ static int run_renderer_tests(void) {
     CHECK(g_present_calls == present_before);
     g_acquire_rc = VK_SUCCESS;
 
-    // 7. Three consecutive failures latch quad-only fallthrough on the third;
+    // 7. Three consecutive failures latch geometry-only fallthrough on the third;
     //    garbage written by a failed prepare must be cleared by memset.
     g_text_ok = false;
     g_text_device_lost = false;
@@ -1882,6 +2620,19 @@ static int run_renderer_tests(void) {
     CHECK(g_set_scale_calls == scale_before + 1);
     CHECK(r_on.scale == 2.5f && r_on.width_px == 96u && r_on.height_px == 48u);
     CHECK(r_on.swapchain_dirty == true);
+
+    // The surface still reports the previous square size during a window resize.
+    VkSurfaceCapabilitiesKHR caps = {
+        .currentExtent = {64u, 64u},
+        .minImageExtent = {1u, 1u},
+        .maxImageExtent = {4096u, 4096u},
+    };
+    VkExtent2D size = vk_pick_extent(&caps, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+                                     r_on.width_px, r_on.height_px);
+    CHECK(size.width == 96u && size.height == 48u);
+    size = vk_pick_extent(&caps, VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,
+                          r_on.width_px, r_on.height_px);
+    CHECK(size.width == 48u && size.height == 96u);
 
     // 10. Resize while text_disabled does not update text scale.
     scale_before = g_set_scale_calls;
@@ -2096,10 +2847,68 @@ static int run_renderer_tests(void) {
     return 0;
 }
 
+static int run_scene_tests(void) {
+    AndroidImages store = {0};
+    uint8_t rgba[4] = { 250, 140, 20, 255 };
+    CHECK(!android_image_put(&store, 0, rgba, 3, 1, 1));
+    CHECK(!android_image_put(&store, 0, rgba, 4, UINT64_MAX, 1));
+    CHECK(android_image_put(&store, 0, rgba, 4, 1, 1) == 1);
+    CHECK(!android_image_put(&store, 1, rgba, 4096 * 4096 * 4, 4096, 4096));
+    rgba[0] = 4;
+    CHECK(store.slots[0].rgba[0] == 250);
+    QuadInst q = make_valid_quad();
+    q.kind = VK_IMAGE; // A custom quad material must not access the image buffer.
+    TriInst tri[2] = { { .meta = {0, UI_FLAG_OVERLAY} }, { .meta = {UI_NO_CLIP, 0} } };
+    tri[1].c = (blood_f32x2){ 12, 20 };
+    set_f16_ones(&tri[1].ink_c);
+    ClipRect clip = { .rect = {0, 0, 20, 20}, .radii = {3, 4, 5, 6} };
+    ImageInst image = { .image = 1, .rect = {0, 0, 20, 20}, .uv = {0.25f, 0, 0.75f, 1}, .flags = UI_FLAG_CLIP_INDEX };
+    set_f16_ones(&image.tint);
+    StrokeInst lines[2] = { { .meta = {0, 120, 16, 2} }, { .meta = {1} } };
+    IconRun icon = { .rect = {0, 0, 50, 50}, .kind = 2 << UI_ICON_BAND_LO_SHIFT,
+        .clip = {0, 0, 40, 40}, .byte_len = 9, .rgba = {1, 2, 3, 255} };
+    TextRun text = { .byte_len = 9 };
+    g_text_ok = true;
+    g_text_device_lost = false;
+    g_text_total_quads = g_text_band0 = 0;
+    g_acquire_rc = VK_SUCCESS;
+    for (int pass = 0; pass < 2; pass++) {
+        BloodAndroidRenderer r;
+        init_renderer(&r);
+        blood_vk_set_images(&r, &store);
+        memset(g_vb_storage, 0, sizeof(g_vb_storage));
+        g_cmd_draw_calls = 0;
+        CHECK(blood_vk_present(&r, &q, 1, tri, 2, &icon, 1, &text, 1, (const uint8_t *)"star.fill", 9,
+                               lines, 2, &image, 1, &clip, 1, false));
+        CHECK(g_cmd_draw_calls == 5 && saw_icon);
+        CHECK(draw_first[0] == 0 && draw_first[1] == 1 && draw_first[2] == 3);
+        CHECK(draw_first[3] == 4 && draw_first[4] == 2 && draw_vertices[1] == 3 && draw_vertices[4] == 3);
+        CHECK(*(uint8_t *)g_vb_storage[0] == (pass ? 4 : 250));
+        VkQuadGpu *g = g_vb_storage[0] + 1;
+        CHECK(g[0].meta[0] == 0);
+        CHECK(g[1].meta[0] == VK_TRI && g[1].radii[1] == 20 && g[1].shadow[3] == 1);
+        CHECK(g[3].meta[0] == VK_IMAGE && g[3].radii[0] == 0.25f && g[3].fill[3] == 1);
+        CHECK(g[3].clip_radii[3] == 6 && g[4].clip_radii[1] == 4);
+        CHECK(g[4].meta[0] == VK_STROKE && g[4].shadow[0] == 120 && g[4].shadow[1] == 2);
+        CHECK(android_image_put(&store, 1, rgba, 4, 1, 1) == 1);
+        vk_upload_images(&r.frames[0], &store);
+        CHECK(*(uint8_t *)g_vb_storage[0] == 4);
+        free(r.quad_scratch);
+    }
+    CHECK(android_image_release(&store, 1) && !android_image_release(&store, 1));
+    CHECK(!store.bytes);
+    for (uint32_t i = 1; i <= ANDROID_IMAGE_SLOTS; i++) CHECK(android_image_put(&store, 0, rgba, 4, 1, 1) == i);
+    CHECK(!android_image_put(&store, 0, rgba, 4, 1, 1));
+    for (uint32_t i = 1; i <= ANDROID_IMAGE_SLOTS; i++) CHECK(android_image_release(&store, i));
+    printf("vulkan_android_test[scene]: ok\n");
+    return 0;
+}
+
 int main(void) {
-    return run_renderer_tests();
+    if (run_renderer_tests()) return 1;
+    return run_scene_tests();
 }
 
 #else
-#error "define TEST_VK_TEXT or TEST_VK_RENDERER"
+#error "define TEST_ANDROID_TEXT, TEST_VK_TEXT, or TEST_VK_RENDERER"
 #endif

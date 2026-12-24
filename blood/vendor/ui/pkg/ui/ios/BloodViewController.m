@@ -5,10 +5,16 @@
 
 // HostEvent on the wire: points in sixteenths, time in monotonic ns.
 enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key };
-enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4 };
+// ui.ios.EV_SELECT: UTF-16 selection ends in a and b.
+enum { Select = 256 };
+// Bit 3 (8) is reserved for host key-handled replies.
+enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16 };
 
 @interface BloodSurface : UIView <UITextFieldDelegate>
 @property(nonatomic) uint64_t handle;
+@property(nonatomic) uint64_t field, mirrored;
+@property(nonatomic, copy) NSString *fieldText;
+@property(nonatomic) NSRange fieldSelection;
 @property(nonatomic) UiMetal *renderer;
 @property(nonatomic) NSURL *snapshotURL;
 @property(nonatomic) CADisplayLink *link;
@@ -17,7 +23,7 @@ enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4 };
 @property(nonatomic) NSDictionary<NSNumber *, UIAccessibilityElement *> *elements;
 @property(nonatomic, weak) UITouch *finger;
 @property(nonatomic) CGPoint origin, previous;
-@property(nonatomic) BOOL dragging, suspended, retry, inFlight;
+@property(nonatomic) BOOL dragging, controlDrag, wantsKeyboard, mirroring, suspended, retry, inFlight;
 @property(nonatomic) CGSize size;
 @property(nonatomic) CGFloat scale;
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text;
@@ -125,6 +131,19 @@ uint64_t blood_ui_a11y_update(uint64_t h, const UiA11yNode *nodes, uint64_t coun
     BloodSurface *s = surface(h);
     // ui.ios.Surface.frame submits the full clipped visible() snapshot, so removed IDs are already absent from nodes.
     if (!s || count > UINT32_MAX || (count && !nodes) || (removedCount && !removed) || (n && !p)) return 0;
+    // Focused single-line editor sync: a lone zero-area TextField pushed after visible(), never exposed to VoiceOver.
+    BOOL editor = count == 1 && nodes[0].role == UI_A11Y_ROLE_TEXT_FIELD && nodes[0].w == 0.0f && nodes[0].h == 0.0f;
+    if (editor) {
+        s.field = nodes[0].id;
+        s.fieldText = nodes[0].value_len ? (span(p, n, nodes[0].value_at, nodes[0].value_len) ?: @"") : @"";
+        uint32_t lo = nodes[0].pos_in_set;
+        uint32_t hi = nodes[0].set_size >= lo ? nodes[0].set_size : lo;
+        s.fieldSelection = NSMakeRange(lo, hi - lo);
+        return 1;
+    }
+    s.field = 0;
+    s.fieldText = nil;
+    s.fieldSelection = NSMakeRange(0, 0);
     NSArray *prevOrdered = s.accessibilityElements;
     BOOL layoutChanged = (prevOrdered == nil && count > 0) || (prevOrdered.count != count);
     NSMutableArray *ordered = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
@@ -164,6 +183,17 @@ uint64_t blood_ui_a11y_announce(uint64_t h, const uint8_t *p, uint64_t n, uint64
         initWithString:msg
             attributes:@{UIAccessibilitySpeechAttributeQueueAnnouncement: @(polite != 0)}];
     UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, attr);
+    return 1;
+}
+
+uint64_t blood_ui_set_ime_cursor(uint64_t h, const UiImeCursor *cursor, uint64_t count) {
+    BloodSurface *s = surface(h);
+    if (!s || count != 1 || !cursor) return 0;
+    if (cursor->active) {
+        uint32_t lo = cursor->sel_start;
+        uint32_t hi = cursor->sel_end >= lo ? cursor->sel_end : lo;
+        s.fieldSelection = NSMakeRange(lo, hi - lo);
+    }
     return 1;
 }
 
@@ -210,6 +240,8 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 - (void)suspend:(NSNotification *)notification {
     (void)notification;
     _finger = nil;
+    _controlDrag = NO;
+    _dragging = NO;
     _suspended = YES;
     _link.paused = YES;
 }
@@ -228,6 +260,8 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     if (_suspended || !self.window || size.width < 1 || size.height < 1 || scale <= 0) return;
     if (_handle && _renderer && CGSizeEqualToSize(_size, size) && _scale == scale) return;
     _finger = nil;
+    _controlDrag = NO;
+    _dragging = NO;
     if (!_handle) {
         NSData *data = [NSData dataWithContentsOfURL:_snapshotURL];
         _handle = blood_ios_open(data.bytes, data.length);
@@ -249,6 +283,68 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     [self send:_retry ? Resize : Tick mods:0 a:fixed(_size.width) b:fixed(_size.height) text:nil];
 }
 
+- (NSRange)selection {
+    NSString *current = _input.text ?: @"";
+    UITextRange *r = _input.selectedTextRange;
+    if (!r) return NSMakeRange(current.length, 0);
+    NSInteger start = [_input offsetFromPosition:_input.beginningOfDocument toPosition:r.start];
+    NSInteger len = [_input offsetFromPosition:r.start toPosition:r.end];
+    if (start < 0) start = 0;
+    if (len < 0) len = 0;
+    NSUInteger uStart = MIN((NSUInteger)start, current.length);
+    NSUInteger uLen = MIN((NSUInteger)len, current.length - uStart);
+    return NSMakeRange(uStart, uLen);
+}
+
+// Mirrors Blood's focused field text and selection into the hidden UITextField.
+- (void)mirror:(BOOL)edited {
+    if (!_fieldText) return;
+    BOOL switched = _mirrored != _field;
+    if (!switched && _input.markedTextRange) return;
+    NSString *current = _input.text ?: @"";
+    NSRange at = _fieldSelection;
+    if (edited && !switched) {
+        // Keep UIKit's caret after an edit; if the app filtered the text, preserve distance from the end.
+        at = [self selection];
+        if (![current isEqualToString:_fieldText]) {
+            NSUInteger tail = current.length >= NSMaxRange(at) ? current.length - NSMaxRange(at) : 0;
+            at = NSMakeRange(_fieldText.length > tail ? _fieldText.length - tail : 0, 0);
+        }
+    }
+    BOOL replaced = switched || ![current isEqualToString:_fieldText];
+    if (replaced) _input.text = _fieldText;
+    _mirrored = _field;
+    NSUInteger n = _fieldText.length;
+    NSUInteger start = MIN(at.location, n);
+    NSUInteger end = MIN(NSMaxRange(at), n);
+    NSRange clamped = NSMakeRange(start, end >= start ? end - start : 0);
+    if (!replaced && NSEqualRanges(clamped, [self selection])) return;
+    UITextPosition *a = [_input positionFromPosition:_input.beginningOfDocument offset:(NSInteger)clamped.location];
+    UITextPosition *b = [_input positionFromPosition:_input.beginningOfDocument offset:(NSInteger)NSMaxRange(clamped)];
+    if (a && b) _input.selectedTextRange = [_input textRangeFromPosition:a toPosition:b];
+}
+
+// Defers opening/closing the software keyboard while a touch is active so
+// keyboardLayoutGuide resizes never cancel an in-flight button press or drag.
+- (void)syncKeyboard:(BOOL)edited {
+    if (_wantsKeyboard) {
+        _mirroring = YES;
+        if (_input.isFirstResponder) {
+            [self mirror:edited];
+        } else if (!_finger) {
+            [self mirror:NO];
+            if ([_input becomeFirstResponder]) [self mirror:NO];
+        }
+        _mirroring = NO;
+    } else if (!_finger && (_input.isFirstResponder || _input.hasText || _mirrored)) {
+        _mirroring = YES;
+        if (_input.isFirstResponder) [_input resignFirstResponder];
+        _input.text = @"";
+        _mirrored = 0;
+        _mirroring = NO;
+    }
+}
+
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text {
     if (_suspended || !_renderer || !_handle || _inFlight || !NSThread.isMainThread) return NO;
     uint64_t handle = _handle;
@@ -263,6 +359,8 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     _inFlight = NO;
     if (blood_last_trap_code()) { NSLog(@"Blood frame failed: %s", blood_last_trap_msg()); _link.paused = YES; return NO; }
     _link.paused = !_retry && !(requests & WantsFrame);
+    if (kind == Down && _finger) _controlDrag = (requests & Dragging) != 0;
+    else if (!_finger) _controlDrag = NO;
     if (requests & Snapshot) {
         NSMutableData *data = [NSMutableData dataWithLength:8192];
         uint64_t n = blood_ios_snapshot(_handle, data.mutableBytes, data.length);
@@ -276,12 +374,8 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
             NSLog(@"Cannot save Blood snapshot: %@", error);
     }
     _editorBytes = requests >> 8;
-    if (requests & WantsKeyboard) {
-        if (!_input.isFirstResponder) [_input becomeFirstResponder];
-    } else if (_input.isFirstResponder || _input.hasText) {
-        if (_input.isFirstResponder) [_input resignFirstResponder];
-        _input.text = @"";
-    }
+    _wantsKeyboard = (requests & WantsKeyboard) != 0;
+    [self syncKeyboard:kind == UI_EV_COMMIT || kind == UI_EV_PREEDIT];
     return YES;
 }
 
@@ -295,11 +389,18 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     (void)event;
     _finger = touches.anyObject;
     _origin = _previous = [_finger locationInView:self];
-    _dragging = NO;
+    _dragging = _controlDrag = NO;
     [self point:Down at:_origin];
 }
 - (void)track:(UITouch *)touch {
     CGPoint p = [touch locationInView:self];
+    if (_controlDrag) {
+        if (!CGPointEqualToPoint(p, _previous)) {
+            _previous = p;
+            [self point:Move at:p];
+        }
+        return;
+    }
     if (!_dragging && hypot(p.x - _origin.x, p.y - _origin.y) > 7) {
         _dragging = YES;
         [self point:UI_EV_BLUR at:_origin];
@@ -317,13 +418,21 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     if (!_finger || ![touches containsObject:_finger]) return;
-    [self track:_finger];
-    if (!_dragging) [self point:Up at:[_finger locationInView:self]];
+    UITouch *touch = _finger;
+    [self track:touch];
+    BOOL wasDragging = _dragging;
     _finger = nil;
+    _controlDrag = NO;
+    _dragging = NO;
+    if (!wasDragging) [self point:Up at:[touch locationInView:self]];
+    else [self syncKeyboard:NO];
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)touches; (void)event;
+    (void)event;
+    if (!_finger || (touches && ![touches containsObject:_finger])) return;
     _finger = nil;
+    _controlDrag = NO;
+    _dragging = NO;
     [self point:UI_EV_BLUR at:_origin];
 }
 - (BOOL)accessibilityScroll:(UIAccessibilityScrollDirection)direction {
@@ -334,14 +443,30 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     UIAccessibilityPostNotification(UIAccessibilityPageScrolledNotification, nil);
     return YES;
 }
+- (void)textFieldDidChangeSelection:(UITextField *)field {
+    if (_mirroring || _inFlight || !_wantsKeyboard || _mirrored != _field || !_fieldText || field.markedTextRange) return;
+    NSString *current = field.text ?: @"";
+    if (![current isEqualToString:_fieldText]) return;
+    NSRange r = [self selection];
+    if (!NSEqualRanges(r, _fieldSelection)) {
+        _fieldSelection = r;
+        [self send:Select mods:0 a:(int32_t)r.location b:(int32_t)NSMaxRange(r) text:nil];
+    }
+}
 - (void)edited:(NSNotification *)notification {
     (void)notification;
-    NSData *text = [_input.text dataUsingEncoding:NSUTF8StringEncoding];
+    if (_mirroring || !_wantsKeyboard) return;
+    NSData *text = [(_input.text ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
     [self send:_input.markedTextRange ? UI_EV_PREEDIT : UI_EV_COMMIT mods:0 a:0 b:0 text:text];
+    [self textFieldDidChangeSelection:_input];
 }
 - (BOOL)textField:(UITextField *)field shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)replacement {
-    NSString *value = [field.text stringByReplacingCharactersInRange:range withString:replacement];
-    return [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= _editorBytes &&
+    NSString *current = field.text ?: @"";
+    if (NSMaxRange(range) > current.length) return NO;
+    NSString *value = [current stringByReplacingCharactersInRange:range withString:replacement];
+    NSUInteger oldBytes = [current lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger newBytes = [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    return (newBytes <= _editorBytes || newBytes < oldBytes) &&
            [value rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound;
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)field {

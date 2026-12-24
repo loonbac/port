@@ -1,4 +1,4 @@
-# `pkg/pty`
+# pty
 
 Cross-platform pseudo-terminal package (`namespace pty`) for spawning interactive child processes
 behind a structurally linear `Pty` handle.

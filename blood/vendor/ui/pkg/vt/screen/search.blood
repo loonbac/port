@@ -243,21 +243,24 @@ priv fn sr_trim_col(cells: [u64], cell_off: u64, limit: u64) -> u64 {
     last
 }
 
-/// Stream one physical row's UTF-8 bytes from `p` through the KMP matcher.
+/// Stream one physical row's UTF-8 bytes from `p` through the KMP matcher, scanning up to
+/// `row_cols` (the effective width, halved on `DECDWL`/`DECDHL` rows) while keeping screen
+/// `cols` for cross-row `SearchMatch.end_col` stride calculations.
 @overflow(wrap)
 priv fn sr_scan_row_page(
     mut st: SearchState,
     p: Page,
     cell_off: u64,
     cols: u64,
+    row_cols: u64,
     used_cols: u64,
     row: u64,
     wrapped: bool,
     mut out: Vec<SearchMatch>,
 ) {
     let cells: [u64] = std.buf.view_of<u64>(p.cells)
-    let lim: u64 = if used_cols < cols { used_cols } else { cols }
-    let last: u64 = if wrapped { cols } else { sr_trim_col(cells, cell_off, lim) }
+    let lim: u64 = if used_cols < row_cols { used_cols } else { row_cols }
+    let last: u64 = if wrapped { row_cols } else { sr_trim_col(cells, cell_off, lim) }
     let first_b: u8 = st.needle.view_of()[0u64]
     let icase: bool = st.icase
     let col: u64 = 0u64
@@ -389,11 +392,13 @@ pub fn search_step(s: Screen, mut state: SearchState, max_rows: u64, mut out: Ve
         if cm_cache_load(mut cache, s.pages, pid) {
             let meta: RowMeta = std.buf.get<RowMeta>(cache.page.meta, rip)
             let continues: bool = meta.is_wrapped() && r + 1u64 < limit
-            sr_scan_row_page(mut state, cache.page, loc.cell_off, s.cols, meta.used_cols.to_u64(), r, continues, mut out)
+            let row_cols: u64 = line_size_effective_cols(s.cols, meta.line_size())
+            sr_scan_row_page(mut state, cache.page, loc.cell_off, s.cols, row_cols, meta.used_cols.to_u64(), r, continues, mut out)
         } else {
             let meta: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
             let continues: bool = meta.is_wrapped() && r + 1u64 < limit
-            sr_scan_row_page(mut state, s.pages.pages[pid], loc.cell_off, s.cols, meta.used_cols.to_u64(), r, continues, mut out)
+            let row_cols: u64 = line_size_effective_cols(s.cols, meta.line_size())
+            sr_scan_row_page(mut state, s.pages.pages[pid], loc.cell_off, s.cols, row_cols, meta.used_cols.to_u64(), r, continues, mut out)
         }
         state.next_row = r + 1u64
         rows_done += 1u64

@@ -283,7 +283,7 @@ if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
 function global:prompt {
     $btOk = $?
     $btCode = $LASTEXITCODE
-    $btExit = if ($btOk) { 0 } elseif ($null -ne $btCode) { $btCode } else { 1 }
+    $btExit = if ($btOk) { 0 } elseif ($null -ne $btCode -and $btCode -ne 0) { $btCode } else { 1 }
     $esc = $script:__blood_term_esc
     $bel = $script:__blood_term_bel
     $out = ""
@@ -292,7 +292,10 @@ function global:prompt {
         $script:__blood_term_cmd_ran = $false
     }
     if ($PWD.Provider.Name -eq "FileSystem") {
-        $out += "${esc}]9;9;$($PWD.ProviderPath)${bel}"
+        $btPath = $PWD.ProviderPath
+        if ($btPath -notmatch '[\x00-\x1f\x7f]') {
+            $out += "${esc}]9;9;${btPath}${bel}"
+        }
     }
     $out += "${esc}]133;A${bel}"
     if (Test-Path function:global:__blood_term_orig_prompt) {

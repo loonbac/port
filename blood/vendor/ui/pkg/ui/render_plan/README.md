@@ -1,4 +1,4 @@
-# `ui.render_plan`
+# ui.render_plan
 
 Pure, zero-FFI ordered, device-independent render pass graph and external texture lease tracker (`namespace ui.render_plan`; `caps: []`). Tracks strictly backward pass dependencies, texture generations, and fences without crossing platform handles into the port.
 

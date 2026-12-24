@@ -1,4 +1,4 @@
-# `ui.authority`
+# ui.authority
 
 Pure, zero-FFI kernel for synchronous control lifetimes, displayed input routes, and request admission (`namespace ui.authority`; `caps: []`). Keeps resident input addresses independent of declaration order and code images across windows and frames.
 

@@ -1,7 +1,25 @@
 /// Only step_host and step_outline can reuse measurements: an arbitrary
 /// TextSystem can return different metrics on every call. The saved rectangle
 /// of each top-level node is the complete incoming constraint for its children.
+/// When that root keeps its size on one axis, an exact 1/64-pt translation
+/// within [-131072, 131072] shifts its descendants in place; non-dyadic or
+/// out-of-range shifts fall back to full axis placement for bit-exact parity.
+/// The save and shift counters are monotonic per slot across cleared sources.
 namespace ui.engine
+
+priv const EXACT_SCALE: f32 = 64.0
+priv const EXACT_LIMIT: f32 = 131072.0
+
+@budget(max_heap_allocs: 0)
+priv fn is_exact_64(v: f32) -> bool {
+    std.f32.is_finite(v)
+        && v >= -EXACT_LIMIT
+        && v <= EXACT_LIMIT
+        && (v * EXACT_SCALE).to_i32().to_f32() == v * EXACT_SCALE
+}
+
+@derive(Copy, Eq)
+priv enum AxisReuse { Miss, Same, Shifted }
 
 struct MemoLayout {
     source: Option<ui.engine.HostText> = .None
@@ -15,6 +33,14 @@ struct MemoLayout {
     line_h: Vec<f32> = []
     lines: u64 = 0
     wraps: u64 = 0
+    exact_x: bool = false
+    exact_y: bool = false
+    max_abs_x: f32 = 0.0
+    max_abs_y: f32 = 0.0
+    /// Monotonic per slot; not reset by `clear_layout_source`.
+    saves: u64 = 0u64
+    /// Per-axis `.Shifted` reuses (a diagonal shift adds 2); monotonic per slot and not reset by `clear_layout_source`.
+    shifts: u64 = 0u64
 }
 
 @derive(Copy)
@@ -90,6 +116,11 @@ priv fn remember_layout_source(mut saved: MemoLayout, src: LayoutSource, d: Decl
     save_column(l.line_h, run, mut saved.line_h)
     saved.lines = 0
     saved.wraps = 0
+    saved.saves = saved.saves.wrapping_add(1u64)
+    let ex = true
+    let ey = true
+    let mx: f32 = 0.0
+    let my: f32 = 0.0
     for i in run.first..run.end {
         if d.text_len[i] > 0 && d.kind[i] is .Text | .Button {
             if !(d.kind[i] is .Text && text_skips_measure(d, d.w[i], d.h[i], i)) {
@@ -99,7 +130,39 @@ priv fn remember_layout_source(mut saved: MemoLayout, src: LayoutSource, d: Decl
                 saved.wraps += 1
             }
         }
+        let r = l.target[i]
+        let pad = d.pad_of(i)
+        let gap = ui.nonneg_f32(d.gap[i])
+        let bw = ui.nonneg_f32(d.styles[d.style[i].to_u64()].border_w)
+        let pl = ui.nonneg_f32(pad.left)
+        let pt = ui.nonneg_f32(pad.top)
+        let pr = ui.nonneg_f32(pad.right)
+        let pb = ui.nonneg_f32(pad.bottom)
+        if !is_exact_64(r.x) || !is_exact_64(r.w) || !is_exact_64(l.nat[i].w)
+            || !is_exact_64(pl) || !is_exact_64(pr) || !is_exact_64(gap)
+            || ((d.kind[i] is ui.engine.Kind.Row { align: _ }) && !(d.justify[i] is ui.Justify.Start))
+            || (d.kind[i] is ui.engine.Kind.Grid { at: _, cols: _ }) {
+            ex = false
+        } else {
+            let bound_x = std.f32.abs(r.x) + std.f32.abs(r.w) + pl + gap
+            if bound_x > EXACT_LIMIT { ex = false } else if bound_x > mx { mx = bound_x }
+        }
+        if !is_exact_64(r.y) || !is_exact_64(r.h) || !is_exact_64(l.nat[i].h)
+            || !is_exact_64(pt) || !is_exact_64(pb) || !is_exact_64(gap) || !is_exact_64(bw)
+            || ((d.kind[i] is ui.engine.Kind.Col { align: _ }) && !(d.justify[i] is ui.Justify.Start))
+            || (d.kind[i] is ui.engine.Kind.Row { align: ui.Align.Baseline })
+            || (d.kind[i] is ui.engine.Kind.List { at: _ })
+            || (d.kind[i] is ui.engine.Kind.Grid { at: _, cols: _ }) {
+            ey = false
+        } else {
+            let bound_y = std.f32.abs(r.y) + std.f32.abs(r.h) + pt + bw + gap
+            if bound_y > EXACT_LIMIT { ey = false } else if bound_y > my { my = bound_y }
+        }
     }
+    saved.exact_x = ex
+    saved.exact_y = ey
+    saved.max_abs_x = mx
+    saved.max_abs_y = my
     set_layout_source(mut saved, src)
 }
 
@@ -128,18 +191,55 @@ fn restore_layout(saved: MemoLayout, d: Decl, run: MemoRun, mut l: Laid) {
 
 /// A parent outside the region assigns each root its incoming rectangle.
 /// A changed vertical constraint does not undo a correct width or wrap.
+/// When a root keeps its saved size along the axis but translates by an exact
+/// 1/64-pt delta within range, each descendant moves by the same delta in
+/// place. Non-dyadic or out-of-range shifts fall back to the normal axis
+/// kernel for bit-exact parity.
 @budget(max_heap_allocs: 0)
-fn same_axis(d: Decl, l: Laid, span: LayoutSpan, saved: MemoLayout, horizontal: bool) -> bool {
+priv fn reuse_axis(d: Decl, span: LayoutSpan, saved: MemoLayout, horizontal: bool, mut l: Laid) -> AxisReuse {
+    if span.end < span.first || span.end - span.first != saved.target.len() { return .Miss }
+    let moved = false
     let i = span.first
     while i < span.end {
+        let rel = i - span.first
         let a = l.target[i]
-        let b = saved.target[i - span.first]
+        let b = saved.target[rel]
         if horizontal {
-            if a.x != b.x || a.w != b.w { return false }
-        } else if a.y != b.y || a.h != b.h { return false }
+            if a.w != b.w { return .Miss }
+            if a.x != b.x {
+                moved = true
+                if !saved.exact_x || !is_exact_64(a.x) || !is_exact_64(b.x) { return .Miss }
+                let dx = a.x - b.x
+                if !is_exact_64(dx) || std.f32.abs(dx) + saved.max_abs_x > EXACT_LIMIT { return .Miss }
+            }
+        } else {
+            if a.h != b.h { return .Miss }
+            if a.y != b.y {
+                moved = true
+                if !saved.exact_y || !is_exact_64(a.y) || !is_exact_64(b.y) { return .Miss }
+                let dy = a.y - b.y
+                if !is_exact_64(dy) || std.f32.abs(dy) + saved.max_abs_y > EXACT_LIMIT { return .Miss }
+            }
+        }
         i = d.end[i].to_u64()
     }
-    true
+    if !moved { return .Same }
+    let i = span.first
+    while i < span.end {
+        let rel = i - span.first
+        let a = l.target[i]
+        let b = saved.target[rel]
+        let delta = if horizontal { a.x - b.x } else { a.y - b.y }
+        if delta != 0.0 {
+            let end = d.end[i].to_u64()
+            for j in (i + 1u64)..end {
+                if horizontal { l.target[j].x = l.target[j].x + delta }
+                else { l.target[j].y = l.target[j].y + delta }
+            }
+        }
+        i = d.end[i].to_u64()
+    }
+    .Shifted
 }
 
 @budget(max_heap_allocs: 0)
@@ -164,9 +264,17 @@ fn place_spans<Msg, T: TextSystem>(mut m: MemoBook<Msg>, d: Decl, vw: f32, vh: f
     for i in 0..n {
         let span = m.spans[i]
         if span.slot is .Some(k) {
-            if same_axis(d, l, span, m.entries[k].layout, true) {
-                l.memo.next = std.num.min<u64>(l.memo.limit, l.memo.next + m.entries[k].layout.wraps)
-                continue
+            match reuse_axis(d, span, m.entries[k].layout, true, mut l) {
+                .Same => {
+                    l.memo.next = std.num.min<u64>(l.memo.limit, l.memo.next + m.entries[k].layout.wraps)
+                    continue
+                }
+                .Shifted => {
+                    m.entries[k].layout.shifts = m.entries[k].layout.shifts.wrapping_add(1u64)
+                    l.memo.next = std.num.min<u64>(l.memo.limit, l.memo.next + m.entries[k].layout.wraps)
+                    continue
+                }
+                .Miss => ()
             }
             // Natural widths never depend on the parent. Restore the
             // unwrapped heights here before wrapping at the new width.
@@ -186,7 +294,14 @@ fn place_spans<Msg, T: TextSystem>(mut m: MemoBook<Msg>, d: Decl, vw: f32, vh: f
     }
     for span in m.spans {
         if span.slot is .Some(k) {
-            if same_axis(d, l, span, m.entries[k].layout, false) { continue }
+            match reuse_axis(d, span, m.entries[k].layout, false, mut l) {
+                .Same => continue
+                .Shifted => {
+                    m.entries[k].layout.shifts = m.entries[k].layout.shifts.wrapping_add(1u64)
+                    continue
+                }
+                .Miss => ()
+            }
             clear_layout_source(mut m.entries[k].layout)
         }
         for i in span.first..span.end { grow_h(d, d.h, i, mut l) }

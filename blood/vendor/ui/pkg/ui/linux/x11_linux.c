@@ -107,6 +107,12 @@ static inline size_t x11_format_wm_class(const char *inst, char buf[512]) {
 static void x11_apply_min_size(LinuxShell *s) {
     uint32_t hints[18];
     x11_pack_size_hints(s->min_w_pt, s->min_h_pt, effective_scale(s), hints);
+    if (s->x11_positioned) {
+        // Preserve explicit placement across minimum-size changes. Static gravity
+        // keeps the client origin fixed when a window manager adds a frame.
+        hints[0] |= (1u << 0) | (1u << 9); // USPosition | PWinGravity
+        hints[17] = XCB_GRAVITY_STATIC;
+    }
     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin,
                         XCB_ATOM_WM_NORMAL_HINTS, XCB_ATOM_WM_SIZE_HINTS, 32u, 18u, hints);
     xcb_flush(s->xcb);
@@ -115,6 +121,35 @@ static void x11_apply_min_size(LinuxShell *s) {
 UI_LINUX_INTERNAL void sync_x11_min_size(LinuxShell *s) {
     if (!s || s->kind != UI_SURFACE_XCB || !s->xcb || !s->xwin) return;
     x11_apply_min_size(s);
+}
+
+UI_LINUX_INTERNAL bool x11_panel_origin(LinuxShell *s, float *xy) {
+    // A window manager can reparent the client; geometry alone is parent-relative.
+    xcb_translate_coordinates_reply_t *tr = xcb_translate_coordinates_reply(
+        s->xcb, xcb_translate_coordinates(s->xcb, s->xwin, s->xroot, 0, 0), NULL);
+    if (!tr || !tr->same_screen) { free(tr); return false; }
+    xy[0] = tr->dst_x / s->scale;
+    xy[1] = tr->dst_y / s->scale;
+    free(tr);
+    return true;
+}
+
+UI_LINUX_INTERNAL bool x11_set_panel_origin(LinuxShell *s, float x, float y) {
+    // Match display metrics: UI zoom changes content size, not screen coordinates.
+    float px = roundf(x * s->scale), py = roundf(y * s->scale);
+    if (!(px >= INT16_MIN && px <= INT16_MAX && py >= INT16_MIN && py <= INT16_MAX)) return false;
+    if (px >= s->xscr_w || py >= s->xscr_h ||
+        px + s->w_pt * effective_scale(s) <= 0 || py + s->h_pt * effective_scale(s) <= 0) return false;
+    if (!s->x11_positioned) {
+        s->x11_positioned = true;
+        x11_apply_min_size(s);
+    }
+    uint32_t values[] = { (uint32_t)(int32_t)px, (uint32_t)(int32_t)py };
+    xcb_void_cookie_t move = xcb_configure_window_checked(s->xcb, s->xwin,
+        XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, values);
+    xcb_generic_error_t *err = xcb_request_check(s->xcb, move);
+    if (err) { free(err); return false; }
+    return !xcb_connection_has_error(s->xcb);
 }
 
 #define X11_CLIP_MAX             (4u * 1024u * 1024u)
@@ -688,6 +723,7 @@ static uint8_t x11_xkb_mod_bit(struct xkb_keymap *map, const char *name) {
 }
 
 static void x11_install_xkb_map(LinuxShell *s, struct xkb_keymap *map, struct xkb_state *nst) {
+    compose_reset(s);
     if (s->xkb_st) xkb_state_unref(s->xkb_st);
     if (s->xkb_map) xkb_keymap_unref(s->xkb_map);
     s->xkb_map = map;
@@ -969,6 +1005,48 @@ static xkb_keysym_t x11_lookup_core_keysym(const LinuxShell *s, xcb_keycode_t de
                                 xkb_keysym_to_lower, xkb_keysym_to_upper, override_out);
 }
 
+static xcb_visualid_t x11_argb_visual(xcb_screen_t *screen) {
+    for (xcb_depth_iterator_t d = xcb_screen_allowed_depths_iterator(screen); d.rem; xcb_depth_next(&d)) {
+        if (d.data->depth != 32) continue;
+        for (xcb_visualtype_iterator_t v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v)) {
+            if (v.data->_class == XCB_VISUAL_CLASS_TRUE_COLOR && v.data->red_mask == 0xff0000 &&
+                v.data->green_mask == 0xff00 && v.data->blue_mask == 0xff) return v.data->visual_id;
+        }
+    }
+    return XCB_NONE;
+}
+
+static bool x11_create_window(LinuxShell *s, xcb_screen_t *scr, uint32_t events, bool override_redirect, xcb_visualid_t argb) {
+    uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+    xcb_create_window_value_list_t attrs = {
+        .background_pixel = argb ? 0 : scr->black_pixel,
+        .border_pixel = 0,
+        .override_redirect = override_redirect,
+        .event_mask = events,
+    };
+    if (override_redirect) mask |= XCB_CW_OVERRIDE_REDIRECT;
+    if (argb) {
+        // A different depth can't inherit the root's border pixmap or colormap.
+        mask |= XCB_CW_BORDER_PIXEL | XCB_CW_COLORMAP;
+        attrs.colormap = xcb_generate_id(s->xcb);
+        xcb_generic_error_t *err = xcb_request_check(s->xcb, xcb_create_colormap_checked(
+            s->xcb, XCB_COLORMAP_ALLOC_NONE, attrs.colormap, scr->root, argb));
+        if (err) { free(err); return false; }
+    }
+    xcb_window_t win = xcb_generate_id(s->xcb);
+    xcb_generic_error_t *err = xcb_request_check(s->xcb, xcb_create_window_aux_checked(
+        s->xcb, argb ? 32 : XCB_COPY_FROM_PARENT, win, scr->root, 0, 0, (uint16_t)s->w_pt, (uint16_t)s->h_pt,
+        0, XCB_WINDOW_CLASS_INPUT_OUTPUT, argb ? argb : scr->root_visual, mask, &attrs));
+    if (err || xcb_connection_has_error(s->xcb)) {
+        free(err);
+        if (attrs.colormap) xcb_free_colormap(s->xcb, attrs.colormap);
+        return false;
+    }
+    s->xwin = win;
+    s->x11_argb_colormap = attrs.colormap;
+    return true;
+}
+
 UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     int screen_num = 0;
     s->xcb = xcb_connect(NULL, &screen_num);
@@ -1003,20 +1081,9 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
         ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION;
     }
     bool override_redirect = s->no_key || s->is_overlay;
-    // XCB value list entries must match ascending numeric order of XCB_CW_* bitmasks:
-    // BACK_PIXEL (1<<1) < OVERRIDE_REDIRECT (1<<9) < EVENT_MASK (1<<11).
-    uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
-    uint32_t vals[3];
-    uint32_t vi = 0;
-    vals[vi++] = scr->black_pixel;
-    if (override_redirect) {
-        mask |= XCB_CW_OVERRIDE_REDIRECT;
-        vals[vi++] = 1u;
-    }
-    vals[vi++] = ev_mask;
-    s->xwin = xcb_generate_id(s->xcb);
-    xcb_create_window(s->xcb, XCB_COPY_FROM_PARENT, s->xwin, scr->root, 0, 0, (uint16_t)s->w_pt, (uint16_t)s->h_pt, 0,
-                      XCB_WINDOW_CLASS_INPUT_OUTPUT, scr->root_visual, mask, vals);
+    xcb_visualid_t argb = s->is_panel ? x11_argb_visual(scr) : XCB_NONE;
+    bool created = argb && x11_create_window(s, scr, ev_mask, override_redirect, argb);
+    if (!created && !x11_create_window(s, scr, ev_mask, override_redirect, XCB_NONE)) return false;
     uint32_t tlen = (uint32_t)strlen(s->title);
     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, tlen, s->title);
     xcb_atom_t net_wm_name = intern(s->xcb, "_NET_WM_NAME");
@@ -1069,7 +1136,26 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     return s->gpu != NULL;
 }
 
-// X11's core modifier mask: Shift 1, Control 4, Mod1 (Alt) 8, Mod4 (Super) 64.
+// Keys and pointers carry the same core state. Only the low byte holds modifiers.
+static uint8_t x11_state_mods(const LinuxShell *s, uint16_t state) {
+    uint8_t mods = (uint8_t)(state & 0xFFu);
+    if (!s->x11_mods_valid || !s->xkb_map) return mods;
+    const uint8_t live[3] = { s->x11_mod_num_lock, s->x11_mod_level3, s->x11_mod_level5 };
+    const uint8_t xkb[3] = { s->x11_xkb_mod_num, s->x11_xkb_mod_level3, s->x11_xkb_mod_level5 };
+    uint8_t lock = x11_effective_lock_mode(s->x11_mods_valid, s->x11_lock_mode, s->x11_has_xkb,
+                                           s->x11_lock_map_empty, s->x11_xkb_shifted_caps_only);
+    return x11_translate_xkb_mods(mods, live, xkb, s->x11_mod_preserve, lock);
+}
+
+// Use the event's snapshot without changing the keyboard state on every motion.
+static uint32_t x11_pointer_mods(const LinuxShell *s, uint16_t state) {
+    uint8_t mods = x11_state_mods(s, state);
+    return ((mods & XCB_MOD_MASK_CONTROL) ? MOD_PRIMARY : 0u)
+         | ((mods & XCB_MOD_MASK_SHIFT) ? MOD_SHIFT : 0u)
+         | ((mods & XCB_MOD_MASK_1) ? MOD_ALT : 0u)
+         | ((mods & XCB_MOD_MASK_4) ? MOD_SUPER : 0u);
+}
+
 UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
     X11ClipState *cs = x11_clip_find(s);
     xcb_generic_event_t *ev;
@@ -1098,14 +1184,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 synthetic, (uint8_t)kp->detail, (uint32_t)kp->time, (uint32_t)XCB_CURRENT_TIME);
             if (!s->no_key && s->xkb_st) {
                 uint32_t eff_group = x11_effective_group(kp->state, s->x11_has_xkb, s->x11_mod_mode_switch);
-                uint8_t xkb_in_mods = (uint8_t)(kp->state & 0xFFu);
-                if (s->x11_mods_valid && s->xkb_map) {
-                    const uint8_t live_m[3] = { s->x11_mod_num_lock, s->x11_mod_level3, s->x11_mod_level5 };
-                    const uint8_t xkb_m[3] = { s->x11_xkb_mod_num, s->x11_xkb_mod_level3, s->x11_xkb_mod_level5 };
-                    uint8_t eff_lock = x11_effective_lock_mode(s->x11_mods_valid, s->x11_lock_mode, s->x11_has_xkb, s->x11_lock_map_empty, s->x11_xkb_shifted_caps_only);
-                    xkb_in_mods = x11_translate_xkb_mods(xkb_in_mods, live_m, xkb_m, s->x11_mod_preserve, eff_lock);
-                }
-                xkb_state_update_mask(s->xkb_st, xkb_in_mods, 0, 0, 0, 0, eff_group);
+                xkb_state_update_mask(s->xkb_st, x11_state_mods(s, kp->state), 0, 0, 0, 0, eff_group);
                 xkb_keysym_t xkb_sym = xkb_state_key_get_one_sym(s->xkb_st, kp->detail);
                 bool core_override = false;
                 xkb_keysym_t core_sym = x11_lookup_core_keysym(s, kp->detail, kp->state, xkb_sym, &core_override);
@@ -1124,6 +1203,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);
         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
             s->x11_has_rel = false;
+            compose_reset(s);
             // A keyboard grab (a menu, a WM drag) or the pointer's own focus moves no window focus.
             const xcb_focus_in_event_t *fe = (const xcb_focus_in_event_t *)ev;
             if (!s->no_key && fe->mode == XCB_NOTIFY_MODE_NORMAL && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
@@ -1132,15 +1212,18 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         } else if (type == XCB_MOTION_NOTIFY) {
             if (!s->ignores_mouse) {
                 const xcb_motion_notify_event_t *mn = (const xcb_motion_notify_event_t *)ev;
-                push_point(s, EV_MOVE, mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
+                push_point(s, EV_MOVE, x11_pointer_mods(s, mn->state),
+                           mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
             }
         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
             if (!s->ignores_mouse) {
                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
                 if (bp->detail == 1) {
-                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state),
+                               bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
-                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
+                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = x11_pointer_mods(s, bp->state),
+                                                 .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
                 }
             }
         } else if (type == XCB_SELECTION_CLEAR) {
@@ -1409,22 +1492,17 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
     if (s->xcb) {
         if (s->xwin) { xcb_destroy_window(s->xcb, s->xwin); s->xwin = 0; }
+        if (s->x11_argb_colormap) xcb_free_colormap(s->xcb, s->x11_argb_colormap);
         xcb_disconnect(s->xcb);
         s->xcb = NULL;
     }
 }
 
-UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, int timeout) {
-    struct pollfd pfds[2] = {
-        { .fd = xcb_get_file_descriptor(s->xcb), .events = POLLIN },
-        { .fd = s->wake_fds[0], .events = POLLIN },
-    };
-    nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
+UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, uint64_t host, int timeout) {
+    struct pollfd display = { .fd = xcb_get_file_descriptor(s->xcb), .events = POLLIN };
     // A closed X server hangs its connection up and never sends another event.
-    if (poll(pfds, nfds, timeout) > 0) {
-        if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
-        if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) shell_die(s);
-    }
+    if (ui_linux_poll_fds(s, host, &display, timeout) > 0 &&
+        (display.revents & (POLLHUP | POLLERR | POLLNVAL))) shell_die(s);
 }
 
 UI_LINUX_INTERNAL void x11_set_visible(LinuxShell *s) {

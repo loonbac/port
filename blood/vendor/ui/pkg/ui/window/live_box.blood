@@ -68,7 +68,7 @@ fn live_bindings_ok(d: ui.engine.Decl, s: ui.engine.Shown) -> bool {
         if i < next || i >= d.len() || i >= s.id.len() || item.node >= s.exiting_from { return false }
         if d.id[i] != s.id[i] || d.kind[i] != s.kind[i] || !ui.engine.live_group(s.kind[i]) { return false }
         let st = s.style[i]
-        if st.vibrancy || st.gradient is .Some(_) || st.glass != .Flat || st.glass_rim is .Some(_) || st.frost != 0.0 {
+        if st.vibrancy || st.gradient is .Some(_) || is_glass_style(st) || st.frost != 0.0 {
             return false
         }
         if !ui.paint_bounds_ok(s.presented[i]) || !ui.paint_bounds_ok(s.clip[i]) || !(s.alpha[i] >= 0.0 && s.alpha[i] <= 1.0) {

@@ -178,7 +178,7 @@ fn field_run_text(mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>, text: str,
     let at = bytes.len()
     for i in 0..text.len { bytes.push(text.byte(i)) }
     fb.runs.push(ui.engine.text_run(r, clip, at.to_u32(), text.len.to_u32(), font.size, font.face, 0,
-        ui.linear_to_srgb_u8(ink.r), ui.linear_to_srgb_u8(ink.g), ui.linear_to_srgb_u8(ink.b), (ui.clamp01(ink.a) * 255.0 + 0.5).to_u8()))
+        ui.linear_to_srgb_u8(ink.r), ui.linear_to_srgb_u8(ink.g), ui.linear_to_srgb_u8(ink.b), ui.engine.alpha_u8(ink.a)))
 }
 
 /// Bound draw-time work and glyph-atlas usage even if a pasted line is

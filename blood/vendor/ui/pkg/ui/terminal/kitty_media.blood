@@ -100,7 +100,7 @@ pub struct ResolvedKittyDraw {
 }
 
 /// One custom glyph texture requested by the renderer for the current frame.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct WantGlyphTex {
     cp: u32,
     fg: Srgb,
@@ -297,7 +297,7 @@ pub fn MediaSnapshot.clone_glyph_entries(term: vt.Terminal, mut out: MediaSnapsh
         out.glyph_entries.push(km_clone_glyph_entry(term.sink.glyphs.entries[i]))
         i += 1u64
     }
-    km_sort_glyph_entries(mut out.glyph_entries)
+    out.glyph_entries.sort_unstable_by { a, b => a.cp.cmp(b.cp) }
     out.needs_sync = true
 }
 
@@ -710,7 +710,9 @@ pub fn resolve_kitty_snapshot(
         }
     }
 
-    km_sort_draws(mut out.draws)
+    out.draws.sort_unstable_by { a, b =>
+        a.z_index.cmp(b.z_index).then(a.key_a.cmp(b.key_a)).then(a.key_b.cmp(b.key_b)).then(a.seq.cmp(b.seq))
+    }
     if rev_changed || had_draws || out.draws.len() > 0u64 {
         out.needs_sync = true
     }
@@ -2496,44 +2498,9 @@ priv fn km_clip_draw(
     })
 }
 
-@inline(always)
-priv fn km_idx_before(a: KmIdxEntry, b: KmIdxEntry) -> bool {
-    if a.k1 != b.k1 { return a.k1 < b.k1 }
-    if a.k2 != b.k2 { return a.k2 < b.k2 }
-    a.idx < b.idx
-}
-
-priv fn km_idx_sift_down(mut entries: Vec<KmIdxEntry>, start: u64, end: u64) {
-    let root: u64 = start
-    while root * 2u64 + 1u64 < end {
-        let child: u64 = root * 2u64 + 1u64
-        let pick: u64 = if km_idx_before(entries[root], entries[child]) { child } else { root }
-        if child + 1u64 < end && km_idx_before(entries[pick], entries[child + 1u64]) {
-            pick = child + 1u64
-        }
-        if pick == root {
-            return
-        }
-        entries.swap(root, pick)
-        root = pick
-    }
-}
-
 priv fn km_sort_idx(mut entries: Vec<KmIdxEntry>) {
-    let n: u64 = entries.len()
-    if n < 2u64 {
-        return
-    }
-    let start: u64 = n / 2u64
-    while start > 0u64 {
-        start -= 1u64
-        km_idx_sift_down(mut entries, start, n)
-    }
-    let end: u64 = n
-    while end > 1u64 {
-        end -= 1u64
-        entries.swap(0u64, end)
-        km_idx_sift_down(mut entries, 0u64, end)
+    entries.sort_unstable_by { a, b =>
+        a.k1.cmp(b.k1).then(a.k2.cmp(b.k2)).then(a.idx.cmp(b.idx))
     }
 }
 
@@ -2960,71 +2927,6 @@ priv fn km_emit_virtual_run(
     })
 }
 
-priv fn km_draw_before(a: ResolvedKittyDraw, b: ResolvedKittyDraw) -> bool {
-    if a.z_index != b.z_index { return a.z_index < b.z_index }
-    if a.key_a != b.key_a { return a.key_a < b.key_a }
-    if a.key_b != b.key_b { return a.key_b < b.key_b }
-    a.seq < b.seq
-}
-
-priv fn km_draw_sift_down(mut draws: Vec<ResolvedKittyDraw>, start: u64, end: u64) {
-    let root: u64 = start
-    while root * 2u64 + 1u64 < end {
-        let child: u64 = root * 2u64 + 1u64
-        let pick: u64 = if km_draw_before(draws[root], draws[child]) { child } else { root }
-        if child + 1u64 < end && km_draw_before(draws[pick], draws[child + 1u64]) {
-            pick = child + 1u64
-        }
-        if pick == root {
-            return
-        }
-        draws.swap(root, pick)
-        root = pick
-    }
-}
-
-/// In-place O(D log D) heapsort over `draws` (total order via `(z_index, key_a, key_b, seq)`).
-priv fn km_sort_draws(mut draws: Vec<ResolvedKittyDraw>) {
-    let n: u64 = draws.len()
-    if n < 2u64 {
-        return
-    }
-    let start: u64 = n / 2u64
-    while start > 0u64 {
-        start -= 1u64
-        km_draw_sift_down(mut draws, start, n)
-    }
-    let end: u64 = n
-    while end > 1u64 {
-        end -= 1u64
-        draws.swap(0u64, end)
-        km_draw_sift_down(mut draws, 0u64, end)
-    }
-}
-
-@inline(always)
-priv fn km_span_before(a: KmVirtSpan, b: KmVirtSpan) -> bool {
-    if a.row != b.row { return a.row < b.row }
-    if a.col_start != b.col_start { return a.col_start < b.col_start }
-    a.col_end < b.col_end
-}
-
-priv fn km_span_sift_down(mut spans: Vec<KmVirtSpan>, start: u64, end: u64) {
-    let root: u64 = start
-    while root * 2u64 + 1u64 < end {
-        let child: u64 = root * 2u64 + 1u64
-        let pick: u64 = if km_span_before(spans[root], spans[child]) { child } else { root }
-        if child + 1u64 < end && km_span_before(spans[pick], spans[child + 1u64]) {
-            pick = child + 1u64
-        }
-        if pick == root {
-            return
-        }
-        spans.swap(root, pick)
-        root = pick
-    }
-}
-
 priv fn km_build_virtual_spans(runs: [vt.KittyVirtualRun], vp_rows: u64, mut out: Vec<KmVirtSpan>) {
     out.clear()
     let i: u64 = 0u64
@@ -3045,16 +2947,8 @@ priv fn km_build_virtual_spans(runs: [vt.KittyVirtualRun], vp_rows: u64, mut out
     if n < 2u64 {
         return
     }
-    let start: u64 = n / 2u64
-    while start > 0u64 {
-        start -= 1u64
-        km_span_sift_down(mut out, start, n)
-    }
-    let end: u64 = n
-    while end > 1u64 {
-        end -= 1u64
-        out.swap(0u64, end)
-        km_span_sift_down(mut out, 0u64, end)
+    out.sort_unstable_by { a, b =>
+        a.row.cmp(b.row).then(a.col_start.cmp(b.col_start)).then(a.col_end.cmp(b.col_end))
     }
     // Coalesce overlapping or adjacent spans on the same row so binary search needs one check.
     let w: u64 = 0u64
@@ -3076,77 +2970,17 @@ priv fn km_build_virtual_spans(runs: [vt.KittyVirtualRun], vp_rows: u64, mut out
     }
 }
 
-priv fn km_glyph_sift_down(mut entries: Vec<vt.GlyphEntry>, start: u64, end: u64) {
-    let root: u64 = start
-    while root * 2u64 + 1u64 < end {
-        let child: u64 = root * 2u64 + 1u64
-        let pick: u64 = if entries[root].cp < entries[child].cp { child } else { root }
-        if child + 1u64 < end && entries[pick].cp < entries[child + 1u64].cp {
-            pick = child + 1u64
-        }
-        if pick == root {
-            return
-        }
-        entries.swap(root, pick)
-        root = pick
-    }
-}
-
-priv fn km_sort_glyph_entries(mut entries: Vec<vt.GlyphEntry>) {
-    let n: u64 = entries.len()
-    if n < 2u64 {
-        return
-    }
-    let start: u64 = n / 2u64
-    while start > 0u64 {
-        start -= 1u64
-        km_glyph_sift_down(mut entries, start, n)
-    }
-    let end: u64 = n
-    while end > 1u64 {
-        end -= 1u64
-        entries.swap(0u64, end)
-        km_glyph_sift_down(mut entries, 0u64, end)
-    }
-}
-
-@inline(always)
-priv fn km_key_before(a: MediaTexKey, b: MediaTexKey) -> bool {
+priv fn MediaTexKey.cmp(a: MediaTexKey, b: MediaTexKey) -> Ordering {
     let ka: u8 = if a.kind is .Kitty { 0u8 } else { 1u8 }
     let kb: u8 = if b.kind is .Kitty { 0u8 } else { 1u8 }
-    if ka != kb { return ka < kb }
-    if a.id != b.id { return a.id < b.id }
-    if a.frame != b.frame { return a.frame < b.frame }
-    if a.sx != b.sx { return a.sx < b.sx }
-    if a.sy != b.sy { return a.sy < b.sy }
-    if a.sw != b.sw { return a.sw < b.sw }
-    if a.sh != b.sh { return a.sh < b.sh }
-    a.rev < b.rev
-}
-
-@inline(always)
-priv fn km_want_order_before(want: [WantGlyphTex], ia: u64, ib: u64) -> bool {
-    if want[ia].tex_key != want[ib].tex_key {
-        km_key_before(want[ia].tex_key, want[ib].tex_key)
-    } else {
-        ia < ib
-    }
-}
-
-priv fn km_want_sift_down(want: [WantGlyphTex], mut order: Vec<u64>, start: u64, end: u64) {
-    let root: u64 = start
-    while root * 2u64 + 1u64 < end {
-        let child: u64 = root * 2u64 + 1u64
-        let pick: u64 = if km_want_order_before(want, order[root], order[child]) { child } else { root }
-        if child + 1u64 < end && km_want_order_before(want, order[pick], order[child + 1u64]) {
-            pick = child + 1u64
-        }
-        if pick == root {
-            return
-        }
-        order.swap(root, pick)
-        root = pick
-    }
+    ka.cmp(kb)
+        .then(a.id.cmp(b.id))
+        .then(a.frame.cmp(b.frame))
+        .then(a.sx.cmp(b.sx))
+        .then(a.sy.cmp(b.sy))
+        .then(a.sw.cmp(b.sw))
+        .then(a.sh.cmp(b.sh))
+        .then(a.rev.cmp(b.rev))
 }
 
 /// Deduplicates `out` by `tex_key` in O(W log W), preserving first-seen order.
@@ -3161,16 +2995,8 @@ pub fn km_dedup_want_glyphs(mut out: Vec<WantGlyphTex>) {
         order.push(i)
         i += 1u64
     }
-    let start: u64 = n / 2u64
-    while start > 0u64 {
-        start -= 1u64
-        km_want_sift_down(out.view_of(), mut order, start, n)
-    }
-    let end: u64 = n
-    while end > 1u64 {
-        end -= 1u64
-        order.swap(0u64, end)
-        km_want_sift_down(out.view_of(), mut order, 0u64, end)
+    order.sort_unstable_by { ia, ib =>
+        out[ia].tex_key.cmp(out[ib].tex_key).then(ia.cmp(ib))
     }
     let keep: Vec<bool> = Vec.filled<bool>(n, false)
     keep[order[0u64]] = true

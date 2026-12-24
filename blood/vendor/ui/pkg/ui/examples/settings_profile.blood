@@ -24,36 +24,36 @@ fn card(mut v: ui.View<u64>, radius: f32) -> ui.StyleId {
     v.style(ui.Style { radius, bg: .Some(ui.Color { r: 0.3, g: 0.4, b: 0.8, a: 0.75 }) })
 }
 
-impl ui.App<u64> for Scene {
-    fn draw(s: Scene, mut v: ui.View<u64>) {
-        v.col("root", ui.Box {}, |mut v| {
-            v.row("header", ui.Box { h: .Fixed(48.0) }, |mut v| {
-                for j in 0..34u64 {
-                    let col_st = card(mut v, 6.0)
-                    v.col(s.headings[j], ui.Box { style: col_st, w: .Fixed(28.0), h: .Fill }, |mut v| {
-                        if j < 19 {
-                            let tag_st = v.style(ui.Style { font: ui.Font.sized(11.0, 0) })
-                            v.text_box("tag", s.headings[j], .Fill, .Fixed(18.0), tag_st)
-                        }
-                        if j < 21 {
-                            v.spacer("a", .Fill, .Fixed(2.0))
-                            v.spacer("b", .Fill, .Fixed(2.0))
-                        }
-                    })
-                }
-            })
-            v.scroll("feed", ui.Box.fill(), |mut v| {
-                if s.memo && s.rows.len() > TOGGLE_ROW {
-                    v.memo("above", 0, |mut v| { settings_rows(s, 0, TOGGLE_ROW, mut v) })
-                    settings_rows(s, TOGGLE_ROW, TOGGLE_ROW + 1, mut v)
-                    v.memo("below", 0, |mut v| { settings_rows(s, TOGGLE_ROW + 1, s.rows.len(), mut v) })
-                } else { settings_rows(s, 0, s.rows.len(), mut v) }
-            })
+priv fn scene_draw(s: Scene, mut v: ui.View<u64>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.row("header", ui.Box { h: .Fixed(48.0) }, |mut v| {
+            for j in 0..34u64 {
+                let col_st = card(mut v, 6.0)
+                v.col(s.headings[j], ui.Box { style: col_st, w: .Fixed(28.0), h: .Fill }, |mut v| {
+                    if j < 19 {
+                        let tag_st = v.style(ui.Style { font: ui.Font.sized(11.0, 0) })
+                        v.text_box("tag", s.headings[j], .Fill, .Fixed(18.0), tag_st)
+                    }
+                    if j < 21 {
+                        v.spacer("a", .Fill, .Fixed(2.0))
+                        v.spacer("b", .Fill, .Fixed(2.0))
+                    }
+                })
+            }
         })
-    }
-    fn on(mut s: Scene, msg: u64, mut _cmds: ui.Cmds<u64>) {
-        if msg == TOGGLE_ROW { s.checked = !s.checked }
-    }
+        v.scroll("feed", ui.Box.fill(), |mut v| {
+            if s.memo && s.rows.len() > TOGGLE_ROW {
+                if v.begin_memo("above", 0) is .Some(g) { settings_rows(s, 0, TOGGLE_ROW, mut v); v.end_memo(move g) }
+                settings_rows(s, TOGGLE_ROW, TOGGLE_ROW + 1, mut v)
+                if v.begin_memo("below", 0) is .Some(g) { settings_rows(s, TOGGLE_ROW + 1, s.rows.len(), mut v); v.end_memo(move g) }
+            } else { settings_rows(s, 0, s.rows.len(), mut v) }
+        })
+    })
+}
+
+priv fn scene_on(mut s: Scene, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    if msg == TOGGLE_ROW { s.checked = !s.checked }
+    cmds
 }
 
 fn settings_rows(s: Scene, first: u64, end: u64, mut v: ui.View<u64>) {
@@ -103,7 +103,7 @@ fn measure(n: u64, profile: bool) -> (u64, u64) needs { ui.WindowHost, std.sys.S
     assert sh.is_open()
     let text = sh.host_text()
     w.prefer(.Instant)
-    let open = w.step_host(app, mut sh)
+    let open = w.step_host_with(app, mut sh, scene_draw)
     assert w.slab.v.decl.len() == count
     let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), open, false)
     let laid = ui.engine.Laid.new(count + 16)
@@ -123,10 +123,10 @@ fn measure(n: u64, profile: bool) -> (u64, u64) needs { ui.WindowHost, std.sys.S
         if i == warmup { before = std.perf.heap_allocs() }
         let start = std.perf.now_ns()
         w.pending = .Rebuild(.Msg)
-        let _ = w.step_host(app, mut sh)
+        let _ = w.step_host_with(app, mut sh, scene_draw)
         let a = std.perf.now_ns()
         v.begin()
-        ui.App.draw(app, mut v)
+        scene_draw(app, mut v)
         v.finish_build()
         let b = std.perf.now_ns()
         // Alternate the order to give both paths the freshly read declaration.
@@ -209,9 +209,9 @@ fn check_edge(runs: Vec<ui.engine.TextRun>, bytes: [u8], row: Setting) {
 fn activate(mut w: ui.Scene<u64>, mut app: Scene, mut sh: ui.Window) needs { ui.WindowHost } {
     let old = app.checked
     let id = ui.key("root").child("feed").index(TOGGLE_ROW).child("toggle").child("hit")
-    w.input(mut app, .Activate(id))
+    w.input_with(mut app, .Activate(id), scene_draw, scene_on)
     assert old != app.checked
-    assert w.step_host(app, mut sh) == .Rebuild(.Msg)
+    assert w.step_host_with(app, mut sh, scene_draw) == .Rebuild(.Msg)
 }
 
 @budget(max_heap_allocs: 0)
@@ -234,7 +234,7 @@ fn sparse64(memo: bool, samples: u64) -> (u64, u64) needs { ui.WindowHost, std.s
     defer sh.close()
     assert sh.is_open()
     w.prefer(.Instant)
-    let _ = w.step_host(app, mut sh)
+    let _ = w.step_host_with(app, mut sh, scene_draw)
     for _ in 0..8u64 { activate(mut w, mut app, mut sh) }
     let times = Vec.with_capacity<u64>(samples)
     let before = std.perf.heap_allocs()

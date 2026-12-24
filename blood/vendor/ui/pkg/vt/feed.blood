@@ -177,6 +177,17 @@ priv fn feed_dcs_hook(mut p: Parser, mut sink: TermSink, final_b: u8) {
             sink.push_event(.TmuxControl(.Enter))
             p.state = .DcsPassthrough
         },
+        .Sixel => {
+            if sink.kitty.max_bytes == 0u64 {
+                p.dcs_kind = .Ignore
+                p.state = .DcsIgnore
+            } else {
+                p.dcs_kind = .Sixel
+                p.str_buf.clear()
+                p.str_overflow = false
+                p.state = .DcsPassthrough
+            }
+        },
     }
 }
 
@@ -203,12 +214,20 @@ priv fn feed_dcs_passthrough(mut p: Parser, mut sink: TermSink, b: u8) {
             p.str_push(b, DCS_MAX_BYTES)
         }
     } else if b >= 0x20u8 && b != 0x7Fu8 {
-        p.str_push(b, DCS_MAX_BYTES)
+        let limit: u64 = if p.dcs_kind is .Sixel { MAX_SIXEL_DCS_BYTES } else { DCS_MAX_BYTES }
+        p.str_push(b, limit)
     }
 }
 
 @cold
-priv fn feed_dcs_esc_active(s: Screen, modes: Modes, mut p: Parser, mut sink: TermSink, terminated: bool) {
+priv fn feed_dcs_esc_active(
+    mut s: Screen,
+    modes: Modes,
+    mut p: Parser,
+    mut sink: TermSink,
+    pixel_size: Option<PixelSize>,
+    terminated: bool,
+) {
     if terminated && !p.str_overflow {
         match p.dcs_kind {
             .Ignore => {},
@@ -244,6 +263,9 @@ priv fn feed_dcs_esc_active(s: Screen, modes: Modes, mut p: Parser, mut sink: Te
                 if !p.tmux_exited {
                     sink.push_event(.TmuxControl(.Exit("")))
                 }
+            },
+            .Sixel => {
+                feed_dispatch_sixel_dcs(mut s, modes, p.csi, mut sink, pixel_size, p.str_buf.view_of())
             },
         }
     } else if (p.dcs_kind is .TmuxControl) && !p.tmux_exited {
@@ -300,6 +322,94 @@ priv fn feed_apply_kitty_result(
 }
 
 @cold
+priv fn feed_graphics_anchor(
+    s: Screen,
+    modes: Modes,
+    mut sink: TermSink,
+    anchor_row: u64,
+) -> (bool, u64, RowId, GridSize) {
+    let alt_screen: bool = modes.screen is .Alternate
+    if !alt_screen && sink.kitty.placement_count() > 0u64 && s.evicted_rows != sink.kitty_last_pruned {
+        sink.kitty.prune_before_abs_row(s.evicted_rows)
+        sink.kitty_last_pruned = s.evicted_rows
+    }
+    let live_row = s.live_abs_row(anchor_row)
+    let abs_row: u64 = if alt_screen {
+        anchor_row
+    } else {
+        wrap_add_u64(s.evicted_rows, live_row)
+    }
+    let row_id = s.row_meta(live_row).row_id()
+    (alt_screen, abs_row, row_id, GridSize { rows: s.rows, cols: s.cols })
+}
+
+/// Decode a terminated DEC Sixel DCS body and store/place it via `KittyGraphicsStore.place_rgba`.
+/// When `modes.sixel_display` (`DECSDM`, `CSI ? 80 h`) is set, anchors at the active screen's
+/// top-left `(0, 0)` without scrolling or moving the text cursor. Otherwise applies sixel-scrolling
+/// cursor placement: when `pixel_size` is known, advances down to the text row below the image at
+/// the starting column (scrolling past the full image height, defensively capped at `MAX_SIXEL_DIM`
+/// rows; xterm leaves the cursor on the image's last row); when `pixel_size` is `.None`, the cursor
+/// stays put. `P1` and raster aspect ratios are currently ignored (1:1 pixel ratio).
+@cold
+priv fn feed_dispatch_sixel_dcs(
+    mut s: Screen,
+    modes: Modes,
+    csi: CsiParams,
+    mut sink: TermSink,
+    pixel_size: Option<PixelSize>,
+    payload: [u8],
+) {
+    if payload.len() == 0u64 || sink.kitty.max_bytes == 0u64 { return }
+    let bg_mode: SixelBgMode = if csi.len >= 2u8 {
+        sixel_bg_mode_from_p2(csi.params[1u64])
+    } else {
+        .Opaque
+    }
+    let opts: SixelOptions = SixelOptions { bg_mode, max_bytes: sink.kitty.max_bytes, ..SixelOptions {} }
+    let img: SixelImage = try {
+        sixel_decode(payload, opts)?
+    } catch {
+        SixelTooLarge { .. } => return,
+    }
+    if img.width == 0u32 || img.height == 0u32 { return }
+    let (anchor_row, anchor_col) = if modes.sixel_display {
+        (0u64, 0u32)
+    } else {
+        (s.cursor.row, s.cursor.col.to_u32())
+    }
+    let (alt_screen, abs_row, row_id, grid) = feed_graphics_anchor(s, modes, mut sink, anchor_row)
+    let SixelImage { width, height, aspect_num: _, aspect_den: _, rgba } = move img
+    let res: KittyExecResult = sink.kitty.place_rgba(
+        width,
+        height,
+        move rgba,
+        anchor_col,
+        abs_row,
+        row_id,
+        alt_screen,
+        grid,
+        pixel_size,
+    )
+    let KittyExecResult { reply: _, cursor_dx: _, cursor_dy, dirty } = move res
+    if !modes.sixel_display && cursor_dy > 0u32 && s.rows > 0u64 {
+        let max_down: u64 = MAX_SIXEL_DIM.to_u64()
+        let down: u64 = if cursor_dy.to_u64() > max_down { max_down } else { cursor_dy.to_u64() }
+        let k: u64 = 0u64
+        while k < down {
+            screen_index(mut s, modes)
+            k += 1u64
+        }
+        if s.has_double_width {
+            s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+        }
+        s.cursor.pending_wrap = false
+    }
+    if dirty {
+        s.generation = wrap_add_u64(s.generation, 1u64)
+    }
+}
+
+@cold
 priv fn feed_dispatch_kitty_apc(
     mut s: Screen,
     modes: Modes,
@@ -307,19 +417,7 @@ priv fn feed_dispatch_kitty_apc(
     pixel_size: Option<PixelSize>,
     payload: [u8],
 ) {
-    let alt_screen: bool = modes.screen is .Alternate
-    if !alt_screen && sink.kitty.placement_count() > 0u64 && s.evicted_rows != sink.kitty_last_pruned {
-        sink.kitty.prune_before_abs_row(s.evicted_rows)
-        sink.kitty_last_pruned = s.evicted_rows
-    }
-    let abs_row: u64 = if alt_screen {
-        s.cursor.row
-    } else {
-        wrap_add_u64(s.evicted_rows, s.live_abs_row(s.cursor.row))
-    }
-    let loc: RowLoc = s.cursor_row_loc()
-    let row_id: RowId = std.buf.get<RowMeta>(s.pages.pages[loc.page_id.to_u64()].meta, loc.row_in_page.to_u64()).row_id()
-    let grid: GridSize = GridSize { rows: s.rows, cols: s.cols }
+    let (alt_screen, abs_row, row_id, grid) = feed_graphics_anchor(s, modes, mut sink, s.cursor.row)
     if sink.kitty_allow_external_pause {
         let prep: KgExternalPrep = kg_try_prepare_external(
             sink.kitty,
@@ -670,7 +768,7 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
         },
         .DcsEsc => {
             if !(p.dcs_kind is .Ignore) {
-                feed_dcs_esc_active(s, modes, mut p, mut sink, b == '\\')
+                feed_dcs_esc_active(mut s, modes, mut p, mut sink, pixel_size, b == '\\')
             }
             if b == '\\' {
                 p.state = .Ground

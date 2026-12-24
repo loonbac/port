@@ -114,7 +114,7 @@ priv fn audit_clip_is_full(c: ui.Rect, vp: ui.Rect) -> bool {
 
 @budget(max_heap_allocs: 0)
 priv fn audit_violates(r: ui.Rect, lim: ui.Rect, tol: f32) -> bool {
-    if !rect_finite(r) {
+    if !ui.engine.finite_rect(r) {
         true
     } else if lim.w <= 0.0 || lim.h <= 0.0 {
         false
@@ -138,7 +138,9 @@ fn audit_span_in_bounds(byte_off: u32, byte_len: u32, text_len: u64) -> bool {
 }
 
 /// True when `q` contributes visible pixels. Shadow-only `QUAD_RECT` instances match
-/// `mac/shaders.metal.inc` and require both shadow blur and shadow alpha above threshold.
+/// `mac/shaders.metal.inc` and require both shadow blur and shadow alpha above threshold;
+/// valid custom material slots (`QUAD_MATERIAL_BASE + 1..=MAX_MATERIALS`) count as visible even
+/// when `fill` is transparent because a custom fragment shader may draw procedural pixels.
 @budget(max_heap_allocs: 0)
 priv fn audit_quad_visible(q: ui.engine.QuadInst) -> bool {
     let fill_a = std.simd.f16x4.to_array(q.fill)[3u64].to_f32()
@@ -146,7 +148,8 @@ priv fn audit_quad_visible(q: ui.engine.QuadInst) -> bool {
     let frost_a = std.simd.f16x4.to_array(q.border)[3u64].to_f32()
     let sh = std.simd.f16x4.to_array(q.shadow)
     let shadow_vis = q.kind == ui.engine.QUAD_RECT && sh[0u64].to_f32() > SHADOW_BLUR_EPS && sh[3u64].to_f32() > SHADOW_ALPHA_EPS
-    q.kind != ui.engine.QUAD_VIBRANCY && (fill_a > VISIBLE_ALPHA_EPS || rim_a > VISIBLE_ALPHA_EPS || ((q.flags & ui.engine.QUAD_FROST) != 0u32 && frost_a > VISIBLE_ALPHA_EPS) || shadow_vis)
+    let mat_vis = ui.engine.is_material_kind(q.kind)
+    q.kind != ui.engine.QUAD_VIBRANCY && (fill_a > VISIBLE_ALPHA_EPS || rim_a > VISIBLE_ALPHA_EPS || ((q.flags & ui.engine.QUAD_FROST) != 0u32 && frost_a > VISIBLE_ALPHA_EPS) || shadow_vis || mat_vis)
 }
 
 @budget(max_heap_allocs: 0)
@@ -197,7 +200,7 @@ fn audit_check_fade(
     ix: u64,
     mut out: Vec<ui.AuditWarning>,
 ) {
-    if !rect_finite(band) || !(band.w > 0.0 && band.h > 0.0) || !std.f32.is_finite(scroll_y) {
+    if !ui.engine.finite_rect(band) || !(band.w > 0.0 && band.h > 0.0) || !std.f32.is_finite(scroll_y) {
         return
     }
     let pv = rect_intersect(vis, band)
@@ -248,7 +251,7 @@ priv fn audit_check_box(
     cfg: ui.AuditConfig,
     mut out: Vec<ui.AuditWarning>,
 ) {
-    if !rect_finite(r) || !rect_finite(c) {
+    if !ui.engine.finite_rect(r) || !ui.engine.finite_rect(c) {
         push_indexed_warn(mut out, ui.AuditKind.NonFiniteDraw, prefix, ix, "non-finite draw or clip coordinate", r, cfg.viewport)
         return
     }
@@ -383,9 +386,9 @@ pub fn audit_frame_panes(
             }) else { continue }
             let ov = (tr.align & ALIGN_OVERLAY) != 0u8
             audit_check_box(r, c, ov, "run", ri, panes, audit_owner_pane(ri, run_pane, panes.len), cfg, mut out)
-            if rect_finite(r) && r.w > 0.0 && r.h > 0.0 && ri < run_advances.len {
+            if ui.engine.finite_rect(r) && r.w > 0.0 && r.h > 0.0 && ri < run_advances.len {
                 let size_pt = tr.size_milli.to_f32() / 16.0
-                let single_line = (tr.align & ui.engine.RUN_TRIM_CAP) != 0u8 || r.h <= size_pt * 2.2
+                let single_line = !ui.engine.text_run_is_wrapped(tr.align, size_pt, r.h)
                 let align_base: u8 = tr.align & ALIGN_MASK
                 let hscroll_input = c.w > 0.0 && r.w > c.w + 4.0
                 let check_overflow = single_line && !hscroll_input && (cfg.check_all_text_runs || align_base != 0u8 || r.w <= 20.0)

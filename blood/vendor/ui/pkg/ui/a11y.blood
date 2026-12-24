@@ -138,6 +138,10 @@ pub fn SemTree.new(cap: u64) -> ui.engine.SemTree {
     }
 }
 
+/// Packed UTF-8 text referenced by the current semantic nodes.
+@inline
+pub fn SemTree.name_bytes(t: ui.engine.SemTree) -> [u8] from { t } { t.bytes.view_of() }
+
 @budget(max_heap_allocs: 0)
 priv fn clear_tree(mut t: ui.engine.SemTree) {
     t.nodes.clear()
@@ -212,6 +216,56 @@ pub struct OverlayBackdrop {
     cover: ui.Rect
 }
 
+/// Exact `f64` axis-aligned clip edges `(x0, y0, x1, y1)` for inner-clip accumulation so
+/// precombining nested clips avoids `f32` width round-trip drift on right/bottom edges.
+@derive(Copy)
+priv struct A11yClipEdges {
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    x1: f64 = 0.0
+    y1: f64 = 0.0
+    empty: bool = false
+}
+
+/// One visible, non-decorative, non-interactive `Kind.Text` node collected during `build` for
+/// linear-time accessible-name derivation, linked under its nearest enclosing pending control.
+@derive(Copy)
+priv struct A11yVisibleText {
+    owner: u32 = ui.NO_NODE
+    text_at: u32 = 0u32
+    text_len: u32 = 0u32
+    next_owned: u32 = ui.NO_NODE
+    edges: A11yClipEdges = A11yClipEdges {}
+}
+
+/// An unnamed clickable button emitted in `build` awaiting derived-label resolution.
+@derive(Copy)
+priv struct A11yPendingName {
+    sem_ix: u32 = 0u32
+    owner_limit: u32 = ui.NO_NODE
+    stack_lo: u32 = 0u32
+    stack_hi: u32 = 0u32
+    own_first: u32 = ui.NO_NODE
+    own_last: u32 = ui.NO_NODE
+    edges: A11yClipEdges = A11yClipEdges {}
+}
+
+/// Active enclosing interactive control boundary pushed during `build`'s pre-order walk.
+@derive(Copy)
+priv struct A11yOwnerFrame {
+    node: u32 = 0u32
+    end: u32 = 0u32
+    pending_ix: u32 = ui.NO_NODE
+}
+
+/// Active enclosing visible `Kind.Stack` boundary pushed during `build`'s pre-order walk.
+@derive(Copy)
+priv struct A11yStackFrame {
+    node: u32 = 0u32
+    end: u32 = 0u32
+    text_start: u64 = 0u64
+}
+
 /// The window's accessibility tree: this frame's (`curr`) and the last committed one's
 /// (`was`), the update between them, the focus and VoiceOver cursor the adapter was last told,
 /// and how many frames built and diffed a tree. `seat` is empty without lists;
@@ -222,6 +276,10 @@ pub struct Access {
     update: ui.engine.TreeUpdate
     seat: Vec<ui.engine.Seat>
     overlays: Vec<ui.engine.OverlayBackdrop>
+    priv vis_text: Vec<A11yVisibleText>
+    priv pending_names: Vec<A11yPendingName>
+    priv active_owners: Vec<A11yOwnerFrame>
+    priv active_stacks: Vec<A11yStackFrame>
     focus: ui.Id
     voice: ui.Id
     diffs: u64
@@ -241,6 +299,10 @@ pub fn Access.new(cap: u64) -> ui.engine.Access {
         update: ui.engine.TreeUpdate { nodes: Vec.with_capacity<ui.engine.Sem>(cap), removed: Vec.with_capacity<ui.Id>(cap), focus: Option<ui.Id>.None }
         seat: Vec.with_capacity<ui.engine.Seat>(cap)
         overlays: Vec.with_capacity<ui.engine.OverlayBackdrop>(ov_cap)
+        vis_text: Vec.new<A11yVisibleText>()
+        pending_names: Vec.new<A11yPendingName>()
+        active_owners: Vec.new<A11yOwnerFrame>()
+        active_stacks: Vec.new<A11yStackFrame>()
         focus: ui.Id.none()
         voice: ui.Id.none()
         diffs: 0
@@ -348,17 +410,6 @@ fn a11y_inner_clip_rect(shown: ui.engine.Shown, i: u64) -> ui.Rect {
 fn a11y_viewport_open(shown: ui.engine.Shown, i: u64, area: ui.Rect) -> bool {
     let vp = ui.engine.clip_to(area, a11y_inner_clip_rect(shown, i))
     vp.w > 0.0 && vp.h > 0.0
-}
-
-/// Exact `f64` axis-aligned clip edges `(x0, y0, x1, y1)` for inner-clip accumulation so
-/// precombining nested clips avoids `f32` width round-trip drift on right/bottom edges.
-@derive(Copy)
-priv struct A11yClipEdges {
-    x0: f64 = 0.0
-    y0: f64 = 0.0
-    x1: f64 = 0.0
-    y1: f64 = 0.0
-    empty: bool = false
 }
 
 @inline(always)
@@ -699,11 +750,125 @@ fn offscreen_row(decl: Decl, shown: ui.engine.Shown, curr: SemTree, old: Sem) ->
     } else { false }
 }
 
+/// Maximum UTF-8 bytes copied into a single derived accessible label.
+priv const A11Y_DERIVED_LABEL_MAX_BYTES: u64 = 512u64
+/// Guaranteed per-target `Stack`-fallback probe allowance (paired with a linear `2 * decl.len()`
+/// shared pool) so derived naming stays `O(N)` worst case without starving small `Stack`s behind a
+/// large one.
+priv const A11Y_STACK_PROBE_MIN: u64 = 16u64
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn a11y_edges_contains_tol(outer: A11yClipEdges, inner: A11yClipEdges) -> bool {
+    !outer.empty && !inner.empty
+        && inner.x0 >= outer.x0 - 1.0
+        && inner.y0 >= outer.y0 - 1.0
+        && inner.x1 <= outer.x1 + 1.0
+        && inner.y1 <= outer.y1 + 1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn utf8_floor(src: Vec<u8>, from: u64, max_len: u64) -> u64 {
+    let n = max_len
+    while n > 0u64 && from + n < src.len() && (src[from + n] & 0xC0u8) == 0x80u8 {
+        n -= 1u64
+    }
+    n
+}
+
+/// Appends `src[at..at + len]` (space-separated when `wrote > 0`) into `t.bytes` up to
+/// `A11Y_DERIVED_LABEL_MAX_BYTES`, preserving UTF-8 code-point boundaries and skipping empty or
+/// out-of-bounds spans without leaving a trailing space. Returns the updated byte counter,
+/// saturating at `A11Y_DERIVED_LABEL_MAX_BYTES` once no more bytes can fit (callers derive the
+/// emitted slice length from `t.bytes.len() - start`).
+priv fn append_derived_span(mut t: ui.engine.SemTree, src: Vec<u8>, at: u32, len: u32, wrote: u64) -> u64 {
+    if len == 0u32 || wrote >= A11Y_DERIVED_LABEL_MAX_BYTES { return wrote }
+    let from = at.to_u64()
+    let n = len.to_u64()
+    if from + n > src.len() { return wrote }
+    let need_sep: u64 = if wrote > 0u64 { 1u64 } else { 0u64 }
+    if wrote + need_sep >= A11Y_DERIVED_LABEL_MAX_BYTES { return A11Y_DERIVED_LABEL_MAX_BYTES }
+    let rem = A11Y_DERIVED_LABEL_MAX_BYTES - wrote - need_sep
+    let take = if n <= rem { n } else { utf8_floor(src, from, rem) }
+    if take == 0u64 { return if n > rem { A11Y_DERIVED_LABEL_MAX_BYTES } else { wrote } }
+    let before = t.bytes.len()
+    if before > 4294967295u64 - need_sep - take { return A11Y_DERIVED_LABEL_MAX_BYTES }
+    if need_sep == 1u64 { t.bytes.push(32u8) }
+    let (_, copied) = put_text(mut t, src, at, take.to_u32())
+    if copied == 0u32 {
+        t.bytes.truncate(before)
+        return wrote
+    }
+    if n > rem { A11Y_DERIVED_LABEL_MAX_BYTES } else { wrote + need_sep + copied.to_u64() }
+}
+
+/// Resolves derived accessible labels for unnamed clickable buttons recorded during `build`:
+/// first from directly owned visible, non-decorative, non-interactive `Text` descendants whose
+/// visible edges fit within the button's visible edges (`+- 1.0` pt); if none match, from earlier
+/// visible, non-decorative, non-interactive `Text` nodes in the parent `Kind.Stack` (excluding text
+/// owned by the `Stack` itself or by any sibling/nested interactive control inside it) within the
+/// same `+- 1.0` pt bounds, subject to a linear probe budget and UTF-8 byte cap.
+priv fn resolve_pending_names(src: Vec<u8>, n_nodes: u64, mut a: ui.engine.Access) {
+    let n_pending = a.pending_names.len()
+    if n_pending == 0u64 { return }
+    let extra_probes = n_nodes * 2u64
+    let n_text = a.vis_text.len()
+    for p in 0u64..n_pending {
+        let start_u64 = a.curr.bytes.len()
+        if start_u64 > 4294967295u64 { break }
+        let start = start_u64.to_u32()
+        let pn = a.pending_names[p]
+        let wrote: u64 = 0u64
+        let cur = pn.own_first
+        while cur != ui.NO_NODE && cur.to_u64() < n_text && wrote < A11Y_DERIVED_LABEL_MAX_BYTES {
+            let vt = a.vis_text[cur.to_u64()]
+            cur = vt.next_owned
+            if !a11y_edges_contains_tol(pn.edges, vt.edges) { continue }
+            wrote = append_derived_span(mut a.curr, src, vt.text_at, vt.text_len, wrote)
+        }
+        if a.curr.bytes.len() == start_u64 && wrote == 0u64 && pn.owner_limit != ui.NO_NODE {
+            let local_probes = A11Y_STACK_PROBE_MIN
+            let j: u64 = pn.stack_lo.to_u64()
+            let hi_raw = pn.stack_hi.to_u64()
+            let hi = if hi_raw < n_text { hi_raw } else { n_text }
+            while j < hi && wrote < A11Y_DERIVED_LABEL_MAX_BYTES {
+                if local_probes > 0u64 {
+                    local_probes -= 1u64
+                } else if extra_probes > 0u64 {
+                    extra_probes -= 1u64
+                } else {
+                    break
+                }
+                let vt = a.vis_text[j]
+                j += 1u64
+                if vt.owner != ui.NO_NODE && vt.owner >= pn.owner_limit { continue }
+                if !a11y_edges_contains_tol(pn.edges, vt.edges) { continue }
+                wrote = append_derived_span(mut a.curr, src, vt.text_at, vt.text_len, wrote)
+            }
+        }
+        let len_u64 = a.curr.bytes.len() - start_u64
+        if len_u64 > 0u64 && len_u64 <= 4294967295u64 {
+            let llen = len_u64.to_u32()
+            let sem = a.curr.nodes[pn.sem_ix.to_u64()]
+            a.curr.nodes[pn.sem_ix.to_u64()] = ui.engine.Sem {
+                label_at: start
+                label_len: llen
+                label: text_hash(a.curr.bytes, start, llen)
+                ..sem
+            }
+        }
+    }
+}
+
 /// Pass 2: this frame's nodes in declaration order, then the VoiceOver row when it is no longer
 /// declared: it stays as it was last committed, so scrolling never pulls the cursor away.
 /// Returns the same FNV-1a visibility signature as `visibility_signature`.
 priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a: ui.engine.Access) -> u64 {
     clear_tree(mut a.curr)
+    a.vis_text.clear()
+    a.pending_names.clear()
+    a.active_owners.clear()
+    a.active_stacks.clear()
     let any_ov = a.overlays.len() > 0
     let vis: u64 = std.hash.FNV_BASIS
     let hidden_until: u64 = 0
@@ -720,6 +885,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let k = decl.kind[i]
         let is_switch = false
         let is_dialog = false
+        let is_draggable = false
+        let is_input_handler = false
         let field_label = Option<(u32, u32)>.None
         let flags: u8 = 0u8
         let vat: u32 = 0u32
@@ -733,6 +900,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 }
                 is_switch = is_switch || mk.is_switch
                 is_dialog = is_dialog || mk.is_dialog
+                is_draggable = is_draggable || mk.draggable
+                is_input_handler = is_input_handler || mk.input_handler
                 if mk.field_label is .Some(_) { field_label = mk.field_label }
                 flags = flags | mk.flags
                 if mk.value_len > 0u32 {
@@ -787,15 +956,60 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         // `visibility_signature` ignores `mk.decorative`, so decorative subtrees still fold
         // into `vis` above and skip only `disabled_until` propagation and `Sem` emission.
         if i < deco_until { continue }
+        if decl.has_routes {
+            while a.active_owners.len() > 0u64 && a.active_owners[a.active_owners.len() - 1u64].end.to_u64() <= i {
+                a.active_owners.truncate(a.active_owners.len() - 1u64)
+            }
+            while a.active_stacks.len() > 0u64 && a.active_stacks[a.active_stacks.len() - 1u64].end.to_u64() <= i {
+                a.active_stacks.truncate(a.active_stacks.len() - 1u64)
+            }
+        }
         if i < disabled_until { flags |= ui.DISABLED }
         else if (flags & ui.DISABLED) != 0 { disabled_until = decl.end[i].to_u64() }
         let seat: Seat = if a.seat.len() == 0 { .Plain } else { a.seat[i] }
-        let clickable = !(k is ui.engine.Kind.Scroll) && decl.has_routes && (decl.msg[i] is .Some(_) || ui.engine.is_draggable_node(decl, i))
+        let clickable = !(k is ui.engine.Kind.Scroll) && decl.has_routes && (decl.msg[i] is .Some(_) || is_draggable)
+        let action_click = !(k is ui.engine.Kind.Scroll) && decl.has_routes && (decl.msg[i] is .Some(_))
+        let is_interactive = clickable
+            || k is ui.engine.Kind.Button
+            || field_label is .Some(_)
+            || is_switch
+            || is_dialog
+            || (!(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler)
+        if decl.has_routes && (k is ui.engine.Kind.Text) && decl.text_len[i] > 0u32 && !is_interactive && a.vis_text.len() < ui.NO_NODE.to_u64() {
+            let te = a11y_edges_from_rect(area)
+            if !te.empty {
+                let has_owner = a.active_owners.len() > 0u64
+                let cur_owner = if has_owner { a.active_owners[a.active_owners.len() - 1u64].node } else { ui.NO_NODE }
+                let vt_ix = a.vis_text.len().to_u32()
+                a.vis_text.push(A11yVisibleText {
+                    owner: cur_owner
+                    text_at: decl.text_at[i]
+                    text_len: decl.text_len[i]
+                    next_owned: ui.NO_NODE
+                    edges: te
+                })
+                if has_owner {
+                    let p_ix = a.active_owners[a.active_owners.len() - 1u64].pending_ix
+                    if p_ix != ui.NO_NODE {
+                        let pi = p_ix.to_u64()
+                        let pn = a.pending_names[pi]
+                        if pn.own_first == ui.NO_NODE {
+                            a.pending_names[pi] = A11yPendingName { own_first: vt_ix, own_last: vt_ix, ..pn }
+                        } else {
+                            let prev = a.vis_text[pn.own_last.to_u64()]
+                            a.vis_text[pn.own_last.to_u64()] = A11yVisibleText { next_owned: vt_ix, ..prev }
+                            a.pending_names[pi] = A11yPendingName { own_last: vt_ix, ..pn }
+                        }
+                    }
+                }
+            }
+        }
         if origins.sp > 0u64 { origins.pop_to(i) }
         let role: Option<ui.engine.Role> = match role_of(k, seat, clickable) {
             .Some(v) => .Some(v),
-            .None => if !(k is ui.engine.Kind.Scroll) && decl.has_routes && ui.engine.is_input_handler_node(decl, i) && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
+            .None => if !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
         }
+        let pending_ix: u32 = ui.NO_NODE
         if role is .Some(value) {
             let p = decl.parent[i]
             let r = area
@@ -813,7 +1027,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             }
             let raw_llen = if k is ui.engine.Kind.Text || k is ui.engine.Kind.Button { decl.text_len[i] } else { 0u32 }
             let (label_at, label_len) = field_label ?? (decl.text_at[i], raw_llen)
-            let (lat, llen) = if label_len == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, label_at, label_len) }
+            let (lat, llen) = if label_len != 0u32 { put_text(mut a.curr, decl.bytes, label_at, label_len) } else { (0u32, 0u32) }
+            let final_role = if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
             let (vstart, vcopied) = if vlen == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, vat, vlen) }
             let pos: u64 = if seat is ui.engine.Seat.Row { pos, of: _ } { pos } else { 0 }
             let of: u64 = if seat is ui.engine.Seat.Row { pos: _, of } { of } else { 0 }
@@ -823,10 +1038,10 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             a.curr.nodes.push(ui.engine.Sem {
                 id
                 parent: sem_parent
-                role: if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
+                role: final_role
                 label_at: lat
                 label_len: llen
-                label: if llen == 0u32 { std.hash.FNV_BASIS } else { text_hash(decl.bytes, label_at, llen) }
+                label: text_hash(a.curr.bytes, lat, llen)
                 value_at: vstart
                 value_len: vcopied
                 value: if vcopied == 0u32 { std.hash.FNV_BASIS } else { text_hash(decl.bytes, vat, vcopied) }
@@ -835,6 +1050,45 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 set_size: of
                 bounds: ui.Rect { x: r.x - o.x, y: r.y - o.y, w: r.w, h: r.h }
             })
+            let sem_ix = a.curr.nodes.len() - 1u64
+            let has_children = decl.end[i].to_u64() > i + 1u64
+            if label_len == 0u32
+                && action_click
+                && vlen == 0u32
+                && field_label is .None
+                && !is_dialog
+                && final_role is ui.engine.Role.Button
+                && !(k is ui.engine.Kind.List { at: _ } | ui.engine.Kind.Grid { at: _, cols: _ })
+                && !ui.engine.is_modal_backdrop(decl, i)
+                && sem_ix < ui.NO_NODE.to_u64()
+                && a.pending_names.len() < ui.NO_NODE.to_u64() {
+                let pe = a11y_edges_from_rect(r)
+                if !pe.empty {
+                    let owner_limit = ui.NO_NODE
+                    let stack_lo: u32 = 0u32
+                    let stack_hi: u32 = 0u32
+                    if p != ui.NO_NODE && a.active_stacks.len() > 0u64 {
+                        let sf = a.active_stacks[a.active_stacks.len() - 1u64]
+                        if sf.node == p && sf.text_start < a.vis_text.len() {
+                            owner_limit = p
+                            stack_lo = sf.text_start.to_u32()
+                            stack_hi = a.vis_text.len().to_u32()
+                        }
+                    }
+                    if has_children || owner_limit != ui.NO_NODE {
+                        pending_ix = a.pending_names.len().to_u32()
+                        a.pending_names.push(A11yPendingName {
+                            sem_ix: sem_ix.to_u32()
+                            owner_limit
+                            stack_lo
+                            stack_hi
+                            own_first: ui.NO_NODE
+                            own_last: ui.NO_NODE
+                            edges: pe
+                        })
+                    }
+                }
+            }
             let end = decl.end[i].to_u64()
             if end > i + 1u64 {
                 if i < origins.overflow_until {
@@ -848,7 +1102,17 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 }
             }
         }
+        let sub_end = decl.end[i].to_u64()
+        if sub_end > i + 1u64 && i < ui.NO_NODE.to_u64() {
+            if decl.has_routes && is_interactive {
+                a.active_owners.push(A11yOwnerFrame { node: i.to_u32(), end: decl.end[i], pending_ix })
+            }
+            if decl.has_routes && k is ui.engine.Kind.Stack {
+                a.active_stacks.push(A11yStackFrame { node: i.to_u32(), end: decl.end[i], text_start: a.vis_text.len() })
+            }
+        }
     }
+    resolve_pending_names(decl.bytes, decl.len(), mut a)
     if !voice.is_none() && !saw_voice {
         if a.was.find(voice) is .Some(value) && value < a.was.nodes.len() {
             let s = a.was.nodes[value]

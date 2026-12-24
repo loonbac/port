@@ -14,7 +14,10 @@ pub struct RenderQueue {
     priv slots: Vec<Option<ui.render_plan.Texture>>
     priv native: Vec<NativeFlight>
     error: Option<ui.render_plan.PlanError> = .None
-    /// Sticky failure from `plan_frame` so a partial built plan cannot be submitted until rebuilt.
+    /// The host resolves image IDs at draw time. Binding a slot skipped by this plan
+    /// would let it sample a texture without a lease.
+    priv empty_slots: u64 = 0
+    /// A partial or invalidated plan cannot be submitted until rebuilt.
     priv build_error: Option<ui.render_plan.PlanError> = .None
     /// The flush built this plan itself from FrameBuffers a renderer wrote directly. It is
     /// dropped after the flush, so the next direct frame plans its own external textures.
@@ -33,11 +36,14 @@ pub fn RenderQueue.new(device_gen: u64) -> RenderQueue {
     }
 }
 
+priv fn slot_mask(slot: ui.ExternalSlot) -> u64 { 1u64 << (slot.raw.to_u64() - 1) }
+
 @budget(max_heap_allocs: 0)
 pub fn RenderQueue.bind_external(mut q: RenderQueue, slot: ui.ExternalSlot) -> Option<ui.render_plan.Texture> {
     if ui.ExternalSlot.new(slot.raw) is .None { return .None }
     let texture = q.leases.bind(slot.raw, q.plan.device_gen)?
     q.slots[slot.raw.to_u64()] = .Some(texture)
+    if (q.empty_slots & slot_mask(slot)) != 0 { q.build_error = .Some(.StaleTexture) }
     .Some(texture)
 }
 
@@ -73,13 +79,15 @@ fn layer(mut q: RenderQueue, fb: FrameBuffers, bit: u8, input: ui.render_plan.Pa
     let used: u64 = 0
     for im in fb.images {
         if ((im.flags & QUAD_OVERLAY) != 0) != (bit == 2) || (im.image & ui.IMAGE_EXTERNAL) == 0 { continue }
-        let raw = im.image ^ ui.IMAGE_EXTERNAL
-        if raw == 0 || raw > ui.MAX_EXTERNAL { fail ui.render_plan.PlanError.StaleTexture }
-        let mask = 1u64 << (raw.to_u64() - 1)
+        let .Some(slot) = ui.ExternalSlot.new(im.image ^ ui.IMAGE_EXTERNAL) else { fail .StaleTexture }
+        let mask = slot_mask(slot)
         if (used & mask) != 0 { continue }
-        let .Some(texture) = q.slots[raw.to_u64()] else { fail ui.render_plan.PlanError.StaleTexture }
-        color = append_pass(mut q, .External { color, texture })
         used |= mask
+        if q.slots[slot.raw.to_u64()] is .Some(texture) {
+            color = append_pass(mut q, .External { color, texture })
+        } else {
+            q.empty_slots |= mask
+        }
     }
     if (fb.glyph_layers & bit) != 0 {
         color = append_pass(mut q, .Glyphs { color, atlas })
@@ -87,9 +95,15 @@ fn layer(mut q: RenderQueue, fb: FrameBuffers, bit: u8, input: ui.render_plan.Pa
     color
 }
 
+priv fn RenderQueue.clear_plan(mut q: RenderQueue) {
+    q.plan.passes.clear()
+    q.empty_slots = 0
+    q.build_error = .None
+}
+
 @budget(max_heap_allocs: 0)
 fn RenderQueue.build(mut q: RenderQueue, fb: FrameBuffers) fails { ui.render_plan.PlanError } {
-    q.plan.passes.clear()
+    q.clear_plan()
     let base = append_pass(mut q, .Color)
     let atlas = if fb.glyph_layers == 0 { base } else { append_pass(mut q, .Atlas) }
     let under = layer(mut q, fb, 1, base, atlas)?
@@ -218,10 +232,7 @@ fn RenderQueue.set_auto(mut q: RenderQueue, own: bool) {
 
 @budget(max_heap_allocs: 0)
 fn RenderQueue.end_auto(mut q: RenderQueue) {
-    if q.auto_plan {
-        q.plan.passes.clear()
-        q.build_error = .None
-    }
+    if q.auto_plan { q.clear_plan() }
     q.auto_plan = false
 }
 

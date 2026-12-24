@@ -43,6 +43,15 @@ extern "C" {
 #define BLOOD_ANDROID_REQ_WANTS_FRAME    1u
 #define BLOOD_ANDROID_REQ_WANTS_KEYBOARD 2u
 #define BLOOD_ANDROID_REQ_SNAPSHOT       4u
+// NativeActivity reads this on BLOOD_ANDROID_EV_KEY: the app used the key. Back arrives as
+// UI_KEY_ESCAPE; without this bit the host leaves it to Android, which finishes the activity.
+#define BLOOD_ANDROID_REQ_HANDLED        8u
+// Active View.on_drag gesture on the surface (matching ui.ios.REQ_DRAGGING).
+#define BLOOD_ANDROID_REQ_DRAGGING       16u
+// BloodView can close a page or overlay with Escape.
+#define BLOOD_ANDROID_REQ_BACK           32u
+// A DOWN reply can claim both axes from the first movement.
+#define BLOOD_ANDROID_REQ_CAPTURE        64u
 #define BLOOD_ANDROID_EDITOR_BYTES_SHIFT 8u
 #define BLOOD_ANDROID_MAX_EDITOR_BYTES   0x00FFFFFFu
 

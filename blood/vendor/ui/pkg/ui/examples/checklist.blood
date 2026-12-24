@@ -59,6 +59,6 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     move cmds
 }
 
-pub fn main() -> u8 needs { ui.WindowHost } {
-    ui.run("Release checklist", 400.0, 350.0, State {}, draw, on)
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.run("Release checklist", 400.0, 350.0, State {}, draw, on) }
 }

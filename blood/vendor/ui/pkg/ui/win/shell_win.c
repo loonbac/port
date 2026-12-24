@@ -69,7 +69,8 @@ _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT
 #define INBOX_CAP         256u
 #define MAX_HOTKEYS       16u
 #define BENCH_MAX         4096u
-#define TICK_NS           8333333uLL // ~120 Hz pacing while animating
+#define TICK_NS                   8333333uLL // ~120 Hz fallback pacing while animating
+#define FRAME_LATENCY_POLL_CAP_MS 50u        // Bounds waitable-swapchain poll sleep if occluded
 #define WM_APP_WAKE       (WM_APP + 1u)
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -1561,10 +1562,11 @@ bool ui_win_clamp_rect_to_work(
     return true;
 }
 
-static void clamp_initial_window_to_work(WinShell *s, HWND hwnd) {
-    if (!s || !hwnd || s->is_panel || s->is_overlay || s->has_origin) return;
-    uint32_t prev_w = s->w_pt;
-    uint32_t prev_h = s->h_pt;
+static void clamp_window_to_work(
+    WinShell *s, HWND hwnd, uint32_t expected_w, uint32_t expected_h, bool notify_on_shrink
+) {
+    if (!s || !hwnd || s->is_panel || s->is_overlay || s->has_origin ||
+        s->fullscreen || IsIconic(hwnd) || IsZoomed(hwnd)) return;
     bool clamped_size = false;
     for (int pass = 0; pass < 2; pass++) {
         RECT cur = { 0 };
@@ -1609,9 +1611,10 @@ static void clamp_initial_window_to_work(WinShell *s, HWND hwnd) {
         }
         if (!moved || GetDpiForWindow(hwnd) == dpi_before) break;
     }
-    if (win_shell_alive(s) && clamped_size) {
+    bool shrank = notify_on_shrink && (s->w_pt + 1u < expected_w || s->h_pt + 1u < expected_h);
+    if (win_shell_alive(s) && (clamped_size || shrank)) {
         // Notify callers when clamping altered the size, without flipping a genuine
-        // WM_DPICHANGED EV_RESIZE to synthetic or leaving a stale WM_DPICHANGED size queued.
+        // WM_DPICHANGED EV_RESIZE to synthetic or leaving a stale size queued.
         AcquireSRWLockExclusive(&s->mu);
         bool was_synthetic = s->queued_resize_synthetic;
         int32_t want_a = (int32_t)(s->w_pt * 16u);
@@ -1624,7 +1627,7 @@ static void clamp_initial_window_to_work(WinShell *s, HWND hwnd) {
                 last_matches = (s->inbox[idx].a == want_a && s->inbox[idx].b == want_b);
             }
         }
-        if ((had_resize && !last_matches) || (!had_resize && (s->w_pt != prev_w || s->h_pt != prev_h))) {
+        if ((had_resize && !last_matches) || (!had_resize && (s->w_pt != expected_w || s->h_pt != expected_h))) {
             if (had_resize) inbox_drop_resize_locked(s);
             bool resize_queued = push_locked(s, (HostEvent){
                 .kind = EV_RESIZE,
@@ -1697,7 +1700,7 @@ static bool init_windowed_surface(WinShell *s) {
             SetWindowPos(hwnd, NULL, 0, 0, dr.right - dr.left, dr.bottom - dr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
         }
-        clamp_initial_window_to_work(s, hwnd);
+        clamp_window_to_work(s, hwnd, s->w_pt, s->h_pt, false);
         if (!win_shell_alive(s)) {
             tl_win_creating_hwnd = NULL;
             break;
@@ -2356,11 +2359,17 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
     if (w_pt > 16384u) w_pt = 16384u;
     if (h_pt > 16384u) h_pt = 16384u;
 
+    uint32_t req_w = w_pt;
+    uint32_t req_h = h_pt;
     s->w_pt = w_pt;
     s->h_pt = h_pt;
 
     resize_hwnd_for_shell(s);
     if (!win_shell_alive(s)) return;
+    if (!s->headless && s->hwnd) {
+        clamp_window_to_work(s, s->hwnd, req_w, req_h, true);
+        if (!win_shell_alive(s)) return;
+    }
     resize_gpu_for_shell(s);
     AcquireSRWLockExclusive(&s->mu);
     win_patch_synthetic_resize_locked(s);
@@ -2475,23 +2484,46 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
     if (drive_ticks && s->next_tick_ns == 0uLL) {
         s->next_tick_ns = now;
     }
+    bool frame_ready_woke = false;
     if (empty && !explicit_wake && !ui_shell_core_is_closing(&s->core)) {
         DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
+        HANDLE frame_ev = NULL;
         if (drive_ticks) {
-            DWORD t = ms_until(s->next_tick_ns, now);
-            if (t < timeout) timeout = t;
+            if (!s->hidden && (!s->hwnd || !IsIconic(s->hwnd))) {
+                frame_ev = (HANDLE)ui_gpu_frame_latency_handle(s->gpu);
+            }
+            if (frame_ev) {
+                if (timeout > FRAME_LATENCY_POLL_CAP_MS) timeout = FRAME_LATENCY_POLL_CAP_MS;
+            } else {
+                DWORD t = ms_until(s->next_tick_ns, now);
+                if (t < timeout) timeout = t;
+            }
         }
         if (timeout > 0u) {
-            HANDLE handles[1] = { s->wake_event };
-            DWORD n_handles = s->wake_event ? 1u : 0u;
-            (void)MsgWaitForMultipleObjectsEx(n_handles, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            HANDLE handles[2] = { NULL, NULL };
+            DWORD n_handles = 0u;
+            DWORD frame_idx = 0u;
+            if (s->wake_event) handles[n_handles++] = s->wake_event;
+            if (frame_ev) {
+                frame_idx = n_handles;
+                handles[n_handles++] = frame_ev;
+            }
+            DWORD wr = MsgWaitForMultipleObjectsEx(
+                n_handles, n_handles > 0u ? handles : NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE
+            );
+            // Record the consumed semaphore token before pump_win_messages() so any re-entrant
+            // live-resize present does not wait twice on the waitable swapchain handle.
+            if (frame_ev && wr == WAIT_OBJECT_0 + frame_idx) {
+                ui_gpu_note_frame_latency_ready(s->gpu);
+                frame_ready_woke = true;
+            }
         }
         pump_win_messages();
         if (ui_shell_core_is_closing(&s->core)) return 0uLL;
     }
 
     now = mono_ns();
-    if (drive_ticks && now >= s->next_tick_ns) {
+    if (drive_ticks && (frame_ready_woke || now >= s->next_tick_ns)) {
         (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + TICK_NS;
     }

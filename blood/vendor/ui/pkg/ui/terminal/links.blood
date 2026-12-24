@@ -581,13 +581,43 @@ priv fn lt_skip_spaces(line: str, at: u64) -> u64 {
     i
 }
 
+/// Returns the byte offset past leading `./` segments (collapsing extra `/` after each `./`)
+/// while leaving at least one trailing byte.
 priv fn lt_dot_slash_prefix(raw: str) -> u64 {
     let n: u64 = raw.len()
     let i: u64 = 0u64
     while n - i > 2u64 && raw.byte(i) == 46u8 && raw.byte(i + 1u64) == 47u8 {
-        i = i + 2u64
+        let j: u64 = i + 2u64
+        while j < n && raw.byte(j) == 47u8 {
+            j += 1u64
+        }
+        if j >= n {
+            break
+        }
+        i = j
     }
     i
+}
+
+priv fn lt_is_drive_prefix(s: view str) -> bool {
+    s.len() >= 2u64 && std.text.is_ascii_alpha(s.byte(0u64)) && s.byte(1u64) == 58u8
+}
+
+priv fn lt_is_rooted_or_home(s: view str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let b0: u8 = s.byte(0u64)
+    if b0 == 47u8 || b0 == 92u8 || b0 == 126u8 {
+        return true
+    }
+    lt_is_drive_prefix(s) && s.len() >= 3u64 && (s.byte(2u64) == 92u8 || s.byte(2u64) == 47u8)
+}
+
+/// Returns whether stripping a leading `./` before `s` would leave a rooted, home-relative, or
+/// Windows drive-prefixed (`X:` or `X:foo`) path.
+priv fn lt_needs_dot_slash(s: view str) -> bool {
+    lt_is_rooted_or_home(s) || lt_is_drive_prefix(s)
 }
 
 priv fn lt_normalize_cwd(cwd: str) -> str {
@@ -597,7 +627,12 @@ priv fn lt_normalize_cwd(cwd: str) -> str {
     while end > start + 1u64 && stripped.byte(end - 1u64) == 47u8 {
         end = end - 1u64
     }
-    stripped[start..end].clone()
+    let norm: view str = stripped[start..end]
+    if start > 0 && lt_needs_dot_slash(norm) {
+        std.text.concat("./", norm)
+    } else {
+        norm.to_owned()
+    }
 }
 
 priv fn lt_resolve(raw_cwd: str, mut cwd_cache: str, mut cwd_ready: bool, raw: str) -> str {
@@ -607,11 +642,8 @@ priv fn lt_resolve(raw_cwd: str, mut cwd_cache: str, mut cwd_ready: bool, raw: s
     if clean.len() == 0u64 {
         return raw.clone()
     }
-    if clean.byte(0u64) == 47u8 || clean.byte(0u64) == 92u8 || clean.byte(0u64) == 126u8 {
-        return raw[start..n].clone()
-    }
-    if clean.len() >= 3u64 && std.text.is_ascii_alpha(clean.byte(0u64)) && clean.byte(1u64) == 58u8 && (clean.byte(2u64) == 92u8 || clean.byte(2u64) == 47u8) {
-        return raw[start..n].clone()
+    if start == 0u64 && lt_is_rooted_or_home(clean) {
+        return raw.clone()
     }
     if !cwd_ready {
         cwd_cache = lt_normalize_cwd(raw_cwd)
@@ -619,7 +651,10 @@ priv fn lt_resolve(raw_cwd: str, mut cwd_cache: str, mut cwd_ready: bool, raw: s
     }
     let end: u64 = cwd_cache.len()
     if end == 0u64 {
-        return raw[start..n].clone()
+        if start > 0 && lt_needs_dot_slash(clean) {
+            return std.text.concat("./", clean)
+        }
+        return clean.to_owned()
     }
     if end == 1u64 && cwd_cache.byte(0u64) == 47u8 {
         return std.text.concat("/", clean)

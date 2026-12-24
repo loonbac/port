@@ -180,7 +180,8 @@ priv fn simd_refusal_text(k: std.meta.Scalar, width: u32, why: SimdRefusal) -> s
 
 /// A vector of 2, 4, 8 or 16 lanes is aligned to its size, capped at 16 bytes in Blood; C and Metal agree only
 /// up to 16 bytes, so a wider one is refused. Any other width is aligned to its lane in Blood
-/// (`llvm_layout.blood`'s `simd_align`) but padded to the next power of two in C and Metal, so it is refused
+/// (`compiler/codegen/layout.blood`'s `simd_align`) but padded to the next power of two
+/// in C and Metal, so it is refused
 /// too. C spells a portable prelude supporting Clang (`ext_vector_type`), GCC (`vector_size`, with
 /// `_Float16` guarded by `__FLT16_MANT_DIG__`), and MSVC ARM64 (`<arm_neon.h>` `__n64`/`__n128`),
 /// failing closed with `#error` on compilers without matching vector ABI support.

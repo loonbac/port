@@ -6,7 +6,7 @@
 namespace ui.terminal
 
 /// Pane display and input configuration preserved across detach/reattach snapshots.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct PaneProfile {
     pub platform: HostPlatform,
     pub metrics: CellMetrics,
@@ -23,6 +23,8 @@ pub struct PaneProfile {
     pub dim_alpha: f32 = 0.0,
     pub cursor_blink_enabled: bool = true,
     pub copy_on_select: bool = false,
+    pub bidi_enabled: bool = false,
+    pub bidi_direction: vt.BidiDirection = .Ltr,
 }
 
 /// Default `PaneProfile` matching `PaneState.with_platform` for `HostPlatform.current()`,
@@ -45,6 +47,8 @@ pub fn PaneProfile.default() -> PaneProfile {
         dim_alpha: 0.0,
         cursor_blink_enabled: true,
         copy_on_select: false,
+        bidi_enabled: false,
+        bidi_direction: .Ltr,
     }
 }
 
@@ -139,7 +143,7 @@ priv fn ws_clone_detached(tab: DetachedTab, cursor_override: Option<u64>) -> Det
         cursor: cursor_override,
         detached_at_ns: tab.detached_at_ns,
         theme_kind: tab.theme_kind,
-        profile: tab.profile.clone(),
+        profile: tab.profile,
         theme: match tab.theme {
             .Some(t) => .Some(t.clone()),
             .None => .None,
@@ -164,6 +168,8 @@ priv fn ws_capture_profile(pane: PaneState) -> PaneProfile {
         dim_alpha: pane.dim_alpha,
         cursor_blink_enabled: pane.cursor_blink_enabled,
         copy_on_select: pane.copy_on_select,
+        bidi_enabled: pane.bidi_enabled,
+        bidi_direction: pane.bidi_direction,
     }
 }
 
@@ -192,6 +198,8 @@ priv fn ws_encode_mode_restore(t: vt.Terminal, sel_bg: Option<Srgb>, sel_fg: Opt
     if m.app_cursor { out.push("\x1b[?1h") }
     if m.app_keypad { out.push("\x1b=") }
     if m.insert_mode { out.push("\x1b[4h") }
+    if !m.bidi_implicit { out.push("\x1b[8l") }
+    if m.sixel_display { out.push("\x1b[?80h") }
     if m.newline_mode { out.push("\x1b[20h") }
     if m.focus_events { out.push("\x1b[?1004h") }
     if m.bracketed_paste { out.push("\x1b[?2004h") }
@@ -260,6 +268,8 @@ priv fn ws_reattach_tab(tab: DetachedTab, now_ns: u64) -> PaneState {
     pane.dim_alpha = tab.profile.dim_alpha
     pane.cursor_blink_enabled = tab.profile.cursor_blink_enabled
     pane.copy_on_select = tab.profile.copy_on_select
+    pane.bidi_enabled = tab.profile.bidi_enabled
+    pane.bidi_direction = tab.profile.bidi_direction
     if tab.theme is .Some(custom) {
         pane.set_custom_theme(move custom.clone(), tab.theme_kind)
     }
@@ -281,7 +291,7 @@ priv fn ws_pane_is_detachable(pane: PaneState) -> bool {
     !(pane.term.modes().screen is vt.ActiveScreen.Alternate)
         && (pane.term.parser.state is vt.ParserState.Ground)
         && pane.term.parser.utf8_need == 0u8
-        && pane.term.primary.kitty.len <= 1u8
+        && pane.term.primary.kitty.len() <= 1
         && pane.term.kitty_image_count() == 0u64
         && !pane.term.kitty_has_pending()
         && pane.term.glyph_count() == 0u64
@@ -326,8 +336,9 @@ pub fn WorkspaceManager.with_config(config: WorkspaceConfig) -> WorkspaceManager
     }
 }
 
-/// Appends any queued GPU texture `Release` ops from closed or detached panes into `out`.
-/// Hosts sharing a `ui.Window` across tabs should execute these via `execute_media_ops`.
+/// Appends any queued GPU texture `Release` ops from closed, detached, or rejected
+/// duplicate-`open` panes into `out`. Hosts sharing a `ui.Window` across tabs should execute these
+/// via `execute_media_ops`.
 pub fn WorkspaceManager.drain_media_releases(mut m: WorkspaceManager, mut out: Vec<MediaGpuOp>) {
     if m.pending_media_releases.len() == 0u64 {
         return
@@ -356,10 +367,12 @@ pub fn WorkspaceManager.index_of(m: WorkspaceManager, id: str) -> Option<u64> {
     .None
 }
 
-/// Registers a new live tab under `id`. Returns `false` (dropping `pane`) if `id` already exists.
+/// Registers a new live tab under `id`. Returns `false` (queuing any uploaded media on `pane`
+/// for release, then dropping `pane`) if `id` already exists.
 /// Becomes the active tab automatically when no tab is currently active.
 pub fn WorkspaceManager.open(mut m: WorkspaceManager, id: str, move pane: PaneState, now_ns: u64) -> bool {
     if m.index_of(id) is .Some(_) {
+        pane.plan_release_media(mut m.pending_media_releases)
         return false
     }
     let seq: u64 = m.next_seq

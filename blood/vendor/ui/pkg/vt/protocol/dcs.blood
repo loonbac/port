@@ -1,4 +1,4 @@
-/// Pure DCS protocol helpers: header classification, `XTGETTCAP`, `DECRQSS`,
+/// Pure DCS protocol helpers: header classification (including DEC Sixel), `XTGETTCAP`, `DECRQSS`,
 /// and `tmux -CC` control-mode octal unescaping and notification parsing.
 ///
 /// Mirrors `libghostty-vt` 1.1.0 (`terminal/dcs.zig`, `terminal/stream_terminal.zig`,
@@ -6,7 +6,8 @@
 /// with `caps: []`, zero `unsafe`, and zero heap allocations on empty/idle inputs.
 namespace vt
 
-/// Maximum byte budget for a buffered DCS payload (1 MiB, matching `libghostty-vt`).
+/// Maximum byte budget for a buffered non-Sixel DCS payload (1 MiB, matching `libghostty-vt`).
+/// DEC Sixel payloads use `MAX_SIXEL_DCS_BYTES` in `feed_dcs_passthrough`.
 pub const DCS_MAX_BYTES: u64 = 1024u64 * 1024u64
 
 priv const DC_MAX_CAP_NAME_BYTES: u64 = 7u64
@@ -23,6 +24,7 @@ pub enum DcsKind {
     Xtgettcap,
     Decrqss,
     TmuxControl,
+    Sixel,
 }
 
 /// Summary of the leading parameter, intermediate, and final bytes of a DCS hook.
@@ -36,10 +38,12 @@ pub struct DcsHeader {
 }
 
 /// Classify a DCS introducer into `TmuxControl` (`DCS 1000 p`), `Xtgettcap`
-/// (`DCS + q`), `Decrqss` (`DCS $ q`), or `Ignore`.
+/// (`DCS + q`), `Decrqss` (`DCS $ q`), `Sixel` (`DCS [P1;P2;P3] q`, `inter_len == 0`), or `Ignore`.
 pub fn dcs_classify(h: DcsHeader) -> DcsKind {
     if h.inter_len == 0u8 && h.param_len == 1u8 && h.param0 == 1000u16 && h.final_b == 'p' {
         .TmuxControl
+    } else if h.inter_len == 0u8 && h.param_len <= 3u8 && h.final_b == 'q' {
+        .Sixel
     } else if h.inter_len == 1u8 && h.inter0 == '+' && h.final_b == 'q' {
         .Xtgettcap
     } else if h.inter_len == 1u8 && h.inter0 == '$' && h.final_b == 'q' {

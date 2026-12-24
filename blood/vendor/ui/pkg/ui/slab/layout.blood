@@ -83,7 +83,7 @@ priv fn resolved_base_at(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui
             else { ui.Rect.new(0.0, ui.nonneg_f32(pad.top), 0.0, ui.nonneg_f32(h - pad_y(pad))) }
         if cap > 0.0 { return tr.y + (tr.h + cap) * 0.5 }
         let size_pt = decl.font[j].effective_pt()
-        let single = (size_pt > 0.0 && tr.h <= size_pt * 2.2) || (text_trim == ui.TextTrim.Cap && !(is_btn && is_any_field(decl, j)))
+        let single = (size_pt > 0.0 && tr.h <= size_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO) || (text_trim == ui.TextTrim.Cap && !(is_btn && is_any_field(decl, j)))
         return if single { laid.base[j] + (tr.h - lh) * 0.5 } else { laid.base[j] }
     }
     let end = decl.end[j].to_u64()

@@ -233,7 +233,9 @@ pub fn StrokeStyle.sliced(st: ui.canvas.StrokeStyle, s0: f32, s1: f32) -> ui.can
 /// `Rec.dropped`) instead of drawn. A `Ctx` holds them inline (~30.5 KB), so it lives on the stack
 /// and a painter call allocates nothing.
 pub const CTX_STROKES: u64 = 256u64
-/// The most triangles one inline canvas `Ctx` emits; for larger meshes use `View.tris`.
+/// The most triangles one canvas box emits; extra triangles are counted in `Ctx.dropped` (and
+/// preserved on `Rec.dropped`) like strokes past `CTX_STROKES`. For larger meshes use `View.tris`
+/// or split across canvases.
 pub const CTX_TRIS: u64 = 128u64
 
 /// The paint context of one canvas box: the box, the declaring frame's time, active local clip /
@@ -300,9 +302,7 @@ pub fn Ctx.begin(mut c: ui.canvas.Ctx) {
 /// `ui.engine.empty_clip()` so a 0% wipe never matches `is_no_clip` and flashes unclipped.
 @budget(max_heap_allocs: 0)
 pub fn Ctx.set_clip(mut c: ui.canvas.Ctx, clip: ui.Rect) {
-    c.clip = if std.f32.is_finite(clip.x) && std.f32.is_finite(clip.y)
-        && std.f32.is_finite(clip.w) && std.f32.is_finite(clip.h)
-        && clip.w > 0.0 && clip.h > 0.0 {
+    c.clip = if ui.engine.finite_rect(clip) && clip.w > 0.0 && clip.h > 0.0 {
         clip
     } else {
         ui.engine.empty_clip()
@@ -357,6 +357,7 @@ priv fn put(mut c: ui.canvas.Ctx, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.c
 }
 
 /// Emits a Gouraud-shaded triangle in canvas coordinates, respecting `c.clip`, `c.alpha`, and `c.overlay`.
+/// Past `CTX_TRIS` (128) unculled triangles in one canvas, draws nothing and increments `Rec.dropped`.
 @budget(max_heap_allocs: 0)
 pub fn Ctx.tri(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, p: ui.canvas.Pt, ink_a: ui.Color, ink_b: ui.Color, ink_c: ui.Color, flags: u32) {
     let alpha_mul: f32 = ui.clamp01(c.alpha)
@@ -364,7 +365,10 @@ pub fn Ctx.tri(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, p: ui.can
     let eff_flags: u32 = flags | (if c.overlay { ui.engine.QUAD_OVERLAY } else { 0u32 })
     let inst = ui.engine.tri_inst(a.x, a.y, b.x, b.y, p.x, p.y, ink_a, ink_b, ink_c, alpha_mul, ui.engine.NO_CLIP, eff_flags)
     if !ui.canvas.tri_in_clip(inst, 0.0, 0.0, c.clip) { return }
-    if c.tri_n >= ui.canvas.CTX_TRIS { return }
+    if c.tri_n >= ui.canvas.CTX_TRIS {
+        c.dropped = c.dropped + 1u64
+        return
+    }
     c.tris[c.tri_n] = inst
     c.tri_clips[c.tri_n] = c.clip
     c.tri_n = c.tri_n + 1u64
@@ -452,9 +456,7 @@ pub fn tri_in_clip(t: ui.engine.TriInst, dx: f32, dy: f32, clip: ui.Rect) -> boo
         return false
     }
     if ui.engine.is_no_clip(clip) { return true }
-    if !std.f32.is_finite(clip.x) || !std.f32.is_finite(clip.y)
-        || !std.f32.is_finite(clip.w) || !std.f32.is_finite(clip.h)
-        || !(clip.w > 0.0 && clip.h > 0.0) {
+    if !ui.engine.finite_rect(clip) || !(clip.w > 0.0 && clip.h > 0.0) {
         return false
     }
     let lo_x: f32 = std.num.min<f32>(ax, std.num.min<f32>(bx, cx)) - 1.5
@@ -706,7 +708,8 @@ pub fn quad_len(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt) -> f32 {
 /// One canvas box in a frame: the node it was declared under, its stroke slice (`from..to`),
 /// whether phase 3 resolves its strokes into `Shown.live` (`live`), whether any stroke has a
 /// time-varying `Drift` (`drifts`), resolved `clip` / `clip_ix` / `alpha` / `overlay`, and how
-/// many strokes overflowed `CTX_STROKES` (`dropped`).
+/// many strokes and triangles overflowed `CTX_STROKES` and `CTX_TRIS` (`dropped`), which
+/// `ui.lint_layout` reports as `LayoutRule.CanvasOverflow`.
 @derive(Eq, Copy)
 pub struct Rec {
     node: u32
@@ -787,9 +790,7 @@ pub fn stroke_bounds(st: ui.engine.StrokeInst, dx: f32, dy: f32) -> (f32, f32, f
 @budget(max_heap_allocs: 0)
 pub fn in_clip(st: ui.engine.StrokeInst, dx: f32, dy: f32, clip: ui.Rect) -> bool {
     if ui.engine.is_no_clip(clip) { return true }
-    if !std.f32.is_finite(clip.x) || !std.f32.is_finite(clip.y)
-        || !std.f32.is_finite(clip.w) || !std.f32.is_finite(clip.h)
-        || !(clip.w > 0.0 && clip.h > 0.0) {
+    if !ui.engine.finite_rect(clip) || !(clip.w > 0.0 && clip.h > 0.0) {
         return false
     }
     let (lo_x, lo_y, hi_x, hi_y) = stroke_bounds(st, dx, dy)

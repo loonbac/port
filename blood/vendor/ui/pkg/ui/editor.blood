@@ -42,7 +42,7 @@ pub fn SharedDocument.mount(mut s: SharedDocument, key: ui.Id, window: u64) -> O
     let .Some(home) = s.lifetimes.right(s.owner.key) else { return .None }
     if home.target.owner != s.owner { return .None }
     let owner = s.lifetimes.attach(key.bits, ui.authority.Mount { window }, PANE)?
-    let fresh = ui.doc.EditorSession<ui.authority.Owner> { owner, rev: s.doc.rev }
+    let fresh = ui.doc.EditorSession<ui.authority.Owner> { owner, rev: s.doc.rev() }
     for i in 0..s.panes.len() {
         if !s.pane_live(s.panes[i].owner) {
             s.panes[i] = fresh
@@ -64,12 +64,12 @@ pub fn SharedDocument.session(s: SharedDocument, owner: ui.authority.Owner) -> O
 @budget(max_heap_allocs: 0)
 pub fn SharedDocument.position(mut s: SharedDocument, owner: ui.authority.Owner, base_rev: u64,
     selection: ui.doc.Selection, scroll_y: f32) -> bool {
-    if !s.pane_live(owner) || base_rev != s.doc.rev { return false }
+    if !s.pane_live(owner) || base_rev != s.doc.rev() { return false }
     for pane in mut s.panes {
         if pane.owner == owner {
             pane.selection = ui.doc.Selection {
-                anchor: ui.doc.boundary(s.doc.text, selection.anchor, .Before)
-                caret: ui.doc.boundary(s.doc.text, selection.caret, .Before)
+                anchor: ui.doc.boundary(s.doc.text(), selection.anchor, .Before)
+                caret: ui.doc.boundary(s.doc.text(), selection.caret, .Before)
             }
             pane.scroll_y = ui.nonneg_f32(scroll_y)
             return true
@@ -101,8 +101,8 @@ priv fn declare_editor_in<Msg>(mut v: View<Msg>, key: str, label: str, w: Sizing
     if right.target.owner != owner || right.target.window != v.window { return }
     let .Some(pane) = s.session(owner) else { return }
     let selection = ui.FieldSelection { anchor: pane.selection.anchor, caret: pane.selection.caret }
-    declare_field_styled(mut v, key, label, w, h, font, style_slot, s.doc.text, selection, s.doc.rev,
-        .MultiLine, !right.enabled || pane.rev != s.doc.rev)
+    declare_field_styled(mut v, key, label, w, h, font, style_slot, s.doc.text(), selection, s.doc.rev(),
+        .MultiLine, !right.enabled || pane.rev != s.doc.rev())
     if !right.enabled { v.describe(ui.DISABLED, "") }
     let link = ui.engine.EditorTarget { field: v.last_id(), document: s.owner, target: right.target }
     v.fields[v.fields.len() - 1].editor = .Some(link)
@@ -139,11 +139,11 @@ pub fn Scene.mark_document<Msg>(mut w: Scene<Msg>, s: SharedDocument, field: ui.
     utf8: [u8], cursor_start: u32, cursor_end: u32) -> bool {
     let .Some(link) = w.editor_target(s, field) else { return false }
     let .Some(pane) = s.session(link.target.owner) else { return false }
-    if pane.rev != s.doc.rev { return false }
+    if pane.rev != s.doc.rev() { return false }
     // A continuing composition keeps its own reconciled range: the pane's
     // right-biased selection may have grown over another pane's insertion.
     let span = if w.eph.preedit_document == .Some(s.owner) && w.eph.preedit is .Some(mark)
-        && mark.field == field && mark.doc_rev == s.doc.rev {
+        && mark.field == field && mark.doc_rev == s.doc.rev() {
         ui.doc.Selection { anchor: mark.start, caret: mark.end }
     } else { pane.selection }
     if !w.eph.begin_preedit(field, s.doc, span, utf8, cursor_start, cursor_end) { return false }

@@ -1,4 +1,4 @@
-# `ui.inbox.darwin`
+# ui.inbox.darwin
 
 Pure-Blood Darwin main-queue completion adapter over `ui.inbox` and `objc` (`caps: []`, zero C sources, zero global state).
 

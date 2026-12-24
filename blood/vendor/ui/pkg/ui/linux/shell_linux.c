@@ -25,6 +25,7 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #ifndef UI_LINUX_A11Y_ENABLED
 #define UI_LINUX_A11Y_ENABLED 0
 #endif
+#include "../ui_clips.h"
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
 
@@ -96,15 +97,33 @@ static bool linux_is_resize_synthetic(uint64_t host, const LinuxShell *s) {
     return val;
 }
 
-// Caller holds s->mu.
-static void linux_patch_synthetic_resize_locked(uint64_t host, LinuxShell *s) {
-    if (!s || !linux_is_resize_synthetic(host, s)) return;
-    for (uint32_t idx = s->head; idx != s->tail; idx = (idx + 1u) % INBOX_CAP) {
-        if (s->inbox[idx].kind == EV_RESIZE && s->inbox[idx].mods == 0u) {
-            s->inbox[idx].a = (int32_t)(s->w_pt * 16u);
-            s->inbox[idx].b = (int32_t)(s->h_pt * 16u);
-            break;
-        }
+static bool ring_has_resize(const HostEvent *ring, uint32_t head, uint32_t tail) {
+    for (uint32_t i = head; i != tail; i = (i + 1u) % INBOX_CAP) {
+        if (ring[i].kind == EV_RESIZE) return true;
+    }
+    return false;
+}
+
+static void stamp_ring_resizes(HostEvent *ring, uint32_t head, uint32_t tail, int32_t a, int32_t b) {
+    for (uint32_t i = head; i != tail; i = (i + 1u) % INBOX_CAP) {
+        if (ring[i].kind != EV_RESIZE) continue;
+        ring[i].a = a;
+        ring[i].b = b;
+    }
+}
+
+// Gives every queued resize the newest size, so the last one delivered carries it whichever
+// queue goes first.
+static void stamp_resizes_locked(LinuxShell *s, int32_t a, int32_t b) {
+    stamp_ring_resizes(s->inbox, s->head, s->tail, a, b);
+    stamp_ring_resizes(s->posts.ring, s->posts.head, s->posts.tail, a, b);
+}
+
+// With resizes in one queue alone, each keeps its own size.
+static void order_resize_locked(LinuxShell *s, HostEvent ev) {
+    if (ring_has_resize(s->inbox, s->head, s->tail)
+        && ring_has_resize(s->posts.ring, s->posts.head, s->posts.tail)) {
+        stamp_resizes_locked(s, ev.a, ev.b);
     }
 }
 
@@ -154,17 +173,13 @@ UI_LINUX_INTERNAL uint64_t mono_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
 }
 
-static bool push_core_locked(LinuxShell *s, HostEvent ev) {
-    if (s->head != s->tail) {
-        uint32_t last = (s->tail + INBOX_CAP - 1u) % INBOX_CAP;
-        HostEvent *prev = &s->inbox[last];
+static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev) {
+    if (head != *tail) {
+        HostEvent *prev = &ring[(*tail + INBOX_CAP - 1u) % INBOX_CAP];
         if (ev.kind == EV_RESIZE && prev->kind == EV_RESIZE && prev->mods == ev.mods) {
             prev->a = ev.a;
             prev->b = ev.b;
             prev->t_ns = ev.t_ns;
-#if UI_LINUX_HAS_SHELL
-            if (ev.mods == 0u) linux_clear_resize_synthetic(s);
-#endif
             return true;
         }
         if (ev.kind == EV_MOVE && prev->kind == EV_MOVE && prev->mods == ev.mods) {
@@ -179,19 +194,29 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
             return true;
         }
     }
-    uint32_t next = (s->tail + 1u) % INBOX_CAP;
-    if (next == s->head) {
+    uint32_t next = (*tail + 1u) % INBOX_CAP;
+    if (next == head) {
         if (ev.kind == EV_QUIT) return false;
         if (!ui_inbox_is_never_drop(ev.kind)) return false;
-        if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->head, &s->tail)) return false;
-        next = (s->tail + 1u) % INBOX_CAP;
+        if (!ui_inbox_evict_one(ring, INBOX_CAP, head, tail)) return false;
+        next = (*tail + 1u) % INBOX_CAP;
     }
-    s->inbox[s->tail] = ev;
-    s->tail = next;
-#if UI_LINUX_HAS_SHELL
-    if (ev.kind == EV_RESIZE && ev.mods == 0u) linux_clear_resize_synthetic(s);
-#endif
+    ring[*tail] = ev;
+    *tail = next;
     return true;
+}
+
+static bool push_core_locked(LinuxShell *s, HostEvent ev) {
+    bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev);
+#if UI_LINUX_HAS_SHELL
+    if (ev.kind == EV_RESIZE) {
+        // The window has this size even when the event finds no room, so none queued may keep an older one.
+        if (!queued) stamp_resizes_locked(s, ev.a, ev.b);
+        else order_resize_locked(s, ev);
+        linux_clear_resize_synthetic(s);
+    }
+#endif
+    return queued;
 }
 
 static bool push_locked(LinuxShell *s, HostEvent ev) {
@@ -212,6 +237,78 @@ static bool flush_quit_locked(LinuxShell *s) {
         return true;
     }
     return false;
+}
+
+static bool repaint_live_locked(const LinuxShell *s) {
+    return s->repaint_pending && !atomic_load_explicit(&s->dead, memory_order_acquire)
+        && s->w_pt > 0u && s->h_pt > 0u;
+}
+
+// Caller holds s->mu. A queued resize that stands in for a repaint follows the window's size too.
+static void linux_patch_synthetic_resize_locked(uint64_t host, LinuxShell *s) {
+    if (!s || !(repaint_live_locked(s) || linux_is_resize_synthetic(host, s))) return;
+    stamp_resizes_locked(s, (int32_t)(s->w_pt * 16u), (int32_t)(s->h_pt * 16u));
+}
+
+static bool repaint_ready_locked(const LinuxShell *s) {
+    return repaint_live_locked(s) && ui_shell_core_is_visible(&s->core);
+}
+
+static bool resize_queued_locked(const LinuxShell *s) {
+    return ring_has_resize(s->inbox, s->head, s->tail)
+        || ring_has_resize(s->posts.ring, s->posts.head, s->posts.tail);
+}
+
+// A queued resize repaints too, so the repaint leaves it to go in its own place.
+static bool repaint_due_locked(const LinuxShell *s) {
+    return repaint_ready_locked(s) && !resize_queued_locked(s);
+}
+
+// With no shell event waiting, every queued post is older than the next one to arrive.
+// Runs on posting threads too, so it reads only what s->mu guards.
+static void sync_post_lead_locked(LinuxShell *s) {
+    if (s->head != s->tail || s->repaint_pending) return;
+    LinuxPosts *p = &s->posts;
+    p->lead = (p->tail + INBOX_CAP - p->head) % INBOX_CAP + (p->quit_pending ? 1u : 0u);
+}
+
+// A quit latches only while the ring is full, so the next pop always has room to queue it.
+static bool post_locked(LinuxShell *s, HostEvent ev) {
+    LinuxPosts *p = &s->posts;
+    if ((ev.kind == EV_QUIT && p->quit_pending) || !push_ring_locked(p->ring, p->head, &p->tail, ev)) {
+        if (ev.kind != EV_QUIT) return false;
+        ui_inbox_latch_quit(&p->quit_pending, &p->quit_pending_mods, &p->quit_pending_ns, ev.mods, ev.t_ns);
+    } else if (ev.kind == EV_RESIZE) {
+        order_resize_locked(s, ev);
+        linux_clear_resize_synthetic(s);
+    }
+    sync_post_lead_locked(s);
+    return true;
+}
+
+static HostEvent pop_post_locked(LinuxShell *s) {
+    LinuxPosts *p = &s->posts;
+    HostEvent ev = p->ring[p->head];
+    p->head = (p->head + 1u) % INBOX_CAP;
+    if (p->lead > 0u) p->lead--;
+    if (p->quit_pending) {
+        (void)push_ring_locked(p->ring, p->head, &p->tail, (HostEvent){
+            .kind = EV_QUIT, .mods = p->quit_pending_mods, .t_ns = p->quit_pending_ns });
+        p->quit_pending = false;
+    }
+    return ev;
+}
+
+// Adoption drops the previous owner's posts, but never a quit.
+static void drop_posts_locked(LinuxShell *s) {
+    LinuxPosts *p = &s->posts;
+    while (p->head != p->tail) {
+        HostEvent ev = pop_post_locked(s);
+        if (ev.kind == EV_QUIT) {
+            ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns);
+        }
+    }
+    p->lead = 0u;
 }
 
 static void push(LinuxShell *s, HostEvent ev) {
@@ -273,6 +370,7 @@ UI_LINUX_INTERNAL void drain_wake(LinuxShell *s) {
 
 // Keyboard focus reaching or leaving the window, sent once per change as the Mac's key-window events.
 UI_LINUX_INTERNAL void set_focus(LinuxShell *s, bool on) {
+    compose_reset(s);
     if (s->focused == on) return;
     s->focused = on;
     push(s, (HostEvent){ .kind = on ? EV_FOCUS : EV_BLUR, .t_ns = mono_ns() });
@@ -286,8 +384,8 @@ UI_LINUX_INTERNAL int32_t clamp_fp16(double v) {
     return (int32_t)llround(scaled);
 }
 
-UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt) {
-    push(s, (HostEvent){ .kind = kind, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
+UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt) {
+    push(s, (HostEvent){ .kind = kind, .mods = mods, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
 }
 
 UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
@@ -299,28 +397,28 @@ UI_LINUX_INTERNAL float effective_scale(const LinuxShell *s) {
     return bs * ui_scale_of(s);
 }
 
-static uint32_t gpu_px_for_pt(uint32_t pt, float es) {
+static uint32_t gpu_px_for_pt(uint32_t pt, float es, uint32_t max_dim) {
     float f = roundf((float)pt * es);
     if (!(f >= 1.0f)) return 1u;
-    if (f > 8192.0f) return 8192u;
+    if (f > (float)max_dim) return max_dim;
     return (uint32_t)f;
 }
 
 // Snap a logical extent so wgpu's roundf(pt * es) pixel count stays divisible by Wayland's
 // integer wl_surface buffer_scale (preventing fatal WL_SURFACE_ERROR_INVALID_SIZE).
-static uint32_t snap_pt_for_buffer_scale(uint32_t pt, float es, uint32_t bs) {
+static uint32_t snap_pt_for_buffer_scale(uint32_t pt, float es, uint32_t bs, uint32_t max_dim) {
     if (pt < 1u) pt = 1u;
     if (pt > 16384u) pt = 16384u;
-    if (bs <= 1u || gpu_px_for_pt(pt, es) % bs == 0u) return pt;
+    if (bs <= 1u || gpu_px_for_pt(pt, es, max_dim) % bs == 0u) return pt;
     for (uint32_t d = 1u; d <= bs * 4u; d++) {
-        if (pt <= 16384u - d && gpu_px_for_pt(pt + d, es) % bs == 0u) return pt + d;
-        if (pt > d && gpu_px_for_pt(pt - d, es) % bs == 0u) return pt - d;
+        if (pt <= 16384u - d && gpu_px_for_pt(pt + d, es, max_dim) % bs == 0u) return pt + d;
+        if (pt > d && gpu_px_for_pt(pt - d, es, max_dim) % bs == 0u) return pt - d;
     }
     return pt;
 }
 
 static void compute_wayland_gpu_dims(
-    uint32_t w_pt, uint32_t h_pt, float es, uint32_t comp_ver, float out_scale,
+    uint32_t w_pt, uint32_t h_pt, float es, uint32_t comp_ver, float out_scale, uint32_t max_dim,
     uint32_t *gw_out, uint32_t *gh_out, float *es_out, int32_t *bs_out
 ) {
     uint32_t gw = w_pt < 1u ? 1u : (w_pt > 16384u ? 16384u : w_pt);
@@ -332,13 +430,13 @@ static void compute_wayland_gpu_dims(
     if (want_bs > 4) want_bs = 4;
     if (want_bs > 1) {
         uint32_t ubs = (uint32_t)want_bs;
-        gw = snap_pt_for_buffer_scale(gw, px_scale, ubs);
-        gh = snap_pt_for_buffer_scale(gh, px_scale, ubs);
-        if (gpu_px_for_pt(gw, px_scale) % ubs != 0u || gpu_px_for_pt(gh, px_scale) % ubs != 0u) {
-            // Near-integer fractional ui_scale (e.g. 1.015x) or 8192 % 3 != 0 can lack a nearby
+        gw = snap_pt_for_buffer_scale(gw, px_scale, ubs, max_dim);
+        gh = snap_pt_for_buffer_scale(gh, px_scale, ubs, max_dim);
+        if (gpu_px_for_pt(gw, px_scale, max_dim) % ubs != 0u || gpu_px_for_pt(gh, px_scale, max_dim) % ubs != 0u) {
+            // Near-integer fractional ui_scale (e.g. 1.015x) or max_dim % 3 != 0 can lack a nearby
             // multiple; fall back to exact integer buffer_scale so swapchain px is always divisible
             // by want_bs without resizing the Wayland surface by 2x.
-            uint32_t max_pt = 8192u / ubs;
+            uint32_t max_pt = max_dim / ubs;
             gw = w_pt < 1u ? 1u : (w_pt > max_pt ? max_pt : w_pt);
             gh = h_pt < 1u ? 1u : (h_pt > max_pt ? max_pt : h_pt);
             out_es = (float)want_bs;
@@ -352,10 +450,11 @@ static void compute_wayland_gpu_dims(
 
 static void wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out) {
     int32_t want_bs = 1;
-    compute_wayland_gpu_dims(s->w_pt, s->h_pt, es, s->wl_comp_ver, s->scale, gw_out, gh_out, es_out, &want_bs);
+    compute_wayland_gpu_dims(s->w_pt, s->h_pt, es, s->wl_comp_ver, s->scale, ui_gpu_max_dim(s->gpu), gw_out, gh_out, es_out, &want_bs);
     if (s->wl_surf && s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
         wl_surface_set_buffer_scale(s->wl_surf, want_bs);
         s->wl_buffer_scale = want_bs;
+        s->wl_scale_pending = true;
     }
 }
 
@@ -385,6 +484,7 @@ UI_LINUX_INTERNAL void ui_linux_request_repaint(LinuxShell *s) {
     if (!atomic_load_explicit(&s->dead, memory_order_acquire) && ui_shell_core_is_visible(&s->core)) {
         wake = !s->repaint_pending && s->w_pt > 0u && s->h_pt > 0u;
         s->repaint_pending = true;
+        if (repaint_live_locked(s)) stamp_resizes_locked(s, (int32_t)(s->w_pt * 16u), (int32_t)(s->h_pt * 16u));
     }
     pthread_mutex_unlock(&s->mu);
     if (wake) signal_wake(s);
@@ -474,6 +574,7 @@ static int32_t named_key_code(xkb_keysym_t sym) {
 }
 
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
+    if (!st) return 0u;
     uint32_t m = 0;
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_PRIMARY;
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_SHIFT;
@@ -483,9 +584,73 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
 }
 
 static uint64_t toggle_fullscreen(LinuxShell *s);
+static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts);
+
+// Dead keys and Compose sequences, from the locale's Compose table. EV_TEXT is Unicode in every
+// locale, so C and POSIX, like a locale with no table, use the en_US.UTF-8 one.
+static void compose_open(LinuxShell *s) {
+    if (!s->xkb_ctx || s->compose) return;
+    const char *loc = getenv("LC_ALL");
+    if (!loc || !loc[0]) loc = getenv("LC_CTYPE");
+    if (!loc || !loc[0]) loc = getenv("LANG");
+    struct xkb_compose_table *table = NULL;
+    if (loc && loc[0] && strcmp(loc, "C") != 0 && strcmp(loc, "POSIX") != 0) {
+        table = xkb_compose_table_new_from_locale(s->xkb_ctx, loc, XKB_COMPOSE_COMPILE_NO_FLAGS);
+    }
+    if (!table) table = xkb_compose_table_new_from_locale(s->xkb_ctx, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (!table) return;
+    s->compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
+    xkb_compose_table_unref(table);
+}
+
+static void compose_close(LinuxShell *s) {
+    if (s->compose) xkb_compose_state_unref(s->compose);
+    s->compose = NULL;
+    s->compose_held = false;
+}
+
+// Drops an open sequence. compose_held stays, so a key still down keeps its repeats silent.
+UI_LINUX_INTERNAL void compose_reset(LinuxShell *s) {
+    if (s->compose) xkb_compose_state_reset(s->compose);
+}
+
+// Feeds one pressed key to the Compose state; true when a sequence took it. A key that breaks a
+// sequence types nothing, as in Xlib.
+static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_repeat, uint64_t ts) {
+    if (!s->compose) return false;
+    if (is_repeat) return s->compose_held;
+    // Shift, AltGr and the other modifiers are ignored here and leave the sequence open.
+    if (xkb_compose_state_feed(s->compose, sym) == XKB_COMPOSE_FEED_IGNORED) return false;
+    if ((mods & (MOD_PRIMARY | MOD_ALT | MOD_SUPER)) != 0) {
+        compose_reset(s);
+        s->compose_held = false;
+        return false;
+    }
+    enum xkb_compose_status status = xkb_compose_state_get_status(s->compose);
+    if (status == XKB_COMPOSE_COMPOSED) {
+        char out[256];
+        int need = xkb_compose_state_get_utf8(s->compose, out, sizeof(out));
+        size_t len = need > 0 ? strnlen(out, sizeof(out)) : 0u;
+        len = ui_utf8_clamp((const uint8_t *)out, len, len);
+        for (size_t i = 0u; i < len; i++) {
+            if (((uint8_t)out[i] & 0xC0u) == 0x80u) continue;
+            push_text(s, ui_utf8_scalar_at((const uint8_t *)out, len, i), mods, ts);
+        }
+    }
+    if (status == XKB_COMPOSE_COMPOSED || status == XKB_COMPOSE_CANCELLED) compose_reset(s);
+    s->compose_held = status != XKB_COMPOSE_NOTHING;
+    return s->compose_held;
+}
 
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
+}
+
+// Typed text: a character that is not text on the wire is dropped.
+static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
+    if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+        push(s, (HostEvent){ .kind = EV_TEXT, .mods = mods, .b = (int32_t)ch, .t_ns = ts });
+    }
 }
 
 // One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
@@ -494,6 +659,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     uint32_t mods = xkb_mods(s->xkb_st);
     uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
     uint64_t ts = mono_ns();
+    if (compose_key(s, sym, mods, is_repeat, ts)) return;
     int32_t named = named_key_code(sym);
     // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
     // and nowhere else.
@@ -510,11 +676,8 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
         if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
     } else {
-        // Typed text: the character with Shift and Alt applied; a key that types nothing is not text.
-        uint32_t ch = text_ch;
-        if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
-            push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .b = (int32_t)ch, .t_ns = ts });
-        }
+        // The character with Shift and Alt applied; a key that types nothing is not text.
+        push_text(s, text_ch, ev_mods, ts);
     }
 }
 
@@ -619,6 +782,14 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
 // Opens the window; with UI_WINDOW_START_HIDDEN it stays unmapped (no buffer reaches a Wayland
 // surface, no map request an X11 one) until blood_linux_set_visible(host, 1).
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+#if !UI_LINUX_HAS_WGPU
+    // Report the missing renderer before a display connection can mask it.
+    fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
+          "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
+          "(see pkg/ui/README.md).\n", stderr);
+    errno = ENOSYS;
+    return 0;
+#endif
     LinuxShell *s = calloc(1, sizeof(LinuxShell));
     if (!s) return 0;
     uint64_t base_kind = kind & UI_WINDOW_KIND_MASK;
@@ -677,6 +848,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         s->gpu = ui_gpu_create(NULL, s->w_pt, s->h_pt, s->scale);
         ok = s->gpu != NULL;
     } else {
+        if (!s->no_key) compose_open(s);
         const char *wl = getenv("WAYLAND_DISPLAY");
         const char *x = getenv("DISPLAY");
         ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
@@ -685,6 +857,9 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     if (!ok) {
         destroy_shell(s, false);
         return 0uLL;
+    }
+    if (s->is_panel && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
+        ui_gpu_enable_transparency(s->gpu);
     }
     uint64_t handle = ui_host_table_alloc(&g_shells, s);
     if (handle == 0uLL) {
@@ -730,13 +905,167 @@ static int ms_until(uint64_t when, uint64_t now) {
     return ms > 2000u ? 2000 : (int)ms;
 }
 
-static void sleep_or_wake(LinuxShell *s, int timeout) {
-    if (s->wake_fds[0] >= 0) {
-        struct pollfd pfd = { .fd = s->wake_fds[0], .events = POLLIN };
-        if (poll(&pfd, 1, timeout) > 0 && (pfd.revents & POLLIN)) drain_wake(s);
-    } else {
-        (void)poll(NULL, 0, timeout);
+// Watches own a CLOEXEC duplicate, never the caller's fd or a shell pointer. A window
+// can close before its watches; the full host handle isolates a reused window slot.
+#define UI_FD_WATCH_CAP 256u
+typedef struct {
+    uint64_t host, handle;
+    int fd, original;
+    uint32_t kind;
+    bool armed;
+    uint64_t pending_ns;
+} LinuxFdWatch;
+
+static pthread_mutex_t g_fd_mu = PTHREAD_MUTEX_INITIALIZER;
+static LinuxFdWatch g_fd_watches[UI_FD_WATCH_CAP];
+
+// Caller holds g_fd_mu. A poll snapshot can outlive both the slot and its fd number.
+static LinuxFdWatch *fd_watch_locked(uint64_t handle) {
+    uint32_t slot = handle & 0xffffu;
+    if (!slot || slot > UI_FD_WATCH_CAP) return NULL;
+    LinuxFdWatch *w = &g_fd_watches[slot - 1u];
+    return w->host && w->handle == handle ? w : NULL;
+}
+
+// Only interrupt a wait that already took its snapshot. Signalling unconditionally
+// would make the first poll after watch/rearm return before the fd is readable.
+static void notify_fd_change(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s) return;
+    pthread_mutex_lock(&g_fd_mu);
+    if (s->fd_waiting) signal_wake(s);
+    pthread_mutex_unlock(&g_fd_mu);
+}
+
+uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
+    BORROW_SHELL(s, host);
+    if (!s || fd < 0) return 0;
+    if (s->kind == UI_SURFACE_HEADLESS) {
+        pthread_mutex_lock(&s->mu);
+        bool scripted = !s->custom_headless;
+        pthread_mutex_unlock(&s->mu);
+        if (scripted) return 0;
     }
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return 0;
+    uint64_t handle = 0;
+    pthread_mutex_lock(&g_fd_mu);
+    for (uint32_t i = 0; i < UI_FD_WATCH_CAP; i++) {
+        LinuxFdWatch *w = &g_fd_watches[i];
+        if (w->host) continue;
+        uint32_t gen = (uint32_t)(w->handle >> 16) + 1u;
+        if (!gen) gen = 1u;
+        handle = ((uint64_t)gen << 16) | (i + 1u);
+        *w = (LinuxFdWatch){ .host = host, .handle = handle, .fd = copy,
+                             .original = fd, .kind = event_kind, .armed = true };
+        if (s->fd_waiting) signal_wake(s);
+        break;
+    }
+    pthread_mutex_unlock(&g_fd_mu);
+    if (!handle) close(copy);
+    return handle;
+}
+
+uint64_t blood_ui_rearm_fd(uint64_t watch) {
+    uint64_t changed = 0;
+    pthread_mutex_lock(&g_fd_mu);
+    LinuxFdWatch *w = fd_watch_locked(watch);
+    if (w && !w->armed) {
+        w->armed = true;
+        w->pending_ns = 0;
+        changed = w->host;
+    }
+    pthread_mutex_unlock(&g_fd_mu);
+    if (changed) notify_fd_change(changed);
+    return w != NULL;
+}
+
+uint64_t blood_ui_unwatch_fd(uint64_t watch) {
+    pthread_mutex_lock(&g_fd_mu);
+    LinuxFdWatch *w = fd_watch_locked(watch);
+    uint64_t host = w ? w->host : 0;
+    int fd = w ? w->fd : -1;
+    if (w) w->host = 0;
+    pthread_mutex_unlock(&g_fd_mu);
+    if (host) {
+        notify_fd_change(host);
+        close(fd);
+    }
+    return host != 0;
+}
+
+// Adoption starts a new owner on the same host handle. Unlike normal close,
+// it must retire the previous owner's registrations, including undelivered wakes.
+static void reset_fd_watches(uint64_t host) {
+    int fds[UI_FD_WATCH_CAP];
+    uint32_t count = 0;
+    pthread_mutex_lock(&g_fd_mu);
+    for (uint32_t i = 0; i < UI_FD_WATCH_CAP; i++) {
+        LinuxFdWatch *w = &g_fd_watches[i];
+        if (w->host != host) continue;
+        fds[count++] = w->fd;
+        w->host = 0;
+    }
+    pthread_mutex_unlock(&g_fd_mu);
+    for (uint32_t i = 0; i < count; i++) close(fds[i]);
+}
+
+// Wait on the display, wake pipe and this window's armed watches together. A zero
+// host is a Wayland protocol-only wait: it must not consume a wake-only watch.
+UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout) {
+    struct pollfd fds[2 + UI_FD_WATCH_CAP];
+    uint64_t handles[UI_FD_WATCH_CAP];
+    fds[0] = display ? *display : (struct pollfd){ .fd = -1 };
+    fds[1] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
+    nfds_t n = 2;
+    if (host) {
+        pthread_mutex_lock(&g_fd_mu);
+        for (uint32_t i = 0; i < UI_FD_WATCH_CAP; i++) {
+            LinuxFdWatch *w = &g_fd_watches[i];
+            if (w->host != host) continue;
+            if (w->pending_ns) timeout = 0;
+            if (!w->armed) continue;
+            handles[n - 2] = w->handle;
+            fds[n++] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
+        }
+        s->fd_waiting = timeout > 0;
+        pthread_mutex_unlock(&g_fd_mu);
+    }
+
+    int ready = poll(fds, n, timeout);
+    if (host) {
+        pthread_mutex_lock(&g_fd_mu);
+        s->fd_waiting = false;
+        for (nfds_t i = 2; ready > 0 && i < n; i++) {
+            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
+            LinuxFdWatch *w = fd_watch_locked(handles[i - 2]);
+            if (!w || !w->armed) continue;
+            w->armed = false;
+            if (w->kind) w->pending_ns = mono_ns();
+        }
+        pthread_mutex_unlock(&g_fd_mu);
+    }
+    if (ready > 0 && (fds[1].revents & POLLIN)) drain_wake(s);
+    if (display && ready >= 0) display->revents = fds[0].revents;
+    return ready;
+}
+
+// Keep readiness on the registration until delivery so cancellation also removes
+// overflow. Round-robin prevents a repeatedly rearmed low slot starving later fds.
+static uint64_t drain_fd_events(LinuxShell *s, uint64_t host, HostEvent *out, uint64_t cap) {
+    uint64_t written = 0;
+    pthread_mutex_lock(&g_fd_mu);
+    uint32_t start = s->fd_next;
+    for (uint32_t i = 0; i < UI_FD_WATCH_CAP && written < cap; i++) {
+        uint32_t idx = (start + i) % UI_FD_WATCH_CAP;
+        LinuxFdWatch *w = &g_fd_watches[idx];
+        if (w->host != host || !w->pending_ns) continue;
+        out[written++] = (HostEvent){ .kind = w->kind, .a = w->original, .t_ns = w->pending_ns };
+        w->pending_ns = 0;
+        s->fd_next = idx + 1u;
+    }
+    pthread_mutex_unlock(&g_fd_mu);
+    return written;
 }
 
 static inline uint64_t linux_finish_drain_repaint(
@@ -751,18 +1080,8 @@ static inline uint64_t linux_finish_drain_repaint(
     if (!ev_buf && written > 0u) return written;
     int32_t cur_a = (int32_t)(w_pt * 16u);
     int32_t cur_b = (int32_t)(h_pt * 16u);
-    bool have_resize = false;
-    if (ev_buf) {
-        for (uint64_t i = 0u; i < written; i++) {
-            if (ev_buf[i].kind == EV_RESIZE) {
-                ev_buf[i].a = cur_a;
-                ev_buf[i].b = cur_b;
-                have_resize = true;
-            }
-        }
-    }
     if (ring_empty) {
-        if (have_resize || !visible) {
+        if (!visible) {
             *pending = false;
         } else if (ev_buf && written < ev_cap) {
             ev_buf[written++] = (HostEvent){
@@ -777,19 +1096,44 @@ static inline uint64_t linux_finish_drain_repaint(
     return written;
 }
 
+// Posts older than the first waiting shell event (or repaint) go before it. After that the
+// two queues take turns, so neither a busy producer nor a busy compositor starves the other.
+// A repaint that a full buffer left behind waits for the shell events already queued, then goes
+// ahead of newer ones. A resize waiting in either queue stands in for it. With no room at all
+// this still records the repaint's turn.
 static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
     (void)flush_quit_locked(s);
-    while (s->head != s->tail && written < ev_cap) {
-        HostEvent popped = s->inbox[s->head];
-        if (popped.kind == EV_RESIZE && popped.mods == 0u) linux_clear_resize_synthetic(s);
+    while (written < ev_cap) {
+        bool shell_event = s->head != s->tail;
+        bool post = s->posts.head != s->posts.tail;
+        HostEvent popped;
+        if (post && (s->posts.lead > 0u || !(shell_event || repaint_due_locked(s)))) {
+            popped = pop_post_locked(s);
+        } else if (s->repaint_turn == 1u && repaint_due_locked(s)) {
+            written = linux_finish_drain_repaint(
+                &s->repaint_pending, false, true, s->w_pt, s->h_pt, true, ev_buf, written, ev_cap, mono_ns()
+            );
+            s->posts.lead = 1u;
+            continue;
+        } else if (shell_event) {
+            popped = s->inbox[s->head];
+            s->head = (s->head + 1u) % INBOX_CAP;
+            s->posts.lead = 1u;
+            if (s->repaint_turn > 1u) s->repaint_turn--;
+        } else {
+            break;
+        }
+        if (popped.kind == EV_RESIZE) {
+            if (popped.mods == 0u) linux_clear_resize_synthetic(s);
+            if (repaint_live_locked(s)) s->repaint_pending = resize_queued_locked(s);
+        }
         ev_buf[written++] = popped;
-        s->head = (s->head + 1u) % INBOX_CAP;
     }
     written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
     if (s->quit_pending) (void)flush_quit_locked(s);
-    if (s->repaint_pending) {
+    if (s->repaint_pending && !(repaint_live_locked(s) && resize_queued_locked(s))) {
         written = linux_finish_drain_repaint(
             &s->repaint_pending,
             atomic_load_explicit(&s->dead, memory_order_acquire),
@@ -798,8 +1142,23 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             ev_buf, written, ev_cap, mono_ns()
         );
     }
+    uint32_t turn = 1u + (s->tail + INBOX_CAP - s->head) % INBOX_CAP;
+    if (!s->repaint_pending) s->repaint_turn = 0u;
+    else if (s->repaint_turn == 0u || s->repaint_turn > turn) s->repaint_turn = turn;
+    sync_post_lead_locked(s);
     pthread_mutex_unlock(&s->mu);
     return written;
+}
+
+// A full inbox and ready fds must both progress even with a one-event buffer.
+// A turn filled by ordinary input gives the next ready watch first chance.
+static uint64_t drain_events(LinuxShell *s, uint64_t host, HostEvent *out, uint64_t cap) {
+    uint64_t first = s->fd_first ? drain_fd_events(s, host, out, 1) : 0;
+    uint64_t n = first;
+    n += drain_inbox(s, out + n, cap - n);
+    s->fd_first = !first && n == cap;
+    if (n < cap) n += drain_fd_events(s, host, out + n, cap - n);
+    return n;
 }
 
 uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
@@ -808,7 +1167,7 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
     HostEvent ev = { .kind = (uint32_t)kind, .mods = (uint32_t)mods, .a = (int32_t)a, .b = (int32_t)b, .t_ns = mono_ns() };
     pthread_mutex_lock(&s->mu);
     s->custom_headless = true;
-    bool ok = push_locked(s, ev);
+    bool ok = post_locked(s, ev);
     pthread_mutex_unlock(&s->mu);
     if (ok) signal_wake(s);
     return ok ? 1u : 0u;
@@ -820,16 +1179,13 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     if (s->kind == UI_SURFACE_HEADLESS) {
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;
-        bool empty = s->head == s->tail && !s->quit_pending;
+        bool empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0;
-        if (empty && wait_ms > 0) {
-            sleep_or_wake(s, wait_ms > 2000u ? 2000 : (int)wait_ms);
-        } else if (!empty) {
-            drain_wake(s);
-        }
-        return drain_inbox(s, ev_buf, ev_cap);
+        int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
+        (void)ui_linux_poll_fds(s, host, NULL, empty ? timeout : 0);
+        return drain_events(s, host, ev_buf, ev_cap);
     }
     if (ui_shell_core_is_closing(&s->core)) return 0;
     if (!s->dead && s->kind == UI_SURFACE_XCB) {
@@ -840,13 +1196,16 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     uint64_t now = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
-    bool repaint_ready = s->repaint_pending && !is_dead && ui_shell_core_is_visible(&s->core) && s->w_pt > 0u && s->h_pt > 0u;
-    bool empty = s->head == s->tail && !s->quit_pending && !repaint_ready;
+    bool inbox_empty = s->head == s->tail && !s->quit_pending;
+    bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
     if (drive_ticks && s->next_tick_ns == 0uLL) s->next_tick_ns = now;
-    if (empty && !ui_shell_core_is_closing(&s->core)) {
-        int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
+    // One compositor read can carry many events, so read only into an empty inbox. Posts have
+    // their own queue: they can neither delay this read nor take the room its events need.
+    bool read_wayland = s->kind == UI_SURFACE_WAYLAND && inbox_empty;
+    if ((empty || read_wayland) && !ui_shell_core_is_closing(&s->core)) {
+        int timeout = !empty ? 0 : (wait_ms > 2000u ? 2000 : (int)wait_ms);
         if (drive_ticks) {
             int t = ms_until(s->next_tick_ns, now);
             if (t < timeout) timeout = t;
@@ -857,25 +1216,26 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         }
         if (s->dead) {
             // Its fd would report hangup at once on every read: sleep out the wait, never spin.
-            sleep_or_wake(s, timeout);
+            (void)ui_linux_poll_fds(s, host, NULL, timeout);
         } else if (s->kind == UI_SURFACE_WAYLAND) {
-            if (!wayland_wait(s, timeout)) shell_die(s);
+            if (!wayland_wait(s, host, timeout)) shell_die(s);
         } else {
-            x11_wait(s, timeout);
+            x11_wait(s, host, timeout);
         }
     } else {
-        drain_wake(s);
+        (void)ui_linux_poll_fds(s, host, NULL, 0);
     }
     if (!s->dead) {
         if (s->kind == UI_SURFACE_WAYLAND) {
-            wayland_dispatch_pending(s);
+            if (read_wayland) wayland_dispatch_pending(s);
         } else {
             pump_x11(s);
             if (xcb_connection_has_error(s->xcb)) shell_die(s);
         }
     }
     now = mono_ns();
-    if (s->rep_active && now >= s->rep_next_ns) {
+    // A repeat queued behind waiting input could keep the inbox from emptying, hiding the key's release.
+    if (s->rep_active && inbox_empty && now >= s->rep_next_ns) {
         if (s->rep_rate <= 0) {
             s->rep_active = false;
         } else {
@@ -887,12 +1247,378 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + TICK_NS;
     }
-    return drain_inbox(s, ev_buf, ev_cap);
+    return drain_events(s, host, ev_buf, ev_cap);
 }
 
+// Lower `IconRun` entries into centered `TextRun`s (face 0) reusing per-shell scratch buffers.
+// `UI_CAP_ICONS` stays unset because full-color BGRA8 icon atlasing and `blood_ui_evict_icon` are
+// not implemented yet; this keeps SF Symbols, file icons, and emoji visible on Linux without adding
+// a private PUA face slot.
+#include "../ui_icons.h"
+
+static void *linux_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
+    if (need <= *cap) return ptr;
+    if (need > SIZE_MAX / elem_size) return NULL;
+    size_t next = *cap ? *cap : 16u;
+    while (next < need) {
+        if (next > SIZE_MAX / 2u) { next = need; break; }
+        next *= 2u;
+    }
+    if (next > SIZE_MAX / elem_size) next = need;
+    void *grown = realloc(ptr, next * elem_size);
+    if (!grown) return NULL;
+    *cap = next;
+    return grown;
+}
+
+static bool linux_utf8_valid(const uint8_t *s, size_t len) {
+    return ui_utf8_clamp(s, len, len) == len;
+}
+
+static bool linux_caller_run_valid(const TextRun *tr, const uint8_t *text_bytes, uint64_t text_len, uint32_t orig_cn) {
+    if (tr->size_milli == 0u || tr->rgba[3] == 0u) return false;
+    if (!isfinite(tr->rect[0]) || !isfinite(tr->rect[1]) || !isfinite(tr->rect[2]) || !isfinite(tr->rect[3])) return false;
+    if (!(tr->rect[2] > 1.0f) || !(tr->rect[3] > 1.0f)) return false;
+    if (tr->byte_len == 0u || !text_bytes || (uint64_t)tr->byte_off + (uint64_t)tr->byte_len > text_len) return false;
+    if ((tr->align & UI_RUN_CLIP_INDEX) != 0u) {
+        uint32_t ref_ix = 0u;
+        memcpy(&ref_ix, &tr->clip, sizeof(ref_ix));
+        bool banded = (tr->align & UI_RUN_BANDED) != 0u;
+        if (!(banded && ref_ix == UI_NO_CLIP) && ref_ix >= orig_cn) return false;
+    }
+    return true;
+}
+
+static uint16_t linux_pack_size_milli(float pt) {
+    if (!(pt >= 1.0f)) pt = 1.0f;
+    if (pt > 4095.9375f) pt = 4095.9375f;
+    long sm = lroundf(pt * 16.0f);
+    if (sm < 1L) sm = 1L;
+    if (sm > (long)UINT16_MAX) sm = (long)UINT16_MAX;
+    return (uint16_t)sm;
+}
+
+typedef struct LinuxOobFilter {
+    QuadInst   *quads;
+    TriInst    *tris;
+    ImageInst  *images;
+    StrokeInst *strokes;
+} LinuxOobFilter;
+
+static void linux_oob_filter_free(LinuxOobFilter *f) {
+    free(f->quads);
+    free(f->tris);
+    free(f->images);
+    free(f->strokes);
+}
+
+// Only called when synthesized banded-icon clips expanded `eff_cn` past `orig_cn`.
+// Zero copies on valid frames; on malformed frames with OOB clip indices in [orig_cn, eff_cn),
+// drops the OOB entries into temporary buffers (or returns false on OOM to drop synthesized clips).
+static bool linux_filter_oob_caller_clips(
+    uint32_t orig_cn,
+    const QuadInst **quads, uint32_t *qn,
+    const TriInst **tris, uint32_t *tn,
+    const ImageInst **images, uint32_t *in_n,
+    const StrokeInst **strokes, uint32_t *sn,
+    LinuxOobFilter *owned
+) {
+    if (*quads && *qn > 0u) {
+        uint32_t keep = 0u;
+        for (uint32_t i = 0u; i < *qn; i++) if (inst_clip_ok((*quads)[i].flags, orig_cn)) keep++;
+        if (keep < *qn) {
+            if (keep > 0u) {
+                owned->quads = (QuadInst *)malloc((size_t)keep * sizeof(QuadInst));
+                if (!owned->quads) return false;
+                uint32_t w = 0u;
+                for (uint32_t i = 0u; i < *qn; i++) if (inst_clip_ok((*quads)[i].flags, orig_cn)) owned->quads[w++] = (*quads)[i];
+                *quads = owned->quads;
+            }
+            *qn = keep;
+        }
+    }
+    if (*tris && *tn > 0u) {
+        uint32_t keep = 0u;
+        for (uint32_t i = 0u; i < *tn; i++) if (clip_ok((*tris)[i].meta[0], orig_cn)) keep++;
+        if (keep < *tn) {
+            if (keep > 0u) {
+                owned->tris = (TriInst *)malloc((size_t)keep * sizeof(TriInst));
+                if (!owned->tris) return false;
+                uint32_t w = 0u;
+                for (uint32_t i = 0u; i < *tn; i++) if (clip_ok((*tris)[i].meta[0], orig_cn)) owned->tris[w++] = (*tris)[i];
+                *tris = owned->tris;
+            }
+            *tn = keep;
+        }
+    }
+    if (*images && *in_n > 0u) {
+        uint32_t keep = 0u;
+        for (uint32_t i = 0u; i < *in_n; i++) if (inst_clip_ok((*images)[i].flags, orig_cn)) keep++;
+        if (keep < *in_n) {
+            if (keep > 0u) {
+                owned->images = (ImageInst *)malloc((size_t)keep * sizeof(ImageInst));
+                if (!owned->images) return false;
+                uint32_t w = 0u;
+                for (uint32_t i = 0u; i < *in_n; i++) if (inst_clip_ok((*images)[i].flags, orig_cn)) owned->images[w++] = (*images)[i];
+                *images = owned->images;
+            }
+            *in_n = keep;
+        }
+    }
+    if (*strokes && *sn > 0u) {
+        uint32_t keep = 0u;
+        for (uint32_t i = 0u; i < *sn; i++) if (clip_ok((*strokes)[i].meta[0], orig_cn)) keep++;
+        if (keep < *sn) {
+            if (keep > 0u) {
+                owned->strokes = (StrokeInst *)malloc((size_t)keep * sizeof(StrokeInst));
+                if (!owned->strokes) return false;
+                uint32_t w = 0u;
+                for (uint32_t i = 0u; i < *sn; i++) if (clip_ok((*strokes)[i].meta[0], orig_cn)) owned->strokes[w++] = (*strokes)[i];
+                *strokes = owned->strokes;
+            }
+            *sn = keep;
+        }
+    }
+    return true;
+}
+
+static void linux_lower_icons(
+    LinuxShell *s,
+    const IconRun *icons, uint64_t icon_count,
+    const TextRun *runs, uint32_t rn,
+    const uint8_t *text_bytes, uint64_t text_len,
+    const ClipRect *clips, uint32_t cn,
+    const QuadInst **eff_quads, uint32_t *eff_qn,
+    const TriInst **eff_tris, uint32_t *eff_tn,
+    const ImageInst **eff_images, uint32_t *eff_in,
+    const StrokeInst **eff_strokes, uint32_t *eff_sn,
+    const TextRun **eff_runs, uint32_t *eff_rn,
+    const uint8_t **eff_text, uint64_t *eff_tlen,
+    const ClipRect **eff_clips, uint32_t *eff_cn,
+    uint32_t *out_ic_prefix,
+    LinuxOobFilter *oob_owned
+) {
+    if (!s || !icons || icon_count == 0uLL) return;
+    if (!text_bytes && text_len > 0uLL) text_len = 0uLL;
+    if (text_len > (uint64_t)SIZE_MAX) return;
+    uint32_t in_n = (uint32_t)(icon_count < (uint64_t)UINT32_MAX ? icon_count : (uint64_t)UINT32_MAX);
+    float scale = effective_scale(s);
+    UiText *txt = ui_gpu_text(s->gpu);
+    bool copied_text = false;
+    bool copied_clips = false;
+    uint32_t ic_out = 0u;
+    size_t out_tlen = (size_t)text_len;
+    uint32_t orig_cn = (clips && cn > 0u) ? (cn < UI_CLIP_CAP ? cn : UI_CLIP_CAP) : 0u;
+    uint32_t out_cn = orig_cn;
+    uint32_t caller_rn = (runs && rn > 0u) ? rn : 0u;
+    uint32_t caller_res = 0u;
+    for (uint32_t i = 0u; i < caller_rn && caller_res < UI_CLIP_CAP; i++) {
+        if (linux_caller_run_valid(&runs[i], text_bytes, text_len, orig_cn)) caller_res++;
+    }
+
+    for (uint32_t i = 0u; i < in_n; i++) {
+        // Stop once even a single 0-clip lowered icon would displace a valid caller TextRun.
+        if ((uint64_t)out_cn + (uint64_t)ic_out + (uint64_t)caller_res + 1uLL > (uint64_t)UI_CLIP_CAP) break;
+        const IconRun *ic = &icons[i];
+        uint8_t base_kind = ic->kind & UI_ICON_KIND_MASK;
+        if (base_kind == UI_ICON_PREWARM || ic->rgba[3] == 0u) continue;
+        if (ic->byte_len == 0u || !text_bytes || (uint64_t)ic->byte_off + (uint64_t)ic->byte_len > text_len) continue;
+        if (!isfinite(ic->rect[0]) || !isfinite(ic->rect[1]) ||
+            !isfinite(ic->rect[2]) || !isfinite(ic->rect[3])) continue;
+        if (!(ic->rect[2] > 1.0f) || !(ic->rect[3] > 1.0f)) continue;
+
+        TextRun tr;
+        memset(&tr, 0, sizeof(tr));
+        tr.rect = ic->rect;
+        tr.align = 1u | UI_RUN_TRIM_CAP | (((ic->kind & UI_ICON_OVERLAY) != 0u) ? UI_RUN_OVERLAY : 0u);
+
+        // Validate clip and draw band without committing out_cn until all allocations succeed.
+        bool clip_indexed = (ic->kind & UI_ICON_CLIP_INDEX) != 0u;
+        uint32_t band = ui_icon_band(ic);
+        bool need_synth_clip = false;
+        uint32_t reuse_synth_slot = UI_NO_CLIP;
+        if (clip_indexed) {
+            uint32_t ref_ix = 0u;
+            memcpy(&ref_ix, &ic->clip, sizeof(ref_ix));
+            // Reject every indexed icon with ref_ix >= orig_cn (including UI_NO_CLIP).
+            if (ref_ix >= orig_cn) continue;
+            tr.align |= (uint8_t)(UI_RUN_CLIP_INDEX | (band != 0u ? UI_RUN_BANDED : 0u));
+            memcpy(&tr.clip, &ref_ix, sizeof(ref_ix));
+            memcpy((uint8_t *)&tr.clip + sizeof(uint32_t), &band, sizeof(band));
+        } else {
+            bool has_clip = (ic->clip[0] != 0.0f || ic->clip[1] != 0.0f ||
+                             ic->clip[2] != 0.0f || ic->clip[3] != 0.0f);
+            if (has_clip) {
+                if (!isfinite(ic->clip[0]) || !isfinite(ic->clip[1]) ||
+                    !isfinite(ic->clip[2]) || !isfinite(ic->clip[3]) ||
+                    !(ic->clip[2] > 0.0f) || !(ic->clip[3] > 0.0f)) continue;
+            }
+            if (band != 0u) {
+                if (has_clip) {
+                    if (copied_clips && out_cn > orig_cn) {
+                        uint32_t scan_lo = (out_cn - orig_cn > 64u) ? (out_cn - 64u) : orig_cn;
+                        for (uint32_t k = out_cn; k > scan_lo; k--) {
+                            uint32_t idx = k - 1u;
+                            if (s->icon_clips[idx].rect[0] == ic->clip[0] && s->icon_clips[idx].rect[1] == ic->clip[1] &&
+                                s->icon_clips[idx].rect[2] == ic->clip[2] && s->icon_clips[idx].rect[3] == ic->clip[3]) {
+                                reuse_synth_slot = idx;
+                                break;
+                            }
+                        }
+                    }
+                    if (reuse_synth_slot != UI_NO_CLIP) {
+                        tr.align |= (uint8_t)(UI_RUN_CLIP_INDEX | UI_RUN_BANDED);
+                        memcpy(&tr.clip, &reuse_synth_slot, sizeof(reuse_synth_slot));
+                        memcpy((uint8_t *)&tr.clip + sizeof(uint32_t), &band, sizeof(band));
+                    } else {
+                        need_synth_clip = true;
+                    }
+                } else {
+                    uint32_t none = UI_NO_CLIP;
+                    tr.align |= (uint8_t)(UI_RUN_CLIP_INDEX | UI_RUN_BANDED);
+                    memcpy(&tr.clip, &none, sizeof(none));
+                    memcpy((uint8_t *)&tr.clip + sizeof(uint32_t), &band, sizeof(band));
+                }
+            } else {
+                tr.clip = ic->clip;
+            }
+        }
+
+        if ((uint64_t)out_cn + (uint64_t)ic_out + (uint64_t)caller_res + (need_synth_clip ? 2uLL : 1uLL) > (uint64_t)UI_CLIP_CAP) {
+            continue;
+        }
+
+        // Native-tinted file/emoji/multicolor icons encode rgb=(0,0,0) with alpha; use theme ink.
+        memcpy(tr.rgba, ic->rgba, 4u);
+        bool native_tint = (base_kind == UI_ICON_FILE || base_kind == UI_ICON_EMOJI ||
+                            (ic->weight & UI_ICON_MULTICOLOR) != 0u);
+        if (native_tint && tr.rgba[0] == 0u && tr.rgba[1] == 0u && tr.rgba[2] == 0u) {
+            uint8_t ink = s->theme_light ? 28u : 235u;
+            tr.rgba[0] = ink; tr.rgba[1] = ink; tr.rgba[2] = ink;
+        }
+
+        const uint8_t *name = text_bytes + ic->byte_off;
+        const char *glyph = NULL;
+        bool passthrough = (base_kind == UI_ICON_EMOJI)
+                        || (base_kind == UI_ICON_SYMBOL && ((name[0] & 0x80u) != 0u || ui_is_ascii_keycap(name, ic->byte_len)));
+        if (passthrough) {
+            if (!linux_utf8_valid(name, ic->byte_len)) continue;
+            tr.byte_off = ic->byte_off;
+            tr.byte_len = ic->byte_len;
+        } else if (base_kind == UI_ICON_FILE) {
+            glyph = ui_icon_is_folder(name, ic->byte_len) ? "\xE2\x96\xA0" : "\xE2\x96\xA1";
+        } else {
+            glyph = ui_lookup_symbol(name, ic->byte_len);
+        }
+        tr.face = 0u;
+
+        // File and emoji icons ignore size_milli (matching macOS). Symbol icons clamp explicit
+        // size_milli to 0.95*side, and glyphs are fitted against actual shaped advance so wide
+        // emoji/VS16/keycap sequences never ellipsize while narrow symbols keep their full size.
+        float side = fminf(ic->rect[2], ic->rect[3]);
+        float pt;
+        if (base_kind == UI_ICON_SYMBOL && ic->size_milli != 0u) {
+            float cap_pt = fmaxf(side * 0.95f, 1.0f);
+            float req_pt = (float)ic->size_milli / 16.0f;
+            pt = req_pt < cap_pt ? req_pt : cap_pt;
+        } else {
+            pt = side * ((base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
+        }
+        if (txt && side > 1.0f) {
+            const uint8_t *gb = glyph ? (const uint8_t *)glyph : name;
+            uint64_t gl_m = glyph ? (uint64_t)strlen(glyph) : (uint64_t)ic->byte_len;
+            float fit_pt = pt < 1.0f ? 1.0f : (pt > 4095.9375f ? 4095.9375f : pt);
+            float adv = ui_text_measure(txt, scale, gb, gl_m, fit_pt, 0u, NULL, 0u);
+            if (isfinite(adv) && adv > side) pt = fit_pt * (side * 0.96f) / adv;
+        }
+        tr.size_milli = linux_pack_size_milli(pt);
+
+        size_t gl = glyph ? strlen(glyph) : 0u;
+        if (ic_out == UINT32_MAX || (gl > 0u && out_tlen > (size_t)UINT32_MAX - gl)) break;
+
+        TextRun *nr = (TextRun *)linux_ensure_buf(s->icon_runs, &s->icon_runs_cap, (size_t)ic_out + 1u, sizeof(TextRun));
+        if (!nr) break;
+        s->icon_runs = nr;
+
+        if (gl > 0u) {
+            uint8_t *nt = (uint8_t *)linux_ensure_buf(s->icon_text, &s->icon_text_cap, out_tlen + gl, 1u);
+            if (!nt) break;
+            s->icon_text = nt;
+        }
+
+        if (need_synth_clip) {
+            ClipRect *nc = (ClipRect *)linux_ensure_buf(s->icon_clips, &s->icon_clips_cap, (size_t)out_cn + 1u, sizeof(ClipRect));
+            if (!nc) break;
+            s->icon_clips = nc;
+            if (!copied_clips) {
+                if (clips && orig_cn > 0u) memcpy(s->icon_clips, clips, (size_t)orig_cn * sizeof(ClipRect));
+                copied_clips = true;
+            }
+            uint32_t slot = out_cn++;
+            s->icon_clips[slot] = (ClipRect){ .rect = ic->clip, .radii = { 0.0f, 0.0f, 0.0f, 0.0f } };
+            tr.align |= (uint8_t)(UI_RUN_CLIP_INDEX | UI_RUN_BANDED);
+            memcpy(&tr.clip, &slot, sizeof(slot));
+            memcpy((uint8_t *)&tr.clip + sizeof(uint32_t), &band, sizeof(band));
+        }
+
+        if (gl > 0u) {
+            if (!copied_text) {
+                if (text_bytes && text_len > 0uLL) memcpy(s->icon_text, text_bytes, (size_t)text_len);
+                copied_text = true;
+            }
+            memcpy(s->icon_text + out_tlen, glyph, gl);
+            tr.byte_off = (uint32_t)out_tlen;
+            tr.byte_len = (uint32_t)gl;
+            out_tlen += gl;
+        }
+        s->icon_runs[ic_out++] = tr;
+    }
+
+    if (ic_out == 0u) return;
+    uint32_t lowered_count = ic_out;
+
+    // Place lowered icon runs ahead of caller TextRuns (RANK_ICON < RANK_GLYPH) while validating
+    // caller runs against the original text_len and orig_cn so OOB runs cannot alias appended data.
+    if (caller_rn > UINT32_MAX - ic_out) return;
+    if (caller_rn > 0u) {
+        TextRun *nr = (TextRun *)linux_ensure_buf(s->icon_runs, &s->icon_runs_cap, (size_t)ic_out + (size_t)caller_rn, sizeof(TextRun));
+        if (!nr) return;
+        s->icon_runs = nr;
+        for (uint32_t i = 0u; i < caller_rn; i++) {
+            if (!linux_caller_run_valid(&runs[i], text_bytes, text_len, orig_cn)) continue;
+            s->icon_runs[ic_out++] = runs[i];
+        }
+    }
+
+    *eff_runs = s->icon_runs;
+    *eff_rn = ic_out;
+    if (out_ic_prefix) *out_ic_prefix = lowered_count;
+    if (copied_text) {
+        *eff_text = s->icon_text;
+        *eff_tlen = (uint64_t)out_tlen;
+    }
+    if (copied_clips && out_cn > orig_cn) {
+        const QuadInst *fq = *eff_quads; uint32_t fqn = *eff_qn;
+        const TriInst *ft = *eff_tris; uint32_t ftn = *eff_tn;
+        const ImageInst *fi = *eff_images; uint32_t fin = *eff_in;
+        const StrokeInst *fs = *eff_strokes; uint32_t fsn = *eff_sn;
+        if (linux_filter_oob_caller_clips(orig_cn, &fq, &fqn, &ft, &ftn, &fi, &fin, &fs, &fsn, oob_owned)) {
+            *eff_quads = fq; *eff_qn = fqn;
+            *eff_tris = ft; *eff_tn = ftn;
+            *eff_images = fi; *eff_in = fin;
+            *eff_strokes = fs; *eff_sn = fsn;
+            *eff_clips = s->icon_clips;
+            *eff_cn = out_cn;
+        } else {
+            linux_oob_filter_free(oob_owned);
+            memset(oob_owned, 0, sizeof(*oob_owned));
+        }
+    }
+}
 // Every slice is lent for this call only: ui_gpu_render copies them, and keeps no pointer.
 static uint64_t present_scene(
     const TriInst *tris, uint64_t tri_count,
+    const IconRun *icons, uint64_t icon_count,
     uint64_t host,
     const QuadInst *quads, uint64_t quad_count,
     const TextRun *runs, uint64_t run_count,
@@ -935,14 +1661,41 @@ static uint64_t present_scene(
         if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
         wayland_request_frame(s);
     }
+    uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
     uint32_t rn = (uint32_t)(run_count < UINT32_MAX ? run_count : UINT32_MAX);
     uint32_t sn = (uint32_t)(stroke_count < UINT32_MAX ? stroke_count : UINT32_MAX);
     uint32_t in = (uint32_t)(image_count < UINT32_MAX ? image_count : UINT32_MAX);
     uint32_t cn = (uint32_t)(clip_count < UINT32_MAX ? clip_count : UINT32_MAX);
-    uint64_t us = ui_gpu_render_scene(s->gpu, tris, (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX), quads, qn, runs, rn, text_bytes, text_len, strokes, sn, images, in, clips, cn, (float)sidebar_w_milli / 256.0f);
+    const QuadInst *eff_quads = quads; uint32_t eff_qn = qn;
+    const TriInst *eff_tris = tris; uint32_t eff_tn = tn;
+    const ImageInst *eff_images = images; uint32_t eff_in = in;
+    const StrokeInst *eff_strokes = strokes; uint32_t eff_sn = sn;
+    const TextRun *eff_runs = runs; uint32_t eff_rn = rn;
+    const uint8_t *eff_text = text_bytes; uint64_t eff_tlen = text_len;
+    const ClipRect *eff_clips = clips; uint32_t eff_cn = cn;
+    uint32_t ic_prefix = 0u;
+    LinuxOobFilter oob_owned;
+    memset(&oob_owned, 0, sizeof(oob_owned));
+    if (icons && icon_count > 0uLL) {
+        linux_lower_icons(
+            s, icons, icon_count,
+            runs, rn, text_bytes, text_len, clips, cn,
+            &eff_quads, &eff_qn, &eff_tris, &eff_tn,
+            &eff_images, &eff_in, &eff_strokes, &eff_sn,
+            &eff_runs, &eff_rn, &eff_text, &eff_tlen,
+            &eff_clips, &eff_cn, &ic_prefix, &oob_owned
+        );
+    }
+    ui_gpu_set_icon_run_prefix(s->gpu, ic_prefix);
+    uint64_t us = ui_gpu_render_scene(
+        s->gpu, eff_tris, eff_tn, eff_quads, eff_qn, eff_runs, eff_rn, eff_text, eff_tlen,
+        eff_strokes, eff_sn, eff_images, eff_in, eff_clips, eff_cn, (float)sidebar_w_milli / 256.0f
+    );
+    linux_oob_filter_free(&oob_owned);
     // No frame, no commit: the compositor will never answer this request.
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
+    if (us > 0) s->wl_scale_pending = false;
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
     }
@@ -979,7 +1732,7 @@ uint64_t blood_linux_present(
     uint64_t flags,
     uint64_t sidebar_w_milli
 ) {
-    return present_scene(NULL, 0, host, quads, quad_count, runs, run_count, text_bytes, text_len,
+    return present_scene(NULL, 0, NULL, 0, host, quads, quad_count, runs, run_count, text_bytes, text_len,
                          strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli);
 }
 
@@ -1093,6 +1846,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     ui_gpu_destroy(s->gpu);
     teardown_wayland(s);
     teardown_x11(s);
+    compose_close(s);
     if (s->xkb_ctx) xkb_context_unref(s->xkb_ctx);
     if (s->wake_fds[0] >= 0) close(s->wake_fds[0]);
     if (s->wake_fds[1] >= 0) close(s->wake_fds[1]);
@@ -1105,6 +1859,9 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
         }
     }
     pthread_mutex_unlock(&g_linux_slot_mu);
+    free(s->icon_runs);
+    free(s->icon_text);
+    free(s->icon_clips);
     if (s->mu_init) pthread_mutex_destroy(&s->mu);
     free(s);
 }
@@ -1125,6 +1882,11 @@ uint64_t blood_ui_capabilities(void) {
 #endif
 #if UI_LINUX_HAS_WGPU
     uint64_t caps = UI_CAP_UI_SCALE;
+    // Before open, only an X11-only session guarantees positioning. Window.open
+    // also probes the selected backend in case Wayland falls back to X11.
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *x = getenv("DISPLAY");
+    if (x && *x && !(wl && *wl)) caps |= UI_CAP_PANEL_ORIGIN;
     // UI_CAP_A11Y stays gated off until a real org.a11y.Bus AT-SPI2 adapter with object
     // registration and siiva{sv} signals is wired (UI_LINUX_A11Y_ENABLED == 0).
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
@@ -1176,6 +1938,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
         return 0uLL;
     }
     bool focused = s->kind == UI_SURFACE_HEADLESS ? true : s->focused;
+    s->fd_next = 0;
+    s->fd_first = false;
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     old_a11y = s->a11y;
     s->a11y = NULL;
@@ -1183,6 +1947,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     if (s->gpu) (void)ui_gpu_post_next(s->gpu, NULL, NULL);
     if (s->kind == UI_SURFACE_HEADLESS) s->custom_headless = true;
     s->rep_active = false;
+    compose_reset(s);
 #if UI_LINUX_HAS_TEXT_INPUT
     s->ime_preedit_len = 0u;
     s->ime_preedit[0] = '\0';
@@ -1198,6 +1963,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->quit_pending = false;
     s->quit_pending_mods = 0u;
     s->quit_pending_ns = 0uLL;
+    s->repaint_pending = false;
+    s->repaint_turn = 0u;
     for (uint32_t src = s->head; src != s->tail; src = (src + 1u) % INBOX_CAP) {
         if (s->inbox[src].kind == EV_QUIT) {
             ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->inbox[src].mods, s->inbox[src].t_ns);
@@ -1207,6 +1974,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, saved_mods, saved_ns);
     }
     s->tail = s->head;
+    drop_posts_locked(s);
     linux_set_resize_synthetic(host, s, false);
     (void)flush_quit_locked(s);
     uint64_t ts = mono_ns();
@@ -1233,6 +2001,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
 #endif
+    reset_fd_watches(host);
     signal_wake(s);
     return host;
 }
@@ -1258,6 +2027,7 @@ uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_
 uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || light > 1uLL) return 0u;
+    s->theme_light = light != 0uLL;
     return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
 }
 
@@ -1313,6 +2083,7 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
     if (kind > UI_CURSOR_RESIZE_NS) return 0u;
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_cursor(s, kind);
     return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
 }
 
@@ -1405,8 +2176,7 @@ uint64_t blood_ui_present_frame(
     uint64_t flags, uint64_t sidebar_w_milli
 ) {
     // Full CAP_TRIS requires analytic edge antialiasing too.
-    (void)icons; (void)icon_count;
-    return present_scene(tris, tri_count,
+    return present_scene(tris, tri_count, icons, icon_count,
         host, quads, quad_count, runs, run_count, text_bytes, text_len,
         strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli
     );
@@ -1497,11 +2267,22 @@ uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len
 uint64_t blood_ui_haptic(uint64_t host, uint64_t kind) { (void)host; (void)kind; return 0u; }
 uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (void)host; (void)hidden; return 0u; }
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 0u; }
-uint64_t blood_ui_panel_has_key_focus(uint64_t host) { (void)host; return 0u; }
-uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
-    (void)host; (void)xy_out; (void)xy_cap; return 0u;
+uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->kind == UI_SURFACE_XCB && s->is_panel
+        && ui_shell_core_is_visible(&s->core) && s->focused;
 }
-uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) { (void)host; (void)x; (void)y; return 0u; }
+
+uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->kind == UI_SURFACE_XCB && xy_out && xy_cap >= 2
+        && x11_panel_origin(s, xy_out);
+}
+
+uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead && s->kind == UI_SURFACE_XCB && x11_set_panel_origin(s, x, y);
+}
 uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) { (void)host; (void)target_pid; return 0u; }
 int32_t  blood_ui_launch_prev_pid(uint64_t host) { (void)host; return 0; }
 uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
@@ -1611,11 +2392,6 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     return 0u;
 #endif
 }
-uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
-    (void)host; (void)fd; (void)event_kind; return 0u;
-}
-uint64_t blood_ui_rearm_fd(uint64_t watch) { (void)watch; return 0u; }
-uint64_t blood_ui_unwatch_fd(uint64_t watch) { (void)watch; return 0u; }
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
 }

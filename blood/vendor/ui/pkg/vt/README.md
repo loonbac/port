@@ -1,4 +1,4 @@
-# `pkg/vt`
+# vt
 
 A pure-Blood VT500/xterm terminal emulator (`namespace vt`, `caps: []`, zero FFI, zero `unsafe`) that depends only on `std` and `ui.tokens`.
 
@@ -31,4 +31,4 @@ t.clear_dirty()
 - OSC payloads are capped at 16 KiB; queued events are capped at 1,024 entries (256 reserved for replies), plus a separate 65,536-entry bucket for all `tmux -CC` control-mode frames (whose `Enter`/`Exit` lifecycle events are never dropped).
 - Plain `Terminal.feed` rejects external Kitty `t=f/t/s` transfers with `ENOTSUP`; hosts handle them through `Terminal.feed_until_kitty_transfer` and `Terminal.complete_kitty_transfer`.
 - Hosts can call `std.mem.trim_heap()` after an idle compression pass or when a background tab detaches to return freed heap pages promptly, as `pkg/ui/terminal` does.
-- `pkg/vt` itself has `caps: []` and no FFI. See [`INTERFACE.md`](INTERFACE.md) for full invariants, coordinate conventions, and behavioral contracts.
+- `pkg/vt` itself has `caps: []` and no FFI (`test_caps: [.Env]` is used only for `test_deps` round-trip checks against `pkg/terminal`). See [`INTERFACE.md`](INTERFACE.md) for full invariants, coordinate conventions, and behavioral contracts.

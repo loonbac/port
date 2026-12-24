@@ -1655,11 +1655,7 @@ priv fn rf_height_only_resize(
     mut saved_ext: Option<SavedCursor>,
 ) {
     let old_rows: u64 = s.rows
-    let old_total: u64 = s.pages.total_rows
     let old_sb: u64 = s.scrollback_len()
-    let old_scroll_offset: u64 = s.scroll_offset
-    let old_top_abs: u64 = if old_scroll_offset >= old_sb { 0u64 } else { old_sb - old_scroll_offset }
-    let has_sb: bool = s.has_scrollback
     let old_cur_row: u64 = if s.cursor.row >= old_rows { old_rows - 1u64 } else { s.cursor.row }
     let old_cur_abs: u64 = old_sb + old_cur_row
     let old_cur_pw: bool = s.cursor.pending_wrap
@@ -1675,16 +1671,9 @@ priv fn rf_height_only_resize(
     } else {
         .None
     }
-    let old_copy_end: u64 = old_total
-    if dst_rows < old_rows {
-        let min_keep_cursor: u64 = old_cur_abs + 1u64
-        let min_keep_rows: u64 = old_sb + dst_rows
-        while old_copy_end > min_keep_rows && old_copy_end > min_keep_cursor {
-            if !page_list_row_has_no_text(s.pages, old_copy_end - 1u64) { break }
-            old_copy_end -= 1u64
-        }
-    }
-    let rmap: ResizeMap = screen_resize(mut s, dst_rows, dst_cols, modes)
+    let res: ResizeResult =
+        screen_resize_with_scroll(mut s, dst_rows, dst_cols, modes, .AnchorTop)
+    let rmap: ResizeMap = res.map
     if old_cur_abs < rmap.src_start || old_cur_abs - rmap.src_start < rmap.new_sb {
         let clamped: RfCursorPos = rf_clamp_top_cursor(old_cur_pw, dst_cols)
         s.cursor.col = clamped.col
@@ -1737,22 +1726,7 @@ priv fn rf_height_only_resize(
         }
         saved_ext = .Some(updated)
     }
-    if old_scroll_offset > 0u64 && has_sb {
-        let new_sb: u64 = s.scrollback_len()
-        if old_top_abs < rmap.src_start {
-            s.scroll_offset = new_sb
-        } else {
-            let mapped_top: u64 = old_top_abs - rmap.src_start
-            if mapped_top >= new_sb {
-                s.scroll_offset = 0u64
-            } else {
-                s.scroll_offset = new_sb - mapped_top
-            }
-        }
-    }
-    let src_count: u64 = if old_copy_end > rmap.src_start { old_copy_end - rmap.src_start } else { 0u64 }
-    let dst_count: u64 = if src_count > s.pages.total_rows { s.pages.total_rows } else { src_count }
-    let src_end: u64 = rmap.src_start + dst_count
+    let src_end: u64 = rmap.src_start + res.kept_rows
     let mark_count: u64 = s.marks.len()
     if mark_count > 0u64 {
         let targets: Vec<Option<MarkTarget>> = Vec.new<Option<MarkTarget>>()
@@ -1763,7 +1737,14 @@ priv fn rf_height_only_resize(
                 if mk.abs_row >= rmap.src_start && mk.abs_row < src_end {
                     let new_abs: u64 = mk.abs_row - rmap.src_start
                     let new_col: u64 = if mk.col >= dst_cols { dst_cols - 1u64 } else { mk.col }
-                    let rid: RowId = s.row_meta(new_abs).row_id()
+                    // Still-cold rows retain `mk.row_id` without decoding. Resident rows re-read
+                    // `row_meta` so a decode-failure fallback materialized during resize gets its
+                    // fresh `RowId` from `materialize_page_with`.
+                    let rid: RowId = if page_list_is_row_cold(s.pages, new_abs) {
+                        mk.row_id
+                    } else {
+                        s.row_meta(new_abs).row_id()
+                    }
                     targets.push(.Some(MarkTarget { abs_row: new_abs, col: new_col, row_id: rid }))
                 } else {
                     targets.push(.None)
@@ -1847,9 +1828,6 @@ pub fn screen_reflow_resize_with_kitty(
     if dst_rows == old_rows && dst_cols == old_cols {
         return
     }
-    if s.pages.cold_count > 0u64 {
-        s.pages.materialize_all()
-    }
     if dst_cols == old_cols || !modes.autowrap {
         rf_height_only_resize(mut s, dst_rows, dst_cols, modes, mut saved_ext)
         if kitty.placement_count() > 0u64 {
@@ -1857,6 +1835,9 @@ pub fn screen_reflow_resize_with_kitty(
             rf_prune_kitty_after_end(mut kitty, s.evicted_rows, s.pages.total_rows)
         }
         return
+    }
+    if s.pages.cold_count > 0u64 {
+        s.pages.materialize_all()
     }
     let old_evicted: u64 = s.evicted_rows
     let old_total: u64 = s.pages.total_rows

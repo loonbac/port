@@ -66,7 +66,8 @@ pub struct ScrollInfo {
     pub viewport_rows: u64,
 }
 
-/// Reusable snapshot of the active viewport; pass back to `Terminal.snapshot_into` to skip clean rows.
+/// Reusable snapshot of the active viewport; pass back to `Terminal.snapshot_into` to reuse unchanged rows.
+/// Callers reusing a `Snapshot` must leave cached `RowSnapshot` contents unmodified (or pass `Snapshot.empty()`).
 pub struct Snapshot {
     pub size: GridSize,
     pub generation: u64,
@@ -94,6 +95,12 @@ pub fn Snapshot.empty() -> Snapshot {
 }
 
 /// Populate `out` from `t`'s active viewport, reusing unchanged `RowSnapshot`s when `key` matches.
+///
+/// Callers reusing `out` must leave its cached `RowSnapshot` rows unmodified. When a full-viewport
+/// live scroll matches an exact retained first- or last-row `RowKey` and every slot changed
+/// `RowKey`, `out.rows` is rotated in place so retained rows reuse their decoded runs, spans, and
+/// links by `RowKey`, while still refreshing `wrapped` and `line_size` and reporting `dirty = true`
+/// (`out.dirty = .Full`). Scrolls with no matching endpoint key rebuild in place.
 pub fn build_snapshot_into(t: Terminal, mut out: Snapshot) {
     let source_id: u64 = t.instance_id()
     let generation: u64 = t.generation
@@ -182,37 +189,32 @@ priv fn sn_fill_screen(
         out.rows.truncate(rows)
     }
 
+    let reuse: RowReuse = if same_layout {
+        RowReuse.align_scroll(s.pages, vp_base, rows, mut out.rows)
+    } else {
+        .Rebuild
+    }
     let cache: PageReadCache = cm_cache_new()
     let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
-    let sbuf: [u8; 512] = [0u8; 512]
-    let r_b0: [u32; 128] = [0u32; 128]
-    let r_b1: [u32; 128] = [0u32; 128]
-    let r_ascii: [bool; 128] = [false; 128]
-    let rebuilt: u64 = 0u64
-    let row_idx: u64 = 0u64
+    let dirtied: u64 = 0u64
     let has_cold: bool = s.pages.cold_count > 0u64
-    for row in mut out.rows {
-        let abs_r: u64 = vp_base + row_idx
-        let loc: RowLoc = s.pages.locate(abs_r)
-        let pid: u64 = loc.page_id.to_u64()
-        let rip: u64 = loc.row_in_page.to_u64()
-        let is_cold: bool = has_cold && cm_cache_load(mut cache, s.pages, pid)
-        let meta: RowMeta = if is_cold { std.buf.get<RowMeta>(cache.page.meta, rip) } else { std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip) }
-        if same_layout && row.key == meta.key() {
-            row.wrapped = meta.is_wrapped(); row.line_size = meta.line_size(); row.dirty = false
+    let cols: u64 = s.cols
+    let row_idx: u64 = 0u64
+    while row_idx < rows {
+        let ch: SnapshotPageChunk = SnapshotPageChunk.locate(s.pages, vp_base + row_idx, rows - row_idx)
+        if has_cold && cm_cache_load(mut cache, s.pages, ch.pid) {
+            dirtied += ch.fill(cache.page, cols, reuse, row_idx, mut out.rows, mut scratch)
         } else {
-            if is_cold { sn_fill_row_page(cache.page, loc.cell_off, s.cols, meta, mut row, mut scratch, mut sbuf, mut r_b0, mut r_b1, mut r_ascii) }
-            else { sn_fill_row_page(s.pages.pages[pid], loc.cell_off, s.cols, meta, mut row, mut scratch, mut sbuf, mut r_b0, mut r_b1, mut r_ascii) }
-            rebuilt += 1u64
+            dirtied += ch.fill(s.pages.pages[ch.pid], cols, reuse, row_idx, mut out.rows, mut scratch)
         }
-        row_idx += 1u64
+        row_idx += ch.len
     }
 
     let size_changed: bool = old_size != new_size
     let screen_changed: bool = old_screen != screen
-    let full: bool = source_changed || size_changed || screen_changed || old_rows_len == 0u64 || rebuilt == rows
+    let full: bool = source_changed || size_changed || screen_changed || old_rows_len == 0u64 || dirtied == rows
     let clean: bool = !full
-        && rebuilt == 0u64
+        && dirtied == 0u64
         && old_cursor == cursor
         && old_scroll == scroll
         && old_generation == generation
@@ -232,8 +234,12 @@ priv fn sn_fill_screen(
 @overflow(wrap)
 priv fn sn_str_eq_bytes(s: str, seg: [u8]) -> bool {
     let sb: [u8] = s
-    if sb.len() != seg.len() { return false }
-    if sb.len() == 0u64 { return true }
+    let n: u64 = sb.len()
+    if n != seg.len() { return false }
+    if n == 0u64 { return true }
+    if n <= 3u64 {
+        return sb[0u64] == seg[0u64] && sb[n >> 1u64] == seg[n >> 1u64] && sb[n - 1u64] == seg[n - 1u64]
+    }
     std.bytes.eq(sb, seg)
 }
 
@@ -249,25 +255,256 @@ priv fn sn_try_copy_ascii_long(cells: [u64], used_end: u64, mut scratch: std.byt
     true
 }
 
-priv fn sn_store_ascii_run(mut runs: Vec<CellRun>, end_col: u64, seg: [u8]) {
-    if runs.len() >= 1u64 {
-        if !sn_str_eq_bytes(runs[0u64].text, seg) {
-            runs[0u64].text = std.bytes.to_str_ascii(seg) ?? ""
+@derive(Copy, Eq)
+priv struct SnapshotPageChunk {
+    priv pid: u64,
+    priv rip: u64,
+    priv len: u64,
+}
+
+@inline(always)
+priv fn SnapshotPageChunk.locate(pages: PageList, abs_r: u64, remaining: u64) -> SnapshotPageChunk {
+    let loc: RowLoc = pages.locate(abs_r)
+    let rip: u64 = loc.row_in_page.to_u64()
+    let page_rem: u64 = pages.rows_cap - rip
+    let len: u64 = if remaining < page_rem { remaining } else { page_rem }
+    SnapshotPageChunk { pid: loc.page_id.to_u64(), rip, len }
+}
+
+@derive(Copy, Eq)
+priv enum RowReuse {
+    Rebuild,
+    InPlace,
+    Rotated,
+}
+
+@derive(Copy, Eq)
+priv enum RunEncoding {
+    Ascii,
+    Utf8,
+}
+
+@inline(always)
+priv fn RowId.is_live(id: RowId) -> bool {
+    id.raw() != 0u64
+}
+
+@inline(always)
+priv fn RowReuse.can_reuse(reuse: RowReuse, row_key: RowKey, meta: RowMeta) -> bool {
+    match reuse {
+        .Rebuild => false,
+        .InPlace => row_key == meta.key(),
+        .Rotated => meta.row_id().is_live() && row_key == meta.key(),
+    }
+}
+
+@inline(always)
+priv fn RowReuse.sync_row(reuse: RowReuse, meta: RowMeta, mut row: RowSnapshot) {
+    row.wrapped = meta.is_wrapped()
+    row.line_size = meta.line_size()
+    row.dirty = reuse is .Rotated
+}
+
+/// Returns the `RowKey` when `abs_r` resides on a live page, or `.None` when cold.
+/// Kept local instead of calling `Screen.row_meta`, which decodes cold pages via `cm_read_row_meta`.
+priv fn RowReuse.live_row_key(pages: PageList, abs_r: u64) -> Option<RowKey> {
+    let loc: RowLoc = pages.locate(abs_r)
+    let pid: u64 = loc.page_id.to_u64()
+    if pages.cold_count > 0u64 && pages.pages[pid].is_cold() { return .None }
+    .Some(std.buf.get<RowMeta>(pages.pages[pid].meta, loc.row_in_page.to_u64()).key())
+}
+
+priv fn RowReuse.find_row_key(rows: Vec<RowSnapshot>, from: u64, to: u64, target: RowKey) -> Option<u64> {
+    if !target.id.is_live() { return .None }
+    for i in from..to {
+        if rows[i].key == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn RowReuse.all_slots_live_and_changed(pages: PageList, vp_base: u64, rows: u64, out_rows: Vec<RowSnapshot>) -> bool {
+    let has_cold: bool = pages.cold_count > 0u64
+    let row_idx: u64 = 0u64
+    while row_idx < rows {
+        let ch: SnapshotPageChunk = SnapshotPageChunk.locate(pages, vp_base + row_idx, rows - row_idx)
+        if has_cold && pages.pages[ch.pid].is_cold() { return false }
+        let meta_buf: buf<RowMeta> = pages.pages[ch.pid].meta
+        for k in 0u64..ch.len {
+            if out_rows[row_idx + k].key == std.buf.get<RowMeta>(meta_buf, ch.rip + k).key() {
+                return false
+            }
         }
-        runs[0u64].start_col = 0u64
-        runs[0u64].end_col = end_col
-        runs[0u64].style = Style.default()
-        runs[0u64].pinned = false
-        if runs.len() > 1u64 { runs.truncate(1u64) }
+        row_idx += ch.len
+    }
+    true
+}
+
+/// Rotates `out_rows` when an exact retained first- or last-row `RowKey` matches across a
+/// full-viewport scroll (up or down), so retained live rows reuse their
+/// decoded runs without re-scanning cells. Skips rotation if any visible page is cold (preserving
+/// single-pass `PageReadCache` decoding) or if any slot kept its `RowKey` (so per-row `dirty` and
+/// `Snapshot.dirty` stay identical to an unrotated pass, e.g. under `DECSTBM` partial scrolls).
+priv fn RowReuse.align_scroll(
+    pages: PageList,
+    vp_base: u64,
+    rows: u64,
+    mut out_rows: Vec<RowSnapshot>,
+) -> RowReuse {
+    if rows < 2u64 { return .InPlace }
+    let first: RowKey = match RowReuse.live_row_key(pages, vp_base) {
+        .Some(k) => k,
+        .None => return .InPlace,
+    }
+    let first_old: RowKey = out_rows[0u64].key
+    if first_old == first || (first.id.is_live() && first_old.id == first.id) {
+        return .InPlace
+    }
+    let shift: u64 = match RowReuse.find_row_key(out_rows, 1u64, rows, first) {
+        .Some(idx) => idx,
+        .None => {
+            let last: RowKey = match RowReuse.live_row_key(pages, vp_base + rows - 1u64) {
+                .Some(k) => k,
+                .None => return .InPlace,
+            }
+            let last_old: RowKey = out_rows[rows - 1u64].key
+            if last_old == last || (last.id.is_live() && last_old.id == last.id) {
+                return .InPlace
+            }
+            match RowReuse.find_row_key(out_rows, 0u64, rows - 1u64, last) {
+                .Some(idx) => idx + 1u64,
+                .None => return .InPlace,
+            }
+        },
+    }
+    if !RowReuse.all_slots_live_and_changed(pages, vp_base, rows, out_rows) {
+        return .InPlace
+    }
+    let xs: [RowSnapshot] = out_rows.slice_mut(0u64, rows)
+    xs.rotate(0u64, shift, rows)
+    .Rotated
+}
+
+@inline(always)
+priv fn RunEncoding.decode(enc: RunEncoding, seg: [u8]) -> str {
+    if seg.len() == 0u64 {
+        ""
+    } else {
+        match enc {
+            .Ascii => std.bytes.to_str_ascii(seg) ?? "",
+            .Utf8 => std.bytes.to_str(seg) ?? "",
+        }
+    }
+}
+
+@inline(always)
+priv fn CellRun.update_from(
+    mut run: CellRun,
+    start_col: u64,
+    end_col: u64,
+    style: Style,
+    pinned: bool,
+    enc: RunEncoding,
+    seg: [u8],
+) {
+    if !sn_str_eq_bytes(run.text, seg) {
+        run.text = enc.decode(seg)
+    }
+    run.start_col = start_col
+    run.end_col = end_col
+    run.style = style
+    run.pinned = pinned
+}
+
+@inline(always)
+priv fn CellRun.commit_into(
+    idx: u64,
+    start_col: u64,
+    end_col: u64,
+    style: Style,
+    pinned: bool,
+    enc: RunEncoding,
+    seg: [u8],
+    mut runs: Vec<CellRun>,
+) {
+    if idx < runs.len() {
+        runs[idx].update_from(start_col, end_col, style, pinned, enc, seg)
     } else {
         runs.push(CellRun {
-            start_col: 0u64,
-            end_col: end_col,
-            text: std.bytes.to_str_ascii(seg) ?? "",
-            style: Style.default(),
-            pinned: false,
+            start_col,
+            end_col,
+            text: enc.decode(seg),
+            style,
+            pinned,
         })
     }
+}
+
+@inline(always)
+priv fn CellRun.commit_single_ascii(end_col: u64, seg: [u8], mut runs: Vec<CellRun>) {
+    CellRun.commit_into(0u64, 0u64, end_col, Style.default(), false, .Ascii, seg, mut runs)
+    if runs.len() > 1u64 { runs.truncate(1u64) }
+}
+
+/// Rebuilds or syncs rows `start_k..ch.len` of `ch`. Called from `SnapshotPageChunk.fill` after
+/// skipping leading reused rows so `sbuf` is zero-initialized only when a row needs rebuilding.
+@overflow(wrap)
+priv fn SnapshotPageChunk.fill_dirty(
+    ch: SnapshotPageChunk,
+    p: Page,
+    start_k: u64,
+    cols: u64,
+    reuse: RowReuse,
+    base_row: u64,
+    mut out_rows: Vec<RowSnapshot>,
+    mut scratch: std.bytes.Bytes,
+) -> u64 {
+    let sbuf: [u8; 512] = [0u8; 512]
+    let has_permuted: bool = p.has_row_slots()
+    let dirtied: u64 = 0u64
+    let cell_off: u64 = (ch.rip + start_k) * cols
+    let k: u64 = start_k
+    while k < ch.len {
+        let rip: u64 = ch.rip + k
+        let meta: RowMeta = std.buf.get<RowMeta>(p.meta, rip)
+        let r: u64 = base_row + k
+        if reuse.can_reuse(out_rows[r].key, meta) {
+            reuse.sync_row(meta, mut out_rows[r])
+            if reuse is .Rotated { dirtied += 1u64 }
+        } else {
+            let off: u64 = if has_permuted { p.row_slot(rip) * cols } else { cell_off }
+            sn_fill_row_page(p, off, cols, meta, mut out_rows[r], mut scratch, mut sbuf)
+            dirtied += 1u64
+        }
+        cell_off += cols
+        k += 1u64
+    }
+    dirtied
+}
+
+/// Fills or syncs all rows in `ch`, returning the count of rows marked `dirty` (including rotated
+/// reused rows so `Snapshot.dirty` stays `.Full`).
+priv fn SnapshotPageChunk.fill(
+    ch: SnapshotPageChunk,
+    p: Page,
+    cols: u64,
+    reuse: RowReuse,
+    base_row: u64,
+    mut out_rows: Vec<RowSnapshot>,
+    mut scratch: std.bytes.Bytes,
+) -> u64 {
+    let k: u64 = 0u64
+    if !(reuse is .Rebuild) {
+        while k < ch.len {
+            let meta: RowMeta = std.buf.get<RowMeta>(p.meta, ch.rip + k)
+            let r: u64 = base_row + k
+            if !reuse.can_reuse(out_rows[r].key, meta) { break }
+            reuse.sync_row(meta, mut out_rows[r])
+            k += 1u64
+        }
+    }
+    let lead_dirtied: u64 = if reuse is .Rotated { k } else { 0u64 }
+    if k == ch.len { return lead_dirtied }
+    lead_dirtied + ch.fill_dirty(p, k, cols, reuse, base_row, mut out_rows, mut scratch)
 }
 
 priv fn sn_fill_row_page(
@@ -278,9 +515,6 @@ priv fn sn_fill_row_page(
     mut row: RowSnapshot,
     mut scratch: std.bytes.Bytes,
     mut sbuf: [u8; 512],
-    mut r_b0: [u32; 128],
-    mut r_b1: [u32; 128],
-    mut r_ascii: [bool; 128],
 ) {
     row.key = meta.key()
     row.wrapped = meta.is_wrapped()
@@ -312,15 +546,15 @@ priv fn sn_fill_row_page(
                 i += 1u64
             }
             if i == used_end {
-                sn_store_ascii_run(mut row.runs, used_end, sbuf[0u64..used_end])
+                CellRun.commit_single_ascii(used_end, sbuf[0u64..used_end], mut row.runs)
                 return
             }
         } else if sn_try_copy_ascii_long(cells, used_end, mut scratch) {
-            sn_store_ascii_run(mut row.runs, used_end, scratch.view_of())
+            CellRun.commit_single_ascii(used_end, scratch.view_of(), mut row.runs)
             return
         }
     }
-    let new_runs: u64 = sn_fill_runs(p, cells, used_end, styled, mut row.runs, mut row.bg_spans, mut scratch, mut sbuf, mut r_b0, mut r_b1, mut r_ascii)
+    let new_runs: u64 = sn_fill_runs(p, cells, used_end, styled, mut row.runs, mut row.bg_spans, mut scratch, mut sbuf)
     if row.runs.len() > new_runs { row.runs.truncate(new_runs) }
     if (meta.flags & ROW_HAS_HYPERLINK) != 0u16 { sn_fill_links(p, cell_off, lim, mut row.links) }
 }
@@ -503,101 +737,6 @@ priv fn sn_push_cp(cp: u32, mut sbuf: [u8; 512], mut slen: u64, mut spilled: boo
     }
 }
 
-priv fn sn_store_run(
-    mut runs: Vec<CellRun>,
-    idx: u64,
-    start_col: u64,
-    end_col: u64,
-    style: Style,
-    pinned: bool,
-) {
-    if idx < runs.len() {
-        runs[idx].start_col = start_col
-        runs[idx].end_col = end_col
-        runs[idx].style = style
-        runs[idx].pinned = pinned
-    } else {
-        runs.push(CellRun {
-            start_col: start_col,
-            end_col: end_col,
-            text: "",
-            style: style,
-            pinned: pinned,
-        })
-    }
-}
-
-@overflow(wrap)
-priv fn sn_commit_run_texts(
-    mut runs: Vec<CellRun>,
-    chunk_start: u64,
-    chunk_n: u64,
-    r_b0: [u32],
-    r_b1: [u32],
-    r_ascii: [bool],
-    buf: [u8],
-    chunk_all_ascii: bool,
-    old_runs_len: u64,
-) {
-    if chunk_all_ascii {
-        let k: u64 = 0u64
-        while k < chunk_n {
-            let ri: u64 = chunk_start + k
-            let b0: u64 = r_b0[k].to_u64()
-            let b1: u64 = r_b1[k].to_u64()
-            if b0 == b1 {
-                if ri < old_runs_len && runs[ri].text.len() > 0u64 {
-                    runs[ri].text = ""
-                }
-            } else {
-                let seg: [u8] = buf[b0..b1]
-                if !(ri < old_runs_len && sn_str_eq_bytes(runs[ri].text, seg)) {
-                    runs[ri].text = std.bytes.to_str_ascii(seg) ?? ""
-                }
-            }
-            k += 1u64
-        }
-    } else {
-        let k: u64 = 0u64
-        while k < chunk_n {
-            let ri: u64 = chunk_start + k
-            let b0: u64 = r_b0[k].to_u64()
-            let b1: u64 = r_b1[k].to_u64()
-            if b0 == b1 {
-                if ri < old_runs_len && runs[ri].text.len() > 0u64 {
-                    runs[ri].text = ""
-                }
-            } else {
-                let seg: [u8] = buf[b0..b1]
-                if !(ri < old_runs_len && sn_str_eq_bytes(runs[ri].text, seg)) {
-                    runs[ri].text = if r_ascii[k] {
-                        std.bytes.to_str_ascii(seg) ?? ""
-                    } else {
-                        std.bytes.to_str(seg) ?? ""
-                    }
-                }
-            }
-            k += 1u64
-        }
-    }
-}
-
-@cold
-priv fn sn_flush_spilled(
-    mut runs: Vec<CellRun>,
-    chunk_start: u64,
-    chunk_n: u64,
-    r_b0: [u32],
-    r_b1: [u32],
-    r_ascii: [bool],
-    mut scratch: std.bytes.Bytes,
-    chunk_all_ascii: bool,
-    old_runs_len: u64,
-) {
-    sn_commit_run_texts(mut runs, chunk_start, chunk_n, r_b0, r_b1, r_ascii, scratch.view_of(), chunk_all_ascii, old_runs_len)
-    scratch.clear()
-}
-
 @cold
 @overflow(wrap)
 priv fn sn_append_cell_text(
@@ -699,11 +838,7 @@ priv fn sn_fill_runs(
     mut bg_spans: Vec<BgSpan>,
     mut scratch: std.bytes.Bytes,
     mut sbuf: [u8; 512],
-    mut r_b0: [u32; 128],
-    mut r_b1: [u32; 128],
-    mut r_ascii: [bool; 128],
 ) -> u64 {
-    let old_runs_len: u64 = runs.len()
     let out_idx: u64 = 0u64
     let active: bool = false
     let run_start: u64 = 0u64
@@ -711,13 +846,9 @@ priv fn sn_fill_runs(
     let run_style: Style = Style.default()
     let run_sbits: u64 = 0u64
     let run_pinned: bool = false
-    let run_b0: u64 = 0u64
     let run_ascii: bool = true
     let slen: u64 = 0u64
     let spilled: bool = false
-    let chunk_start: u64 = 0u64
-    let chunk_n: u64 = 0u64
-    let chunk_all_ascii: bool = true
     let bg_active: bool = false
     let bg_start: u64 = 0u64
     let bg_end: u64 = 0u64
@@ -732,14 +863,14 @@ priv fn sn_fill_runs(
         if wb == WIDE_TAIL || wb == WIDE_HEAD {
             if styled {
                 let wsbits: u64 = sn_cell_sbits(raw)
-                let eff: Color = if wsbits == 0u64 {
-                    .Default
+                let eff_raw: PackedColor = if wsbits == 0u64 {
+                    PackedColor.default()
                 } else {
                     let wst: Style = sn_resolve_cached(p, raw, c, wsbits, mut prev_sbits, mut prev_st)
-                    if wst.has_attr(ATTR_REVERSE) { wst.fg() } else { wst.bg() }
+                    if wst.has_attr(ATTR_REVERSE) { wst.fg } else { wst.bg }
                 }
-                if bg_active || !(eff is .Default) {
-                    sn_bg_push(mut bg_spans, mut bg_active, mut bg_start, mut bg_end, mut bg_color, col, col + 1u64, eff)
+                if bg_active || !eff_raw.is_default() {
+                    sn_bg_push(mut bg_spans, mut bg_active, mut bg_start, mut bg_end, mut bg_color, col, col + 1u64, eff_raw.to_color())
                 }
             }
             col += 1u64
@@ -757,31 +888,15 @@ priv fn sn_fill_runs(
         let pinned: bool = if is_narrow_cp { !ascii } else { (tag == TAG_GRAPHEME) || (wb == WIDE_PRIMARY) }
         if !(active && run_end == col && (sbits == run_sbits || run_style == st) && run_pinned == pinned) {
             if active {
-                let cur_len: u64 = if spilled { scratch.len() } else { slen }
-                sn_store_run(mut runs, out_idx, run_start, run_end, run_style, run_pinned)
-                out_idx += 1u64
-                r_b0[chunk_n] = run_b0.to_u32()
-                r_b1[chunk_n] = cur_len.to_u32()
-                r_ascii[chunk_n] = run_ascii
-                if !run_ascii { chunk_all_ascii = false }
-                chunk_n += 1u64
-                if chunk_n == 128u64 {
-                    if spilled {
-                        sn_flush_spilled(mut runs, chunk_start, chunk_n, r_b0[0u64..chunk_n], r_b1[0u64..chunk_n], r_ascii[0u64..chunk_n], mut scratch, chunk_all_ascii, old_runs_len)
-                        spilled = false
-                    } else {
-                        sn_commit_run_texts(mut runs, chunk_start, chunk_n, r_b0[0u64..chunk_n], r_b1[0u64..chunk_n], r_ascii[0u64..chunk_n], sbuf[0u64..slen], chunk_all_ascii, old_runs_len)
-                    }
-                    chunk_start = out_idx
-                    chunk_n = 0u64
-                    slen = 0u64
-                    chunk_all_ascii = true
-                    run_b0 = 0u64
-                } else {
-                    run_b0 = cur_len
+                let enc: RunEncoding = if run_ascii { .Ascii } else { .Utf8 }
+                let seg: [u8] = if spilled { scratch.view_of() } else { sbuf[0u64..slen] }
+                CellRun.commit_into(out_idx, run_start, run_end, run_style, run_pinned, enc, seg, mut runs)
+                if spilled {
+                    scratch.clear()
+                    spilled = false
                 }
-            } else {
-                run_b0 = 0u64
+                out_idx += 1u64
+                slen = 0u64
             }
             active = true
             run_start = col
@@ -795,11 +910,17 @@ priv fn sn_fill_runs(
             let a_mask: u64 = if styled { 0xFFFF_0FFF_FF80u64 } else { 0x0FFF_FF80u64 }
             let a_want: u64 = if styled { raw & 0xFFFF_0000_0000u64 } else { 0u64 }
             let scan: u64 = col
-            if !spilled {
-                while scan < used_end {
+            if !spilled && slen < 512u64 {
+                let avail: u64 = 512u64 - slen
+                let rem: u64 = used_end - col
+                let cap: u64 = if rem < avail { used_end } else { col + avail }
+                let b0: u64 = raw & 0x7Fu64
+                sbuf[slen] = if b0 == 0u64 { 32u8 } else { b0.to_u8() }
+                slen += 1u64
+                scan = col + 1u64
+                while scan < cap {
                     let r2: u64 = cells[scan]
-                    if scan > col && (r2 & a_mask) != a_want { break }
-                    if slen >= 512u64 { break }
+                    if (r2 & a_mask) != a_want { break }
                     let b: u64 = r2 & 0x7Fu64
                     sbuf[slen] = if b == 0u64 { 32u8 } else { b.to_u8() }
                     slen += 1u64
@@ -840,29 +961,19 @@ priv fn sn_fill_runs(
             run_end = col + span_cols
         }
         if styled {
-            let eff: Color = if st.has_attr(ATTR_REVERSE) { st.fg() } else { st.bg() }
-            if bg_active || !(eff is .Default) {
-                sn_bg_push(mut bg_spans, mut bg_active, mut bg_start, mut bg_end, mut bg_color, col, next_col, eff)
+            let eff_raw: PackedColor = if st.has_attr(ATTR_REVERSE) { st.fg } else { st.bg }
+            if bg_active || !eff_raw.is_default() {
+                sn_bg_push(mut bg_spans, mut bg_active, mut bg_start, mut bg_end, mut bg_color, col, next_col, eff_raw.to_color())
             }
         }
         col = next_col
     }
     if active {
-        let cur_len: u64 = if spilled { scratch.len() } else { slen }
-        sn_store_run(mut runs, out_idx, run_start, run_end, run_style, run_pinned)
+        let enc: RunEncoding = if run_ascii { .Ascii } else { .Utf8 }
+        let seg: [u8] = if spilled { scratch.view_of() } else { sbuf[0u64..slen] }
+        CellRun.commit_into(out_idx, run_start, run_end, run_style, run_pinned, enc, seg, mut runs)
+        if spilled { scratch.clear() }
         out_idx += 1u64
-        r_b0[chunk_n] = run_b0.to_u32()
-        r_b1[chunk_n] = cur_len.to_u32()
-        r_ascii[chunk_n] = run_ascii
-        if !run_ascii { chunk_all_ascii = false }
-        chunk_n += 1u64
-    }
-    if chunk_n > 0u64 {
-        if spilled {
-            sn_flush_spilled(mut runs, chunk_start, chunk_n, r_b0[0u64..chunk_n], r_b1[0u64..chunk_n], r_ascii[0u64..chunk_n], mut scratch, chunk_all_ascii, old_runs_len)
-        } else {
-            sn_commit_run_texts(mut runs, chunk_start, chunk_n, r_b0[0u64..chunk_n], r_b1[0u64..chunk_n], r_ascii[0u64..chunk_n], sbuf[0u64..slen], chunk_all_ascii, old_runs_len)
-        }
     }
     if bg_active {
         bg_spans.push(BgSpan { start_col: bg_start, end_col: bg_end, color: bg_color })

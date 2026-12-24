@@ -234,8 +234,8 @@
 // - blood_ui_font_metrics: out[0..4] = ascent, descent (positive), leading, cap height in points;
 //   returns slots written, 0 if none.
 // - blood_ui_gpu_fence: pending token or zero if complete; zero selects the most recent submission.
-// - blood_ui_watch_fd: registers a one-shot read-readiness watcher (macOS GCD dispatch source;
-//   returns 0 when unsupported, e.g. Linux/Windows, or on invalid host/fd/capacity).
+// - blood_ui_watch_fd: registers a one-shot read-readiness watcher (macOS GCD dispatch source, Linux poll;
+//   returns 0 when unsupported, e.g. Windows, or on invalid host/fd/capacity).
 // - blood_ui_font_features: sets comma-separated OpenType features on face (0..255; empty clears); returns 1 on success, 0 on invalid syntax or when unsupported (Linux/Windows).
 // - blood_ui_wait: waits up to wait_ms (capped at 2000 ms per call) for app-level wakeups when
 //   zero windows are open; returns immediately on wait_ms == 0, inside a live-poll callback, in

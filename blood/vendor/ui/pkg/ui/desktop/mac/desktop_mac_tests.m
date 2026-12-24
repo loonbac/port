@@ -832,7 +832,7 @@ static void test_shared_url_vectors_and_opener(void) {
         return openerResult;
     });
 
-    /* Kept in lockstep with `shared_valid_urls` in `pkg/ui_desktop/desktop_tests.blood`. */
+    /* Kept in lockstep with `shared_valid_urls` in `pkg/ui/desktop/desktop_tests.blood`. */
     const char *validUrls[] = {
         "https://example.com",
         "https://example.com/a?b=1",
@@ -867,7 +867,7 @@ static void test_shared_url_vectors_and_opener(void) {
 
     [opened removeAllObjects];
 
-    /* Kept in lockstep with `shared_invalid_urls` in `pkg/ui_desktop/desktop_tests.blood`. */
+    /* Kept in lockstep with `shared_invalid_urls` in `pkg/ui/desktop/desktop_tests.blood`. */
     const char *invalidUrls[] = {
         "",
         "   ",

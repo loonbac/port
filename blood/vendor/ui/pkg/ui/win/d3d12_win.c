@@ -36,8 +36,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define RING_COUNT         3u
-#define SWAPCHAIN_BUFFERS  3u
+#define RING_COUNT            3u
+#define SWAPCHAIN_BUFFERS     3u
+#define SWAPCHAIN_MAX_LATENCY 1u
+#define FRAME_LATENCY_WAIT_MS 100u
 #define MAX_QUADS          4096u
 #define MAX_TRIS           4096u
 #define MAX_GLYPHS         32768u
@@ -513,6 +515,9 @@ struct UiGpu {
     ID3D12Resource             *readback_buf;
     uint64_t                    readback_cap;
     IDXGISwapChain3            *swapchain;
+    HANDLE                      frame_waitable;
+    bool                        swapchain_waitable;
+    bool                        frame_latency_ready;
     ID3D12Resource             *sc_bufs[SWAPCHAIN_BUFFERS];
 
     // CPU staging buffers + DirectWrite text engine.
@@ -686,6 +691,45 @@ static void drop_targets(UiGpu *g) {
     g->target_state = D3D12_RESOURCE_STATE_COMMON;
 }
 
+static void release_swapchain(UiGpu *g) {
+    if (!g) return;
+    if (g->frame_waitable) {
+        CloseHandle(g->frame_waitable);
+        g->frame_waitable = NULL;
+    }
+    g->swapchain_waitable = false;
+    g->frame_latency_ready = false;
+    COM_RELEASE(g->swapchain);
+}
+
+static HRESULT create_swapchain_with_flags(
+    UiGpu *g, const DXGI_SWAP_CHAIN_DESC1 *scd, IDXGISwapChain1 **out_sc1
+) {
+    *out_sc1 = NULL;
+    if (g->surf.kind == UI_WIN_SURFACE_DCOMP) {
+        return IDXGIFactory6_CreateSwapChainForComposition(
+            g->shared->factory, (IUnknown *)g->shared->queue, scd, NULL, out_sc1
+        );
+    }
+    if (g->surf.kind == UI_WIN_SURFACE_HWND && g->surf.hwnd) {
+        return IDXGIFactory6_CreateSwapChainForHwnd(
+            g->shared->factory, (IUnknown *)g->shared->queue, (HWND)g->surf.hwnd,
+            scd, NULL, NULL, out_sc1
+        );
+    }
+    return E_FAIL;
+}
+
+// Consumes one token from the DXGI frame-latency semaphore before starting an onscreen frame so
+// waiting for VSync sleeps in the kernel instead of spin-waiting inside IDXGISwapChain3::Present.
+// Bounded timeout ensures occluded, minimized, or unbound composition swapchains cannot hang.
+static void wait_frame_latency(UiGpu *g, DWORD timeout_ms) {
+    if (!g || !g->frame_waitable || g->frame_latency_ready) return;
+    if (WaitForSingleObject(g->frame_waitable, timeout_ms) == WAIT_OBJECT_0) {
+        g->frame_latency_ready = true;
+    }
+}
+
 static bool configure_targets(UiGpu *g) {
     uint32_t pw = (uint32_t)lroundf((float)g->width_pt * g->scale);
     uint32_t ph = (uint32_t)lroundf((float)g->height_pt * g->scale);
@@ -743,26 +787,41 @@ static bool configure_targets(UiGpu *g) {
             ? DXGI_ALPHA_MODE_PREMULTIPLIED
             : DXGI_ALPHA_MODE_IGNORE;
 
-        IDXGISwapChain1 *sc1 = NULL;
-        HRESULT hr = E_FAIL;
-        if (g->surf.kind == UI_WIN_SURFACE_DCOMP) {
-            hr = IDXGIFactory6_CreateSwapChainForComposition(
-                g->shared->factory, (IUnknown *)g->shared->queue, &scd, NULL, &sc1
-            );
-        } else if (g->surf.kind == UI_WIN_SURFACE_HWND && g->surf.hwnd) {
-            hr = IDXGIFactory6_CreateSwapChainForHwnd(
-                g->shared->factory, (IUnknown *)g->shared->queue, (HWND)g->surf.hwnd,
-                &scd, NULL, NULL, &sc1
-            );
+        if (g->surf.kind != UI_WIN_SURFACE_DCOMP && !(g->surf.kind == UI_WIN_SURFACE_HWND && g->surf.hwnd)) {
+            return false;
         }
-        if (FAILED(hr) || !sc1) return false;
+        scd.Flags = (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        bool waitable = true;
+        IDXGISwapChain1 *sc1 = NULL;
+        HRESULT hr = create_swapchain_with_flags(g, &scd, &sc1);
+        if (FAILED(hr) || !sc1) {
+            COM_RELEASE(sc1);
+            scd.Flags = 0u;
+            waitable = false;
+            hr = create_swapchain_with_flags(g, &scd, &sc1);
+        }
+        if (FAILED(hr) || !sc1) { COM_RELEASE(sc1); return false; }
         hr = IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain3, (void **)&g->swapchain);
         COM_RELEASE(sc1);
         if (FAILED(hr) || !g->swapchain) return false;
+        // Record the creation flag even if querying the handle fails: DXGI requires ResizeBuffers
+        // to pass the exact same DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT bit.
+        g->swapchain_waitable = waitable;
+        g->frame_latency_ready = false;
+        if (waitable) {
+            HRESULT lhr = IDXGISwapChain3_SetMaximumFrameLatency(g->swapchain, SWAPCHAIN_MAX_LATENCY);
+            if (SUCCEEDED(lhr)) {
+                HANDLE fh = IDXGISwapChain3_GetFrameLatencyWaitableObject(g->swapchain);
+                if (fh != NULL && fh != INVALID_HANDLE_VALUE) {
+                    g->frame_waitable = fh;
+                }
+            }
+        }
         g->swapchain_gen++;
     } else {
+        UINT sc_flags = g->swapchain_waitable ? (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;
         HRESULT hr = IDXGISwapChain3_ResizeBuffers(
-            g->swapchain, SWAPCHAIN_BUFFERS, pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM, 0u
+            g->swapchain, SWAPCHAIN_BUFFERS, pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM, sc_flags
         );
         if (FAILED(hr)) return false;
     }
@@ -853,7 +912,7 @@ static bool upload_rgba_to_tex(
 static void release_gpu_objects(UiGpu *g, bool skip_wait) {
     if (!skip_wait) wait_gpu_idle(g);
     drop_targets(g);
-    COM_RELEASE(g->swapchain);
+    release_swapchain(g);
     for (uint32_t i = 0u; i < MAX_IMAGES; i++) {
         COM_RELEASE(g->images[i].tex);
         memset(&g->images[i], 0, sizeof(g->images[i]));
@@ -1337,6 +1396,10 @@ uint64_t ui_gpu_render(
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!check_device_ok(g) || !configure_targets(g)) return 0uLL;
+    bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
+    if (!use_offscreen) {
+        wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);
+    }
     ui_text_begin_frame(g->text);
 
     // 1. Partition quads (base then overlay, band-sorted), prepending opaque sidebar backing if requested.
@@ -1505,7 +1568,6 @@ uint64_t ui_gpu_render(
     }
 
     // Choose & validate render target BEFORE consuming dirty atlas rows.
-    bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
     if (use_offscreen && !g->target_tex && g->px_w > 0u && g->px_h > 0u) {
         D3D12_CLEAR_VALUE cv;
         memset(&cv, 0, sizeof(cv));
@@ -1639,9 +1701,13 @@ uint64_t ui_gpu_render(
     if (!use_offscreen && g->swapchain) {
         HRESULT phr = IDXGISwapChain3_Present(g->swapchain, 1u, 0u);
         if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+            g->frame_latency_ready = false;
             g->device_lost = true;
             note_recover_failed(g);
             return 0uLL;
+        }
+        if (SUCCEEDED(phr)) {
+            g->frame_latency_ready = false;
         }
     }
 
@@ -2051,6 +2117,18 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
 UiText *ui_gpu_text(UiGpu *g) { return g ? g->text : NULL; }
 void   *ui_gpu_swapchain(UiGpu *g) { return g ? (void *)g->swapchain : NULL; }
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g) { return g ? g->swapchain_gen : 0uLL; }
+
+void *ui_gpu_frame_latency_handle(const UiGpu *g) {
+    if (!g || g->device_lost || !g->swapchain_waitable || !g->frame_waitable || g->frame_latency_ready) {
+        return NULL;
+    }
+    return (void *)g->frame_waitable;
+}
+
+void ui_gpu_note_frame_latency_ready(UiGpu *g) {
+    if (!g || g->device_lost || !g->frame_waitable) return;
+    g->frame_latency_ready = true;
+}
 bool    ui_gpu_is_warp(const UiGpu *g) { return g && g->shared && g->shared->is_warp; }
 uint64_t ui_gpu_device_removed_count(const UiGpu *g) { return g ? g->device_removed_count : 0uLL; }
 uint64_t ui_gpu_recover_backoff_us(const UiGpu *g) { return g ? g->recover_backoff_us : 0uLL; }

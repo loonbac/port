@@ -1,9 +1,8 @@
 // C23 shelf-packed R8 text-run atlas, collision-free run cache, and `TextRun` quad emitter.
 //
-// Shapes single-line `TextRun` entries into normalized textured quads backed by a single
-// square R8 alpha atlas (1 px outer zero-alpha border and 1 px gutter between packed
-// runs, safe for `CLAMP_TO_EDGE` linear filtering). Multi-line wrapping
-// and ellipsis truncation are handled in a later change.
+// Shapes single-line `TextRun` entries into normalized textured quads backed by an R8 mask
+// and a lazy RGBA8 atlas (1 px outer zero-alpha border and 1 px gutter between packed
+// runs, safe for `CLAMP_TO_EDGE` linear filtering). Blood wraps and ellipsizes before submission.
 //
 // Threading and lifetime contract:
 // - Instances are NOT internally synchronized; callers must serialize all access on the
@@ -37,7 +36,7 @@ typedef struct BloodAndroidTextAtlas BloodAndroidTextAtlas;
 typedef struct BloodAndroidTextSource {
     void *ctx;
     // Rasterize `text[0..text_len)` at `size_pt` (logical dp) and `scale` (px/dp) into
-    // `*out` (zeroed on entry). Returning `true` transfers `out->alpha` ownership until
+    // `*out` (zeroed on entry). Returning `true` transfers `out->argb` ownership until
     // `free_bitmap(out)` is called.
     bool (*rasterize)(
         void *ctx,
@@ -46,6 +45,7 @@ typedef struct BloodAndroidTextSource {
         float size_pt,
         uint32_t face,
         float scale,
+        uint32_t ink,
         BloodAndroidTextBitmap *out);
     // Optional (may be `NULL`). Writes `{ ascent, descent, leading, cap_height }` in
     // logical dp (all `>= 0`, `ascent > 0`).
@@ -64,7 +64,7 @@ typedef struct BloodAndroidTextQuad {
     float fade_clip_y[2];// Original parent vertical clip (y, h) in logical dp when fade_y > 0.
     uint8_t overlay;     // 0 = base, 1 = overlay.
     uint8_t band;        // 0..255 draw band.
-    uint8_t pad[2];      // Reserved; always zero.
+    bool colored;        // Sample the lazy RGBA plane instead of the R8 mask.
 } BloodAndroidTextQuad;
 
 // Create a square `dim x dim` R8 atlas at display `scale` (px/dp). `dim == 0` selects
@@ -100,12 +100,10 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_atlas_set_scale(
 // (overlay, ascending `band`, stable within band); truncation at `out_cap` keeps the
 // leading prefix of that final paint order.
 //
-// If the atlas, run cache, or key arena fills mid-frame (and the atlas held entries from
-// an earlier frame), `shape` clears the atlas once, bumps its generation, marks
-// `[0, dim)` dirty, and restarts emission for that frame so no emitted quad references
-// evicted UVs. If a single frame exceeds atlas capacity, remaining misses are skipped
-// without a second clear. Runs wider or taller than `dim - 2` or longer than
-// `BLOOD_ANDROID_ATLAS_MAX_KEY_BYTES` (64 KiB) are skipped without resetting the atlas.
+// Each plane that held entries from an earlier frame can clear once when full.
+// Restart emission to avoid stale UVs; leave the other plane intact. If one frame
+// exceeds a plane's capacity, skip its remaining misses. A bitmap must fit inside
+// the plane's one-pixel border, and its key must fit BLOOD_ANDROID_ATLAS_MAX_KEY_BYTES.
 // `text_bytes` may be `NULL` when `text_len == 0`.
 //
 // Returns `false` on invalid arguments (including `run_count > BLOOD_ANDROID_ATLAS_MAX_RUNS`)
@@ -123,6 +121,11 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_atlas_shape(
     uint32_t *out_base_count,
     uint32_t *out_overlay_count);
 
+// Borrow the optional RGBA8 plane for uploads. Its width is the mask dimension.
+// It shares the owner's lifetime and has its own cache, generation and dirty rows.
+BLOOD_ANDROID_EXPORT BloodAndroidTextAtlas *blood_android_text_atlas_color(
+    BloodAndroidTextAtlas *a, uint32_t *height);
+
 // Consume and return the pending dirty row span `[out_y0, out_y1)` in pixels. Returns
 // `false` if `a` is `NULL` or nothing is dirty. Either output pointer may be `NULL` to
 // discard that bound.
@@ -131,7 +134,7 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_atlas_take_dirty(
     uint32_t *out_y0,
     uint32_t *out_y1);
 
-// Return a read-only pointer to the tightly packed `dim * dim` R8 pixel buffer (or
+// Return a read-only pointer to the tightly packed R8 or RGBA8 pixel buffer (or
 // `NULL` when `a` is `NULL`). Writes `dim` (or `0`) to `*out_dim` when non-`NULL`.
 BLOOD_ANDROID_EXPORT const uint8_t *blood_android_text_atlas_pixels(
     const BloodAndroidTextAtlas *a,

@@ -93,7 +93,7 @@ priv fn rn_underline_ratio(ch: f32, raw_ascent: f32, raw_descent: f32) -> f32 {
 
 @derive(Copy)
 priv struct RnCellInfo {
-    /// Word class matching `pkg/vt/select.blood`'s `sl_word_class`:
+    /// Word class matching `pkg/vt/screen/select.blood`'s `sl_word_class`:
     /// 0 = whitespace, 1 = word, 2 = punctuation, 3 = empty/unwritten.
     cls: u8,
     /// 0 = narrow/empty, 1 = wide primary (left half), 2 = wide tail (right half).
@@ -716,11 +716,10 @@ priv fn rn_emit_emoji_at<Msg>(
     let top: f32 = (ch - side) * 0.5
     let idx: u64 = child_ix
     child_ix += 1u64
-    let pad_st: ui.StyleId = v.style(ui.Style {
-        pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 },
-    })
     v.col_ix(idx, ui.Box {
-        style: pad_st,
+        style: v.style(ui.Style {
+            pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 },
+        }),
         w: .Fill,
         h: .Fixed { pt: ch },
     }) { mut v =>
@@ -745,11 +744,10 @@ priv fn rn_emit_custom_glyph_image<Msg>(
 ) {
     let idx: u64 = child_ix
     child_ix += 1u64
-    let pad_st: ui.StyleId = v.style(ui.Style {
-        pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 },
-    })
     v.col_ix(idx, ui.Box {
-        style: pad_st,
+        style: v.style(ui.Style {
+            pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 },
+        }),
         w: .Fill,
         h: .Fixed { pt: ch },
     }) { mut v =>
@@ -774,6 +772,323 @@ priv fn rn_emit_deferred_children<Msg>(mut v: ui.View<Msg>, ch: f32, move deferr
     }
 }
 
+/// Per-row visual/logical column mapping for rows reordered by `vt.bidi_reorder_line`.
+priv struct RnBidiRow {
+    v2l: Vec<u64>,
+    l2v: Vec<u64>,
+    rtl: Vec<bool>,
+}
+
+/// Returns `true` for the three Unicode implicit directional marks (`U+061C` ALM, `U+200E` LRM,
+/// `U+200F` RLM). Checked explicitly because `ui.tokens.bidi_class` defaults unenumerated scalars
+/// (including zero-width combining marks such as `U+093C`) to `BIDI_L`.
+priv fn is_bidi_direction_mark(cp: u32) -> bool {
+    cp == 0x061C || cp == 0x200E || cp == 0x200F
+}
+
+/// Computes a UAX #9 visual/logical column map for visible row `row_idx`.
+/// Returns `.None` with zero heap allocations whenever bidi is disabled (or the app selected
+/// explicit mode via ECMA-48 `CSI 8 l`), `vis_cols == 0`, or
+/// (under `.Ltr`/`.Auto`) the row contains no `BIDI_R`/`BIDI_AL`/`BIDI_AN` scalars. Rows containing
+/// those scalars (such as an isolated Arabic-Indic digit or directional mark) that still resolve to
+/// pure LTR identity return `.None` after running `vt.bidi_reorder_line`. Trailing implicit
+/// directional marks (`U+061C` ALM, `U+200E` LRM, `U+200F` RLM) attached to pinned clusters are
+/// passed to `vt.bidi_reorder_line` in logical order and filtered back out of `v2l`.
+priv fn rn_bidi_row_map(state: PaneState, row_idx: u64, vis_cols: u64) -> Option<RnBidiRow> {
+    if !state.bidi_enabled || !state.snap_bidi_implicit || vis_cols == 0u64 || row_idx >= state.snap.rows.len() {
+        return .None
+    }
+    let dir: vt.BidiDirection = state.bidi_direction
+    let row: vt.RowSnapshot = state.snap.rows[row_idx]
+    if !(dir is .Rtl) {
+        let may_reorder: bool = false
+        for run in row.runs {
+            if !run.pinned || run.end_col <= run.start_col || run.start_col >= vis_cols {
+                continue
+            }
+            let n: u64 = run.text.len()
+            let at: u64 = 0u64
+            while at < n {
+                let b: u8 = run.text.byte(at)
+                if b < 0x80u8 {
+                    at += 1u64
+                } else {
+                    let (cp, step) = se_decode_scalar(run.text, at, n)
+                    if step == 0u64 { break }
+                    if cp >= ui.tokens.BIDI_RTL_MIN_CP && (cp < 0x3000u32 || cp >= 0xFB1Du32) {
+                        let cls: u8 = ui.tokens.bidi_class(cp)
+                        if cls == ui.tokens.BIDI_R || cls == ui.tokens.BIDI_AL || cls == ui.tokens.BIDI_AN {
+                            may_reorder = true
+                            break
+                        }
+                    }
+                    at += step
+                }
+            }
+            if may_reorder { break }
+        }
+        if !may_reorder {
+            return .None
+        }
+    }
+    let method: ui.tokens.WidthMethod = state.snap_width_method
+    let unmerged_ri: [u64] = state.snap_unmerged_ri.view_of()
+    let wide_pua: [u64] = state.snap_wide_pua.view_of()
+    let cps: Vec<u32> = Vec.filled<u32>(vis_cols, 0x20u32)
+    let widths: Vec<u8> = Vec.filled<u8>(vis_cols, vt.WIDE_NARROW.to_u8())
+    // `(after_col, scalar)` pairs for trailing implicit directional marks attached to a cluster;
+    // `vt.RowSnapshot.runs` are ordered by ascending `start_col`, keeping `marks` sorted.
+    let marks: Vec<(u64, u32)> = Vec.new()
+    for run in row.runs {
+        if run.end_col <= run.start_col || run.start_col >= vis_cols {
+            continue
+        }
+        let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
+        let n: u64 = run.text.len()
+        let cur_col: u64 = run.start_col
+        if !run.pinned {
+            let at: u64 = 0u64
+            while at < n && cur_col < r_end {
+                cps[cur_col] = run.text.byte(at).to_u32()
+                cur_col += 1u64
+                at += 1u64
+            }
+        } else {
+            let at: u64 = 0u64
+            while at < n && cur_col < r_end {
+                let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+                let (cp, cp_len) = se_decode_scalar(run.text, at, next)
+                let span_w: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+                let c_end: u64 = if cur_col + span_w > r_end { r_end } else { cur_col + span_w }
+                cps[cur_col] = cp
+                // Emit WIDE_PRIMARY followed by WIDE_TAIL for each remaining cell in the span.
+                if c_end >= cur_col + 2u64 {
+                    widths[cur_col] = vt.WIDE_PRIMARY.to_u8()
+                    let tc: u64 = cur_col + 1u64
+                    while tc < c_end {
+                        cps[tc] = 0u32
+                        widths[tc] = vt.WIDE_TAIL.to_u8()
+                        tc += 1u64
+                    }
+                    cur_col = c_end
+                } else {
+                    cur_col += 1u64
+                }
+                let tail = at + cp_len
+                while tail < next {
+                    let (tcp, tlen) = se_decode_scalar(run.text, tail, next)
+                    if is_bidi_direction_mark(tcp) {
+                        marks.push((cur_col, tcp))
+                    }
+                    tail += tlen
+                }
+                at = next
+            }
+        }
+    }
+    let levels: Vec<u8> = Vec.new<u8>()
+    let runs: Vec<ui.tokens.BidiRun> = Vec.new<ui.tokens.BidiRun>()
+    let raw_v2l: Vec<u64> = Vec.new()
+    let slot_cols: Vec<u64> = Vec.new()
+    let stream_len = vis_cols + marks.len()
+    if !marks.is_empty() {
+        let scps: Vec<u32> = Vec.with_capacity(stream_len)
+        let sws: Vec<u8> = Vec.with_capacity(stream_len)
+        slot_cols.reserve(stream_len)
+        let mi: u64 = 0
+        let mlen = marks.len()
+        let col: u64 = 0
+        while col < vis_cols {
+            scps.push(cps[col])
+            sws.push(widths[col])
+            slot_cols.push(col)
+            let after = col + 1
+            while mi < mlen && marks[mi].0 == after {
+                scps.push(marks[mi].1)
+                sws.push(vt.WIDE_NARROW.to_u8())
+                // `vis_cols` tags synthetic mark entries filtered back out after reordering.
+                slot_cols.push(vis_cols)
+                mi += 1
+            }
+            col += 1
+        }
+        let _ = vt.bidi_reorder_line(scps.view_of(), sws.view_of(), dir, mut levels, mut runs, mut raw_v2l)
+    } else {
+        let _ = vt.bidi_reorder_line(cps.view_of(), widths.view_of(), dir, mut levels, mut runs, mut raw_v2l)
+    }
+    if raw_v2l.len() != stream_len || levels.len() != stream_len {
+        return .None
+    }
+    let v2l: Vec<u64> = if slot_cols.is_empty() {
+        move raw_v2l
+    } else {
+        let proj: Vec<u64> = Vec.with_capacity(vis_cols)
+        let k: u64 = 0
+        while k < stream_len {
+            let col = slot_cols[raw_v2l[k]]
+            if col < vis_cols {
+                proj.push(col)
+            }
+            k += 1
+        }
+        proj
+    }
+    let l2v: Vec<u64> = Vec.filled<u64>(vis_cols, 0u64)
+    let rtl: Vec<bool> = Vec.filled<bool>(vis_cols, false)
+    let any_change: bool = false
+    let v: u64 = 0u64
+    while v < vis_cols {
+        let lc: u64 = v2l[v]
+        if lc != v { any_change = true }
+        if lc < vis_cols {
+            l2v[lc] = v
+        }
+        v += 1u64
+    }
+    let si: u64 = 0
+    while si < stream_len {
+        let lc = if slot_cols.is_empty() { si } else { slot_cols[si] }
+        if lc < vis_cols && (levels[si] & 1) != 0 {
+            rtl[lc] = true
+            any_change = true
+        }
+        si += 1
+    }
+    if !any_change {
+        return .None
+    }
+    .Some(RnBidiRow { v2l, l2v, rtl })
+}
+
+@inline(always)
+priv fn rn_vis_col(bidi: Option<RnBidiRow>, col: u64) -> u64 {
+    match bidi {
+        .Some(bm) => if col < bm.l2v.len() { bm.l2v[col] } else { col },
+        .None => col,
+    }
+}
+
+@inline(always)
+priv fn rn_is_rtl_col(bidi: Option<RnBidiRow>, col: u64) -> bool {
+    match bidi {
+        .Some(bm) => if col < bm.rtl.len() { bm.rtl[col] } else { false },
+        .None => false,
+    }
+}
+
+priv fn rn_mirror_rtl_cluster(bidi: Option<RnBidiRow>, col: u64, cp: u32, text: str, tail_start: u64, tail_end: u64) -> Option<str> {
+    if rn_is_rtl_col(bidi, col) {
+        let mcp: u32 = vt.bidi_mirror_bracket(cp)
+        if mcp != cp {
+            if std.text.Char.check(mcp) is .Some(ch) {
+                let tail_len: u64 = if tail_end > tail_start { tail_end - tail_start } else { 0u64 }
+                let out: str = std.text.with_capacity(4u64 + tail_len)
+                std.text.push_char(mut out, ch)
+                if tail_len > 0u64 {
+                    out.push(text[tail_start..tail_end])
+                }
+                return .Some(out)
+            }
+        }
+    }
+    .None
+}
+
+/// Consumes the maximal prefix of logical columns `[c0, c1)` whose mapped visual columns form a
+/// single contiguous inclusive range `[seg_lo, seg_hi]`, returning `(seg_lo, seg_hi, next_c)`.
+priv fn rn_next_visual_seg(bm: RnBidiRow, c0: u64, c1: u64) -> (u64, u64, u64) {
+    let vc: u64 = if c0 < bm.l2v.len() { bm.l2v[c0] } else { c0 }
+    let seg_lo: u64 = vc
+    let seg_hi: u64 = vc
+    let c: u64 = c0 + 1u64
+    while c < c1 {
+        let nvc: u64 = if c < bm.l2v.len() { bm.l2v[c] } else { c }
+        if nvc == seg_hi + 1u64 {
+            seg_hi = nvc
+            c += 1u64
+        } else if seg_lo > 0u64 && nvc + 1u64 == seg_lo {
+            seg_lo = nvc
+            c += 1u64
+        } else {
+            break
+        }
+    }
+    (seg_lo, seg_hi, c)
+}
+
+/// Emits one or more `PaintRect`s covering logical columns `[c0, c1)`, coalescing contiguous
+/// visual columns (in either LTR or RTL order) when `bidi` is `.Some`.
+priv fn rn_paint_col_span<Msg>(
+    mut v: ui.View<Msg>,
+    bidi: Option<RnBidiRow>,
+    c0: u64,
+    c1: u64,
+    y: f32,
+    h: f32,
+    step_cw: f32,
+    fill: ui.Color,
+) {
+    if c1 <= c0 { return }
+    match bidi {
+        .None => {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(c0.to_f32() * step_cw, y, (c1 - c0).to_f32() * step_cw, h),
+                fill,
+            })
+        },
+        .Some(bm) => {
+            let c: u64 = c0
+            while c < c1 {
+                let (seg_lo, seg_hi, next_c) = rn_next_visual_seg(bm, c, c1)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(seg_lo.to_f32() * step_cw, y, (seg_hi - seg_lo + 1u64).to_f32() * step_cw, h),
+                    fill,
+                })
+                c = next_c
+            }
+        },
+    }
+}
+
+priv fn rn_emit_underline_span<Msg>(
+    mut v: ui.View<Msg>,
+    bidi: Option<RnBidiRow>,
+    c0: u64,
+    c1: u64,
+    u_style: UnderlineStyle,
+    step_cw: f32,
+    ch: f32,
+    baseline_ratio: f32,
+    color: Srgb,
+    mut ul_buf: Vec<ArtPrim>,
+    mut vec_prims: Vec<RnVecPrim>,
+) {
+    if c1 <= c0 { return }
+    match bidi {
+        .None => {
+            ul_buf.clear()
+            underline_prims(u_style, c1 - c0, step_cw, ch, baseline_ratio, mut ul_buf)
+            let x: f32 = c0.to_f32() * step_cw
+            for p in ul_buf {
+                rn_push_art_prim(mut v, p, color, x, mut vec_prims)
+            }
+        },
+        .Some(bm) => {
+            let c: u64 = c0
+            while c < c1 {
+                let (seg_lo, seg_hi, next_c) = rn_next_visual_seg(bm, c, c1)
+                ul_buf.clear()
+                underline_prims(u_style, seg_hi - seg_lo + 1u64, step_cw, ch, baseline_ratio, mut ul_buf)
+                let x: f32 = seg_lo.to_f32() * step_cw
+                for p in ul_buf {
+                    rn_push_art_prim(mut v, p, color, x, mut vec_prims)
+                }
+                c = next_c
+            }
+        },
+    }
+}
+
 priv fn rn_emit_ascii_run<Msg>(
     mut v: ui.View<Msg>,
     run: vt.CellRun,
@@ -788,6 +1103,7 @@ priv fn rn_emit_ascii_run<Msg>(
     cursor_text: Srgb,
     sel_span: Option<(u64, u64)>,
     sel_fg_override: Option<Srgb>,
+    bidi: Option<RnBidiRow>,
 ) {
     let n: u64 = run.text.len()
     if n == 0u64 || run.start_col >= vis_cols {
@@ -800,9 +1116,13 @@ priv fn rn_emit_ascii_run<Msg>(
         while i < limit {
             if run.text.byte(i) != ' ' {
                 let col: u64 = run.start_col + i
+                let vc: u64 = rn_vis_col(bidi, col)
                 let ink: Srgb = rn_effective_cell_ink(col, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override)
-                let ch_txt: str = run.text[i..(i + 1u64)].clone()
-                rn_emit_text_at(mut v, col.to_f32() * step_cw, step_cw * 2.0, text_h, slide_y, ch_txt, font, ink)
+                let ch_txt: str = match rn_mirror_rtl_cluster(bidi, col, run.text.byte(i).to_u32(), run.text, 0u64, 0u64) {
+                    .Some(m) => m,
+                    .None => run.text[i..(i + 1u64)].clone(),
+                }
+                rn_emit_text_at(mut v, vc.to_f32() * step_cw, step_cw * 2.0, text_h, slide_y, ch_txt, font, ink)
             }
             i += 1u64
         }
@@ -825,8 +1145,7 @@ priv fn rn_emit_ascii_run<Msg>(
             let draw_cols: u64 = if span_cols > max_len { max_len } else { span_cols }
             rn_emit_text_at(mut v, run.start_col.to_f32() * step_cw, draw_cols.to_f32() * step_cw + step_cw * 2.0, text_h, slide_y, run.text, font, fg)
         } else {
-            let clipped: str = run.text[0u64..limit].clone()
-            rn_emit_text_at(mut v, run.start_col.to_f32() * step_cw, limit.to_f32() * step_cw + step_cw * 2.0, text_h, slide_y, clipped, font, fg)
+            rn_emit_text_at(mut v, run.start_col.to_f32() * step_cw, limit.to_f32() * step_cw + step_cw * 2.0, text_h, slide_y, run.text[0u64..limit], font, fg)
         }
         return
     }
@@ -843,14 +1162,13 @@ priv fn rn_emit_ascii_run<Msg>(
             seg_end += 1u64
         }
         let seg_len: u64 = seg_end - seg_start
-        let seg_txt: str = run.text[seg_start..seg_end].clone()
         rn_emit_text_at(
             mut v,
             (run.start_col + seg_start).to_f32() * step_cw,
             seg_len.to_f32() * step_cw + step_cw * 2.0,
             text_h,
             slide_y,
-            seg_txt,
+            run.text[seg_start..seg_end],
             font,
             seg_ink,
         )
@@ -870,6 +1188,7 @@ priv fn rn_collect_pinned_cell_art<Msg>(
     unmerged_ri: [u64],
     wide_pua: [u64],
     media: MediaSnapshot,
+    bidi: Option<RnBidiRow>,
     mut vec_prims: Vec<RnVecPrim>,
 ) {
     let n: u64 = run.text.len()
@@ -888,7 +1207,7 @@ priv fn rn_collect_pinned_cell_art<Msg>(
             let pi: u64 = 0u64
             while pi < list.len() {
                 if list.get(pi) is .Some(prim) {
-                    rn_push_art_prim(mut v, prim, fg, cur_col.to_f32() * step_cw, mut vec_prims)
+                    rn_push_art_prim(mut v, prim, fg, rn_vis_col(bidi, cur_col).to_f32() * step_cw, mut vec_prims)
                 }
                 pi += 1u64
             }
@@ -991,6 +1310,7 @@ priv fn rn_emit_pinned_run<Msg>(
     block_cursor_col: Option<u64>,
     cursor_text: Srgb,
     sel_span: Option<(u64, u64)>,
+    bidi: Option<RnBidiRow>,
 ) {
     let n: u64 = run.text.len()
     let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
@@ -1006,7 +1326,7 @@ priv fn rn_emit_pinned_run<Msg>(
             cur_col += 1u64
         } else if has_glyphs && rn_is_custom_glyph_base(cp, cp_len, single_cp) && (state.media.find_glyph(cp) is .Some(ei)) {
             let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
-            let x: f32 = cur_col.to_f32() * step_cw
+            let x: f32 = rn_vis_col(bidi, cur_col).to_f32() * step_cw
             let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, cursor_text, sel_span, state.selection_fg_override)
             rn_emit_custom_glyph(mut v, mut deferred, mut fallback_budget, state, ei, cp, x, step.to_f32() * step_cw, ch, ascent_pt, scale_factor, line_size, ink)
             cur_col += step
@@ -1014,8 +1334,12 @@ priv fn rn_emit_pinned_run<Msg>(
             cur_col += 1u64
         } else {
             let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
-            let glyph: str = run.text[at..next].clone()
-            let x: f32 = cur_col.to_f32() * step_cw
+            let tail_start: u64 = if cp_len > 0u64 && at + cp_len < next { at + cp_len } else { next }
+            let glyph: str = match rn_mirror_rtl_cluster(bidi, cur_col, cp, run.text, tail_start, next) {
+                .Some(m) => m,
+                .None => run.text[at..next].clone(),
+            }
+            let x: f32 = rn_vis_col(bidi, cur_col).to_f32() * step_cw
             if state.color_emoji_icons && rn_is_color_emoji(glyph) {
                 deferred.push(RnDeferredChild.Emoji { x, span_w: step.to_f32() * step_cw, cluster: move glyph, is_dim })
             } else {
@@ -1163,7 +1487,7 @@ priv fn rn_format_paste_detail(prompt: SafePastePrompt) -> str {
 }
 
 pub fn a11y_find_desc(fb: FindBar) -> str {
-    let out: str = std.text.with_capacity(64u64 + fb.query.len())
+    let out: str = std.text.with_capacity(74u64 + fb.query.len())
     out.push("Find in terminal")
     if fb.query.len() == 0u64 {
         out.push(", empty")
@@ -1171,6 +1495,9 @@ pub fn a11y_find_desc(fb: FindBar) -> str {
     }
     out.push(": ")
     out.push(fb.query)
+    if fb.all_selected {
+        out.push(", selected")
+    }
     let total: u64 = fb.matches.len()
     if total == 0u64 {
         out.push(", no matches")
@@ -1273,6 +1600,7 @@ priv fn rn_emit_row<Msg>(
     let is_dh: bool = (line_size is vt.LineSize.DoubleHeightTop) || (line_size is vt.LineSize.DoubleHeightBottom)
     let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
     let vis_cols: u64 = vt.line_size_effective_cols(cols, line_size)
+    let bidi: Option<RnBidiRow> = rn_bidi_row_map(state, row_idx, vis_cols)
     let row_font_pt: f32 = if is_dh { font_size_pt * 2.0 } else { font_size_pt }
     let text_h: f32 = if is_dh { ch * 2.0 } else { ch }
     let slide_y: f32 = if line_size is vt.LineSize.DoubleHeightBottom { 0.0 - ch } else { 0.0 }
@@ -1297,10 +1625,7 @@ priv fn rn_emit_row<Msg>(
                 if span.end_col > span.start_col && span.start_col < vis_cols {
                     let s_end: u64 = if span.end_col > vis_cols { vis_cols } else { span.end_col }
                     let bg: Srgb = rn_resolve_color(state.snap_palette, span.color, base_bg)
-                    let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(span.start_col.to_f32() * step_cw, 0.0, (s_end - span.start_col).to_f32() * step_cw, ch),
-                        fill: srgb_to_ui(bg, 1.0),
-                    })
+                    rn_paint_col_span(mut v, bidi, span.start_col, s_end, 0.0, ch, step_cw, srgb_to_ui(bg, 1.0))
                 }
             }
 
@@ -1308,10 +1633,7 @@ priv fn rn_emit_row<Msg>(
             for run in row.runs {
                 if run.end_col > run.start_col && run.start_col < vis_cols && run.style.has_attr(vt.ATTR_REVERSE) && (run.style.fg() is vt.Color.Default) {
                     let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
-                    let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(run.start_col.to_f32() * step_cw, 0.0, (r_end - run.start_col).to_f32() * step_cw, ch),
-                        fill: srgb_to_ui(base_fg, 1.0),
-                    })
+                    rn_paint_col_span(mut v, bidi, run.start_col, r_end, 0.0, ch, step_cw, srgb_to_ui(base_fg, 1.0))
                 }
             }
 
@@ -1322,16 +1644,8 @@ priv fn rn_emit_row<Msg>(
                     sel_span = .Some((c0, c1))
                     if c0 < vis_cols {
                         let sc1: u64 = if c1 > vis_cols { vis_cols } else { c1 }
-                        let sel_bg: Srgb = state.selection_bg_override ?? state.snap_theme.selection_bg
-                        let sel_alpha: f32 = if (state.selection_bg_override is .Some(_)) && (state.selection_fg_override is .Some(_)) {
-                            1.0
-                        } else {
-                            state.snap_theme.selection_alpha
-                        }
-                        let _ = v.paint_rect(ui.PaintRect {
-                            at: ui.Rect.new(c0.to_f32() * step_cw, 0.0, (sc1 - c0).to_f32() * step_cw, ch),
-                            fill: srgb_to_ui(sel_bg, sel_alpha),
-                        })
+                        let (sel_bg, sel_alpha): (Srgb, f32) = rn_selection_paint(state)
+                        rn_paint_col_span(mut v, bidi, c0, sc1, 0.0, ch, step_cw, srgb_to_ui(sel_bg, sel_alpha))
                     }
                 }
             }
@@ -1351,10 +1665,7 @@ priv fn rn_emit_row<Msg>(
                     if rn_match_row_span(m, abs_row, cols) is .Some((c0, c1)) && c0 < vis_cols {
                         let mc1: u64 = if c1 > vis_cols { vis_cols } else { c1 }
                         let fill_rgb: Srgb = if mi == fb.active { state.snap_theme.active_match_bg } else { state.snap_theme.match_bg }
-                        let _ = v.paint_rect(ui.PaintRect {
-                            at: ui.Rect.new(c0.to_f32() * step_cw, 0.0, (mc1 - c0).to_f32() * step_cw, ch),
-                            fill: srgb_to_ui(fill_rgb, 0.72),
-                        })
+                        rn_paint_col_span(mut v, bidi, c0, mc1, 0.0, ch, step_cw, srgb_to_ui(fill_rgb, 0.72))
                     }
                     mi += 1u64
                 }
@@ -1367,7 +1678,7 @@ priv fn rn_emit_row<Msg>(
                 if cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
                     block_cursor_col = .Some(cc)
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(cc.to_f32() * step_cw, 0.0, step_cw, ch),
+                        at: ui.Rect.new(rn_vis_col(bidi, cc).to_f32() * step_cw, 0.0, step_cw, ch),
                         fill: srgb_to_ui(eff_cursor, 1.0),
                     })
                 }
@@ -1382,46 +1693,28 @@ priv fn rn_emit_row<Msg>(
                 }
                 let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
                 let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
-                let span_cols: u64 = r_end - run.start_col
-                let run_x: f32 = run.start_col.to_f32() * step_cw
-                let run_w: f32 = span_cols.to_f32() * step_cw
-
                 if run.pinned {
-                    rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, mut vec_prims)
+                    rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, bidi, mut vec_prims)
                 }
                 let skip_deco: bool = run.pinned && state.media.virtual_runs.len() > 0u64 && rn_run_is_all_placeholder(state.media, row_idx, run.start_col, r_end)
                 if !skip_deco {
                     let u_style: UnderlineStyle = rn_underline_style(run.style.underline())
                     if u_style != UnderlineStyle.None {
                         let ul_color: Srgb = rn_resolve_color(state.snap_palette, run.style.underline_color(), fg)
-                        ul_buf.clear()
-                        underline_prims(u_style, span_cols, step_cw, ch, baseline_ratio, mut ul_buf)
-                        for p in ul_buf {
-                            rn_push_art_prim(mut v, p, ul_color, run_x, mut vec_prims)
-                        }
+                        rn_emit_underline_span(mut v, bidi, run.start_col, r_end, u_style, step_cw, ch, baseline_ratio, ul_color, mut ul_buf, mut vec_prims)
                     }
                     if run.style.has_attr(vt.ATTR_STRIKE) {
-                        let _ = v.paint_rect(ui.PaintRect {
-                            at: ui.Rect.new(run_x, ch * 0.52, run_w, stroke_t),
-                            fill: srgb_to_ui(fg, 1.0),
-                        })
+                        rn_paint_col_span(mut v, bidi, run.start_col, r_end, ch * 0.52, stroke_t, step_cw, srgb_to_ui(fg, 1.0))
                     }
                     if run.style.has_attr(vt.ATTR_OVERLINE) {
-                        let _ = v.paint_rect(ui.PaintRect {
-                            at: ui.Rect.new(run_x, 0.0, run_w, stroke_t),
-                            fill: srgb_to_ui(fg, 1.0),
-                        })
+                        rn_paint_col_span(mut v, bidi, run.start_col, r_end, 0.0, stroke_t, step_cw, srgb_to_ui(fg, 1.0))
                     }
                 }
             }
             if state.hover is .Some(hl) {
                 if hl.row == row_idx && hl.end_col > hl.start_col && hl.start_col < vis_cols {
                     let h_end: u64 = if hl.end_col > vis_cols { vis_cols } else { hl.end_col }
-                    ul_buf.clear()
-                    underline_prims(UnderlineStyle.Single, h_end - hl.start_col, step_cw, ch, baseline_ratio, mut ul_buf)
-                    for p in ul_buf {
-                        rn_push_art_prim(mut v, p, state.snap_theme.link_color, hl.start_col.to_f32() * step_cw, mut vec_prims)
-                    }
+                    rn_emit_underline_span(mut v, bidi, hl.start_col, h_end, UnderlineStyle.Single, step_cw, ch, baseline_ratio, state.snap_theme.link_color, mut ul_buf, mut vec_prims)
                 }
             }
 
@@ -1459,6 +1752,7 @@ priv fn rn_emit_row<Msg>(
                         block_cursor_col,
                         eff_cursor_text,
                         sel_span,
+                        bidi,
                     )
                 } else {
                     rn_emit_ascii_run(
@@ -1468,13 +1762,14 @@ priv fn rn_emit_row<Msg>(
                         step_cw,
                         text_h,
                         slide_y,
-                        is_dw,
+                        is_dw || (bidi is .Some(_)),
                         font,
                         fg,
                         block_cursor_col,
                         eff_cursor_text,
                         sel_span,
                         state.selection_fg_override,
+                        bidi,
                     )
                 }
             }
@@ -1488,7 +1783,7 @@ priv fn rn_emit_row<Msg>(
             if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink } {
                 let visible_now: bool = rn_cursor_visible_now(state, blink)
                 if cr == row_idx && cc < vis_cols && visible_now {
-                    let cx: f32 = cc.to_f32() * step_cw
+                    let cx: f32 = rn_vis_col(bidi, cc).to_f32() * step_cw
                     if !state.focused {
                         v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
                             let _ = v.paint_rect(ui.PaintRect {
@@ -1520,7 +1815,7 @@ priv fn rn_emit_row<Msg>(
             //    Suppressed whenever password-input mode is active.
             if !state.is_password_input() && (state.ime is ImeState.Preedit { text, cursor }) {
                 if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, .. } && cr == row_idx {
-                    let cx: f32 = cc.to_f32() * step_cw
+                    let cx: f32 = rn_vis_col(bidi, cc).to_f32() * step_cw
                     let disp_cols: u64 = ui.tokens.str_width_with(text, method)
                     let pre_cols: u64 = if disp_cols == 0u64 { 1u64 } else { disp_cols }
                     let pre_w: f32 = pre_cols.to_f32() * step_cw
@@ -1530,6 +1825,7 @@ priv fn rn_emit_row<Msg>(
                     let ime_box_st: ui.StyleId = v.style(ui.Style {
                         pad: ui.Insets { left: cx, top: 0.0, right: 0.0, bottom: 0.0 },
                     })
+                    let (ime_fill, ime_fg): (ui.Color, Srgb) = rn_ime_preedit_colors(state, base_bg, base_fg)
                     v.col_ix(rn_IME_KEY_BASE, ui.Box {
                         style: ime_box_st,
                         w: .Fill,
@@ -1537,7 +1833,7 @@ priv fn rn_emit_row<Msg>(
                     }) { mut v =>
                         let _ = v.paint_rect(ui.PaintRect {
                             at: ui.Rect.new(cx, 0.0, pre_w, ch),
-                            fill: srgb_to_ui(state.snap_theme.selection_bg, 0.92),
+                            fill: ime_fill,
                         })
                         let _ = v.paint_rect(ui.PaintRect {
                             at: ui.Rect.new(cx, if ch > 2.0 { ch - 2.0 } else { 0.0 }, pre_w, 2.0),
@@ -1549,7 +1845,7 @@ priv fn rn_emit_row<Msg>(
                         })
                         let font: ui.Font = ui.Font { scale: 1.0, face: state.mono_face, size_pt: font_size_pt, explicit_face: true }
                         let ime_text_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(srgb_to_ui(base_fg, 1.0)),
+                            color: .Some(srgb_to_ui(ime_fg, 1.0)),
                             font,
                         })
                         v.text_box("ime", text, .Fixed { pt: pre_w + cw * 2.0 }, .Fixed { pt: ch }, ime_text_st)
@@ -1727,19 +2023,17 @@ priv fn rn_emit_kitty_layer<Msg>(
     if !any {
         return
     }
-    let pad_st: ui.StyleId = v.style(ui.Style {
-        pad: ui.Insets.xy(pad_x, pad_y),
-        clip_children: true,
-    })
     v.col(layer_key, ui.Box {
-        style: pad_st,
+        style: v.style(ui.Style {
+            pad: ui.Insets.xy(pad_x, pad_y),
+            clip_children: true,
+        }),
         w: .Fill,
         h: .Fill,
     }) { mut v =>
         v.decorative()
-        let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
         v.stack("clip", ui.Box {
-            style: clip_st,
+            style: v.style(ui.Style { clip_children: true }),
             w: .Fixed { pt: grid_w },
             h: .Fixed { pt: grid_h },
         }) { mut v =>
@@ -1758,11 +2052,10 @@ priv fn rn_emit_kitty_layer<Msg>(
                         if std.f32.is_finite(w_pt) && std.f32.is_finite(h_pt) && w_pt > 0.0 && h_pt > 0.0 {
                             let ix: f32 = rn_safe_nonneg(state.media.draws[i].x_pt)
                             let iy: f32 = rn_safe_nonneg(state.media.draws[i].y_pt)
-                            let pos_st: ui.StyleId = v.style(ui.Style {
-                                pad: ui.Insets { left: ix, top: iy, right: 0.0, bottom: 0.0 },
-                            })
                             v.col_ix(i, ui.Box {
-                                style: pos_st,
+                                style: v.style(ui.Style {
+                                    pad: ui.Insets { left: ix, top: iy, right: 0.0, bottom: 0.0 },
+                                }),
                                 w: .Fill,
                                 h: .Fill,
                             }) { mut v =>
@@ -1779,6 +2072,32 @@ priv fn rn_emit_kitty_layer<Msg>(
 
 priv fn rn_cursor_visible_now(state: PaneState, blink: bool) -> bool {
     !blink || !state.cursor_blink_enabled || state.cursor_blink_on || !state.focused
+}
+
+priv const rn_IME_PREEDIT_ALPHA: f32 = 0.92
+
+priv fn rn_selection_paint(state: PaneState) -> (Srgb, f32) {
+    let sel_bg: Srgb = state.selection_bg_override ?? state.snap_theme.selection_bg
+    let sel_alpha: f32 = if (state.selection_bg_override is .Some(_)) && (state.selection_fg_override is .Some(_)) {
+        1.0
+    } else {
+        rn_clamp_alpha(state.snap_theme.selection_alpha, 1.0, 0.0)
+    }
+    (sel_bg, sel_alpha)
+}
+
+/// Computes the IME preedit backdrop and ink. Blends selection tint over `base_bg` at the
+/// theme's `selection_alpha` (keeping `rn_IME_PREEDIT_ALPHA` opacity so underlying glyphs stay
+/// masked) instead of painting `selection_bg` nearly opaque over `base_fg`.
+priv fn rn_ime_preedit_colors(state: PaneState, base_bg: Srgb, base_fg: Srgb) -> (ui.Color, Srgb) {
+    let (sel_bg, sel_alpha): (Srgb, f32) = rn_selection_paint(state)
+    let fill: ui.Color = ui.Color.over_srgb(
+        srgb_to_ui(base_bg, rn_IME_PREEDIT_ALPHA),
+        srgb_to_ui(sel_bg, 1.0),
+        sel_alpha,
+    )
+    let fg: Srgb = state.selection_fg_override ?? base_fg
+    (fill, fg)
 }
 
 priv fn rn_clamp_alpha(v: f32, hi: f32, fallback: f32) -> f32 {
@@ -1841,12 +2160,11 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         }
 
         // Terminal grid.
-        let grid_st: ui.StyleId = v.style(ui.Style {
-            pad: ui.Insets.xy(pad_x, pad_y),
-            clip_children: true,
-        })
         v.col("term_grid", ui.Box {
-            style: grid_st,
+            style: v.style(ui.Style {
+                pad: ui.Insets.xy(pad_x, pad_y),
+                clip_children: true,
+            }),
             w: .Fill,
             h: .Fill,
             gap: 0.0,
@@ -1929,11 +2247,10 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         match state.overlay {
             .None => {}
             .Find(fb) => {
-                let wrap_st: ui.StyleId = v.style(ui.Style {
-                    pad: ui.Insets { left: 12.0, top: 10.0, right: 14.0, bottom: 0.0 },
-                })
                 v.col("term_find_wrap", ui.Box {
-                    style: wrap_st,
+                    style: v.style(ui.Style {
+                        pad: ui.Insets { left: 12.0, top: 10.0, right: 14.0, bottom: 0.0 },
+                    }),
                     w: .Fill,
                     h: .Hug,
                     align: ui.Align.End,
@@ -1956,16 +2273,48 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
                     }) { mut v =>
                         v.describe(0u8, a11y_find_desc(fb))
                         let label_font: ui.Font = ui.Font { scale: 1.0, face: state.mono_face, size_pt: 12.0, explicit_face: true }
-                        let query_display: str = if fb.query.len() == 0u64 {
-                            "Find..."
+                        if fb.query.len() == 0u64 {
+                            let query_st: ui.StyleId = v.style(ui.Style {
+                                color: .Some(srgb_to_ui(state.snap_theme.fg, 0.55)),
+                                font: label_font,
+                            })
+                            v.text("q", "Find...", query_st)
+                        } else if fb.all_selected {
+                            let (sel_bg, sel_alpha): (Srgb, f32) = rn_selection_paint(state)
+                            let chip_bg: ui.Color = ui.Color.over_srgb(
+                                srgb_to_ui(state.snap_theme.bg, 1.0),
+                                srgb_to_ui(sel_bg, 1.0),
+                                sel_alpha,
+                            )
+                            let chip_fg: Srgb = state.selection_fg_override ?? state.snap_theme.fg
+                            let prefix_st: ui.StyleId = v.style(ui.Style {
+                                color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+                                font: label_font,
+                            })
+                            let chip_box_st: ui.StyleId = v.style(ui.Style {
+                                bg: .Some(chip_bg),
+                                radius: 3.0,
+                                pad: ui.Insets.xy(2.0, 0.0),
+                                overlay: true,
+                                blocks_input: false,
+                            })
+                            let chip_fg_st: ui.StyleId = v.style(ui.Style {
+                                color: .Some(srgb_to_ui(chip_fg, 1.0)),
+                                font: label_font,
+                            })
+                            v.row("q_sel_row", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: ui.Align.Center }) { mut v =>
+                                v.text("q_prefix", "Find: ", prefix_st)
+                                v.row("term_find_sel", ui.Box { style: chip_box_st, w: .Hug, h: .Hug, align: ui.Align.Center }) { mut v =>
+                                    v.text("q", fb.query, chip_fg_st)
+                                }
+                            }
                         } else {
-                            std.text.concat("Find: ", fb.query)
+                            let query_st: ui.StyleId = v.style(ui.Style {
+                                color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+                                font: label_font,
+                            })
+                            v.text("q", std.text.concat("Find: ", fb.query), query_st)
                         }
-                        let query_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(srgb_to_ui(state.snap_theme.fg, if fb.query.len() == 0u64 { 0.55 } else { 1.0 })),
-                            font: label_font,
-                        })
-                        v.text("q", query_display, query_st)
                         let cnt_st: ui.StyleId = v.style(ui.Style {
                             color: .Some(srgb_to_ui(state.snap_theme.fg, 0.72)),
                             font: label_font,

@@ -500,14 +500,17 @@ pub extern service WindowHost {
     fn ime_preedit(host: u64, mut out: [u8]) -> u64 = "blood_ui_ime_preedit"
     fn ime_commit(host: u64, mut out: [u8]) -> u64 = "blood_ui_ime_commit"
 
-    // --- FD/socket wake (macOS GCD dispatch source; returns 0 when unsupported) ---
+    // --- FD/socket wake (macOS GCD dispatch source, Linux poll; returns 0 when unsupported) ---
     fn watch_fd(host: u64, fd: i32, event_kind: u32) -> u64 = "blood_ui_watch_fd"
     fn rearm_fd(watch: u64) -> u64 = "blood_ui_rearm_fd"
     fn unwatch_fd(watch: u64) -> u64 = "blood_ui_unwatch_fd"
 
     // --- OpenType font features (return 0 when unsupported) ---
-    /// Sets comma-separated OpenType features (e.g. `calt,liga,-dlig,ss01=1`) on `face` (empty clears).
-    /// Returns `1` on success, `0` on invalid syntax or when unsupported.
+    /// Sets comma-separated OpenType features (e.g. `calt,liga,-dlig,ss01=1`) on `face` (empty
+    /// clears). Accepts system face slots `0..=6` and user slots `16..=255` (rejecting reserved
+    /// `7..=15` and `>= 256`), up to `4096` bytes with no embedded NUL, at most `64` entries, and
+    /// values in `0..=65535`. Returns `1` on success, or `0` on an invalid/closed host, rejected
+    /// slot/syntax/limit, or when unsupported (e.g. Linux/Windows).
     fn font_features(host: u64, face: u64, features: [u8]) -> u64 = "blood_ui_font_features"
 }
 

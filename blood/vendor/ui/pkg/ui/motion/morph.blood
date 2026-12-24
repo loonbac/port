@@ -169,6 +169,8 @@ pub fn Scene.resume_morph<Msg>(mut w: Scene<Msg>, samples: [ui.handoff.MorphSnap
     let _ = w.eph.press_to(ui.Id.none())
     let _ = w.eph.hover_to(ui.Id.none())
     w.eph.clear_input_state()
+    w.eph.pointer = .Away
+    w.input_pending_leave = .None
     w.clear_probe_backup()
     w.staged = false
     w.slab.v.reset_memo()

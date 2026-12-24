@@ -735,7 +735,10 @@ pub fn View.begin_memo<Msg: std.Clone>(mut v: View<Msg>, key: str, stamp: u64) -
     let parent = ui.engine.memo_parent(v)
     v.memo.recording = .None
     v.memo_poisoned = true
-    if !v.memo_claimable() { return v.open_memo(parent) }
+    if !v.memo_claimable() {
+        if v.is_probe && v.probe_done() { return .None }
+        return v.open_memo(parent)
+    }
     let scope = scope_id(v)
     let i = v.memo.claim(scope, key)
     v.begin_memo_slot(parent, i, stamp)
@@ -746,7 +749,10 @@ pub fn View.begin_memo_bytes<Msg: std.Clone>(mut v: View<Msg>, key: [u8], stamp:
     let parent = ui.engine.memo_parent(v)
     v.memo.recording = .None
     v.memo_poisoned = true
-    if !v.memo_claimable() { return v.open_memo(parent) }
+    if !v.memo_claimable() {
+        if v.is_probe && v.probe_done() { return .None }
+        return v.open_memo(parent)
+    }
     let scope = scope_id(v)
     let i = v.memo.claim_bytes(scope, key)
     v.begin_memo_slot(parent, i, stamp)
@@ -757,53 +763,97 @@ pub fn View.begin_memo_prefixed<Msg: std.Clone>(mut v: View<Msg>, prefix: str, i
     let parent = ui.engine.memo_parent(v)
     v.memo.recording = .None
     v.memo_poisoned = true
-    if !v.memo_claimable() { return v.open_memo(parent) }
+    if !v.memo_claimable() {
+        if v.is_probe && v.probe_done() { return .None }
+        return v.open_memo(parent)
+    }
     let scope = scope_id(v)
     let i = v.memo.claim_prefixed(scope, prefix, ix)
     v.begin_memo_slot(parent, i, stamp)
 }
 
-/// Declares a scoped multi-node memo region keyed by `key` without adding a wrapper node.
-/// Replays last draw's slice when `stamp` and tracked reads match; otherwise runs `body`
-/// and commits via `end_memo` on normal return, or aborts via `abort_memo` if `body`
-/// exits early with `fail`/`?`.
+priv const STAMP_MEMO2: u64 = 0xbe5466cf34e90c6cu64
+priv const STAMP_MEMO3: u64 = 0xc0ac29b7c97c50ddu64
+
+/// Declares a checked multi-node memo region keyed by `key` without adding a wrapper node.
+/// Replays last draw's slice when `ui.Stamp.stamp(deps)` and tracked reads match; otherwise calls
+/// the non-capturing function pointer `body(mut v, deps)` and commits via `end_memo`.
+///
+/// The body is a bare `fn` pointer: it has no `needs`, no `fails`, cannot capture locals, call
+/// `needs` services, or propagate `fails`/`?` outward. Callers must still avoid reading untracked
+/// `View` fields (such as `v.now_ns`, `v.edit_gen`, or `v.node_count()`), non-`needs` globals
+/// (`std.sync.next_unique_id()`, `std.hot`, `std.perf`), or unversioned handles to external
+/// mutable state inside `body`. Callers that need a capturing closure or a fallible body use
+/// [[View.begin_memo]], [[View.end_memo]], and [[View.abort_memo]] directly. Each `key` under a
+/// parent must correspond to a single `body` function; use distinct keys when branching between
+/// two different memo functions.
+///
+/// `Msg: std.Storable` prevents `View<Msg>` from borrowing `deps` past the call, matching
+/// [[Scene.step_with]] and [[Scene.input_with]].
 @inline
-pub fn View.memo<Msg: std.Clone>(mut v: View<Msg>, key: str, stamp: u64, body: |mut ui.View<Msg>| -> ()) {
+pub fn View.memo<Msg: std.Clone + std.Storable, D: ui.Stamp>(mut v: View<Msg>, key: str, deps: D, body: fn(mut ui.View<Msg>, D) -> ()) {
+    if v.begin_memo(key, ui.Stamp.stamp(deps)) is .Some(g) {
+        body(mut v, deps)
+        v.end_memo(move g)
+    }
+}
+
+/// Two-dependency twin of [[View.memo]] for passing two borrowed deps without constructing a
+/// tuple of borrows. The stamp mixes `STAMP_MEMO2` with `a` and `b` asymmetrically.
+@inline
+pub fn View.memo2<Msg: std.Clone + std.Storable, A: ui.Stamp, B: ui.Stamp>(
+    mut v: View<Msg>, key: str, a: A, b: B, body: fn(mut ui.View<Msg>, A, B) -> (),
+) {
+    let stamp = ui.stamp_mix(
+        ui.stamp_mix(STAMP_MEMO2, ui.Stamp.stamp(a)),
+        ui.Stamp.stamp(b),
+    )
     if v.begin_memo(key, stamp) is .Some(g) {
-        let completed = false
-        defer {
-            if completed { v.end_memo(move g) } else { v.abort_memo(move g) }
-        }
-        body(mut v)
-        completed = true
+        body(mut v, a, b)
+        v.end_memo(move g)
+    }
+}
+
+/// Three-dependency twin of [[View.memo]] for passing three borrowed deps without constructing a
+/// tuple of borrows. The stamp mixes `STAMP_MEMO3` with `a`, `b`, and `c` asymmetrically.
+@inline
+pub fn View.memo3<Msg: std.Clone + std.Storable, A: ui.Stamp, B: ui.Stamp, C: ui.Stamp>(
+    mut v: View<Msg>, key: str, a: A, b: B, c: C, body: fn(mut ui.View<Msg>, A, B, C) -> (),
+) {
+    let stamp = ui.stamp_mix(
+        ui.stamp_mix(
+            ui.stamp_mix(STAMP_MEMO3, ui.Stamp.stamp(a)),
+            ui.Stamp.stamp(b),
+        ),
+        ui.Stamp.stamp(c),
+    )
+    if v.begin_memo(key, stamp) is .Some(g) {
+        body(mut v, a, b, c)
+        v.end_memo(move g)
     }
 }
 
 /// Byte-slice twin of [[View.memo]], sharing the exact same cache entry as identical UTF-8 strings.
-/// Commits via `end_memo` on normal return and aborts via `abort_memo` on early `fail`/`?` exit.
+/// The body is a bare `fn` pointer; use [[View.begin_memo_bytes]], [[View.end_memo]], and
+/// [[View.abort_memo]] for capturing closures or fallible bodies.
 @inline
-pub fn View.memo_bytes<Msg: std.Clone>(mut v: View<Msg>, key: [u8], stamp: u64, body: |mut ui.View<Msg>| -> ()) {
-    if v.begin_memo_bytes(key, stamp) is .Some(g) {
-        let completed = false
-        defer {
-            if completed { v.end_memo(move g) } else { v.abort_memo(move g) }
-        }
-        body(mut v)
-        completed = true
+pub fn View.memo_bytes<Msg: std.Clone + std.Storable, D: ui.Stamp>(mut v: View<Msg>, key: [u8], deps: D, body: fn(mut ui.View<Msg>, D) -> ()) {
+    if v.begin_memo_bytes(key, ui.Stamp.stamp(deps)) is .Some(g) {
+        body(mut v, deps)
+        v.end_memo(move g)
     }
 }
 
-/// Indexed twin of [[View.memo]] keyed by `prefix` and `ix` in a domain disjoint from string and byte keys.
-/// Commits via `end_memo` on normal return and aborts via `abort_memo` on early `fail`/`?` exit.
+/// Indexed twin of [[View.memo]] keyed by `prefix` and `ix` in a domain disjoint from string and
+/// byte keys. The body is a bare `fn` pointer; use [[View.begin_memo_prefixed]], [[View.end_memo]],
+/// and [[View.abort_memo]] for capturing closures or fallible bodies.
 @inline
-pub fn View.memo_prefixed<Msg: std.Clone>(mut v: View<Msg>, prefix: str, ix: u64, stamp: u64, body: |mut ui.View<Msg>| -> ()) {
-    if v.begin_memo_prefixed(prefix, ix, stamp) is .Some(g) {
-        let completed = false
-        defer {
-            if completed { v.end_memo(move g) } else { v.abort_memo(move g) }
-        }
-        body(mut v)
-        completed = true
+pub fn View.memo_prefixed<Msg: std.Clone + std.Storable, D: ui.Stamp>(
+    mut v: View<Msg>, prefix: str, ix: u64, deps: D, body: fn(mut ui.View<Msg>, D) -> (),
+) {
+    if v.begin_memo_prefixed(prefix, ix, ui.Stamp.stamp(deps)) is .Some(g) {
+        body(mut v, deps)
+        v.end_memo(move g)
     }
 }
 

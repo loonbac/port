@@ -161,6 +161,7 @@ pub const KITTY_STACK_CAP: u64 = 8u64
 
 /// Fixed-depth per-screen Kitty keyboard protocol flag stack (zero heap allocation).
 /// Pushing onto a full stack drops the oldest entry at index `0`.
+/// Inactive slots (`entries[len..]`) stay `0` so derived `Eq` and `Hash` remain canonical.
 @derive(Copy, Eq, Hash)
 pub struct KittyStack {
     priv entries: [u8; 8],
@@ -174,6 +175,10 @@ pub fn KittyStack.new() -> KittyStack {
         len: 0u8,
     }
 }
+
+/// Number of saved keyboard-protocol flag sets.
+@inline(always)
+pub fn KittyStack.len(s: KittyStack) -> u8 { s.len }
 
 @inline(always)
 pub fn KittyStack.current(s: KittyStack) -> KittyFlags {
@@ -200,12 +205,18 @@ pub fn KittyStack.push(mut s: KittyStack, flags: KittyFlags) {
 }
 
 pub fn KittyStack.pop(mut s: KittyStack, count: u64) {
-    let n: u64 = s.len.to_u64()
+    let n = s.len.to_u64()
     if count >= n {
-        s.len = 0u8
-    } else {
-        s.len = (n - count).to_u8()
+        s.reset()
+        return
     }
+    let keep = n - count
+    let i = keep
+    while i < n {
+        s.entries[i] = 0
+        i += 1
+    }
+    s.len = keep.to_u8()
 }
 
 pub fn KittyStack.set(mut s: KittyStack, flags: KittyFlags, op: KittyModeOp) {
@@ -221,7 +232,8 @@ pub fn KittyStack.set(mut s: KittyStack, flags: KittyFlags, op: KittyModeOp) {
 
 @inline(always)
 pub fn KittyStack.reset(mut s: KittyStack) {
-    s.len = 0u8
+    s.entries = [0; 8]
+    s.len = 0
 }
 
 priv const MOUSE_TRACK_X10_BIT: u8 = 1u8
@@ -256,6 +268,12 @@ pub struct Modes {
     pub app_cursor: bool,
     pub app_keypad: bool,
     pub insert_mode: bool,
+    /// ECMA-48 BDSM (mode 8): `true` = implicit (`CSI 8 h`, default), `false` = explicit (`CSI 8 l`).
+    pub bidi_implicit: bool,
+    /// DEC Sixel Display Mode (DECSDM, `?80`, VT382 / xterm >= 369 polarity):
+    /// `false` = sixel scrolling enabled (`CSI ? 80 l`, default),
+    /// `true` = anchor at top-left `(0, 0)` without scrolling or moving the cursor (`CSI ? 80 h`).
+    pub sixel_display: bool,
     pub newline_mode: bool,
     pub bracketed_paste: bool,
     pub focus_events: bool,
@@ -285,6 +303,8 @@ pub fn Modes.default() -> Modes {
         app_cursor: false,
         app_keypad: false,
         insert_mode: false,
+        bidi_implicit: true,
+        sixel_display: false,
         newline_mode: false,
         bracketed_paste: false,
         focus_events: false,

@@ -1,4 +1,4 @@
-# `ui.web`
+# ui.web
 
 Reusable browser host adapter for `ui.App` (`namespace ui.web`; `caps: []`, depends on `ui` and `abi`). Provides a zero-import, growable 12-plane frame snapshot, accessibility projection, portal placement, and input/edit bridge alongside browser JavaScript modules.
 

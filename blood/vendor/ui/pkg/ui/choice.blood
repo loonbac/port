@@ -19,20 +19,20 @@ pub trait Choice {
 
 /// Emits the `ui.Choice` impl for a non-empty, non-linear, fieldless enum.
 @budget(max_steps: 500000)
-pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan {
+pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let variants = match info.shape {
         std.meta.DefShape.Enum { linear: false, variants } => variants
         std.meta.DefShape.Enum { linear: true, .. } => {
-            return std.meta.DerivePlan.Refuse { field: "", reason: "ui.Choice cannot be derived for a linear enum" }
+            fail std.meta.Refused { field: "", reason: "ui.Choice cannot be derived for a linear enum" }
         }
         _ => {
-            return std.meta.DerivePlan.Refuse { field: "", reason: "ui.Choice can only be derived for a fieldless enum" }
+            fail std.meta.Refused { field: "", reason: "ui.Choice can only be derived for a fieldless enum" }
         }
     }
     let n: u64 = variants.len()
     if n == 0 {
-        return std.meta.DerivePlan.Refuse { field: "", reason: "ui.Choice requires an enum with at least one variant" }
+        fail std.meta.Refused { field: "", reason: "ui.Choice requires an enum with at least one variant" }
     }
     let b = std.meta.builder(s)
     let target = s.target
@@ -42,7 +42,7 @@ pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan {
     for k in 0..n {
         let v = variants[k]
         if v.fields.len() != 0 {
-            return std.meta.DerivePlan.Refuse { field: v.name.clone(), reason: "ui.Choice only supports fieldless enums" }
+            fail std.meta.Refused { field: v.name.clone(), reason: "ui.Choice only supports fieldless enums" }
         }
         let name = v.name
         let var_pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: target, variant: name.clone(), fields: [] })

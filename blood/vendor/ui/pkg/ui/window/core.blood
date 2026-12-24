@@ -355,7 +355,7 @@ priv fn run_anchor(r: ui.engine.TextRun) -> (f32, f32) {
     let al = r.align & 3u8
     let ax = if al == 1u8 { rc[0u64] + rc[2u64] * 0.5 } else if al == 2u8 { rc[0u64] + rc[2u64] } else { rc[0u64] }
     let size_pt = r.size_milli.to_f32() / 16.0
-    let single_line = (r.align & ui.engine.RUN_TRIM_CAP) != 0u8 || rc[3u64] <= size_pt * 2.2
+    let single_line = (r.align & ui.engine.RUN_TRIM_CAP) != 0u8 || rc[3u64] <= size_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO
     let ay = if single_line { rc[1u64] + rc[3u64] * 0.5 } else { rc[1u64] }
     (ax, ay)
 }
@@ -639,6 +639,43 @@ priv fn route_finish_dispatch<Msg>(sh: ui.Window, mut w: ui.Scene<Msg>) -> u8 ne
     if !w.quit { RT_ALIVE } else { 0u8 }
 }
 
+/// Internal to `pkg/ui`: decodes `ev` into an `InputDriver` without requiring `WindowHost`,
+/// preserving `EV_KEY_UP`, `EV_MODS`, and `input_meta_from_host` metadata.
+priv fn begin_host_dispatch<Msg: std.Clone>(
+    mut w: ui.Scene<Msg>,
+    ev: HostEvent,
+    decoded: Option<ui.Input>,
+) -> (bool, InputDriver, Pump<Msg>) {
+    if ev.kind == EV_KEY_UP {
+        if ev.a <= 0 { return (false, InputDriver {}, .Done) }
+        let time_ns = if ev.t_ns != 0u64 { ev.t_ns } else { w.now_ns }
+        let (drv, pump) = InputDriver.begin_key_up(mut w, mac_key(ev.a), mac_mods(ev.mods), time_ns)
+        return (true, move drv, move pump)
+    }
+    if ev.kind == EV_MODS {
+        let time_ns = if ev.t_ns != 0u64 { ev.t_ns } else { w.now_ns }
+        let (drv, pump) = InputDriver.begin_mods(mut w, mac_mods(ev.mods), time_ns)
+        return (true, move drv, move pump)
+    }
+    let .Some(input) = decoded else { return (false, InputDriver {}, .Done) }
+    let meta = input_meta_from_host(ev, w.now_ns)
+    let (drv, pump) = InputDriver.begin_input_with_meta(mut w, input, 0u64, meta)
+    (true, move drv, move pump)
+}
+
+/// Internal to `pkg/ui`: decodes and starts `InputDriver` for a hostless `HostEvent`.
+fn begin_hostless_dispatch<Msg: std.Clone>(
+    mut w: ui.Scene<Msg>,
+    ev: HostEvent,
+) -> (bool, InputDriver, Pump<Msg>) {
+    let decoded: Option<ui.Input> = if ev.kind == EV_KEY_UP || ev.kind == EV_MODS {
+        .None
+    } else {
+        ev.input(w.eph.pointer_x, w.eph.pointer_y)
+    }
+    begin_host_dispatch(mut w, ev, decoded)
+}
+
 priv fn route_start_dispatch<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost } {
     // Match ios.route and ui_web.Surface.step: drop backward EV_TICK without rewinding w.now_ns.
     if d.ev.kind == EV_TICK && d.ev.t_ns < w.now_ns {
@@ -647,38 +684,16 @@ priv fn route_start_dispatch<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window,
         return (move d, .Done)
     }
     sync_field_clipboard_in(mut w, sh.core.host_handle(), d.ev)
-    if d.ev.kind == EV_KEY_UP && d.ev.a > 0 {
-        let time_ns = if d.ev.t_ns != 0u64 { d.ev.t_ns } else { w.now_ns }
-        let (idrv, pump) = InputDriver.begin_key_up(mut w, mac_key(d.ev.a), mac_mods(d.ev.mods), time_ns)
-        if !(pump is .Done) {
-            d.input = move idrv
-            d.stage = .DispatchInput
-            return (move d, move pump)
-        }
-        d.stage = .Done
-        d.flags = route_finish_dispatch(sh, mut w)
-        return (move d, .Done)
+    let decoded: Option<ui.Input> = if d.ev.kind == EV_KEY_UP || d.ev.kind == EV_MODS {
+        .None
+    } else {
+        sh.event_input(d.ev, w.eph.pointer_x, w.eph.pointer_y)
     }
-    if d.ev.kind == EV_MODS {
-        let time_ns = if d.ev.t_ns != 0u64 { d.ev.t_ns } else { w.now_ns }
-        let (idrv, pump) = InputDriver.begin_mods(mut w, mac_mods(d.ev.mods), time_ns)
-        if !(pump is .Done) {
-            d.input = move idrv
-            d.stage = .DispatchInput
-            return (move d, move pump)
-        }
-        d.stage = .Done
-        d.flags = route_finish_dispatch(sh, mut w)
-        return (move d, .Done)
-    }
-    if sh.event_input(d.ev, w.eph.pointer_x, w.eph.pointer_y) is Option.Some(input) {
-        let meta = input_meta_from_host(d.ev, w.now_ns)
-        let (idrv, pump) = InputDriver.begin_input_with_meta(mut w, input, 0u64, meta)
-        if !(pump is .Done) {
-            d.input = move idrv
-            d.stage = .DispatchInput
-            return (move d, move pump)
-        }
+    let (dispatched, idrv, pump) = begin_host_dispatch(mut w, d.ev, decoded)
+    if dispatched && !(pump is .Done) {
+        d.input = move idrv
+        d.stage = .DispatchInput
+        return (move d, move pump)
     }
     d.stage = .Done
     d.flags = route_finish_dispatch(sh, mut w)
@@ -939,6 +954,70 @@ fn route_event_tick<A: ui.App<Msg>, Msg: std.Clone>(
         }
     }
     drv.alive()
+}
+
+/// Decodes and dispatches one hostless `HostEvent` (including `EV_KEY_UP`, `EV_MODS`, and
+/// `input_meta_from_host` metadata) into `w` using `draw` and `on`. Returns `true` when `ev`
+/// mapped to an input dispatch.
+@inline
+pub fn dispatch_host_event_with<A, Msg: std.Clone + std.Storable>(
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> bool {
+    let (dispatched, drv, pump) = begin_hostless_dispatch(mut w, ev)
+    if !dispatched { return false }
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(app, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                let sink2 = on(mut app, move msg, move sink)
+                ui.dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+    true
+}
+
+/// Legacy `ui.App` wrapper around `begin_host_dispatch`; returns `true` when `ev` mapped to an
+/// input dispatch.
+pub fn dispatch_host_event<A: ui.App<Msg>, Msg: std.Clone>(
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+) -> bool {
+    let (dispatched, drv, pump) = begin_hostless_dispatch(mut w, ev)
+    if !dispatched { return false }
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                ui.App.draw(app, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                ui.App.on(mut app, msg, mut sink)
+                ui.dispatch_commit(mut w, move sink)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+    true
 }
 
 @inline
@@ -1315,6 +1394,8 @@ pub fn Window.panel_origin(sh: ui.Window) -> Option<(f32, f32)> needs { ui.Windo
 }
 
 /// Moves the window's screen origin to `(x, y)` when intersecting a display (`CAP_PANEL_ORIGIN`).
+/// Returns `false` and leaves the window's origin unchanged when rejected (non-finite coordinates,
+/// or off-screen on macOS and Linux X11; Windows currently stores off-screen coordinates and returns `true`).
 @budget(max_heap_allocs: 0)
 pub fn Window.set_panel_origin(mut sh: ui.Window, x: f32, y: f32) -> bool needs { ui.WindowHost } {
     sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_PANEL_ORIGIN) && ui.WindowHost.set_panel_origin(sh.core.host_handle(), x, y) == 1u64

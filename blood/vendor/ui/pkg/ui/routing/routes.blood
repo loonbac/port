@@ -70,13 +70,18 @@ namespace ui.engine
 @derive(Copy)
 pub struct ScrollRange { key: u64, height: f32, most: f32 }
 
-/// Unclipped presented bounds of one draggable control captured under a confirmed route stamp.
-@derive(Copy, Eq)
-pub struct DisplayedDrag { key: u64, rect: ui.Rect }
+/// Scroll node `i`'s viewport height as laid out, and how far its content can move in it.
+@budget(max_heap_allocs: 0)
+priv fn laid_scroll_range(decl: Decl, laid: Laid, i: u64, id: ui.Id) -> ScrollRange {
+    let height = scroll_viewport_h(decl, i, laid.target[i])
+    let extent = content_h_laid(decl, i, laid.target)
+    let most = if height > 0.0 { ui.nonneg_f32(extent - height) } else { 0.0 }
+    ScrollRange { key: id.bits, height, most }
+}
 
-/// Unclipped presented bounds of one `View.on_input` node captured under a confirmed route stamp.
+/// Unclipped presented bounds of one draggable or `View.on_input` node captured under a confirmed route stamp.
 @derive(Copy, Eq)
-pub struct DisplayedInput { key: u64, rect: ui.Rect }
+pub struct DisplayedRect { key: u64, rect: ui.Rect }
 
 /// Focused, enabled, non-occluded `View.on_input` node clipped out of the visible viewport.
 /// Kept separate from `RouteTable.rows` so offscreen nodes stay unpickable while keyboard and
@@ -123,8 +128,8 @@ pub struct FrameData {
     scrolls: Vec<ScrollRange>
     editors: Vec<EditorTarget>
     fields: Vec<DisplayedField>
-    drags: Vec<DisplayedDrag>
-    inputs: Vec<DisplayedInput> = []
+    drags: Vec<DisplayedRect>
+    inputs: Vec<DisplayedRect> = []
     keys: Vec<DisplayedKey>
     occluded: Vec<ui.Id>
 }
@@ -135,7 +140,8 @@ fn FrameData.new(cap: u64) -> FrameData {
         scrolls: Vec.with_capacity(cap)
         editors: Vec.with_capacity(cap)
         fields: Vec.with_capacity(cap)
-        drags: []
+        drags: Vec.with_capacity(cap)
+        inputs: Vec.with_capacity(cap)
         keys: Vec.with_capacity(frame_keys_cap(cap))
         occluded: Vec.with_capacity(cap)
     }
@@ -165,6 +171,8 @@ pub struct Routing {
     pointer_routes: ui.authority.RouteTable
     pointer_frame: FrameData
     pointer_frozen: bool = false
+    hover_path: Vec<InputTarget> = []
+    published_path: Vec<InputTarget> = []
     preserve_pointer: bool = false
     backdrops: Vec<u32>
 }
@@ -193,27 +201,25 @@ pub fn Routing.new(window: u64, cap: u64) -> Routing {
     }
 }
 
+priv fn copy_vec<T: std.Copy>(mut dst: Vec<T>, src: Vec<T>) {
+    dst.clear()
+    dst.append_copy(src)
+}
+
 /// Snapshots `src` (rows, field routes, glyph stops) and the displayed `FrameData` (binding
 /// block, scroll ranges, displayed fields) once before the first mid-batch route step; later
 /// steps in the same batch keep the earliest presented geometry until a normal `Window.step`.
 pub fn Routing.freeze_pointer(mut r: Routing, src: ui.authority.RouteTable) {
     if r.pointer_frozen { return }
     r.pointer_routes.stamp = src.stamp
-    r.pointer_routes.rows.clear()
-    for row in src.rows { r.pointer_routes.rows.push(row) }
-    r.pointer_routes.fields.clear()
-    for fr in src.fields { r.pointer_routes.fields.push(fr) }
-    r.pointer_routes.stops.clear()
-    for gs in src.stops { r.pointer_routes.stops.push(gs) }
+    copy_vec(mut r.pointer_routes.rows, src.rows)
+    copy_vec(mut r.pointer_routes.fields, src.fields)
+    copy_vec(mut r.pointer_routes.stops, src.stops)
     r.pointer_frame.block = r.displayed.block
-    r.pointer_frame.scrolls.clear()
-    for sc in r.displayed.scrolls { r.pointer_frame.scrolls.push(sc) }
-    r.pointer_frame.fields.clear()
-    for df in r.displayed.fields { r.pointer_frame.fields.push(df) }
-    r.pointer_frame.drags.clear()
-    for dd in r.displayed.drags { r.pointer_frame.drags.push(dd) }
-    r.pointer_frame.inputs.clear()
-    for di in r.displayed.inputs { r.pointer_frame.inputs.push(di) }
+    copy_vec(mut r.pointer_frame.scrolls, r.displayed.scrolls)
+    copy_vec(mut r.pointer_frame.fields, r.displayed.fields)
+    copy_vec(mut r.pointer_frame.drags, r.displayed.drags)
+    copy_vec(mut r.pointer_frame.inputs, r.displayed.inputs)
     r.pointer_frozen = true
 }
 
@@ -288,23 +294,31 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
     add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
     if h.kind is .Button { r.staged.tabs.push(target) }
     if h.kind is .Scroll {
-        let i = h.node.to_u64()
-        let height = scroll_viewport_h(decl, i, laid.target[i])
-        let extent = content_h_laid(decl, i, laid.target)
-        let most = if height > 0.0 { ui.nonneg_f32(extent - height) } else { 0.0 }
-        r.staged.scrolls.push(ScrollRange { key: h.id.bits, height, most })
+        r.staged.scrolls.push(laid_scroll_range(decl, laid, h.node.to_u64(), h.id))
     } else if target.action == Action.Field.to_u32() {
         push_field(mut r, target, decl, laid, shown, fields, stops, mut slide)
     } else if is_draggable_node(decl, h.node.to_u64()) {
         let i = h.node.to_u64()
         let at = if i < shown.presented.len() { shown.presented[i] } else { h.at }
-        r.staged.drags.push(DisplayedDrag { key: target.owner.key, rect: at })
+        r.staged.drags.push(DisplayedRect { key: target.owner.key, rect: at })
     }
     if !(h.kind is .Scroll) && is_input_handler_node(decl, h.node.to_u64()) {
         let i = h.node.to_u64()
         let at = if i < shown.presented.len() { shown.presented[i] } else { h.at }
-        r.staged.inputs.push(DisplayedInput { key: target.owner.key, rect: at })
+        r.staged.inputs.push(DisplayedRect { key: target.owner.key, rect: at })
     }
+}
+
+/// Seal input and command data under one stamp. No reader can see the
+/// declaration that produced it until that exact submission is confirmed.
+/// Kept public alongside `Routing.publish`, `Routing.submit`, and `Routing.confirm`
+/// for external callers that re-project routes after a frame step.
+pub fn Routing.prepare(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m: Membership,
+    d: Decl, laid: Laid, shown: Shown, hits: [Hit], fields: [FieldBinding], stops: [ui.authority.GlyphStop]) -> bool {
+    let vw = if laid.target.len() > 0 { laid.target[0].w } else { 0.0 }
+    let vh = if laid.target.len() > 0 { laid.target[0].h } else { 0.0 }
+    let _ = r.prepare_at(mut latch, m, d, laid, shown, hits, fields, stops, false, 0.0, 0.0, vw, vh, ui.Id.none(), false)
+    r.prepared is .Some(_)
 }
 
 @budget(max_heap_allocs: 0)
@@ -438,6 +452,11 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
     r.backdrops.clear()
     let slide: u64 = 0u64
     for h in hits { push_region(mut r, h, m, d, laid, shown, fields, stops, mut slide) }
+    // Reserve the maximum number of hover recipients outside pointer dispatch.
+    r.hover_path.clear()
+    r.published_path.clear()
+    r.hover_path.reserve(r.staged.inputs.len())
+    r.published_path.reserve(r.staged.inputs.len())
     r.staged.focused_field = focused_offscreen_field(r.window, m, d, shown, fields)
     r.staged.focused_input = focused_offscreen_input(r.window, m, d, shown, focus, use_m_index)
     let aligned = d.len() == shown.exiting_from.to_u64()
@@ -604,9 +623,9 @@ pub fn Scene.confirm_present<Msg>(mut w: Scene<Msg>, receipt: ui.authority.Submi
         let dropped_unmounted = w.release_unmounted()
         w.refresh_input_focused_rect(false)
         let dropped_occluded = w.release_displayed_occluded()
-        if !w.auto_confirm && w.eph.input_hover is .Some(_) && w.eph.pointer is .Hovers
+        if !w.auto_confirm && (w.eph.input_hover is .Some(_) || !w.eph.input_ancestors.is_empty()) && w.eph.pointer is .Hovers
             && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0 {
-            w.sync_pending_input_leave(ui.authority.pick(w.latch.routes(), .Control, w.eph.pointer_x, w.eph.pointer_y))
+            w.refresh_pending_input_leave()
         }
         let activated = if proposed is .Some(target) {
             activate_confirmed_focus(mut w, target)
@@ -638,7 +657,63 @@ priv fn has_live_route(table: ui.authority.RouteTable, lane: ui.authority.Lane, 
     false
 }
 
+/// Freeze the event's enclosing handlers before the first callback. Only the
+/// front control needs to contain the point: an unclipped child can overflow
+/// its parent. A modal blocker still ends the search in either layer.
+@budget(max_heap_allocs: 0)
+priv fn collect_hover_path(mut path: Vec<InputTarget>, routes: ui.authority.RouteTable,
+    frame: FrameData, displayed: ui.authority.RouteTable, a: ui.authority.ControlRegistry, m: Membership, x: f32, y: f32) {
+    path.clear()
+    if frame.inputs.is_empty() { return }
+    let .Some((top, row)) = ui.authority.pick_below(routes, .Control, x, y, routes.rows.len()) else { return }
+    if ui.authority.admit(a, top) is .None { return }
+    let frozen = routes.stamp != displayed.stamp
+    if frozen && !has_live_route(displayed, .Control, top.target) { return }
+    let child = top.target.owner
+    let i = row + 1
+    while i > 0 {
+        i -= 1
+        let area = routes.rows[i]
+        let .Some(t) = area.target else {
+            if ui.authority.rect_ok(area) && ui.authority.rect_holds(area, x, y) { return }
+            continue
+        }
+        if area.lane != .Control || !is_member_input_handler(m, t.owner) || !in_subtree(m, child, t.owner) { continue }
+        if rect_in_list(frame.inputs, t.owner.key) is .None { continue }
+        if ui.authority.admit(a, ui.authority.Pick { stamp: routes.stamp, target: t }) is .None { return }
+        if frozen && !has_live_route(displayed, .Control, t) { return }
+        path.push(InputTarget { owner: t.owner, window: t.window, epoch: t.epoch })
+        if path.len() == frame.inputs.len() { return }
+        child = t.owner
+    }
+}
+
 namespace ui
+
+@budget(max_heap_allocs: 0)
+fn Scene.refresh_pending_input_leave<Msg>(mut w: Scene<Msg>) {
+    if w.eph.input_hover is .None && w.eph.input_ancestors.is_empty() {
+        w.input_pending_leave = .None
+        return
+    }
+    let shown = w.latch.routes()
+    if w.eph.pointer is .Hovers && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0 {
+        ui.engine.collect_hover_path(mut w.routing.published_path, shown, w.routing.displayed, shown, w.authority, w.members, w.eph.pointer_x, w.eph.pointer_y)
+    } else {
+        w.routing.published_path.clear()
+    }
+    w.sync_pending_input_leave()
+}
+
+fn Scene.capture_hover_path<Msg>(mut w: Scene<Msg>, x: f32, y: f32) {
+    let displayed = w.latch.routes()
+    if w.routing.pointer_frozen {
+        ui.engine.collect_hover_path(mut w.routing.published_path, displayed, w.routing.displayed, displayed, w.authority, w.members, x, y)
+        ui.engine.collect_hover_path(mut w.routing.hover_path, w.routing.pointer_routes, w.routing.pointer_frame, displayed, w.authority, w.members, x, y)
+    } else {
+        ui.engine.collect_hover_path(mut w.routing.hover_path, displayed, w.routing.displayed, displayed, w.authority, w.members, x, y)
+    }
+}
 
 @budget(max_heap_allocs: 0)
 pub fn Scene.pick<Msg>(w: Scene<Msg>, lane: ui.authority.Lane, x: f32, y: f32) -> Option<ui.authority.Pick> {
@@ -712,15 +787,7 @@ fn scroll_in_list(list: Vec<ScrollRange>, key: u64) -> Option<ScrollRange> {
 }
 
 @budget(max_heap_allocs: 0)
-fn drag_in_list(list: Vec<DisplayedDrag>, key: u64) -> Option<ui.Rect> {
-    for d in list {
-        if d.key == key { return .Some(d.rect) }
-    }
-    .None
-}
-
-@budget(max_heap_allocs: 0)
-fn input_in_list(list: Vec<DisplayedInput>, key: u64) -> Option<ui.Rect> {
+fn rect_in_list(list: Vec<DisplayedRect>, key: u64) -> Option<ui.Rect> {
     for item in list {
         if item.key == key { return .Some(item.rect) }
     }
@@ -737,19 +804,19 @@ fn Scene.scroll_range_for<Msg>(w: Scene<Msg>, key: u64) -> Option<ui.engine.Scro
 
 @budget(max_heap_allocs: 0)
 fn Scene.drag_rect_for<Msg>(w: Scene<Msg>, key: u64) -> Option<ui.Rect> {
-    if w.routing.pointer_frozen { ui.engine.drag_in_list(w.routing.pointer_frame.drags, key) }
-    else { ui.engine.drag_in_list(w.routing.displayed.drags, key) }
+    if w.routing.pointer_frozen { ui.engine.rect_in_list(w.routing.pointer_frame.drags, key) }
+    else { ui.engine.rect_in_list(w.routing.displayed.drags, key) }
 }
 
 @budget(max_heap_allocs: 0)
 fn Scene.input_rect_for<Msg>(w: Scene<Msg>, key: u64) -> Option<ui.Rect> {
-    if w.routing.pointer_frozen { ui.engine.input_in_list(w.routing.pointer_frame.inputs, key) }
-    else { ui.engine.input_in_list(w.routing.displayed.inputs, key) }
+    if w.routing.pointer_frozen { ui.engine.rect_in_list(w.routing.pointer_frame.inputs, key) }
+    else { ui.engine.rect_in_list(w.routing.displayed.inputs, key) }
 }
 
 @budget(max_heap_allocs: 0)
 fn Scene.displayed_input_rect_for<Msg>(w: Scene<Msg>, key: u64) -> Option<ui.Rect> {
-    ui.engine.input_in_list(w.routing.displayed.inputs, key)
+    ui.engine.rect_in_list(w.routing.displayed.inputs, key)
 }
 
 @budget(max_heap_allocs: 0)

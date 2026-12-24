@@ -206,45 +206,53 @@ pub fn LinkPool.clear(mut p: LinkPool) {
     p.epoch = bump_link_epoch(p.epoch)
 }
 
-priv fn LinkPool.rehash(mut p: LinkPool, new_cap: u64) {
+priv fn LinkPool.rehash(mut p: LinkPool, new_cap: u64, mode: RehashMode) -> bool {
     let nb: Vec<u16> = Vec.filled<u16>(new_cap, LINK_BUCKET_EMPTY)
     let mask: u64 = new_cap - 1u64
     let n: u64 = p.links.len()
+    let reject_dups: bool = mode is .RejectDuplicates
     let used: u64 = 0u64
     let i: u64 = 1u64
     while i < n {
         if p.refcounts[i] > 0u32 {
-            let h: u64 = if p.links.get_view(i) is .Some(v) {
-                hash_link(v.id, v.uri)
-            } else {
-                0u64
+            if p.links.get_view(i) is .Some(v) {
+                let pos: u64 = hash_link(v.id, v.uri) & mask
+                while nb[pos] != LINK_BUCKET_EMPTY {
+                    if reject_dups {
+                        if p.links.get_view(nb[pos].to_u64()) is .Some(pv) {
+                            if pv.uri == v.uri && pv.id == v.id {
+                                return false
+                            }
+                        }
+                    }
+                    pos = (pos + 1u64) & mask
+                }
+                nb[pos] = i.to_u16()
+                used += 1u64
             }
-            let pos: u64 = h & mask
-            while nb[pos] != LINK_BUCKET_EMPTY {
-                pos = (pos + 1u64) & mask
-            }
-            nb[pos] = i.to_u16()
-            used += 1u64
         }
         i += 1u64
     }
     p.buckets = move nb
     p.bucket_used = used
+    true
 }
 
 /// Rebuild the open-addressed lookup buckets from `p.links` / `p.refcounts` (used after decode).
-pub fn LinkPool.rebuild_buckets(mut p: LinkPool) {
+/// Returns `false` without modifying `p.buckets` or `p.bucket_used` if any two live entries
+/// (`refcounts[i] > 0` for `i >= 1`) share the same `(id, uri)`.
+pub fn LinkPool.rebuild_buckets(mut p: LinkPool) -> bool {
     let n: u64 = p.links.len()
     if n == 0u64 {
         p.buckets = Vec.new<u16>()
         p.bucket_used = 0u64
-        return
+        return true
     }
     let cap: u64 = 32u64
     while (p.live_links + 2u64) * 10u64 >= cap * 7u64 {
         cap = cap * 2u64
     }
-    p.rehash(cap)
+    p.rehash(cap, .RejectDuplicates)
 }
 
 priv fn LinkPool.release_id(mut p: LinkPool, link_id: u16) {
@@ -340,7 +348,7 @@ pub fn LinkPool.intern_and_bind(mut p: LinkPool, cell_off: u32, id: str, uri: st
         p.refcounts.reserve(16u64)
         p.links.push(Hyperlink { id: "", uri: "" })
         p.refcounts.push(0u32)
-        p.rehash(32u64)
+        let _ = p.rehash(32u64, .TrustUnique)
     }
     let blen: u64 = p.buckets.len()
     let mask: u64 = blen - 1u64
@@ -390,7 +398,7 @@ pub fn LinkPool.intern_and_bind(mut p: LinkPool, cell_off: u32, id: str, uri: st
     } else if (p.bucket_used + 1u64) * 10u64 >= blen * 7u64 {
         let new_cap: u64 = if (p.live_links + 2u64) * 2u64 >= blen { blen * 2u64 } else { blen }
         // `nid` already has refcount 1, so `rehash` inserts it alongside all live entries.
-        p.rehash(new_cap)
+        let _ = p.rehash(new_cap, .TrustUnique)
     } else {
         p.buckets[pos] = nid
         p.bucket_used += 1u64

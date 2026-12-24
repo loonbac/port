@@ -26,19 +26,11 @@ priv const BIDI_MAX_TEXT: u64 = 1048576u64
 /// Bytes measured at once; longer spans restart from the previous stop.
 priv const BIDI_CHUNK: u64 = 128u64
 
-// UAX #9 bidirectional classes (shared with `pkg/ui_tokens/bidi.blood`).
+// UAX #9 bidirectional classes (shared with `pkg/ui/tokens/bidi.blood`).
 priv const BIDI_L: u8 = ui.tokens.BIDI_L
 priv const BIDI_R: u8 = ui.tokens.BIDI_R
 priv const BIDI_AL: u8 = ui.tokens.BIDI_AL
-priv const BIDI_EN: u8 = ui.tokens.BIDI_EN
 priv const BIDI_AN: u8 = ui.tokens.BIDI_AN
-priv const BIDI_ES: u8 = ui.tokens.BIDI_ES
-priv const BIDI_ET: u8 = ui.tokens.BIDI_ET
-priv const BIDI_CS: u8 = ui.tokens.BIDI_CS
-priv const BIDI_NSM: u8 = ui.tokens.BIDI_NSM
-priv const BIDI_WS: u8 = ui.tokens.BIDI_WS
-priv const BIDI_ON: u8 = ui.tokens.BIDI_ON
-priv const BIDI_BN: u8 = ui.tokens.BIDI_BN
 
 /// The scalar at `pos` in `text[..len]` and the byte after it. A malformed, overlong, surrogate
 /// or truncated sequence decodes as U+FFFD and advances one byte. If `pos` is past the clamped
@@ -58,25 +50,17 @@ pub fn bidi_class(cp: u32) -> u8 {
     ui.tokens.bidi_class(cp)
 }
 
-/// The class of the grapheme `text[lo..hi]`: its first scalar that is neither a boundary neutral
-/// nor a mark, else `NSM` if it holds a mark, else `BN`.
+/// The packed UAX #9 class of the grapheme `text[lo..hi]`, reduced via `ui.tokens.BidiCluster`.
 @budget(max_heap_allocs: 0)
-priv fn bidi_interval_class(text: Vec<u8>, lo: u64, hi: u64) -> u8 {
+priv fn bidi_interval_packed(text: Vec<u8>, lo: u64, hi: u64) -> u8 {
+    let cl = ui.tokens.BidiCluster.new()
     let pos = lo
-    let seen_nsm = false
     while pos < hi {
         let (cp, next) = bidi_decode(text, hi, pos)
-        let c = ui.bidi_class(cp)
-        if c != BIDI_BN && c != BIDI_NSM { return c }
-        if c == BIDI_NSM { seen_nsm = true }
+        cl.push(cp)
         pos = next
     }
-    if seen_nsm { BIDI_NSM } else { BIDI_BN }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn bidi_neutral(c: u8) -> bool {
-    c == BIDI_WS || c == BIDI_ON || c == BIDI_BN
+    cl.finish()
 }
 
 /// A positive finite advance of `text[lo..hi]`, or zero.
@@ -145,199 +129,25 @@ pub fn bidi_offsets(text: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> u64 ne
 /// chunks and placed in visual order. Returns the line width.
 priv fn bidi_layout(text: Vec<u8>, bytes: Vec<u64>, base: u8, mut out: Vec<f32>) -> f32 needs { ui.SpanWidth } {
     let n = bytes.len() - 1u64
-    let sor = if base == 1u8 { BIDI_R } else { BIDI_L }
-    let eor = sor
-    let orig: Vec<u8> = []
-    let cls: Vec<u8> = []
+    let lvl: Vec<u8> = Vec.with_capacity<u8>(n)
     for i in 0..n {
-        let c = bidi_interval_class(text, bytes[i], bytes[i + 1u64])
-        orig.push(c)
-        cls.push(c)
+        lvl.push(bidi_interval_packed(text, bytes[i], bytes[i + 1u64]))
     }
+    ui.tokens.bidi_resolve_implicit_in_place(mut lvl, base == 1u8)
 
-    // W1: a mark takes the type before it (or sor).
-    let prev = sor
-    for i in 0..n {
-        if cls[i] == BIDI_NSM {
-            cls[i] = prev
-        } else if cls[i] != BIDI_BN {
-            prev = cls[i]
-        }
-    }
+    // Level runs: contiguous graphemes at one level, ordered visually via UAX #9 L2.
+    let vis_runs: Vec<ui.tokens.BidiRun> = Vec.new<ui.tokens.BidiRun>()
+    ui.tokens.bidi_coalesce_and_reorder(lvl.view_of(), mut vis_runs)
+    let nruns = vis_runs.len()
 
-    // W2: EN after AL becomes AN.
-    let last_strong = sor
-    for i in 0..n {
-        let c = cls[i]
-        if c == BIDI_L || c == BIDI_R || c == BIDI_AL {
-            last_strong = c
-        } else if c == BIDI_EN && last_strong == BIDI_AL {
-            cls[i] = BIDI_AN
-        }
-    }
-
-    // W3: AL becomes R.
-    for i in 0..n {
-        if cls[i] == BIDI_AL { cls[i] = BIDI_R }
-    }
-
-    // W4: a single ES between ENs becomes EN; a single CS between two ENs or two ANs takes their type.
-    prev = sor
-    for i in 0..n {
-        let c = cls[i]
-        if c != BIDI_BN {
-            if c == BIDI_ES || c == BIDI_CS {
-                let next_t = eor
-                let j = i + 1u64
-                while j < n && cls[j] == BIDI_BN { j = j + 1u64 }
-                if j < n { next_t = cls[j] }
-                if c == BIDI_ES && prev == BIDI_EN && next_t == BIDI_EN {
-                    cls[i] = BIDI_EN
-                } else if c == BIDI_CS && prev == BIDI_EN && next_t == BIDI_EN {
-                    cls[i] = BIDI_EN
-                } else if c == BIDI_CS && prev == BIDI_AN && next_t == BIDI_AN {
-                    cls[i] = BIDI_AN
-                }
-            }
-            prev = cls[i]
-        }
-    }
-
-    // W5: a run of ETs (ignoring BN) next to an EN becomes EN.
-    prev = sor
-    let i: u64 = 0u64
-    while i < n {
-        if cls[i] == BIDI_BN {
-            i = i + 1u64
-        } else if cls[i] == BIDI_ET {
-            let j = i + 1u64
-            while j < n && (cls[j] == BIDI_ET || cls[j] == BIDI_BN) { j = j + 1u64 }
-            let next_t = if j < n { cls[j] } else { eor }
-            if prev == BIDI_EN || next_t == BIDI_EN {
-                for k in i..j {
-                    if cls[k] == BIDI_ET { cls[k] = BIDI_EN }
-                }
-                prev = BIDI_EN
-            } else {
-                prev = BIDI_ET
-            }
-            i = j
-        } else {
-            prev = cls[i]
-            i = i + 1u64
-        }
-    }
-
-    // W6: the remaining separators and terminators become ON.
-    for k in 0..n {
-        if cls[k] == BIDI_ES || cls[k] == BIDI_ET || cls[k] == BIDI_CS { cls[k] = BIDI_ON }
-    }
-
-    // W7: EN after strong L (or sor L) becomes L.
-    last_strong = sor
-    for k in 0..n {
-        let c = cls[k]
-        if c == BIDI_L || c == BIDI_R {
-            last_strong = c
-        } else if c == BIDI_EN && last_strong == BIDI_L {
-            cls[k] = BIDI_L
-        }
-    }
-
-    // N1/N2: a neutral run takes its sides' direction when they agree (EN and AN count as R), else sor.
-    let left_side = sor
-    i = 0u64
-    while i < n {
-        if !bidi_neutral(cls[i]) {
-            left_side = if cls[i] == BIDI_L { BIDI_L } else { BIDI_R }
-            i = i + 1u64
-        } else {
-            let j = i + 1u64
-            while j < n && bidi_neutral(cls[j]) { j = j + 1u64 }
-            let right_side = if j < n { if cls[j] == BIDI_L { BIDI_L } else { BIDI_R } } else { eor }
-            let resolved = if left_side == right_side { left_side } else { sor }
-            for k in i..j { cls[k] = resolved }
-            i = j
-        }
-    }
-
-    // I1/I2: implicit embedding levels.
-    let lvl: Vec<u8> = []
-    let max_lvl = base
-    for k in 0..n {
-        let lv = base
-        if base == 0u8 {
-            if cls[k] == BIDI_R {
-                lv = 1u8
-            } else if cls[k] == BIDI_EN || cls[k] == BIDI_AN {
-                lv = 2u8
-            }
-        } else if cls[k] == BIDI_L || cls[k] == BIDI_EN || cls[k] == BIDI_AN {
-            lv = 2u8
-        }
-        lvl.push(lv)
-        if lv > max_lvl { max_lvl = lv }
-    }
-
-    // L1: trailing whitespace and boundary neutrals return to the paragraph level.
-    let t = n
-    while t > 0u64 && (orig[t - 1u64] == BIDI_WS || orig[t - 1u64] == BIDI_BN) {
-        lvl[t - 1u64] = base
-        t = t - 1u64
-    }
-
-    // Level runs: contiguous graphemes at one level.
-    let run_lo: Vec<u64> = []
-    let run_hi: Vec<u64> = []
-    let run_lvl: Vec<u8> = []
-    let vis: Vec<u64> = []
-    let run_x: Vec<f32> = []
-    let run_w: Vec<f32> = []
-    i = 0u64
-    while i < n {
-        let j = i + 1u64
-        while j < n && lvl[j] == lvl[i] { j = j + 1u64 }
-        vis.push(run_lo.len())
-        run_lo.push(i)
-        run_hi.push(j)
-        run_lvl.push(lvl[i])
-        run_x.push(0.0)
-        run_w.push(0.0)
-        i = j
-    }
-    let nruns = run_lo.len()
-
-    // L2: from the highest level down to 1, reverse every maximal sequence of runs at or above it.
-    let lv = max_lvl
-    while lv >= 1u8 {
-        let a0: u64 = 0u64
-        while a0 < nruns {
-            if run_lvl[vis[a0]] < lv {
-                a0 = a0 + 1u64
-            } else {
-                let b0 = a0 + 1u64
-                while b0 < nruns && run_lvl[vis[b0]] >= lv { b0 = b0 + 1u64 }
-                let a = a0
-                let b = b0 - 1u64
-                while a < b {
-                    vis.swap(a, b)
-                    a = a + 1u64
-                    b = b - 1u64
-                }
-                a0 = b0
-            }
-        }
-        lv = lv - 1u8
-    }
-
-    // Walk the runs left to right. A run's interior stops are its own; the stops between runs are
-    // placed afterwards.
+    // Walk the runs left to right in O(n). Each interior run boundary takes the edge of the
+    // strictly lower-level (enclosing) adjacent run, so it is written once without a second pass.
     let pen: f32 = 0.0
     for vi in 0..nruns {
-        let r = vis[vi]
-        let lo = run_lo[r]
-        let hi = run_hi[r]
-        let rtl = (run_lvl[r] & 1u8) != 0u8
+        let vr = vis_runs[vi]
+        let lo = vr.start
+        let hi = vr.start + vr.len
+        let rtl = vr.is_rtl()
         let rw: f32 = 0.0
         if hi - lo == 1u64 {
             rw = bidi_measure(text, bytes[lo], bytes[hi])
@@ -363,22 +173,18 @@ priv fn bidi_layout(text: Vec<u8>, bytes: Vec<u64>, base: u8, mut out: Vec<f32>)
                 }
             }
         }
-        run_x[r] = pen
-        run_w[r] = rw
+        if lo > 0u64 && vr.level < lvl[lo - 1u64] {
+            out[lo] = if rtl { pen + rw } else { pen }
+        }
+        if hi < n && vr.level < lvl[hi] {
+            out[hi] = if rtl { pen } else { pen + rw }
+        }
         pen = pen + rw
     }
 
-    // Line ends and run boundaries take the edge of the lower-level (enclosing) run.
+    // Line ends take the outer edges of the paragraph's base direction.
     out[0u64] = if base == 1u8 { pen } else { 0.0 }
     out[n] = if base == 1u8 { 0.0 } else { pen }
-    for r in 1..nruns {
-        let b = run_lo[r]
-        if run_lvl[r - 1u64] < run_lvl[r] {
-            out[b] = if (run_lvl[r - 1u64] & 1u8) != 0u8 { run_x[r - 1u64] } else { run_x[r - 1u64] + run_w[r - 1u64] }
-        } else {
-            out[b] = if (run_lvl[r] & 1u8) != 0u8 { run_x[r] + run_w[r] } else { run_x[r] }
-        }
-    }
     pen
 }
 

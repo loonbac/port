@@ -92,18 +92,27 @@ priv fn kt_trimmed_dir_len(bytes: [u8]) -> u64 {
     end
 }
 
+/// Returns the trimmed byte length of `raw` when it is an absolute, non-root, NUL-free path
+/// with no `.` or `..` segments.
+priv fn kt_valid_temp_dir_len(raw: [u8]) -> Option<u64> {
+    let end: u64 = kt_trimmed_dir_len(raw)
+    if end == 0u64 || raw[0u64] != '/' {
+        return .None
+    }
+    let trimmed: [u8] = raw[0..end]
+    if std.bytes.find_byte_opt(trimmed, 0u8) is .Some(_) || kt_has_dot_segment(trimmed) {
+        return .None
+    }
+    .Some(end)
+}
+
 priv fn kt_push_temp_dir(mut dirs: Vec<str>, raw: str) {
     let bs: [u8] = raw
-    let end: u64 = kt_trimmed_dir_len(bs)
-    if end == 0u64 || bs[0u64] != '/' {
-        return
-    }
-    let trimmed: [u8] = bs[0..end]
-    if std.bytes.find_byte_opt(trimmed, 0u8) is .Some(_) {
+    let .Some(end) = kt_valid_temp_dir_len(bs) else {
         return
     }
     let norm: str = try {
-        std.bytes.to_str(trimmed)?
+        std.bytes.to_str(bs[0..end])?
     } catch {
         std.Malformed { .. } => return,
     }
@@ -116,7 +125,8 @@ priv fn kt_push_temp_dir(mut dirs: Vec<str>, raw: str) {
 }
 
 /// Enables local `t=f`, `t=t`, and `t=s` transfers with `t=t` deletion restricted to `tmpdir`
-/// (when absolute, non-empty, and non-root), `"/tmp"`, and `"/private/tmp"`.
+/// (when absolute, non-empty, non-root, NUL-free, and free of `.` or `..` segments), `"/tmp"`,
+/// and `"/private/tmp"`.
 pub fn KittyTransferLimits.local_with_tmpdir(tmpdir: Option<str>) -> KittyTransferLimits {
     let dirs: Vec<str> = Vec.new<str>()
     if tmpdir is .Some(dir) {
@@ -219,11 +229,7 @@ priv fn kt_match_temp_dir(path: [u8], temp_dirs: Vec<str>) -> Option<(u64, u64)>
     let best_len: u64 = 0u64
     for i in 0..temp_dirs.len() {
         let db: [u8] = temp_dirs[i]
-        let dlen: u64 = kt_trimmed_dir_len(db)
-        if dlen == 0u64 || db[0u64] != '/' {
-            continue
-        }
-        if std.bytes.find_byte_opt(db[0..dlen], 0u8) is .Some(_) {
+        let .Some(dlen) = kt_valid_temp_dir_len(db) else {
             continue
         }
         if path.len() <= dlen || path[dlen] != '/' {

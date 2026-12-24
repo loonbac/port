@@ -32,6 +32,7 @@ pub struct WindowSlot<WinId, Msg> {
     priv has_change: bool = false
     priv last_info: Option<ui.WindowInfo> = .None
     priv hidden_by_user: bool = false
+    priv applied_origin: Option<ui.app.Point> = .None
 }
 
 priv struct LiveFd {
@@ -188,6 +189,11 @@ priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui
     }
 }
 
+priv fn apply_panel_origin<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, pt: ui.app.Point) needs { ui.WindowHost } {
+    if lw.applied_origin == .Some(pt) { return }
+    lw.applied_origin = if lw.sh.set_panel_origin(pt.x, pt.y) { .Some(pt) } else { .None }
+}
+
 priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, fonts: ui.app.FontSet) needs { ui.WindowHost } {
     lw.session.set_motion(lw.spec.motion)
     lw.sh.core.sidebar_w = kind_sidebar_w(lw.spec.kind)
@@ -198,7 +204,7 @@ priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, f
         let _ = lw.sh.set_window_level(lvl)
     }
     if kind_origin(lw.spec.kind) is .Some(pt) {
-        let _ = lw.sh.set_panel_origin(pt.x, pt.y)
+        apply_panel_origin(mut lw, pt)
     }
     let i: u64 = 0u64
     while i < fonts.items.len() {
@@ -317,13 +323,13 @@ priv fn diff_window_props<WinId, Msg>(
                 }
             }
         }
-        // Re-apply origin when height changes too (macOS anchors top-Y during programmatic resize).
+        // Re-apply origin when height changes (macOS anchors top-Y during programmatic resize)
+        // or when a previous placement attempt failed.
+        if height_changed { lw.applied_origin = .None }
         if kind_origin(spec.kind) is .Some(np) {
-            let changed = height_changed || match kind_origin(lw.spec.kind) {
-                .Some(op) => !(op == np)
-                .None => true
-            }
-            if changed { let _ = lw.sh.set_panel_origin(np.x, np.y) }
+            apply_panel_origin(mut lw, np)
+        } else {
+            lw.applied_origin = .None
         }
     }
     // Show after updating privacy/level/geometry, and always invalidate so Wayland/Windows receive
@@ -450,13 +456,34 @@ priv fn detach_fds_for_seq<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, closed_
     }
 }
 
-priv fn close_live_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) needs { ui.WindowHost } {
+priv fn finish_closed_live_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -> bool needs { ui.WindowHost } {
+    if r.live[ix].sh.is_open() { return false }
     let sn = r.live[ix].session.now_ns()
     if sn > r.last_now_ns { r.last_now_ns = sn }
     let seq = r.live[ix].seq
     detach_fds_for_seq(mut r, seq)
-    r.live[ix].sh.close()
     let _ = vec_remove_opt(mut r.live, ix)
+    if r.live.is_empty() {
+        r.live_pool.close()
+    }
+    true
+}
+
+priv fn close_live_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -> bool needs { ui.WindowHost } {
+    r.live[ix].sh.close()
+    finish_closed_live_slot(mut r, ix)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prune_closed_live_slots<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let wi: u64 = 0u64
+    while wi < r.live.len() {
+        if r.live[wi].sh.is_open() {
+            wi += 1u64
+        } else {
+            let _ = vec_remove_opt(mut r.live, wi)
+        }
+    }
 }
 
 priv fn clear_carried_on_quit<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
@@ -469,6 +496,9 @@ priv fn clear_carried_on_quit<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
 }
 
 /// Closes all active FD watches and live windows. Idempotent.
+/// When a host rejects `Window.close` (for example `ui.engine.CLOSE_WRONG_THREAD`), that slot stays
+/// in the runner (and the live-relayout pool stays allocated while any slot remains) so the caller
+/// can retry `Runner.close` on the owning thread.
 pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     while !r.fds.is_empty() {
         let popped = vec_pop_opt(mut r.fds)
@@ -483,7 +513,7 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
         r.live[wi].sh.close()
         wi += 1u64
     }
-    r.live.clear()
+    prune_closed_live_slots(mut r)
     r.sh.clear()
     r.carried_wakes.clear()
     r.fired_fds.clear()
@@ -495,7 +525,6 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
     r.shell_on_window = false
     r.quit_queued = false
     clear_carried_on_quit(mut r)
-    r.windowless_later_floor = 0u64
     r.route_ev_kind = 0u32
     r.closed_by_user.clear()
     r.shell_cmd_buf = ui.Cmds.new<Msg>()
@@ -507,7 +536,9 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
     r.ev_win.clear()
     r.ev_i = 0u64
     r.ev_n = 0u64
-    r.live_pool.close()
+    if r.live.is_empty() {
+        r.live_pool.close()
+    }
     r.live_handles.clear()
     r.live_parked.clear()
     r.phase = .Idle
@@ -852,7 +883,9 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
             di += 1u64
         }
         if !keep {
-            close_live_slot(mut r, wi)
+            if !close_live_slot(mut r, wi) {
+                wi += 1u64
+            }
         } else {
             r.live[wi].opened_this_turn = false
             wi += 1u64
@@ -879,7 +912,10 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                 let open_h = clamp_open_dim(sz.h, mn.h)
                 let want_vis = kind_visible(decl_spec.kind)
                 let defer_reveal = on_macos && !r.headless && want_vis
-                let start_hidden = !want_vis || defer_reveal
+                // Position X11 panels before the first map. Linux needs a visible
+                // surface for the first present, so reveal after initial properties.
+                let position_first = std.os.target_os() == OS_LINUX && !r.headless && want_vis && kind_origin(decl_spec.kind) is .Some(_)
+                let start_hidden = !want_vis || defer_reveal || position_first
                 let mode = if r.headless {
                     decl_spec.kind.headless_mode(r.headless_scale)
                 } else {
@@ -907,6 +943,10 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                     }
                     copy_bytes(shell_title_slice(r.sh, di), mut lw.title_bytes)
                     apply_initial_props(mut lw, r.fonts)
+                    if position_first {
+                        lw.sh.set_visible(true)
+                        lw.host_vis = .Visible
+                    }
                     let open_now = sample_host_clock(mut r)
                     if open_now > 0u64 { lw.session.sync_clock(open_now) }
                     r.live.push(move lw)
@@ -1952,16 +1992,7 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
             continue
         }
         // Match polled event by monotonic window sequence id (safe across removals mid-batch).
-        let slot_opt: Option<u64> = .None
-        let j: u64 = 0u64
-        while j < r.live.len() {
-            if r.live[j].seq == seq { slot_opt = .Some(j); break }
-            j += 1u64
-        }
-        let ix = match slot_opt {
-            .Some(v) => v
-            .None => continue
-        }
+        let .Some(ix) = find_live_seq(r, seq) else { continue }
         if ev.kind == ui.engine.EV_QUIT {
             let wid = r.live[ix].id
             let slot_seq = r.live[ix].seq
@@ -1979,15 +2010,16 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
             }
             match kind_close_policy(r.live[ix].spec.kind) {
                 .Close => {
-                    mark_closed_by_user(mut r, wid)
-                    close_live_slot(mut r, ix)
-                    if r.live.len() == 0u64 {
-                        if handle_quit_request(mut r, true) {
-                            commit_all_carried_wakes(mut r)
-                            clear_pending_shell(mut r)
-                            clear_carried_on_quit(mut r)
-                            r.phase = .Idle
-                            return .Done
+                    if close_live_slot(mut r, ix) {
+                        mark_closed_by_user(mut r, wid)
+                        if r.live.len() == 0u64 {
+                            if handle_quit_request(mut r, true) {
+                                commit_all_carried_wakes(mut r)
+                                clear_pending_shell(mut r)
+                                clear_carried_on_quit(mut r)
+                                r.phase = .Idle
+                                return .Done
+                            }
                         }
                     }
                 }

@@ -1,0 +1,98 @@
+namespace ui.android
+
+/// Accessibility is opt-in. The View requests a fresh projection when a
+/// service connects, including when the app would otherwise be idle.
+pub const EV_ACCESS: u32 = 263u32
+pub const EV_ACCESS_ACTION: u32 = 264u32
+pub const LONG_CLICK: u32 = 4u32
+pub const SCROLL_FORWARD: u32 = 5u32
+pub const SCROLL_BACKWARD: u32 = 6u32
+pub const SET_TEXT: u32 = 7u32
+pub const CUSTOM: u32 = 8u32
+
+/// Scroll the requested viewport, even when another list covers its centre.
+pub fn Surface.scroll_page<Msg>(mut s: Surface<Msg>, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind != EV_ACCESS_ACTION || (ev.mods != SCROLL_FORWARD && ev.mods != SCROLL_BACKWARD) { return false }
+    let id = ui.engine.a11y_event_id(ev)
+    for range in s.inner.window.routing.displayed.scrolls {
+        if range.key != id.bits { continue }
+        let dy = if ev.mods == SCROLL_FORWARD { range.height } else { -range.height }
+        if !s.inner.window.eph.scroll_by(id, dy, range.most, ev.t_ns) { return false }
+        s.inner.window.scroll_moved = true
+        s.inner.window.pending = s.inner.window.pending.join(.Paint)
+        return true
+    }
+    false
+}
+
+/// BloodView uses its own projection. Other hosts retain the default
+/// WindowHost accessibility callbacks.
+pub fn Surface.reader_enabled<Msg>(mut s: Surface<Msg>, ev: ui.engine.HostEvent) -> bool {
+    s.inner.platform_semantics = false
+    if ev.a != 0 { s.inner.window.invalidate() }
+    ev.a != 0
+}
+
+/// Register optional app actions before projecting the frame. The action name
+/// travels back as UTF-8; ids never depend on a node's screen position.
+pub struct ReaderAction {
+    pub id: ui.Id
+    pub label: str
+    pub long_click: bool = false
+}
+
+pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> Vec<u8> {
+    let w = s.inner.window
+    let d = w.slab.v.decl
+    let shown = w.slab.shown
+    let start = 0u64
+    let end = d.len()
+    let depth = 0u32
+    for i in 0u64..end {
+        if d.is_overlay(i) && d.styles[d.style[i].to_u64()].blocks_input && shown.alpha[i] > 0.0 {
+            depth += 1u32
+            start = i
+            end = d.end[i].to_u64()
+        }
+    }
+    let bytes: Vec<u8> = []
+    append_id(mut bytes, w.focused().bits)
+    append_u32(mut bytes, depth)
+    for i in start..end {
+        let id = shown.id[i]
+        let .Some(sem) = w.a11y.node(id) else { continue }
+        if shown.alpha[i] <= 0.0 { continue }
+        let r = ui.engine.clip_to(shown.clip[i], shown.presented[i])
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        if sem.label_len == 0u32 && !(sem.role is .ScrollView) && !(sem.role is .List) && !(sem.role is .TextField) { continue }
+        append_id(mut bytes, id.bits)
+        append_u32(mut bytes, sem.role.raw().to_u32())
+        append_u32(mut bytes, sem.flags.to_u32())
+        append_u32(mut bytes, std.f32.to_bits(r.x))
+        append_u32(mut bytes, std.f32.to_bits(r.y))
+        append_u32(mut bytes, std.f32.to_bits(r.w))
+        append_u32(mut bytes, std.f32.to_bits(r.h))
+        append_u32(mut bytes, sem.label_len)
+        let names = w.a11y.curr.name_bytes()
+        for j in 0u64..sem.label_len.to_u64() { bytes.push(names[sem.label_at.to_u64() + j]) }
+        append_u32(mut bytes, sem.value_len)
+        for j in 0u64..sem.value_len.to_u64() { bytes.push(names[sem.value_at.to_u64() + j]) }
+        for action in actions {
+            if action.id != id || action.label.len == 0u64 { continue }
+            append_u32(mut bytes, if action.long_click { LONG_CLICK } else { CUSTOM })
+            append_u32(mut bytes, action.label.len.to_u32())
+            for j in 0u64..action.label.len { bytes.push(action.label.byte(j)) }
+        }
+        append_u32(mut bytes, 0u32)
+    }
+    bytes
+}
+
+priv fn append_id(mut bytes: Vec<u8>, id: u64) {
+    append_u32(mut bytes, (id & 0xffffffffu64).to_u32())
+    append_u32(mut bytes, (id >> 32).to_u32())
+}
+
+priv fn append_u32(mut bytes: Vec<u8>, value: u32) {
+    for i in 0u32..4u32 { bytes.push(((value >> (i * 8u32)) & 255u32).to_u8()) }
+}

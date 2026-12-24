@@ -1,43 +1,264 @@
-# `ui`
+# ui
 
-Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, and `ui.tokens` (`caps: []`). Namespaces: `ui`, `ui.engine`, `ui.kit`, `ui.motion`, `ui.canvas`, and `ui.ios` (runnable examples live in the nested `ui.examples` package). Native builds link the target OS host from `mac/`, `linux/`, or `win/`.
+`ui` draws native desktop windows on the GPU. It has layout, text, controls, keyboard and screen reader support, and animation. You describe the window in a `draw` function and change your state in an `on` function when the user does something.
 
-## Key files
+## A first app
 
-- `ui.blood`, `app.blood`, `step.blood`, `view.blood`, `slab/slab.blood`, `slab/layout.blood` — core geometry and identity, `Effect`/`Cmds`, frame phases, and retained slab layout
-- `gpu/abi.blood`, `gpu/encode.blood`, `gpu/render_queue.blood`, `canvas.blood` — GPU ABI structs, frame encoder, resource ledger, and 2D vector canvas
-- `motion/motion.blood`, `motion/spring.blood`, `motion/tokens.blood`, `slab/motion.blood`, `motion/style.blood`, `motion/size.blood` — closed-form springs, motion tokens, and commit-phase transitions
-- `text/edit_core.blood`, `field/field.blood`, `text/metrics.blood`, `host/text.blood` — shared editing core, single-line `TextField`, and font/text metrics
-- `a11y.blood`, `interaction.blood`, `layers.blood`, `theme_scope.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` — accessibility diffing, key routing, layering, theming, and layout auditing
-- `host/abi.blood`, `window/core.blood`, `window/shell.blood`, `window/run.blood`, `ios/surface.blood` — `WindowHost` ABI, in-process `Window` shell, event-loop helpers, and UIKit host bridge
-- `inspect/tape.blood`, `inspect/test.blood` — headless host (`FakeShell`, `OutlineText`, `Tape`) and deterministic text metrics
-- `kit/` — reusable `ui.kit` widgets and widget tests
-- `mac/`, `linux/`, `win/`, `ios/` — native shells, renderers, shaders, and accessibility bridges (paired with `ui_host_abi.h`, `ui_host_abi_gen.h`, `ui_clips.h`, `ui_ime.h`)
-- `android/`, `app/`, `terminal/` — separate packages: Android surface driver (`ui.android`) with `AndroidApp.h` and C23 NDK host/Vulkan/JNI sources under `android/host/`, desktop pull-yield application runner (`ui.app`), and embeddable terminal pane widget library (`ui.terminal`)
-- `examples/` — separate package (`ui.examples`, `entry: "ui.smoke.main"`) with `smoke.blood`, `settings_profile.blood`, `motion_lab.blood`, and `motion_lab_views.blood`
-- [`AGENTS.md`](AGENTS.md) — package working notes
-- `*_tests.blood` — unit, integration, and platform-shell tests
+This window shows a count and two buttons:
 
-## Conventions & caveats
+```blood
+namespace counter
 
-- **`v.on_click(move msg)`** — attaches to the last declared node in the current `View.scope`, makes it pointer- and keyboard-focusable, and replaces any prior message in place; it is a no-op with no node in scope, on a `Scroll` container, or on a text-field `Button`.
-- **Multi-window `ui.app.Runner` & `Shell`** — `Runner.next<WinId, S, Msg>(mut r, mut state, shell, draw, update) -> bool needs { ui.WindowHost }` takes `shell: |S, mut ui.app.Shell<WinId, Msg>| -> ()`, `draw: |WinId, S, mut ui.View<Msg>| -> ()`, and `update: |mut S, move Msg, mut ui.Cmds<Msg>| -> ()` (`update` does not take `WinId` while `Runner.send` takes `id: WinId`; `ui.app.run` is unchanged). `ui.app.Shell` (`pkg/ui/app/sinks.blood`) declares windows and wakes via `window`, `window_with`, `on_close`, `on_change(|ui.WindowInfo| -> Msg)` (`w`, `h`, `scale`, `focused`), `on_quit`, `every`, `at`, `fd`, and `frame`, replacing the removed `Windows`/`Wakes`/`WakeId`/`Runner.new_wake`/`woke`/`close_requested` helpers.
-- **`v.on_input(send)`** — `View.on_input<Msg>(mut v, send: |move ui.InputEvent| -> ui.Reply<Msg>)` (using `ui.Button`, `ui.InputKind`, and `ui.Reply` variants `.Send`/`.Take`/`.Pass`; `InputEvent.x`/`y` are local to `rect`, or `(0.0, 0.0)` for non-positional events) attaches to the node just closed (including memo replays), is ignored on empty containers/scopes and `Scroll`, and keeps the first handler when called twice on the same node. A `Down` returning `.Send`/`.Take` captures the pointer until the matching `Up` or `Cancel` and moves focus; non-left presses skip built-in click/drag controls and walk to the nearest `on_input` below (stopping at modal blockers); key precedence is `on_key` > `on_input` > `key` > toolkit built-in keys (`Hotkey` bypasses `on_input`). Bind the closure parameter as `move e` (since `InputEvent` owns `str` in `Text`/`Composing`), omit `needs` on the callback type, and end `match e.kind` with `_ => .Pass` for future variants; `View.canvas_static`/`canvas_static_styled` skip `paint` during probe draws, `Spacer`/`Icon` `on_input` nodes expose `Role.Group`, `Effect.Focus` / `pending_focus` work on non-`Button` `on_input` nodes, focused offscreen `on_input` nodes retain keyboard/IME routing, and right/middle button identity in native C/Objective-C shells is still pending.
-- **Padding & bounds** — `Insets.specified` defaults `true`, so `Insets.zero()` clears default padding while `Insets.unset()` leaves it to `Style.pad` or the control default; `Box.min_w`/`min_h` win over `max_w`/`max_h`, `Style.clip_children` clips both drawing and hits inset by `border_w`, and window minimums come from `SurfaceMode` or `Window.set_min_size`.
-- **Styles & state colors** — `ui.Style` is reusable across frames, whereas a 4-byte `ui.StyleId` is frame-scoped and must not be cached across rebuilds; `Style.with_*` helpers are not `@inline` and return whole-`Style` copies, and fields without `with_*` helpers (such as `overlay`, `blocks_input`, `clip_children`, `frost`, `glass`, `glass_rim`, `gradient`, `radii`, `squircle`, and `shadow_*`) use literals or `ui.Style { ..., ..base }`, so hoist reused values and `StyleId`s out of loops. Explicit `bg` paints exact with no auto-tint, `bg: .None` leaves containers transparent and steps buttons through `ui.Theme` `bg`/`surface`/`border`, and pressed or visibly focused (pointer-suppressed focus is stripped first) `bg`/`border`/`color` overrides fall back to `hover_*` when `pressed_*` is `.None`.
-- **Shortcuts** — `v.key(key, mods, msg)` matches `mods` exactly and runs before built-in editing, Tab traversal, and Enter/Space activation, but loses to a matching `v.on_key` on the focused node; topmost admitted overlay beats base bindings, the first admitted base binding in declaration order wins, and disabled or duplicate-id bindings never shadow another. Use `ui.engine.mac_mods` for host modifier bits (Linux and Windows map Ctrl to Cmd and Super/Win to Ctrl).
-- **Virtual lists & viewport reads** — `ui.VList.from` takes `heights` in 1/64-point list units (`ui.engine.units(pt)`) and `view`/`over` in points, requiring `heights.len() == heads.len()`, `cap < std.u64.MAX`, and `front <= cap && heights.len() <= cap - front`; `scroll_to` also takes list units. `v.width()`, `v.height()`, and `v.list`/`v.open_list` mark the frame viewport-dependent (forcing resize rebuilds and disabling synchronous live relayout), while `v.vp()` reads dimensions without setting that flag.
-- **Local paint & memoization** — `v.paint_rect` works only on an open `row`, `col`, or `stack` before its first child (returning `false` otherwise or on an invalid mark) and adds no layout, hit target, or accessibility node. In `v.begin_memo(key, stamp)`/`v.end_memo(move g)`, `stamp` must cover all inputs and action payloads, only leaf regions of nested memos are cached, and capture is skipped when fields, `v.canvas`, drifting canvases, or extras targeting an earlier or ancestor node are present (non-drifting `View.canvas_static` is captured; `v.editor_in` cancels enclosing memo recording even when absent).
-- **Canvas limits & edge flags** — `ui.canvas.Ctx` caps strokes at `CTX_STROKES` (256, incrementing `Ctx.dropped` / `Rec.dropped`) and triangles at `CTX_TRIS` (128, dropping extras silently; use `View.tris` for larger meshes). `ui.engine.TRI_SHARP_AB`/`TRI_SHARP_BC`/`TRI_SHARP_CA` request exact top-left shared-edge coverage on Metal and D3D12; Linux `wgpu` ignores them and does not antialias exposed triangle edges.
-- **Commands** — `cmds.after(delay, msg)` clamps negative durations to zero; `cmds.focus(key)` works in the same update that reveals an enabled target (dispatch refreshes the draft declaration before running effects), or clears focus when passed `ui.Id.none()`.
-- **Single-line `TextField`** — `set`, `paste`, and `commit` normalize through `ui.field_single_line` (tabs and line breaks — CR, LF, CRLF as one, U+0085, U+2028, U+2029 — become spaces; other C0, DEL, and C1 controls are dropped). `set` moves the caret to the end and clears undo/redo; a changing `paste` adds a separate undo step and clears redo (pre-edit values exceeding `ui.FIELD_HISTORY_BYTES` clear the entire undo stack instead of being retained), and an empty normalized paste returns `.Handled` without changing selection.
-- **Two-layer rendering & frost** — frames render in two layers (base and `Style.overlay: true`), each assigning ascending 8-bit draw bands (`0..=ui.engine.MAX_DRAW_BAND`, 255) and advancing the band when a later lower-rank primitive overlaps an earlier higher-rank primitive's clipped bounds, so `quad -> tri -> image -> stroke -> icon -> glyph` holds within each band (or once band 255 saturates). On macOS, `ui.engine.QUAD_FROST` blurs the base layer once between the base pass and the overlay render pass, paints the `PIPE_FROST` backdrops before the overlay bands in that same pass, applies only to overlay quads, caps at `MAX_FROSTED` (8) per frame, skips `kind == 1`, opaque `kind == 0` (`fill[3] >= 0.996`), frost alpha not `> 0.004`, and sub-1 pt extents, and uses per-corner `radii`.
-- **Host events & wheel input** — `Window.post_event` takes raw `i32` `a`/`b` arguments carrying `ui.engine.EV_MOVE`/`EV_DOWN`/`EV_UP` coordinates, `EV_RESIZE` sizes, and `EV_SCROLL` deltas in sixteenths of a point, and native hosts coalesce adjacent queued `EV_MOVE` events with matching `mods`. `ui.engine.HostEvent.input` negates `EV_SCROLL` deltas into `ui.Input.Wheel` (`dx`, `dy`, `phase`, `momentum_phase`, `precise`), while the default wheel handler consumes only `x`, `y`, and `dy`; `Input.Wheel` omits modifiers, so decode `ui.engine.HostEvent.mods` with `ui.engine.mac_mods` (on macOS `EV_SCROLL` also packs wheel-phase and `precise` bits into the upper bits; macOS and Windows populate wheel modifier bits, while native Linux sends `0`).
-- **Text overflow, wrapping & measurement** — `lint_layout_frame` passes empty `run_advances` and skips `AuditKind.TextOverflow`; call `ui.audit_frame_panes` with one advance in points per `fb.runs` entry (and `check_all_text_runs: true` to cover left-aligned single-line runs). Text runs taller than `size_pt * 2.2` take the wrapped multiline path unless `Style.text_trim: .Cap` is set on a non-field label. `v.measure_text`/`v.measure_bytes` cache strings up to 4096 bytes and may trigger up to 3 resolve-and-redraw retries (4 passes total), so avoid making stateful-control existence depend on an uncached measurement; snap manual fit offsets with `ui.snap_utf8_cluster`.
+@derive(Copy, Eq) enum Msg { Add, Reset }
+@derive(Copy) struct State { count: u64 = 0 }
 
-## Check & test
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.text("count", "Clicked ${s.count} times", ui.StyleId.none())
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("add", "Add one", .Add)
+            v.button("reset", "Reset", .Reset)
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Add => s.count += 1
+        .Reset => s.count = 0
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.run("Counter", 320.0, 160.0, State {}, draw, on) }
+}
+```
+
+`ui.run` opens a dark window, calls `draw` whenever the window needs a new frame, and calls `on` with each message. It returns `0` when the window closes, or `2` if the window could not be opened.
+
+To try a larger app from a clone of the Blood repository:
 
 ```sh
-blood check pkg/ui/
-blood test pkg/ui/
+blood run ui.checklist.main
 ```
+
+The [examples](examples/) folder has that checklist, a [showcase](examples/smoke.blood) of text, canvas drawing, images and icons, and a motion lab.
+
+## Add it to a project
+
+`ui` includes native code, so the dependency must allow it:
+
+```blood
+Package {
+    name: "counter"
+    entry: "counter.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}
+```
+
+Or run `blood pkg add ui --allow-ffi --allow-callback blood_ui_live_relayout_cb`. The callback lets the window redraw while you drag its edge. `allow_callbacks` is accepted only on `.Blood` and `.Git` dependencies. See [Packages](../../docs/guide/packages.md) for the rest of the manifest.
+
+Your program needs these to build and open a window:
+
+| Platform | Needs |
+|---|---|
+| macOS | Xcode Command Line Tools 16.3 or newer |
+| Linux | Clang 19 or newer, a Vulkan driver, `wgpu-native` v29, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig |
+| Windows | Experimental. `ui` uses Win32, Direct3D 12 and DirectWrite. See the [Windows guide](../../docs/windows-bootstrap.md). |
+
+On Linux, a build without the development packages still supports headless tests. Opening a native window or rendering a PNG needs the renderer; without it, `ui.run` returns `2`.
+
+### Linux: install wgpu-native outside the system search paths
+
+Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages. To use an unpacked wgpu-native v29 release, point `BLOOD_CC` at a Clang wrapper. Save this as `wgpu-cc` and set `prefix` to the directory containing `include/webgpu/` and `lib/libwgpu_native.so`:
+
+```sh
+#!/bin/sh
+prefix="$HOME/.local/wgpu-native"
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
+```
+
+`UI_LINUX_HAS_WGPU=1` makes missing headers a build error. The runtime search path lets the executable find the shared library. To check the setup from the repository root:
+
+```sh
+chmod +x wgpu-cc
+BLOOD_CC="$PWD/wgpu-cc" blood build ui.smoke.main -o smoke
+./smoke --headless-render out.png --frames 2
+```
+
+### Linux: use less GPU memory
+
+The official wgpu-native v29 builds reserve GPU memory in large blocks, starting at 128 MiB on the device and 64 MiB visible to the CPU, however small the window. The C API cannot change this. To reserve less, build wgpu-native from source with this line in `src/conv.rs` in place of `memory_hints: Default::default(),`:
+
+```rust
+memory_hints: wgt::MemoryHints::MemoryUsage,
+```
+
+The first blocks are then 8 MiB and 4 MiB.
+
+## Layout
+
+Containers take a key, a `ui.Box` and a block with the children. A key names a node among its siblings. Use the same key each frame so the node keeps its state, such as focus and animation.
+
+```blood
+v.col("list", ui.Box { gap: 4.0 }) { mut v =>
+    for i in 0..3u64 {
+        v.row_ix(i, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.label("Item ${i}")
+        }
+    }
+}
+```
+
+| Call | Lays out children |
+|---|---|
+| `v.col(key, box)` | top to bottom |
+| `v.row(key, box)` | left to right |
+| `v.stack(key, box)` | on top of each other |
+| `v.scroll(key, box)` | in a scrolling column |
+| `v.grid(key, box, cols)` | in columns of `ui.GridTrack.Fixed`, `.Fr` or `.Auto` |
+| `v.list(key, box, at)` | as the visible window of a long virtual list |
+| `v.row_ix(i, box)`, `v.col_ix(i, box)` | like `row` and `col`, keyed by a loop index |
+| `v.vstack(gap)`, `v.hstack(gap)`, `v.zstack()` | like `col`, `row` and `stack`, with an automatic key. `hstack` centers its children vertically and `zstack` fills the height. |
+| `v.col_rev(key, rev, box)`, `v.row_rev(key, rev, box)` | like `col` and `row`, reusing the whole container from the last frame while `rev` is unchanged |
+
+`ui.Box` sets `w` and `h` (`.Fill`, `.Hug` or `.Fixed(pt)`), `gap`, `align`, `justify`, `pad`, the `min_*` and `max_*` sizes, and `style`. By default a box fills the width and hugs its content in height.
+
+With `col_rev` and `row_rev`, change `rev` whenever anything inside changes, including the messages it sends. Otherwise the window shows the old content.
+
+## Content
+
+| Call | Draws |
+|---|---|
+| `v.text(key, text, style)`, `v.label(text)` | text |
+| `v.button(key, label, msg)` | a button that sends `msg` |
+| `v.toggle(key, label, checked, on_toggle)` | an on/off button. `on_toggle` is a plain function; `v.toggle_on` takes a closure. |
+| `v.field(key, label, value, spec, send)` | a single-line text field. `spec` is a `ui.FieldSpec`, and `send` turns the new text into a message. |
+| `v.text_field(key, label, field, spec, send)` | a text field that keeps a `ui.TextField` with undo and selection. `send` gets a `ui.FieldChange`. |
+| `v.editor(key, label, doc, owner)` | a multi-line editor over a `ui.SharedDocument` |
+| `v.image(key, size, image)`, `v.icon(key, name, size, spec)` | an image or an icon |
+| `v.canvas(key, size, paint)` | vector strokes and shapes from a paint function |
+| `v.rect(key, box)` | an empty styled box |
+| `v.space()`, `v.spacer(key, w, h)` | empty space |
+
+Most of these have a `*_styled` form that takes a style.
+
+## Style
+
+Pass a `ui.Style` through `v.style(...)` to get a `ui.StyleId` for this frame. `hover_bg` and `pressed_bg` change the fill while the pointer is over or pressing the node. `overlay: true` draws a node above the rest of the window, and an overlay container blocks clicks and focus behind it unless you also set `blocks_input: false`.
+
+```blood
+let t = ui.Theme.dark()
+let row = v.style(ui.Style {
+    pad: ui.Insets.xy(10.0, 6.0)
+    radius: 6.0
+    bg: .Some(t.surface)
+    hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
+    pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12))
+})
+```
+
+To make a variant of a style, write `ui.Style { radius: 10.0, ..base }` or use a `with_*` helper such as `base.with_bg(c)`.
+
+## Clicks and keys
+
+`v.on_click(msg)` makes the preceding leaf or container clickable, by pointer and by keyboard. Call it either first inside a container or immediately after the container closes to make the whole container clickable. `v.key(key, mods, msg)` adds a shortcut.
+
+```blood
+v.row_ix(i, ui.Box { style: row, gap: 8.0 }) { mut v =>
+    v.on_click(.Open(i))
+    v.label("Item ${i}")
+}
+v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+v.key(ui.KeyIn.Escape, ui.Mods {}, .Close)
+```
+
+## Controls
+
+`ui.kit` has ready-made controls. Each takes the view and a key first, and most take a theme (`.Dark` or `.Light`), but the order of the other arguments differs, as here:
+
+```blood
+ui.kit.switch(mut v, "dark", "Dark mode", s.dark, .Toggle, .Dark)
+ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .Save)
+```
+
+It also has accordions, avatars, badges, cards, checkboxes, dialogs, dividers, drawers, menus, popovers, progress bars and meters, radio groups, segmented controls, selects, skeletons, sliders, spinners, tabs, toasts and tooltips.
+
+## Commands
+
+`on` gets a `ui.Cmds` to ask for things after the update. Some commands take an id, which names a node by its path of keys, such as `ui.key("root").child("buttons")`.
+
+```blood
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Save => cmds.after(std.time.millis(500), .Saved)
+        .Close => cmds.quit()
+        _ => {}
+    }
+    move cmds
+}
+```
+
+| Call | Does |
+|---|---|
+| `cmds.send(msg)` | sends another message |
+| `cmds.after(delay, msg)` | sends a message after a delay |
+| `cmds.focus(id)` | moves keyboard focus to a node |
+| `cmds.animate(id, prop, to, token)` | animates a `ui.Prop` such as `.Alpha` toward `to`, with a motion token such as `ui.motion.SETTLE` |
+| `cmds.quit()` | closes the app |
+| `cmds.fullscreen()` | enters or leaves full screen |
+| `cmds.push(effect)` | queues any other `ui.Effect` |
+
+## Animation
+
+Set `animate: true` or `transition: .Curve(spring)` with a `ui.motion.Spring` on a style to animate its changes. `fade_enter` and `fade_exit` fade nodes in and out. `v.spring_size()` animates changes to a fixed width or height. Call it right after a leaf such as `v.rect`, first inside a container, or immediately after a container closes. `v.spring(name, target, token)` returns a number that springs toward `target`, for use in `draw`.
+
+## Test without a window
+
+The same `draw` and `on` run in a test with no window. `ui.FakeShell` stands in for the GPU and `ui.OutlineText` for fonts.
+
+```blood
+test "clicking Add counts up" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(64, 320.0, 160.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let add = ui.key("root").child("buttons").child("add")
+    w.input_with(mut s, .Activate { id: add }, draw, on)
+    assert s.count == 1
+}
+```
+
+`w.input_with` also takes pointer and key events, such as `.Down { x, y }` and `.Key { key }`.
+
+## More windows and other platforms
+
+- Several windows, panels and overlays: `ui.app.Runner` in the [`ui.app`](app/) package. Add it with `Dep { name: "ui.app", source: .Blood, allow_ffi: true }`. Its `on` takes `mut cmds: ui.Cmds<Msg>` and returns nothing.
+- File dialogs, notifications, the clipboard for files and PNG images, and stored credentials: [`ui.desktop`](desktop/README.md). On Linux it returns `Unsupported`, and Windows has no notifications or stored credentials.
+- Browser: [`ui.web`](web/README.md). Android: [`ui.android`](android/README.md). iOS: `ui.ios.Surface`.
+- A terminal pane inside a `ui` window: [`ui.terminal`](terminal/README.md).
+- Terminal apps use the separate [`tui`](../tui/README.md) package.
+
+## Limits
+
+- A `ui.StyleId` lasts one frame. Keep `ui.Style` values across frames, not ids.
+- `v.on_click` does nothing on a scroll container or a text field.
+- Reading `v.width()` or `v.height()`, or using `v.list`, rebuilds the whole frame on every resize. `v.vp()` reads the size without that.
+- The heights passed to `ui.VList.from` and the offset passed to `scroll_to` use 1/64-point units. Convert with `ui.engine.units(pt)`. `push`, `prepend` and `resize` take points.
+- `v.canvas` draws at most 256 strokes and 128 triangles; extras are counted in `Rec.dropped` and reported by `ui.lint_layout`. Use `v.tris` for larger triangle meshes.
+- A `v.key` shortcut takes its key before a focused text field's own editing and before Tab and Enter handling.
+- `v.key` matches modifiers exactly. On Linux and Windows, Ctrl maps to `cmd` and Super or the Windows key maps to `ctrl`.
+- On the desktop, only the left mouse button reaches your app. Right and middle clicks are not delivered.
+- Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
+- The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
+- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.
+
+## Further reading
+
+- [Native UI guide](../../docs/guide/ui.md): the short reference, also printed by `blood guide ui`.
+- [`ui.tokens`](tokens/README.md): shared themes, keys and text measurement.

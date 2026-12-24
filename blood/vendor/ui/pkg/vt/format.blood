@@ -81,12 +81,14 @@ priv fn fm_plain_screen_into(s: Screen, max_scrollback_rows: u64, mut out: std.b
         let wrapped: bool = if cm_cache_load(mut cache, s.pages, pid) {
             let m: RowMeta = std.buf.get<RowMeta>(cache.page.meta, rip)
             let w: bool = m.is_wrapped()
-            fm_plain_row_page(cache.page, loc.cell_off, s.cols, m.used_cols.to_u64(), r + 1u64 < total && w, mut out)
+            let row_cols: u64 = line_size_effective_cols(s.cols, m.line_size())
+            fm_plain_row_page(cache.page, loc.cell_off, row_cols, m.used_cols.to_u64(), r + 1u64 < total && w, mut out)
             w
         } else {
             let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
             let w: bool = m.is_wrapped()
-            fm_plain_row_page(s.pages.pages[pid], loc.cell_off, s.cols, m.used_cols.to_u64(), r + 1u64 < total && w, mut out)
+            let row_cols: u64 = line_size_effective_cols(s.cols, m.line_size())
+            fm_plain_row_page(s.pages.pages[pid], loc.cell_off, row_cols, m.used_cols.to_u64(), r + 1u64 < total && w, mut out)
             w
         }
         prev_wrapped = wrapped

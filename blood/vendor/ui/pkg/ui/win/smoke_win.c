@@ -262,7 +262,7 @@ static bool test_odd_width_257x193(bool prefer_warp) {
         text_ok = (t_px > 120u);
     }
 
-    bool clr_ext = ui_gpu_clear_external_texture(g, 1u);
+    bool clr_ext = ui_gpu_clear_external_texture(g, 1u) && (ui_gpu_frame_latency_handle(g) == NULL);
     uint64_t dbg_errs = ui_gpu_debug_error_count(g);
     bool is_warp = ui_gpu_is_warp(g);
     free(bgra);
@@ -465,6 +465,20 @@ static bool test_dcomp_resize_zero_handle_leaks(bool prefer_warp) {
         return true;
     }
     bool is_warp = ui_gpu_is_warp(g);
+    // Verify waitable handle lifecycle when DXGI grants FRAME_LATENCY_WAITABLE_OBJECT:
+    // initially signaled (count=1), note_ready suppresses duplicate waits, offscreen render leaves
+    // the acquired token untouched, onscreen present re-arms it, and ResizeBuffers keeps the handle.
+    void *fh0 = ui_gpu_frame_latency_handle(g);
+    uint64_t gen0 = ui_gpu_swapchain_gen(g);
+    bool waitable_ok = true;
+    if (fh0 != NULL) {
+        bool init_sig = (WaitForSingleObject((HANDLE)fh0, 0u) == WAIT_OBJECT_0);
+        if (init_sig) ui_gpu_note_frame_latency_ready(g);
+        bool suppressed = init_sig && (ui_gpu_frame_latency_handle(g) == NULL);
+        (void)ui_gpu_render(g, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, UI_PRESENT_OFFSCREEN);
+        bool off_kept = suppressed && (ui_gpu_frame_latency_handle(g) == NULL);
+        waitable_ok = init_sig && suppressed && off_kept;
+    }
     // Warm up 3 cycles (matching RING_COUNT) with render before resize so wait_gpu_idle drains
     // prior async DComp submissions and one-time swapchain/WARP handles settle before sampling.
     bool resize_ok = true;
@@ -472,7 +486,13 @@ static bool test_dcomp_resize_zero_handle_leaks(bool prefer_warp) {
         uint32_t w = (i & 1) ? 320u : 400u;
         uint32_t h = (i & 1) ? 200u : 280u;
         (void)ui_gpu_render(g, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        if (i == 0 && fh0 != NULL && ui_gpu_swapchain_gen(g) == gen0) {
+            waitable_ok = waitable_ok && (ui_gpu_frame_latency_handle(g) == fh0);
+        }
         resize_ok = ui_gpu_resize(g, w, h, 1.0f) && resize_ok;
+        if (i == 0 && fh0 != NULL && resize_ok && ui_gpu_swapchain_gen(g) == gen0) {
+            waitable_ok = waitable_ok && (ui_gpu_frame_latency_handle(g) == fh0);
+        }
         if (!resize_ok || ui_gpu_device_removed_count(g) != 0uLL) break;
     }
     DWORD h_before = 0u, h_after = 0u;
@@ -499,9 +519,9 @@ static bool test_dcomp_resize_zero_handle_leaks(bool prefer_warp) {
     uint64_t dev_rem = ui_gpu_device_removed_count(g);
     int64_t delta = (int64_t)h_after - (int64_t)h_before;
     ui_gpu_destroy(g);
-    bool ok = resize_ok && (delta <= 0) && (dbg_errs == 0uLL) && (dev_rem == 0uLL);
-    printf("smoke_win[dcomp_resize,%s]: ok=%d handles_before=%lu handles_after=%lu delta=%lld d3d12_errs=%llu dev_rem=%llu -> %s\n",
-           is_warp ? "WARP" : "HW", resize_ok, (unsigned long)h_before, (unsigned long)h_after,
+    bool ok = resize_ok && waitable_ok && (delta <= 0) && (dbg_errs == 0uLL) && (dev_rem == 0uLL);
+    printf("smoke_win[dcomp_resize,%s]: ok=%d waitable=%d(%d) handles_before=%lu handles_after=%lu delta=%lld d3d12_errs=%llu dev_rem=%llu -> %s\n",
+           is_warp ? "WARP" : "HW", resize_ok, waitable_ok, fh0 != NULL ? 1 : 0, (unsigned long)h_before, (unsigned long)h_after,
            (long long)delta, (unsigned long long)dbg_errs, (unsigned long long)dev_rem, ok ? "ok" : "FAILED");
     return ok;
 }

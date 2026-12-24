@@ -1,4 +1,4 @@
-# `ui.doc`
+# ui.doc
 
 Pure, zero-FFI committed UTF-8 document shared by independent editor sessions (`namespace ui.doc`; `caps: []`). Marked text, fonts, hit testing, and OS editing policies live outside this package.
 

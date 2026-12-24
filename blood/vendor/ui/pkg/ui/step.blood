@@ -158,6 +158,9 @@ pub struct Scene<Msg> {
     shown_ns: u64
     frames: u64
     quit: bool
+    /// True iff the latest `Input.Key` ran a binding, was taken by an `on_input` handler or did
+    /// something built in, so a host can leave a key nobody wanted (such as Android's Back) to the system.
+    pub key_handled: bool = false
     /// Set when an effect asked to enter or leave full screen; the next step hands it to the shell.
     fullscreen: bool
     /// Field clipboard last written by Cmd+C/Cmd+X and read by Cmd+V.
@@ -213,15 +216,17 @@ pub struct Scene<Msg> {
     priv last_commit_trim_gen: u64 = 0u64
     /// Count of quiescent hover-only `.Paint` frames served via `sync_hover_state` (skipping `commit`/`project`/`a11y.sync`).
     hover_fast_hits: u64 = 0u64
+    /// Number of nodes declared during the most recently completed scratch event probe draw.
+    last_probe_nodes: u64 = 0u64
     input_stashed: Option<ui.Input> = .None
     input_pending_msg: Vec<Msg> = []
     input_pending_grip: Option<ui.engine.InputGrip> = .None
-    /// At most one `on_input` target whose control left the pointer (scroll/slide)
-    /// during `step_finish_ops` and still needs a `.Leave` probe on the next tick.
+    /// First hovered handler that needs a leave check on the next tick.
     input_pending_leave: Option<ui.engine.InputTarget> = .None
     priv probe_view: Option<View<Msg>> = .None
     priv has_staged_backup: bool = false
     priv staged_measure_dropped: bool = false
+    priv drag_cleared_leave_target: Option<ui.engine.InputTarget> = .None
 }
 
 /// A window of `vw` by `vh` with room for `cap` live nodes (and `cap` simultaneous ghosts);
@@ -452,6 +457,16 @@ fn clear_pending_focus<Msg>(mut w: Scene<Msg>) {
 @inline(always) fn clear_hover_only_paint<Msg>(mut w: ui.Scene<Msg>) { w.hover_only_paint = false }
 
 @budget(max_heap_allocs: 0)
+priv fn clear_stale_drag_cleared_leave_target<Msg>(mut w: ui.Scene<Msg>) {
+    if w.drag_cleared_leave_target is .Some(dt)
+        && (w.eph.input_hover != .Some(dt)
+            || w.eph.pointer is .Touches { .. }
+            || !ui.engine.input_owner_live(w.authority, w.members, dt)) {
+        w.drag_cleared_leave_target = .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
 priv fn validate_pending_focus<Msg>(mut w: Scene<Msg>) {
     w.hover_only_paint = false
     if w.pending_focus is .Some(pf) && !target_live_admitted(w.authority, pf) {
@@ -647,7 +662,12 @@ fn step_end_draw<Msg>(mut w: Scene<Msg>, kind: ui.engine.FrameKind) {
     w.slab.v.clear_simple_field_rollback()
     w.staged = false
     w.staged_measure_dropped = false
+    let had_drag = w.eph.drag is .Some(_)
     let _ = w.release_unmounted()
+    if had_drag && w.eph.drag is .None {
+        w.refresh_pending_input_leave()
+        w.drag_cleared_leave_target = if w.eph.pointer is .Touches { .. } { .None } else { w.eph.input_hover }
+    }
     if w.slab.v.reads_hover && w.eph.hover != w.slab.v.hovered {
         w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
     }
@@ -687,7 +707,7 @@ priv fn restore_staged_probe<Msg>(mut w: Scene<Msg>, restage: bool) {
     w.slab.v.take_springs(mut w.draft)
     if !w.has_staged_backup { return }
     w.has_staged_backup = false
-    w.draft.is_probe = false
+    w.draft.end_probe()
     w.draft.msgs.clear()
     let old = move w.draft
     match move w.probe_view {
@@ -722,7 +742,7 @@ fn Scene.clear_probe_backup<Msg>(mut w: Scene<Msg>) {
         w.slab.v.take_simple_fields(mut w.draft)
         w.draft.clear_pending_measure()
         w.slab.v.take_measure(mut w.draft)
-        w.draft.is_probe = false
+        w.draft.end_probe()
         w.draft.request = .None
         w.draft.drag_request = .None
         w.draft.input_request = .None
@@ -738,7 +758,7 @@ fn Scene.clear_probe_backup<Msg>(mut w: Scene<Msg>) {
     w.probe_view = .None
 }
 
-priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>) {
+priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bool) {
     let was_staged = w.staged
     w.hover_only_paint = false
     w.staged = false
@@ -762,6 +782,32 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>) {
     w.draft.begin()
     w.draft.is_probe = true
     w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
+    let can_prune = !target.is_none()
+    if w.has_staged_backup {
+        let backed = move w.probe_view
+        w.probe_view = .None
+        match move backed {
+            .Some(pv) => {
+                if can_prune {
+                    let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open })
+                        || (w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
+                        || (pv.reads_hover && pv.hovered != w.eph.hover)
+                        || (pv.reads_viewport && (pv.vw != w.slab.v.vw || pv.vh != w.slab.v.vh))
+                    if !stale {
+                        w.draft.seed_probe(pv.decl, target, include_self)
+                    }
+                }
+                w.probe_view = .Some(move pv)
+            }
+            .None => ()
+        }
+    } else if can_prune {
+        let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: _ })
+            || (w.slab.v.reads_hover && w.slab.v.hovered != w.eph.hover)
+        if !stale {
+            w.draft.seed_probe(w.slab.v.decl, target, include_self)
+        }
+    }
     w.draft.take_simple_fields(mut w.slab.v)
     w.draft.take_measure_for_probe(mut w.slab.v)
     w.draft.purge_retired_simple_fields(w.authority, w.routing.window)
@@ -774,19 +820,21 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>) {
 
 /// Starts a scratch field request draw without advancing or disturbing the live memo book.
 fn begin_request<Msg>(mut w: Scene<Msg>, move req: ui.engine.FieldRequest) {
-    begin_probe_draw(mut w)
+    let target = ui.Id { bits: req.route.target.owner.key }
+    begin_probe_draw(mut w, target, false)
     w.draft.request = .Some(move req)
 }
 
 /// Starts a scratch drag request draw without advancing or disturbing the live memo book.
 fn begin_drag_request<Msg>(mut w: Scene<Msg>, req: ui.engine.DragRequest) {
-    begin_probe_draw(mut w)
+    begin_probe_draw(mut w, ui.Id { bits: req.key }, true)
     w.draft.drag_request = .Some(req)
 }
 
 /// Finishes a scratch drag probe draw and returns `(reply, consumed, unconsumed_key)`.
 fn finish_drag_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, bool, u64) {
     w.draft.finish_build()
+    w.last_probe_nodes = w.draft.decl.len()
     let consumed = w.draft.request_consumed
     let req_key: u64 = match w.draft.drag_request {
         .Some(r) => r.key
@@ -795,7 +843,7 @@ fn finish_drag_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, bool, u64) {
     w.draft.request_consumed = false
     w.draft.request = .None
     w.draft.drag_request = .None
-    w.draft.is_probe = false
+    w.draft.end_probe()
     let reply = move w.draft.reply
     w.draft.reply = .None
     w.draft.disarm_simple_fields()
@@ -809,18 +857,19 @@ fn finish_drag_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, bool, u64) {
 
 /// Starts a scratch `View.on_input` probe draw without advancing or disturbing the live memo book.
 fn begin_input_request<Msg>(mut w: Scene<Msg>, key: u64, move event: ui.InputEvent) {
-    begin_probe_draw(mut w)
+    begin_probe_draw(mut w, ui.Id { bits: key }, false)
     w.draft.input_request = .Some(ui.engine.InputRequest { key, event: move event })
 }
 
 /// Finishes a scratch `View.on_input` probe draw and returns `(reply_msg, reply_kind)`.
 fn finish_input_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, u8) {
     w.draft.finish_build()
+    w.last_probe_nodes = w.draft.decl.len()
     let consumed = w.draft.request_consumed
     let reply_kind: u8 = if consumed { w.draft.input_reply } else { ui.engine.INPUT_REPLY_NONE }
     w.draft.input_request = .None
     w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
-    w.draft.is_probe = false
+    w.draft.end_probe()
     w.draft.request_consumed = false
     w.draft.request = .None
     w.draft.drag_request = .None
@@ -835,10 +884,66 @@ fn finish_input_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, u8) {
     (move reply, reply_kind)
 }
 
+/// Internal to `pkg/ui`: restarts an unanswered pruned scratch probe once unpruned so handlers
+/// missed by skipped container bodies (such as `v.node_count()` gates) can still be registered.
+fn retry_unpruned_probe<Msg>(mut w: Scene<Msg>) -> bool {
+    if !(w.draft.is_probe
+        && w.draft.probe_prune is ui.engine.ProbePrune.Active
+        && !w.draft.request_consumed
+        && !w.draft.probe_target_seen
+        && w.draft.reply is .None) {
+        return false
+    }
+    if w.draft.request is .None && w.draft.drag_request is .None && w.draft.input_request is .None {
+        return false
+    }
+    let saved_req = std.mem.replace(mut w.draft.request, .None)
+    let saved_drag = w.draft.drag_request
+    w.draft.drag_request = .None
+    let saved_input = std.mem.replace(mut w.draft.input_request, .None)
+    w.draft.finish_build()
+    w.draft.end_probe()
+    w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
+    w.draft.request_consumed = false
+    w.draft.rollback_simple_fields()
+    w.slab.v.take_simple_fields(mut w.draft)
+    w.draft.clear_pending_measure()
+    w.slab.v.take_measure(mut w.draft)
+    restore_staged_probe(mut w, true)
+    begin_probe_draw(mut w, ui.Id.none(), false)
+    w.draft.request = move saved_req
+    w.draft.drag_request = saved_drag
+    w.draft.input_request = move saved_input
+    true
+}
+
 /// True while a `View.on_drag` pointer gesture is active on this scene.
 @budget(max_heap_allocs: 0)
 pub fn Scene.is_dragging<Msg>(w: Scene<Msg>) -> bool {
     w.eph.drag is .Some(_)
+}
+
+/// Internal to `pkg/ui`: true when either a `View.on_drag` gesture or a `View.on_input`
+/// pointer capture is currently active on `w`.
+@budget(max_heap_allocs: 0)
+fn Scene.has_pointer_capture<Msg>(w: Scene<Msg>) -> bool {
+    w.eph.drag is .Some(_) || w.eph.input_grip is .Some(_)
+}
+
+/// Internal to `pkg/ui`: returns `id` only when the pointer can hover, else `ui.Id.none()`.
+@budget(max_heap_allocs: 0)
+fn pointer_hover_id<Msg>(w: Scene<Msg>, id: ui.Id) -> ui.Id {
+    if w.eph.pointer is .Hovers { id } else { ui.Id.none() }
+}
+
+/// Internal to `pkg/ui`: returns the topmost control `Id` at `(x, y)` only when the pointer can hover.
+@budget(max_heap_allocs: 0)
+fn pick_hover_id<Msg>(w: Scene<Msg>, x: f32, y: f32) -> ui.Id {
+    if w.eph.pointer is .Hovers && w.pick(.Control, x, y) is .Some(hp) {
+        ui.Id { bits: hp.target.owner.key }
+    } else {
+        ui.Id.none()
+    }
 }
 
 /// Control `Id` currently capturing a `View.on_drag` gesture, or `ui.Id.none()` when idle.
@@ -869,7 +974,11 @@ fn finish_refresh_live<Msg>(mut w: Scene<Msg>) {
     w.draft.clear_simple_field_rollback()
     w.staged = true
     w.staged_measure_dropped = false
+    let had_drag = w.eph.drag is .Some(_)
     let _ = w.release_unmounted()
+    if had_drag && w.eph.drag is .None {
+        w.drag_cleared_leave_target = if w.eph.pointer is .Touches { .. } { .None } else { w.eph.input_hover }
+    }
     validate_pending_focus(mut w)
     let _ = ui.engine.reconcile_field_selection(mut w)
     w.live_routes_hash = members_fingerprint(w.members, w.draft.fields.view_of())
@@ -1149,7 +1258,9 @@ priv fn can_reuse_shown_pose<Msg>(
         && !w.slab.shown.moving
         && !w.slab.shown.bounds_settled
         && !w.slab.shown.has_hover_effects
-        && w.motion.pref is ui.MotionPref.Instant
+        // `kind is .Paint` never calls `start_tracks`; with zero active tracks/handoffs,
+        // `!morph.pending`, `!sizing && !stretching && !styling`, and no exiting ghosts,
+        // `.Full` and `.Reduced` commit the same quiescent pose as `.Instant`.
         && w.motion.items.len() == 0u64
         && w.motion.handoffs.len() == 0u64
         && !w.motion.morph.pending
@@ -1157,7 +1268,9 @@ priv fn can_reuse_shown_pose<Msg>(
         && !w.scroll_moved
         && !w.eph.scroll_busy(w.now_ns)
         && w.eph.scroll_clock == w.last_commit_scroll_clock
-        && w.slab.v.fields.len() == 0u64
+        // Quiescent fields are safe: `focus`, `press`, `pointer_focus`, and `edit_gen` are
+        // unchanged and `caret`, `selection`, and `preedit` are all `.None`, leaving
+        // `ensure_field_text` and `refresh_field_chrome_with` invariant across hover.
         && w.pending_focus is .None
         && (w.auto_confirm || w.routing.staged.focus is .None)
         && w.auto_confirm == w.last_commit_auto_confirm
@@ -1212,6 +1325,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             ui.engine.place_frame_with(w.slab.v.decl, w.slab.v.vw, w.slab.v.vh, text,
                 w.motion, w.now_ns, mut w.slab.sizes, mut w.slab.laid)
         }
+        if w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, w.now_ns) { w.scroll_moved = true }
         w.slab.ran.push(ui.engine.Phase.Layout)
     }
     w.surfaces_dirty = false
@@ -1300,8 +1414,8 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
                             ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
                         }
-                        picked_hover = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
-                            w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, true, w.eph.pointer_x, w.eph.pointer_y,
+                        let _ = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
+                            w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, false, w.eph.pointer_x, w.eph.pointer_y,
                             w.slab.v.vw, w.slab.v.vh, w.eph.focus, !w.staged && w.slab.v.decl.has_routes)
                         if w.routing.prepared is .Some(_) {
                             w.routing.routes_hash = w.live_routes_hash
@@ -1315,9 +1429,6 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                     if w.slab.v.reads_hover {
                         w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
                     }
-                }
-                if w.auto_confirm && w.routing.prepared is .Some(_) {
-                    w.sync_pending_input_leave(picked_hover)
                 }
             }
             w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, layout)
@@ -1359,6 +1470,12 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
         if w.auto_confirm {
             let prev_stamp = w.latch.routes().stamp
             w.routing.publish(mut w.latch)
+            let drag_leave_target = w.drag_cleared_leave_target
+            w.drag_cleared_leave_target = .None
+            if (w.eph.pointer is .Hovers && w.latch.routes().stamp != prev_stamp)
+                || (w.eph.drag is .None && drag_leave_target is .Some(dt) && w.eph.input_hover == .Some(dt) && !(w.eph.pointer is .Touches { .. })) {
+                w.refresh_pending_input_leave()
+            }
             w.refresh_input_focused_rect(w.latch.routes().stamp != prev_stamp && !w.staged)
             if !fast_hover && !w.eph.hover.is_none() && w.latch.routes().stamp != prev_stamp && w.control(w.eph.hover) is .None {
                 if w.eph.hover_to(ui.Id.none()) {
@@ -1368,9 +1485,11 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                     w.note_hover_changed()
                 }
             }
+        } else {
+            w.drag_cleared_leave_target = .None
         }
-        if w.input_pending_leave is .Some(pl) && (w.eph.input_hover != .Some(pl) || !ui.engine.input_owner_live(w.authority, w.members, pl)) {
-            w.input_pending_leave = .None
+        if w.input_pending_leave is .Some(pl) && (!w.eph.tracks_input(pl) || !ui.engine.input_owner_live(w.authority, w.members, pl)) {
+            w.refresh_pending_input_leave()
         }
         if !w.a11y.update.is_empty() { ui.engine.Backend.access(mut shell, w.a11y) }
         w.slab.ran.push(ui.engine.Phase.Present)
@@ -1401,28 +1520,31 @@ fn Scene.note_hover_changed<Msg>(mut w: ui.Scene<Msg>) {
     }
 }
 
-/// Internal to `pkg/ui`: queues or clears `input_pending_leave` for an uncaptured
-/// `input_hover` target against `picked`.
+/// Check the published geometry, even if this batch still uses frozen pointer hits.
 @budget(max_heap_allocs: 0)
-fn Scene.sync_pending_input_leave<Msg>(mut w: ui.Scene<Msg>, picked: Option<ui.authority.Pick>) {
-    if w.eph.input_grip is .Some(_) || w.eph.drag is .Some(_) { return }
-    let .Some(prev_ih) = w.eph.input_hover else {
-        w.input_pending_leave = .None
+fn sync_pending_input_leave_uncaptured<Msg>(mut w: ui.Scene<Msg>, published: bool) {
+    if w.eph.input_grip is .Some(_) { return }
+    w.input_pending_leave = .None
+    if w.eph.input_hover is .Some(prev) && ui.engine.input_owner_live(w.authority, w.members, prev)
+        && !(if published { w.routing.published_path.contains(prev) } else { w.routing.hover_path.contains(prev) }) {
+        w.input_pending_leave = .Some(prev)
         return
     }
-    let still_ih = match picked {
-        .Some(p) => ui.authority.admit(w.authority, p) is .Some(_)
-            && p.target.owner == prev_ih.owner
-            && p.target.window == prev_ih.window
-            && p.target.epoch == prev_ih.epoch
-            && ui.engine.is_member_input_handler(w.members, prev_ih.owner)
-        .None => false
+    for t in w.eph.input_ancestors {
+        if ui.engine.input_owner_live(w.authority, w.members, t)
+            && !(if published { w.routing.published_path.contains(t) } else { w.routing.hover_path.contains(t) }) {
+            w.input_pending_leave = .Some(t)
+            return
+        }
     }
-    if !still_ih && ui.engine.input_owner_live(w.authority, w.members, prev_ih) {
-        w.input_pending_leave = .Some(prev_ih)
-    } else {
-        w.input_pending_leave = .None
-    }
+}
+
+/// Internal to `pkg/ui`: queues or clears `input_pending_leave` for an uncaptured,
+/// non-dragging pointer against the published hover path.
+@budget(max_heap_allocs: 0)
+fn Scene.sync_pending_input_leave<Msg>(mut w: ui.Scene<Msg>) {
+    if w.eph.drag is .Some(_) { return }
+    sync_pending_input_leave_uncaptured(mut w, true)
 }
 
 /// Internal to `pkg/ui`: upgrades pending work to a rebuild when cached text measurements became stale.
@@ -1530,7 +1652,7 @@ priv fn abort_dispatch_state<Msg>(mut w: ui.Scene<Msg>, floor: u64, clear_clip: 
     w.draft.drag_request = .None
     w.draft.input_request = .None
     w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
-    w.draft.is_probe = false
+    w.draft.end_probe()
     w.draft.request_consumed = false
     w.draft.reply = .None
     w.input_stashed = .None
@@ -1594,6 +1716,7 @@ priv enum InputPhase {
     AfterCommitDraw
     AfterUpDraw
     AfterTickDraw
+    AfterCaretDraw
     AfterFieldEditDraw
     AfterDragDraw
     AfterInputProbe
@@ -1606,6 +1729,7 @@ priv enum ProbeRole {
     DownLeft { grip: InputGrip, x: f32, y: f32 }
     DownOther { grip: InputGrip, x: f32, y: f32 }
     MoveCaptured
+    Ancestor { target: InputTarget, leaving: bool }
     MoveLeave
     MoveHover { target: InputTarget, x: f32, y: f32 }
     UpCaptured { target: InputTarget, button: ui.Button, started_on_top: bool, x: f32, y: f32 }
@@ -1655,14 +1779,21 @@ struct InputDriver {
     flags: u8 = 0u8
     probe_role: ProbeRole = .None
     next_leave: Option<InputTarget> = .None
+    check_ancestors: Option<(f32, f32)> = .None
+    next_ancestor: u64 = 0
+    ancestor_change: Option<(InputTarget, bool)> = .None
     pending_extra: PendingHostKey = .None
     prev_input_focused: Option<InputTarget> = .None
     prev_input_focused_rect: ui.Rect = ui.Rect.zero()
     hover_undo: HoverUndo = .None
+    promoted_ancestor: Option<InputTarget> = .None
     input_serial: u64 = 0u64
     input_meta: InputMeta = InputMeta {}
     input_flags: u8 = 0u8
     focus_sync_steps: u8 = 0u8
+    caret_unit: ui.CaretUnit = ui.CaretUnit.Grapheme
+    caret_right: bool = false
+    caret_shift: bool = false
 }
 
 priv const DRV_SKIP: u8 = 1u8
@@ -1717,7 +1848,7 @@ fn InputDriver.for_dispatch(floor: u64) -> InputDriver {
 @inline(always)
 @budget(max_heap_allocs: 0)
 fn InputDriver.is_refresh_draw(d: InputDriver) -> bool {
-    d.phase is .AfterDraw || d.phase is .AfterUpDraw || d.phase is .AfterTickDraw
+    d.phase is .AfterDraw || d.phase is .AfterUpDraw || d.phase is .AfterTickDraw || d.phase is .AfterCaretDraw
 }
 
 @inline(always)
@@ -1790,6 +1921,10 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
             }
         }
     }
+    if !(d.hover_undo is .None) && d.promoted_ancestor is .Some(target) && input_owner_live(w.authority, w.members, target) {
+        w.eph.track_ancestor(target)
+    }
+    if w.eph.input_hover is .Some(current) { let _ = w.eph.forget_ancestor(current) }
     d.next_drag = .None
     d.flags = d.flags & (255u8 ^ (DRV_MIRROR_SEL | DRV_KEEP_EDIT | DRV_DRAG_START))
     d.probe_role = .None
@@ -1802,6 +1937,9 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
     d.input_meta = InputMeta {}
     d.input_flags = 0u8
     d.focus_sync_steps = 0u8
+    d.caret_unit = ui.CaretUnit.Grapheme
+    d.caret_right = false
+    d.caret_shift = false
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
@@ -1811,6 +1949,7 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
         let left = w.eph.hover_to(ui.Id.none())
         let flushed = flush_deferred_selection(mut w)
         w.eph.input_hover = .None
+        w.eph.input_ancestors.clear()
         w.eph.input_clicks.reset()
         if left && ui.scene_reads_hover(w) {
             ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
@@ -2012,14 +2151,35 @@ priv fn queue_input_leave<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, target:
     }
 }
 
-priv fn pick_published_control<Msg>(w: ui.Scene<Msg>, x: f32, y: f32) -> Option<ui.authority.Pick> {
-    let p = ui.authority.pick(w.latch.routes(), .Control, x, y)?
-    if ui.authority.admit(w.authority, p) is .Some(_) { .Some(p) } else { .None }
+priv fn leave_if_outside_hover<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
+    let .Some(prev) = w.eph.input_hover else { return }
+    if !w.routing.hover_path.contains(prev) {
+        queue_input_leave(mut d, mut w, prev)
+    } else if w.routing.pointer_frozen {
+        ui.sync_pending_input_leave_uncaptured(mut w, true)
+    } else {
+        clear_pending_leave_for(mut w, prev)
+    }
 }
 
-priv fn arm_leave_if_drag_cleared<Msg>(mut d: InputDriver, w: ui.Scene<Msg>, had_drag: bool) {
-    if had_drag && w.eph.drag is .None && w.input_pending_leave is .Some(_) {
-        d.input_flags = d.input_flags | INP_DRAIN_LEAVE
+priv fn reconcile_hover_no_drag_cancel<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
+    if w.eph.drag is .None {
+        leave_if_outside_hover(mut d, mut w)
+    } else {
+        d.check_ancestors = .None
+        if w.input_pending_leave is .None {
+            let frozen = w.routing.pointer_frozen
+            ui.sync_pending_input_leave_uncaptured(mut w, frozen)
+        }
+    }
+}
+
+priv fn arm_leave_if_drag_cleared<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, had_drag: bool) {
+    if had_drag && w.eph.drag is .None {
+        w.refresh_pending_input_leave()
+        if w.input_pending_leave is .Some(_) {
+            d.input_flags = d.input_flags | INP_DRAIN_LEAVE
+        }
     }
 }
 
@@ -2028,19 +2188,64 @@ priv fn stage_deferred_input_leave<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>
     // Intentionally consumed before probing so an unwinding .Leave handler cannot spin-loop via wants_frame_now().
     let pending = std.mem.replace(mut w.input_pending_leave, .None)
     let .Some(lo) = pending else { return }
+    w.capture_hover_path(w.eph.pointer_x, w.eph.pointer_y)
+    d.check_ancestors = .Some((w.eph.pointer_x, w.eph.pointer_y))
     if w.eph.input_hover != .Some(lo) {
         return
     }
     let still_under = w.eph.pointer is .Hovers
         && w.eph.pointer_x >= 0.0
         && w.eph.pointer_y >= 0.0
-        && pick_published_control(w, w.eph.pointer_x, w.eph.pointer_y) is .Some(cp)
-        && cp.target.owner == lo.owner
-        && cp.target.window == lo.window
-        && cp.target.epoch == lo.epoch
-        && is_member_input_handler(w.members, lo.owner)
+        && w.routing.hover_path.contains(lo)
     if !still_under {
         queue_input_leave(mut d, mut w, lo)
+    }
+}
+
+/// Continue one handler at a time. Draw and update can change membership
+/// between probes, so revalidate each handler against its original identity.
+priv fn next_ancestor_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
+    let meta = d.input_meta
+    if d.check_ancestors is .Some((x, y)) {
+        let i = 0u64
+        while i < w.eph.input_ancestors.len() {
+            let target = w.eph.input_ancestors[i]
+            if !input_owner_live(w.authority, w.members, target) || w.eph.input_hover == .Some(target) {
+                let _ = w.eph.input_ancestors.try_remove(i)
+                continue
+            }
+            if !(w.eph.pointer is .Away) && w.routing.hover_path.contains(target) {
+                i += 1
+                continue
+            }
+            let rect = w.input_rect_for(target.owner.key) ?? ui.Rect.zero()
+            clear_pending_leave_for(mut w, target)
+            return .Some(start_probe(mut d, mut w, target.owner.key, .Ancestor { target, leaving: true },
+                make_pos_ev(.Leave, x, y, rect, meta.mods, meta.time_ns)))
+        }
+        d.check_ancestors = .None
+    }
+    while d.next_ancestor > 0 && d.next_ancestor < w.routing.hover_path.len() {
+        let target = w.routing.hover_path[d.next_ancestor]
+        d.next_ancestor += 1
+        if !input_owner_live(w.authority, w.members, target) { continue }
+        let .Some(rect) = w.input_rect_for(target.owner.key) else { continue }
+        let ev = make_pos_ev(.Move, w.eph.pointer_x, w.eph.pointer_y, rect, meta.mods, meta.time_ns)
+        return .Some(start_probe(mut d, mut w, target.owner.key, .Ancestor { target, leaving: false }, move ev))
+    }
+    if d.next_ancestor > 0 && w.routing.pointer_frozen { w.sync_pending_input_leave() }
+    d.next_ancestor = 0
+    .None
+}
+
+priv fn commit_ancestor<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
+    if d.ancestor_change is .Some((target, leaving)) {
+        d.ancestor_change = .None
+        if leaving {
+            let _ = w.eph.forget_ancestor(target)
+        } else if input_owner_live(w.authority, w.members, target) {
+            w.eph.track_ancestor(target)
+        }
     }
 }
 
@@ -2074,7 +2279,7 @@ priv fn start_next_leave_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) ->
             if !skip { commit_pending_leave(mut d, mut w) }
         }
     }
-    .None
+    next_ancestor_probe(mut d, mut w)
 }
 
 priv fn finish_or_continue_input<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
@@ -2124,11 +2329,12 @@ priv fn finish_or_continue_input<Msg: std.Clone>(mut d: InputDriver, mut w: ui.S
     finish_focus_or_pending(mut d, mut w)
 }
 
-priv fn update_hover_for_input<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, x: f32, y: f32, owner: ui.authority.Owner) {
+priv fn update_hover_for_input<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, x: f32, y: f32) {
     ui.clear_hover_only_paint(mut w)
     w.eph.pointer_x = x
     w.eph.pointer_y = y
-    let moved = w.eph.hover_to(ui.Id { bits: owner.key })
+    // A container can handle Move while the child keeps its own hover style.
+    let moved = w.eph.hover_to(ui.pick_hover_id(w, x, y))
     if moved {
         d.need = d.need.join(if ui.scene_reads_hover(w) {
             ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
@@ -2226,6 +2432,15 @@ fn apply_input_plan<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, move plan: ui
                     d.next_drag = next
                     .Draw
                 }
+                ui.InputAction.Caret { unit, right, shift } => {
+                    ui.begin_draft(mut w)
+                    w.draft.clear_simple_field_rollback()
+                    d.phase = .AfterCaretDraw
+                    d.caret_unit = unit
+                    d.caret_right = right
+                    d.caret_shift = shift
+                    .Draw
+                }
                 ui.InputAction.Tick { now_ns, rem } => {
                     let idx: u64 = 0u64
                     let left: u64 = rem
@@ -2271,9 +2486,10 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
                     return start_probe(mut d, mut w, p.target.owner.key, .DownLeft { grip, x, y }, make_pos_ev(.Down { button: .Left, clicks }, x, y, rect, meta.mods, meta.time_ns))
                 }
                 w.eph.input_clicks.reset()
+                leave_if_outside_hover(mut d, mut w)
                 let had_drag = w.eph.drag is .Some(_)
                 let plan = ui.input_begin(mut w, ev, d.input_serial)
-                arm_leave_if_drag_cleared(mut d, w, had_drag)
+                arm_leave_if_drag_cleared(mut d, mut w, had_drag)
                 return apply_input_plan(mut d, mut w, move plan)
             }
             if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
@@ -2286,20 +2502,25 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
             w.eph.input_clicks.reset()
             w.eph.pointer_x = x
             w.eph.pointer_y = y
+            reconcile_hover_no_drag_cancel(mut d, mut w)
+            if start_next_leave_probe(mut d, mut w) is .Some(lp) { return lp }
             .Done
         }
         ui.Input.Move { x, y } => {
-            if w.eph.drag is .None && w.pick(.Control, x, y) is .Some(p)
-                && is_member_input_handler(w.members, p.target.owner)
-                && w.input_rect_for(p.target.owner.key) is .Some(rect) {
-                let target = InputTarget { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch }
-                w.input_stashed = .Some(clone_input(ev))
-                let meta = d.input_meta
-                return start_probe(mut d, mut w, p.target.owner.key, .MoveHover { target, x, y }, make_pos_ev(.Move, x, y, rect, meta.mods, meta.time_ns))
+            if w.eph.drag is .None {
+                for i in 0..w.routing.hover_path.len() {
+                    let target = w.routing.hover_path[i]
+                    if !input_owner_live(w.authority, w.members, target) { continue }
+                    let .Some(rect) = w.input_rect_for(target.owner.key) else { continue }
+                    d.next_ancestor = i + 1
+                    w.input_stashed = .Some(clone_input(ev))
+                    let meta = d.input_meta
+                    return start_probe(mut d, mut w, target.owner.key, .MoveHover { target, x, y }, make_pos_ev(.Move, x, y, rect, meta.mods, meta.time_ns))
+                }
             }
             let had_drag = w.eph.drag is .Some(_)
             let plan = ui.input_begin(mut w, ev, d.input_serial)
-            arm_leave_if_drag_cleared(mut d, w, had_drag)
+            arm_leave_if_drag_cleared(mut d, mut w, had_drag)
             apply_input_plan(mut d, mut w, move plan)
         }
         ui.Input.Key { key, mods } => {
@@ -2350,8 +2571,13 @@ priv fn accept_input_down<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, grip: I
     let new_tgt = InputTarget { owner: grip.owner, window: grip.window, epoch: grip.epoch }
     let prev_h_opt = w.eph.input_hover
     if prev_h_opt is .Some(prev_h) && prev_h != new_tgt && input_owner_live(w.authority, w.members, prev_h) {
-        d.next_leave = .Some(prev_h)
+        if w.routing.hover_path.contains(prev_h) {
+            w.eph.track_ancestor(prev_h)
+        } else {
+            d.next_leave = .Some(prev_h)
+        }
     }
+    if w.eph.forget_ancestor(new_tgt) { d.promoted_ancestor = .Some(new_tgt) }
     w.eph.input_hover = .Some(new_tgt)
     w.input_pending_leave = .None
     let prev_drag = w.eph.drag
@@ -2375,7 +2601,7 @@ priv fn accept_input_down<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, grip: I
             w.input_pending_msg.clear()
             w.input_pending_msg.push(move msg)
             w.input_pending_grip = .Some(grip)
-            d.hover_undo = .WithGrip { expected: new_tgt, prev: prev_h_opt, leave_sent: !leave_queued, commit_grip_on_leave: false }
+            d.hover_undo = .WithGrip { expected: new_tgt, prev: prev_h_opt, leave_sent: false, commit_grip_on_leave: false }
             d.input_flags = d.input_flags | INP_PROV_GRIP
         }
         .None => if leave_queued {
@@ -2427,16 +2653,18 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
+    if ev is ui.Input.Key { .. } { w.key_handled = false }
     let pointer_lifted = w.eph.follow_pointer(ev, serial)
     if pointer_lifted && w.eph.hover_to(ui.Id.none()) {
         ui.clear_hover_only_paint(mut w)
         w.pending = w.pending.join(if ui.scene_reads_hover(w) { .Rebuild { cause: .Msg } } else { .Paint })
     }
-    if w.input_pending_leave is .Some(pl) && (w.eph.input_hover != .Some(pl) || !input_owner_live(w.authority, w.members, pl)) {
-        w.input_pending_leave = .None
+    if w.input_pending_leave is .Some(pl) && (!w.eph.tracks_input(pl) || !input_owner_live(w.authority, w.members, pl)) {
+        w.refresh_pending_input_leave()
     }
+    ui.clear_stale_drag_cleared_leave_target(mut w)
     let d = InputDriver { floor: w.cmd_pending.len(), input_serial: serial, input_meta: meta }
-    let has_any = w.has_input_handlers() || w.eph.input_grip is .Some(_) || w.eph.input_hover is .Some(_)
+    let has_any = !w.eph.input_ancestors.is_empty() || w.has_input_handlers() || w.eph.input_grip is .Some(_) || w.eph.input_hover is .Some(_)
         || w.eph.input_focused is .Some(_) || !(w.routing.displayed.inputs.is_empty())
         || w.routing.displayed.focused_input is .Some(_)
     if !has_any {
@@ -2462,6 +2690,8 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
     }
     match ev {
         ui.Input.Down { x, y } => {
+            w.capture_hover_path(x, y)
+            d.check_ancestors = .Some((x, y))
             if w.eph.input_grip is .Some(old) {
                 w.eph.input_grip = .None
                 if input_grip_live(w.authority, w.members, old) {
@@ -2506,18 +2736,12 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                 }
                 w.eph.input_grip = .None
             }
+            if w.eph.drag is .None {
+                w.capture_hover_path(x, y)
+                d.check_ancestors = .Some((x, y))
+            }
             if w.eph.drag is .None && w.eph.input_hover is .Some(prev) {
-                let cur_tgt: Option<InputTarget> = if w.pick(.Control, x, y) is .Some(cp)
-                    && is_member_input_handler(w.members, cp.target.owner) {
-                    .Some(InputTarget { owner: cp.target.owner, window: cp.target.window, epoch: cp.target.epoch })
-                } else {
-                    .None
-                }
-                let same = match cur_tgt {
-                    .Some(ct) => ct == prev
-                    .None => false
-                }
-                if !same {
+                if !w.routing.hover_path.contains(prev) {
                     w.eph.input_hover = .None
                     clear_pending_leave_for(mut w, prev)
                     if input_owner_live(w.authority, w.members, prev) {
@@ -2531,12 +2755,6 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                         let p = start_probe(mut d, mut w, prev.owner.key, .MoveLeave, make_pos_ev(.Leave, x, y, rect, meta.mods, meta.time_ns))
                         return (move d, move p)
                     }
-                } else {
-                    if w.routing.pointer_frozen {
-                        w.sync_pending_input_leave(pick_published_control(w, x, y))
-                    } else {
-                        clear_pending_leave_for(mut w, prev)
-                    }
                 }
             }
             let p = route_input_after_prefix(mut d, mut w, ev)
@@ -2547,6 +2765,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             return (move d, move p)
         }
         ui.Input.Up { x, y } => {
+            w.capture_hover_path(x, y)
             if w.eph.input_grip is .Some(ig) {
                 if serial != ig.serial { return (InputDriver { flags: DRV_SKIP }, .Done) }
                 if meta.button != ig.button {
@@ -2554,6 +2773,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                     return (InputDriver {}, .Done)
                 }
                 w.eph.input_grip = .None
+                d.check_ancestors = .Some((x, y))
                 w.eph.pointer_x = x
                 w.eph.pointer_y = y
                 if input_grip_live(w.authority, w.members, ig) {
@@ -2568,7 +2788,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                 if pointer_lifted && w.eph.drag is .None && w.eph.input_hover is .Some(ih) {
                     queue_input_leave(mut d, mut w, ih)
                 }
-                let moved = w.eph.hover_to(if w.eph.pointer is .Hovers && w.pick(.Control, x, y) is .Some(hp) { ui.Id { bits: hp.target.owner.key } } else { ui.Id.none() })
+                let moved = w.eph.hover_to(ui.pick_hover_id(w, x, y))
                 d.need = d.need.join(if moved && ui.scene_reads_hover(w) { .Rebuild { cause: .Msg } } else { .Paint })
                 if start_next_leave_probe(mut d, mut w) is .Some(lp) { return (move d, move lp) }
                 ui.input_finish(mut w, d.need)
@@ -2579,8 +2799,9 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                     w.eph.pointer_x = x
                     w.eph.pointer_y = y
                 }
-                if pointer_lifted && w.eph.drag is .None && w.eph.input_hover is .Some(ih) {
-                    queue_input_leave(mut d, mut w, ih)
+                if pointer_lifted && w.eph.drag is .None {
+                    d.check_ancestors = .Some((x, y))
+                    if w.eph.input_hover is .Some(ih) { queue_input_leave(mut d, mut w, ih) }
                     if start_next_leave_probe(mut d, mut w) is .Some(lp) { return (move d, move lp) }
                 }
                 ui.input_finish(mut w, .Idle)
@@ -2588,6 +2809,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             }
             let had_drag = w.eph.drag is .Some(_)
             let plan = ui.input_begin(mut w, ev, serial)
+            if pointer_lifted { d.check_ancestors = .Some((x, y)) }
             if pointer_lifted && w.eph.drag is .None && w.eph.input_hover is .Some(ih) {
                 if plan is .Skip {
                     if !w.quit {
@@ -2602,13 +2824,14 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                 }
                 queue_input_leave(mut d, mut w, ih)
             } else {
-                arm_leave_if_drag_cleared(mut d, w, had_drag)
+                arm_leave_if_drag_cleared(mut d, mut w, had_drag)
             }
             let p = apply_input_plan(mut d, mut w, move plan)
             return (move d, move p)
         }
         ui.Input.Cancel => {
             w.eph.input_clicks.reset()
+            d.check_ancestors = .Some((w.eph.pointer_x, w.eph.pointer_y))
             if w.eph.input_grip is .Some(ig) {
                 w.eph.input_grip = .None
                 if input_grip_live(w.authority, w.members, ig) {
@@ -2800,6 +3023,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
     match d.phase {
         .Done => .Done
         .AfterFieldEditDraw => {
+            if ui.retry_unpruned_probe(mut w) { return .Draw }
             match ui.finish_edit_field_draft(mut w) {
                 .Reply { msg } => {
                     d.flags = d.flags | DRV_EDITED | DRV_SKIP
@@ -2817,6 +3041,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             }
         }
         .AfterEditDraw => {
+            if ui.retry_unpruned_probe(mut w) { return .Draw }
             match ui.finish_edit_field_draft(mut w) {
                 .Reply { msg } => {
                     d.flags = d.flags | DRV_EDITED
@@ -2837,6 +3062,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             }
         }
         .AfterDragDraw => {
+            if ui.retry_unpruned_probe(mut w) { return .Draw }
             let (reply, consumed, req_key) = ui.finish_drag_draft(mut w)
             let was_start = (d.flags & DRV_DRAG_START) != 0u8
             d.flags = d.flags & (255u8 ^ DRV_DRAG_START)
@@ -2849,7 +3075,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                     w.eph.drag = .None
                 }
             }
-            arm_leave_if_drag_cleared(mut d, w, had_drag)
+            arm_leave_if_drag_cleared(mut d, mut w, had_drag)
             match move reply {
                 .Some(msg) => {
                     d.phase = .AfterDraw
@@ -2865,6 +3091,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             }
         }
         .AfterInputProbe => {
+            if ui.retry_unpruned_probe(mut w) { return .Draw }
             let role = d.probe_role
             d.probe_role = .None
             let (reply, reply_kind) = ui.finish_input_draft(mut w)
@@ -2900,11 +3127,15 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                     } else {
                         let st = std.mem.replace(mut w.input_stashed, .None)
                         if st is .Some(ev) {
+                            leave_if_outside_hover(mut d, mut w)
                             let had_drag = w.eph.drag is .Some(_)
                             let plan = ui.input_begin(mut w, ev, d.input_serial)
-                            arm_leave_if_drag_cleared(mut d, w, had_drag)
+                            arm_leave_if_drag_cleared(mut d, mut w, had_drag)
                             return apply_input_plan(mut d, mut w, move plan)
                         }
+                        w.eph.pointer_x = x
+                        w.eph.pointer_y = y
+                        reconcile_hover_no_drag_cancel(mut d, mut w)
                     }
                 }
                 .DownOther { grip, x, y } => {
@@ -2915,6 +3146,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                     } else {
                         w.eph.pointer_x = x
                         w.eph.pointer_y = y
+                        reconcile_hover_no_drag_cancel(mut d, mut w)
                     }
                 }
                 .MoveCaptured => {
@@ -2926,34 +3158,34 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                         return .On { msg: move msg }
                     }
                 }
+                .Ancestor { target, leaving } => {
+                    d.ancestor_change = .Some((target, leaving || reply_kind == INPUT_REPLY_NONE))
+                    if reply is .Some(msg) {
+                        d.phase = .AfterDraw
+                        return .On { msg: move msg }
+                    }
+                    commit_ancestor(mut d, mut w)
+                }
                 .MoveHover { target, x, y } => {
                     let prev_h = w.eph.input_hover
+                    if reply_kind != INPUT_REPLY_NONE {
+                        if prev_h is .Some(prev) && prev != target { w.eph.track_ancestor(prev) }
+                        if w.eph.forget_ancestor(target) { d.promoted_ancestor = .Some(target) }
+                        w.eph.input_hover = .Some(target)
+                        w.input_pending_leave = .None
+                    } else if prev_h == .Some(target) {
+                        w.eph.input_hover = .None
+                        w.input_pending_leave = .None
+                    }
                     if handled {
                         w.input_stashed = .None
-                        w.eph.input_hover = .Some(target)
-                        if w.routing.pointer_frozen {
-                            w.sync_pending_input_leave(pick_published_control(w, x, y))
-                        } else {
-                            w.input_pending_leave = .None
-                        }
-                        update_hover_for_input(mut d, mut w, x, y, target.owner)
+                        update_hover_for_input(mut d, mut w, x, y)
                         if reply is .Some(msg) {
                             d.hover_undo = .Hover { target, prev: prev_h }
                             d.phase = .AfterDraw
                             return .On { msg: move msg }
                         }
                     } else {
-                        if reply_kind != INPUT_REPLY_NONE {
-                            w.eph.input_hover = .Some(target)
-                            if w.routing.pointer_frozen {
-                                w.sync_pending_input_leave(pick_published_control(w, x, y))
-                            } else {
-                                w.input_pending_leave = .None
-                            }
-                        } else if w.eph.input_hover == .Some(target) {
-                            w.eph.input_hover = .None
-                            w.input_pending_leave = .None
-                        }
                         let st = std.mem.replace(mut w.input_stashed, .None)
                         if st is .Some(ev) {
                             let plan = ui.input_begin(mut w, ev, d.input_serial)
@@ -2963,7 +3195,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                 }
                 .UpCaptured { target, button, started_on_top, x, y } => {
                     let top_pick = w.pick(.Control, x, y)
-                    let hover_id = if w.eph.pointer is .Hovers && top_pick is .Some(hp) { ui.Id { bits: hp.target.owner.key } } else { ui.Id.none() }
+                    let hover_id = if top_pick is .Some(hp) { ui.pointer_hover_id(w, ui.Id { bits: hp.target.owner.key }) } else { ui.Id.none() }
                     if w.eph.hover_to(hover_id) {
                         d.need = d.need.join(if ui.scene_reads_hover(w) {
                             ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
@@ -2971,15 +3203,11 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                             ui.engine.FrameKind.Paint
                         })
                     }
-                    let top_is_target = top_pick is .Some(hp)
-                        && hp.target.owner == target.owner
-                        && hp.target.window == target.window
-                        && hp.target.epoch == target.epoch
-                        && is_member_input_handler(w.members, target.owner)
+                    let inside = w.routing.hover_path.contains(target)
                     let still_over_now = if button is .Left || started_on_top {
-                        top_is_target
+                        inside
                     } else {
-                        top_is_target || (w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((hp, _, _))
+                        inside || (w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((hp, _, _))
                             && hp.target.owner == target.owner
                             && hp.target.window == target.window
                             && hp.target.epoch == target.epoch)
@@ -2988,11 +3216,11 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                     if w.eph.input_hover == .Some(target) {
                         if !still_over {
                             queue_input_leave(mut d, mut w, target)
-                        } else if !(button is .Left) && !started_on_top && !top_is_target {
+                        } else if !(button is .Left) && !started_on_top && !inside {
                             w.eph.input_hover = .None
                             clear_pending_leave_for(mut w, target)
                         } else if w.routing.pointer_frozen {
-                            w.sync_pending_input_leave(pick_published_control(w, x, y))
+                            w.sync_pending_input_leave()
                         }
                     }
                     if reply is .Some(msg) {
@@ -3019,6 +3247,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                 }
                 .Key => {
                     if handled {
+                        w.key_handled = true
                         w.input_stashed = .None
                         let reveal = w.eph.pointer_focus
                         w.eph.pointer_focus = false
@@ -3082,6 +3311,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             .Done
         }
         .AfterCommitDraw => {
+            if ui.retry_unpruned_probe(mut w) { return .Draw }
             match ui.finish_edit_field_draft(mut w) {
                 .Reply { msg } => {
                     d.flags = d.flags | DRV_EDITED
@@ -3105,7 +3335,10 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
         }
         .AfterDraw => {
             d.flags = d.flags & (255u8 ^ DRV_KEEP_EDIT)
+            let had_drag = w.eph.drag is .Some(_)
             ui.finish_refresh_live(mut w)
+            arm_leave_if_drag_cleared(mut d, mut w, had_drag)
+            commit_ancestor(mut d, mut w)
             if (d.input_flags & INP_PROV_FOCUS_COMMIT) != 0u8 {
                 d.input_flags = d.input_flags & (255u8 ^ (INP_PROV_FOCUS_SET | INP_PROV_FOCUS_COMMIT))
                 d.prev_input_focused = .None
@@ -3148,7 +3381,9 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             .Done
         }
         .AfterUpDraw => {
+            let had_drag = w.eph.drag is .Some(_)
             ui.finish_refresh_live(mut w)
+            arm_leave_if_drag_cleared(mut d, mut w, had_drag)
             if ui.pop_next_send(mut w, d.floor) is .Some(next) {
                 return .On { msg: move next }
             }
@@ -3161,7 +3396,9 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             .Done
         }
         .AfterTickDraw => {
+            let had_drag = w.eph.drag is .Some(_)
             ui.finish_refresh_live(mut w)
+            arm_leave_if_drag_cleared(mut d, mut w, had_drag)
             if ui.pop_next_send(mut w, d.floor) is .Some(next) {
                 return .On { msg: move next }
             }
@@ -3182,6 +3419,17 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                     .Done
                 }
             }
+        }
+        .AfterCaretDraw => {
+            let had_drag = w.eph.drag is .Some(_)
+            ui.finish_refresh_live(mut w)
+            arm_leave_if_drag_cleared(mut d, mut w, had_drag)
+            let cn = ui.engine.step_caret_key(mut w, d.caret_unit, d.caret_right, d.caret_shift)
+            d.need = d.need.join(cn)
+            if finish_or_continue_input(mut d, mut w) is .Some(p) { return p }
+            d.phase = .Done
+            ui.input_finish(mut w, d.need)
+            .Done
         }
     }
 }
@@ -3341,10 +3589,11 @@ fn begin_edit_refresh<Msg>(mut w: Scene<Msg>) {
 /// ignored, consumed without emitting a message, or answered with a message.
 fn finish_edit_field_draft<Msg>(mut w: Scene<Msg>) -> ui.engine.EditDraft<Msg> {
     w.draft.finish_build()
+    w.last_probe_nodes = w.draft.decl.len()
     let consumed = w.draft.request_consumed
     w.draft.request_consumed = false
     w.draft.request = .None
-    w.draft.is_probe = false
+    w.draft.end_probe()
     let reply = move w.draft.reply
     w.draft.reply = .None
     w.draft.disarm_simple_fields()
@@ -3538,6 +3787,7 @@ enum InputAction<Msg> {
     Commit { pending: ui.engine.PendingField, had: bool }
     Drag { key: u64, event: ui.DragEvent, next: Option<ui.engine.DragGrip> = .None }
     Tick { now_ns: u64, rem: u64 }
+    Caret { unit: ui.CaretUnit, right: bool, shift: bool }
 }
 
 @budget(max_heap_allocs: 0)
@@ -3557,6 +3807,18 @@ priv fn field_action<Msg>(move pending: Option<ui.engine.PendingField>) -> Input
         .Some(p) => InputAction.Edit { pending: move p }
         .None => InputAction.Done
     }
+}
+
+priv fn caret_action<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bool, shift: bool) -> (ui.engine.FrameKind, InputAction<Msg>) {
+    let stale = w.pending is .Rebuild { cause } && !(cause is .Motion)
+    if stale && !w.staged && w.latch.routes().stamp.rev == w.routing.revision {
+        if w.eph.caret is .Some(value)
+            && !(w.authority.right(value.field.bits) is .Some(_) && w.field_route(value.field) is .None)
+            && ui.engine.current_span(w, value.field) is .Some(_) {
+            return (.Idle, .Caret { unit, right: go_right, shift })
+        }
+    }
+    (ui.engine.step_caret_key(mut w, unit, go_right, shift), .Done)
 }
 
 /// Editing chords decode once through `ui.edit_key`, the table `TextField.key` reads too: arrows
@@ -3601,7 +3863,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
         }
         ui.KeyIn.Up | ui.KeyIn.Down => {
             if !std.os.macos() || ui.engine.focused_single_field(w) is .None { return (.Idle, .Done) }
-            (ui.engine.step_caret_key(mut w, .Line, key is ui.KeyIn.Down, mods.shift), .Done)
+            caret_action(mut w, .Line, key is ui.KeyIn.Down, mods.shift)
         }
         ui.KeyIn.Escape => (ui.engine.collapse_field_selection(mut w), .Done)
         _ => (ui.engine.FrameKind.Idle, .Done)
@@ -3611,14 +3873,15 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
 /// Applies one decoded editing chord to the focused single-line field. Clipboard, history and
 /// deletion need an editable field; caret moves also walk a read-only field's caret.
 priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.FrameKind, InputAction<Msg>) {
-    if edit is ui.EditKey.Move { unit, right, extend } { return (ui.engine.step_caret_key(mut w, unit, right, extend), .Done) }
+    if edit is ui.EditKey.Move { unit, right, extend } { return caret_action(mut w, unit, right, extend) }
     let .Some(f) = ui.engine.focused_single_field(w) else {
         // Backspace with no editable field keeps its old meaning: step the caret left.
         let back = match edit {
             ui.EditKey.Delete { unit, right } => unit is .Grapheme && !right
             _ => false
         }
-        return (if back { ui.engine.step_caret_key(mut w, .Grapheme, false, false) } else { .Idle }, .Done)
+        if back { return caret_action(mut w, .Grapheme, false, false) }
+        return (.Idle, .Done)
     }
     let field = f.id
     let pending: Option<ui.engine.PendingField> = match edit {
@@ -3792,8 +4055,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             }
             w.eph.pointer_x = x
             w.eph.pointer_y = y
-            let id = if w.pick(.Control, x, y) is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
-            let moved = w.eph.hover_to(id)
+            let moved = w.eph.hover_to(pick_hover_id(w, x, y))
             let hover_need = if moved && scene_reads_hover(w) {
                 ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
             } else {
@@ -3903,6 +4165,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             } else {
                 own_key(mut w, key, mods)
             }
+            w.key_handled = !(kn is .Idle && act is .Done)
             (kn.join(paint_if(reveal)), move act)
         }
         ui.Input.Preedit { text, cursor_start, cursor_end } => {
@@ -3968,7 +4231,7 @@ fn input_finish<Msg>(mut w: Scene<Msg>, need: ui.engine.FrameKind) {
     w.host_clip = .Local
     w.draft.input_request = .None
     w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
-    w.draft.is_probe = false
+    w.draft.end_probe()
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None

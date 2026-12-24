@@ -60,7 +60,7 @@ pub struct Window {
 
 priv fn new_window_shell(move core: ui.engine.ShellCore, mode: ui.SurfaceMode, caps: ui.Capabilities) -> ui.Window {
     let handle = core.host_handle()
-    let live_box = if handle == 0u64 { 0u64 } else { std.hot.box_new<Vec<LiveRelayoutBox>>(Vec.with_capacity<LiveRelayoutBox>(1u64)) }
+    let live_box = if handle == 0u64 || mode is ui.SurfaceMode.Headless { 0u64 } else { std.hot.box_new<Vec<LiveRelayoutBox>>(Vec.with_capacity<LiveRelayoutBox>(1u64)) }
     ui.Window {
         core: move core
         mode
@@ -91,6 +91,16 @@ pub fn Window.headless_with(theme: ui.tokens.Theme, mode: ui.SurfaceMode, caps: 
     new_window_shell(ui.engine.ShellCore.new(0u64, theme), mode, caps)
 }
 
+// The Linux host can fall back from Wayland to X11, or open a headless
+// surface in an X11 session. Resolve positioning on the actual window.
+priv fn window_capabilities(handle: u64) -> ui.Capabilities needs { ui.WindowHost } {
+    let caps = ui.host_capabilities()
+    if std.os.target_os() != 0u8 || handle == 0u64 { return caps }
+    let xy: [f32; 2] = [0.0, 0.0]
+    if ui.WindowHost.panel_origin(handle, mut xy) == 1u64 { caps.with_cap(.PanelOrigin) }
+    else { caps.without_cap(.PanelOrigin) }
+}
+
 /// Opens a native or offscreen surface configured by `mode` (`!sh.is_open()` on failure / capacity full).
 pub fn Window.open(w: f32, h: f32, title: str, theme: ui.tokens.Theme, mode: ui.SurfaceMode) -> ui.Window needs { ui.WindowHost } {
     let (raw_min_w, raw_min_h) = mode.min_size_pt()
@@ -102,10 +112,9 @@ pub fn Window.open(w: f32, h: f32, title: str, theme: ui.tokens.Theme, mode: ui.
     let defer_show = has_min && !mode.starts_hidden() && !(mode is ui.SurfaceMode.Headless)
     let raw_bits = mode.open_bits() | (if defer_show { ui.WINDOW_START_HIDDEN } else { 0u64 })
     let bytes = ui.engine.shell_bytes(title)
-    let caps = ui.host_capabilities()
     let core = ui.engine.ShellCore.open_host(open_w, open_h, bytes.view_of(), raw_bits, theme)
     let handle = core.host_handle()
-    let sh = new_window_shell(move core, mode, caps)
+    let sh = new_window_shell(move core, mode, window_capabilities(handle))
     if handle != 0u64 && has_min {
         let _ = sh.set_min_size(min_w, min_h)
     }
@@ -121,7 +130,8 @@ pub fn Window.open(w: f32, h: f32, title: str, theme: ui.tokens.Theme, mode: ui.
 /// `Window.font` setup on adopt.
 pub fn Window.adopt(handle: u64, theme: ui.tokens.Theme, mode: ui.SurfaceMode) -> ui.Window needs { ui.WindowHost } {
     let core = ui.engine.ShellCore.adopt_host(handle, theme)
-    let sh = new_window_shell(move core, mode, ui.host_capabilities())
+    let caps = window_capabilities(core.host_handle())
+    let sh = new_window_shell(move core, mode, caps)
     if sh.is_open() {
         let _ = sh.set_theme(theme)
         let (raw_min_w, raw_min_h) = mode.min_size_pt()
@@ -234,11 +244,11 @@ pub struct FdWake { priv handle: u64 }
 /// When `fd` becomes readable, the watcher disarms itself until `FdWake.rearm` is called; if
 /// `event_kind != 0`, the host posts a `HostEvent` with `kind = event_kind` and `a = fd`,
 /// otherwise it wakes `poll` without enqueueing an event. Returns `None` on a closed or hostless
-/// `Window.headless()` shell (open native `SurfaceMode.Headless` shells on macOS are supported),
+/// `Window.headless()` shell (open native `SurfaceMode.Headless` shells on Linux and macOS are supported),
 /// when `fd < 0` or closed/invalid, when the per-process watch table (256) is full, or when the
-/// host does not support FD watches (e.g. Linux/Windows). `Window.close` does not cancel active
+/// host does not support FD watches (e.g. Windows). `Window.close` does not cancel active
 /// watches; call `FdWake.close` explicitly (even after closing the window) to release the slot
-/// and duplicated descriptor.
+/// and duplicated descriptor. Adopting the host resets its watches.
 @budget(max_heap_allocs: 0)
 pub fn Window.watch_fd(sh: ui.Window, fd: i32, event_kind: u32 = 0u32) -> Option<ui.FdWake> needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 || fd < 0i32 { return Option<ui.FdWake>.None }
@@ -427,6 +437,8 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
         } else {
             ui.engine.place_host(st.decl, st.vw, st.vh, st.sh, mut st.laid)
         }
+        // `scroll_clock` carries a change to the next `Scene.step`, which repaints and picks hover.
+        let _ = st.eph.fit_scrolls(st.decl, st.laid, st.now_ns)
         st.ran.push(ui.engine.Phase.Layout)
     }
     swap_shown(mut st)
@@ -469,6 +481,7 @@ priv fn can_live_relayout<Msg>(sh: ui.Window, w: ui.Scene<Msg>) -> bool {
 /// and `draw` did not depend on viewport dimensions or host any `View.surface` slots.
 /// Callers that manage `Cmds.after` through the poll timeout (such as `ui.app.Runner`) pass
 /// `wake_timers = false` so live resize does not re-arm the display link for future timers.
+/// For `SurfaceMode.Headless`, the `live_box` is allocated for the duration of the call and destroyed before returning so the window stays free of thread-pinned state when idle.
 pub fn Window.poll_window<Msg>(
     mut sh: ui.Window,
     wait_ms: u64,
@@ -490,6 +503,7 @@ pub fn Window.poll_window<Msg>(
     }
     let _ = text
     let has_later = w.later.len() > 0u64
+    let drop_box = sh.mode is ui.SurfaceMode.Headless
     if sh.live_box == 0u64 {
         sh.live_box = std.hot.box_new<Vec<LiveRelayoutBox>>(Vec.with_capacity<LiveRelayoutBox>(1u64))
     }
@@ -536,9 +550,15 @@ pub fn Window.poll_window<Msg>(
         box_id,
     )
 
-    let boxes: Vec<LiveRelayoutBox> = std.hot.box_take<Vec<LiveRelayoutBox>>(box_id)
+    let boxes: Vec<LiveRelayoutBox> = if drop_box {
+        std.hot.box_into_inner<Vec<LiveRelayoutBox>>(box_id)
+    } else {
+        std.hot.box_take<Vec<LiveRelayoutBox>>(box_id)
+    }
     let parked = pop_live_box(mut boxes)
-    std.hot.box_put<Vec<LiveRelayoutBox>>(box_id, move boxes)
+    if !drop_box {
+        std.hot.box_put<Vec<LiveRelayoutBox>>(box_id, move boxes)
+    }
     if move parked is .Some(done) {
         let LiveRelayoutBox {
             sh: out_sh,
@@ -568,6 +588,7 @@ pub fn Window.poll_window<Msg>(
             fullscreen: out_fs,
         } = move done
         sh = move out_sh
+        if drop_box { sh.live_box = 0u64 }
         w.slab.v.decl = move out_decl
         w.slab.laid = move out_laid
         w.slab.sizes = move out_sizes
@@ -619,13 +640,14 @@ pub fn LiveRelayoutPool.box_id(p: ui.LiveRelayoutPool) -> u64 { p.box_id }
 /// Drops the underlying hot box and cached spares. Idempotent. Callers must unpark every
 /// parked window via `unpark_last` before calling `close()`; closing a non-empty pool discards
 /// parked entries without calling `Window.close()` on their host handles.
+/// If the hot box is owned by another thread, `box_id` remains non-zero so `close()` can be retried on the owning thread.
 @budget(max_heap_allocs: 0)
 pub fn LiveRelayoutPool.close(mut p: ui.LiveRelayoutPool) {
-    p.spares.clear()
     if p.box_id != 0u64 {
-        std.hot.box_drop<Vec<LiveRelayoutBox>>(p.box_id)
+        if !std.hot.try_box_drop<Vec<LiveRelayoutBox>>(p.box_id) { return }
         p.box_id = 0u64
     }
+    p.spares.clear()
 }
 
 /// Builds a cold placeholder box (headless window with an empty framebuffer and a zero-capacity
@@ -880,10 +902,12 @@ pub fn Window.font(mut sh: ui.Window, face: u8, spec: str, weight: u8) -> bool n
 }
 
 /// Configures comma-separated OpenType features (e.g. `calt,liga,-dlig,ss01=1`) on `face`;
-/// passing an empty string clears overrides. Features persist across successful `Window.font`
-/// rebinds of the same slot, are cleared when `Window.font` fails (resetting the slot to the
-/// system face), and persist across `Window.adopt` (pass `""` to clear). Returns `false` when
-/// unsupported or invalid.
+/// passing an empty string clears overrides. Accepts system face slots `0..=6` and user slots
+/// `16..=255` (rejecting reserved `7..=15`), up to `4096` bytes with no embedded NUL, at most `64`
+/// entries, and values in `0..=65535`. Features persist across successful `Window.font` rebinds of
+/// the same slot, are cleared when `Window.font` fails (resetting the slot to the system face),
+/// and persist across `Window.adopt` (pass `""` to clear). Returns `false` on an invalid/closed
+/// host, rejected slot/syntax/limit, or when unsupported (e.g. Linux/Windows).
 pub fn Window.font_features(mut sh: ui.Window, face: u8, features: str) -> bool needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 { return false }
     let bytes = ui.engine.shell_bytes(features)
@@ -913,17 +937,20 @@ pub fn Window.upload_image(mut sh: ui.Window, rgba: [u8], w: u64, h: u64) -> ui.
     sh.replace_image(ui.ImageId.none(), rgba, w, h)
 }
 
-/// Replaces image `id` (or allocates a new one when `id.is_none()`).
+/// Replaces an uploaded image or allocates one when `id.is_none()`.
+/// Returns `ImageId.none()` for external slots. Use `Window.upload_external` for those.
 pub fn Window.replace_image(mut sh: ui.Window, id: ui.ImageId, rgba: [u8], w: u64, h: u64) -> ui.ImageId needs { ui.WindowHost } {
-    if sh.core.host_handle() == 0u64 { ui.ImageId.none() } else {
-        ui.ImageId { raw: ui.WindowHost.image(sh.core.host_handle(), id.raw.to_u64(), rgba, w, h).to_u32() }
-    }
+    let host = sh.core.host_handle()
+    if host == 0 || id.is_external() { return ui.ImageId.none() }
+    ui.ImageId { raw: ui.WindowHost.image(host, id.raw.to_u64(), rgba, w, h).to_u32() }
 }
 
-/// Frees uploaded image `id`.
+/// Frees an uploaded image. Ignores external slots; use `Window.clear_external` to unbind one.
 @budget(max_heap_allocs: 0)
 pub fn Window.release_image(mut sh: ui.Window, id: ui.ImageId) needs { ui.WindowHost } {
-    if sh.core.host_handle() != 0u64 && !id.is_none() { let _ = ui.WindowHost.release_image(sh.core.host_handle(), id.raw.to_u64()) }
+    let host = sh.core.host_handle()
+    if host == 0 || id.is_none() || id.is_external() { return }
+    let _ = ui.WindowHost.release_image(host, id.raw.to_u64())
 }
 
 /// Captures the latest presented or offscreen-rendered frame to `path` as a PNG.
@@ -1352,6 +1379,7 @@ fn Window.needs_active_disarm(sh: ui.Window, active: bool) -> bool {
 /// Closes the native window if open. When the host rejects close (for example
 /// `ui.engine.CLOSE_WRONG_THREAD`), `is_open()` remains `true` and live frame state,
 /// `live_box`, staged accessibility updates, overlay hits, and cursor stay intact for retry.
+/// `SurfaceMode.Headless` windows retain no `live_box` outside `Window.poll_window` and close safely after external serialization.
 @budget(max_heap_allocs: 0)
 pub fn Window.close(mut sh: ui.Window) needs { ui.WindowHost } {
     if sh.core.close_host() || !sh.core.is_open() {

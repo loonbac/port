@@ -330,6 +330,7 @@ extern void ui_metal_test_set_offscreen_size(UiMetal *, uint32_t pw, uint32_t ph
 extern bool ui_metal_test_atlas_state(UiMetal *, uint32_t *out_usage, uint32_t *out_storage, bool *out_needs_clear, uint64_t *out_nonzero);
 extern bool ui_metal_test_cached_frame_probe(UiMetal *, double *out_trunc_w);
 extern uint32_t ui_metal_test_size_milli(float size_pt);
+extern bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap);
 extern bool ui_metal_test_tabular_colon(UiMetal *m, float size_pt, float *colon_center, float *zero_center);
 extern uint32_t ui_metal_test_overlay_state(UiMetal *m);
 
@@ -381,7 +382,7 @@ static bool verify_shader_startup(void) {
     // Replaying the last submission with the source-compiled shader must match
     // the embedded library. Then an actual edit must change the replay.
     ok = ok && ui_metal_reload_shaders_from_source(m, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, sizeof(diag)) &&
-        ui_metal_test_pipeline_count(m) == 8 &&
+        ui_metal_test_pipeline_count(m) == 9 &&
         ui_metal_read_pixels(m, &after[0][0][0], sizeof(after)) == sizeof(after) &&
         memcmp(before, after, sizeof(before)) == 0;
     NSString *green = [NSString stringWithFormat:@"#define quad_fs old_quad_fs\n%s\n#undef quad_fs\n"
@@ -899,6 +900,25 @@ static bool verify_exact_size(void) {
            ui_metal_test_size_milli(-1.0f) == 0u;
 }
 
+static bool verify_system_mono(void) {
+    UiMetal *m = ui_metal_create(NULL, 64, 32, 1, true);
+    if (!m) return false;
+    char name[128] = { 0 };
+    bool named = ui_metal_test_mono_postscript_name(m, 14.0f, name, sizeof(name));
+    const uint8_t narrow[] = "iiii", wide[] = "WWWW";
+    const uint8_t modifiers[] = "\xE2\x87\xA7\xE2\x8F\x8E";
+    float wi = ui_metal_measure_text(m, narrow, sizeof(narrow) - 1u, 14.0f, 4u, NULL, 0);
+    float ww = ui_metal_measure_text(m, wide, sizeof(wide) - 1u, 14.0f, 4u, NULL, 0);
+    float wm = ui_metal_measure_text(m, modifiers, sizeof(modifiers) - 1u, 14.0f, 4u, NULL, 0);
+    bool sf_mono = named && (strcmp(name, ".AppleSystemUIFontMonospaced-Regular") == 0 || strcmp(name, "SFMono-Regular") == 0);
+    bool ok = sf_mono &&
+              isfinite(wi) && wi > 0.0f && fabsf(wi - ww) <= 0.01f &&
+              isfinite(wm) && wm > 0.0f && fabsf(wm * 2.0f - wi) <= 0.01f;
+    if (!ok) fprintf(stderr, "system_mono failed: name=%s iiii=%f WWWW=%f modifiers=%f\n", name, wi, ww, wm);
+    ui_metal_destroy(m);
+    return ok;
+}
+
 static bool verify_tabular_colon(void) {
     UiMetal *m = ui_metal_create(NULL, 64, 64, 1, true);
     if (!m) return false;
@@ -1298,6 +1318,148 @@ static bool verify_instance_growth(void) {
     free(ss);
     ui_metal_destroy(m);
     return ok && front > 10 && front == back;
+}
+
+// Color emoji in TextRun render through the BGRA8 color-glyph atlas and dedicated oversized BGRA8
+// textures with their own hues regardless of TextRun.rgba RGB, scale opacity with TextRun.rgba[3],
+// and hit glyph_map with zero new uploads on steady frames and recolors.
+static bool verify_color_emoji(void) {
+    enum { W = 320, H = 140, PW = W * 2, PH = H * 2, N = PW * PH * 4 };
+    uint8_t *px_white = (uint8_t *)calloc(N, 1u);
+    uint8_t *px_orange = (uint8_t *)calloc(N, 1u);
+    uint8_t *px_green = (uint8_t *)calloc(N, 1u);
+    uint8_t *px_half = (uint8_t *)calloc(N, 1u);
+    UiMetal *m = ui_metal_create(NULL, W, H, 2.0f, true);
+    bool ok = px_white && px_orange && px_green && px_half && m;
+    if (!ok) goto done;
+
+    static const char s[] = "orange 😀 👍🏽 🇫🇷 🍎 text";
+    const uint32_t slen = (uint32_t)(sizeof(s) - 1u);
+    TextRun tr = run(10.0f, 16.0f, 300.0f, 32.0f, 0u, slen, 15u, 0u);
+
+    // 1. White text: builds PIPE_GLYPH + PIPE_GLYPH_COLOR (plus startup PIPE_QUAD = 3).
+    ok = ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, px_white, N) == N &&
+         ui_metal_test_pipeline_count(m) == 3;
+    uint64_t up1 = ui_metal_test_glyph_uploads(m);
+    ok = ok && up1 >= 14u;
+
+    // 2. Second identical frame hits glyph_map with 0 new uploads.
+    ok = ok &&
+         ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_test_glyph_uploads(m) == up1;
+
+    // 3. Recolor the run to orange (#ff8800) and green (#00dc40): 0 new uploads, ASCII changes hue, emoji stay intact.
+    tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 255u;
+    ok = ok &&
+         ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, px_orange, N) == N &&
+         ui_metal_test_glyph_uploads(m) == up1;
+
+    tr.rgba[0] = 0u; tr.rgba[1] = 220u; tr.rgba[2] = 64u; tr.rgba[3] = 255u;
+    ok = ok &&
+         ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, px_green, N) == N &&
+         ui_metal_test_glyph_uploads(m) == up1;
+
+    // 4. Half-opacity run (rgba[3] = 128): 0 new uploads, scales emoji alpha linearly.
+    tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 128u;
+    ok = ok &&
+         ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, px_half, N) == N &&
+         ui_metal_test_glyph_uploads(m) == up1;
+
+    if (ok) {
+        // Pixel X bands at 2x: [16, 116) = "orange", [122, 318) = "😀 👍🏽 🇫🇷 🍎", [322, 420) = "text".
+        size_t white_l = 0, orange_l = 0, green_l = 0;
+        size_t white_r = 0, orange_r = 0, green_r = 0;
+        size_t high_chroma = 0, yellow_px = 0, blue_px = 0, red_px = 0;
+        size_t opaque_emoji = 0, half_chroma = 0;
+        bool emoji_rgb_invariant = true;
+        bool emoji_alpha_scaled = true;
+
+        for (uint32_t y = 20u; y < 104u; y++) {
+            for (uint32_t x = 16u; x < 420u; x++) {
+                const uint8_t *pw = px_white + ((size_t)y * PW + x) * 4u;
+                const uint8_t *po = px_orange + ((size_t)y * PW + x) * 4u;
+                const uint8_t *pg = px_green + ((size_t)y * PW + x) * 4u;
+                const uint8_t *ph = px_half + ((size_t)y * PW + x) * 4u;
+                if (x < 116u || x >= 322u) {
+                    bool left = x < 116u;
+                    if (pw[3] > 80u && abs((int)pw[2] - (int)pw[1]) <= 2 && abs((int)pw[1] - (int)pw[0]) <= 2) {
+                        if (left) white_l++; else white_r++;
+                    }
+                    if (po[2] > 140u && po[1] > 50u && po[0] < 16u) {
+                        if (left) orange_l++; else orange_r++;
+                    }
+                    if (pg[1] > 140u && pg[2] < 24u && pg[0] < 110u) {
+                        if (left) green_l++; else green_r++;
+                    }
+                } else if (x >= 122u && x < 318u) {
+                    if (memcmp(pw, po, 4u) != 0 || memcmp(pw, pg, 4u) != 0) emoji_rgb_invariant = false;
+                    int b = pw[0], g = pw[1], r = pw[2], a = pw[3];
+                    int hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    int lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    if (a > 128 && hi - lo > 40) high_chroma++;
+                    if (a > 180 && r > 180 && g > 140 && b < 90) yellow_px++;
+                    if (a > 180 && b > 130 && b > r + 40) blue_px++;
+                    if (a > 180 && r > 160 && r > g + 50 && r > b + 50) red_px++;
+                    if (a == 255) {
+                        opaque_emoji++;
+                        if (ph[3] < 127u || ph[3] > 129u) emoji_alpha_scaled = false;
+                    }
+                    if (abs((int)ph[3] * 255 - a * 128) > 510) emoji_alpha_scaled = false;
+                    int hhi = ph[2] > ph[1] ? (ph[2] > ph[0] ? ph[2] : ph[0]) : (ph[1] > ph[0] ? ph[1] : ph[0]);
+                    int hlo = ph[2] < ph[1] ? (ph[2] < ph[0] ? ph[2] : ph[0]) : (ph[1] < ph[0] ? ph[1] : ph[0]);
+                    if (ph[3] > 64u && hhi - hlo > 25) half_chroma++;
+                }
+            }
+        }
+        if (!(white_l > 80u && orange_l > 80u && green_l > 80u &&
+              white_r > 40u && orange_r > 40u && green_r > 40u &&
+              emoji_rgb_invariant && high_chroma > 300u &&
+              yellow_px > 40u && blue_px > 25u && red_px > 40u &&
+              opaque_emoji > 200u && emoji_alpha_scaled && half_chroma > 200u)) {
+            fprintf(stderr,
+                "verify_color_emoji failed: wl=%zu/%zu/%zu wr=%zu/%zu/%zu inv=%d chroma=%zu y=%zu b=%zu r=%zu op=%zu ascale=%d hchroma=%zu\n",
+                white_l, orange_l, green_l, white_r, orange_r, green_r,
+                emoji_rgb_invariant, high_chroma, yellow_px, blue_px, red_px,
+                opaque_emoji, emoji_alpha_scaled, half_chroma);
+            ok = false;
+        }
+    }
+
+    // 5. Oversized color emoji (>124 px at 2x) exercises the dedicated BGRA8 large_glyph_tex path.
+    if (ok) {
+        static const char flag_s[] = "🇫🇷";
+        TextRun big = run(12.0f, 8.0f, 240.0f, 124.0f, 0u, (uint32_t)(sizeof(flag_s) - 1u), 96u, 0u);
+        big.rgba[0] = 0u; big.rgba[1] = 220u; big.rgba[2] = 64u; big.rgba[3] = 255u;
+        ok = ui_metal_render(m, NULL, 0, &big, 1, (const uint8_t *)flag_s, sizeof(flag_s) - 1u, NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_read_pixels(m, px_green, N) == N &&
+             ui_metal_test_large_glyph_count(m) == 1u;
+        uint64_t up_big = ui_metal_test_glyph_uploads(m);
+        ok = ok && up_big == up1 + 1u &&
+             ui_metal_render(m, NULL, 0, &big, 1, (const uint8_t *)flag_s, sizeof(flag_s) - 1u, NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_test_glyph_uploads(m) == up_big;
+        size_t big_blue = 0, big_red = 0;
+        for (size_t i = 0; ok && i < (size_t)N; i += 4u) {
+            int b = px_green[i], g = px_green[i + 1u], r = px_green[i + 2u], a = px_green[i + 3u];
+            if (a > 200 && b > 140 && b > r + 40) big_blue++;
+            if (a > 200 && r > 160 && r > g + 50 && r > b + 50) big_red++;
+        }
+        if (ok && !(big_blue > 500u && big_red > 500u)) {
+            fprintf(stderr, "verify_color_emoji oversized failed: blue=%zu red=%zu\n", big_blue, big_red);
+            ok = false;
+        }
+    }
+
+done:
+    ui_metal_destroy(m);
+    free(px_half);
+    free(px_green);
+    free(px_orange);
+    free(px_white);
+    return ok;
 }
 
 static void count_post_pass(
@@ -4124,7 +4286,8 @@ int main(int argc, char **argv) {
         @autoreleasepool {
             bool shaders = verify_shader_startup() && verify_shader_fixes();
             bool growth = verify_instance_growth();
-            printf("metallib_reload=%s instance_growth=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED");
+            bool system_mono = verify_system_mono();
+            printf("metallib_reload=%s instance_growth=%s system_mono=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED", system_mono ? "ok" : "FAILED");
             bool labels = verify_label_changes();
             bool fonts_mt = verify_font_concurrency();
             bool trace = verify_metal_trace();
@@ -4140,15 +4303,17 @@ int main(int argc, char **argv) {
             bool icon_wake = ui_shell_test_icon_ready_wake();
             bool ime_repeat = ui_shell_test_ime_repeat();
             bool modal_budget = ui_shell_test_modal_present_no_glyph_budget();
+            bool color_emoji = verify_color_emoji();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s color_emoji=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
                    atlas_clear ? "ok" : "FAILED", overlay ? "ok" : "FAILED", ov_alloc,
                    frac_clip ? "ok" : "FAILED", async_wakes ? "ok" : "FAILED",
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
-                   ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED");
-            return shaders && growth && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget ? 0 : 1;
+                   ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
+                   color_emoji ? "ok" : "FAILED");
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
         }
     }
 #endif

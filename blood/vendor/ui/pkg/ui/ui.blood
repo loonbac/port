@@ -56,7 +56,7 @@ pub fn Rect.zero() -> Rect {
 /// Whether `(x, y)` lies inside the half-open box `[r.x, r.x + r.w) × [r.y, r.y + r.h)`.
 @budget(max_heap_allocs: 0)
 pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool {
-    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+    ui.engine.finite_rect(r)
         && std.f32.is_finite(x) && std.f32.is_finite(y)
         && r.w > 0.0 && r.h > 0.0
         && x >= r.x && x.to_f64() < r.x.to_f64() + r.w.to_f64()
@@ -138,12 +138,6 @@ pub fn Rect.split_left(r: Rect, w: f32, gap: f32) -> (Rect, Rect) {
 pub fn Rect.split_top(r: Rect, h: f32, gap: f32) -> (Rect, Rect) {
     let (th, used, rest) = split_span(r.h, h, gap);
     (Rect { h: th, ..r }, Rect { y: r.y + used, h: rest, ..r })
-}
-
-/// Whether all four coordinates of `r` (`x`, `y`, `w`, `h`) are finite.
-@budget(max_heap_allocs: 0)
-priv fn rect_finite(r: Rect) -> bool {
-    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
 }
 
 /// Axis-aligned intersection of `a` and `b`, clamping width and height at `0.0` when disjoint.

@@ -35,39 +35,39 @@ pub fn wire_paint(s: ui.smoke.Wire, mut c: ui.canvas.Ctx) {
     c.arc(ui.canvas.Pt.new(530.0, 40.0), 22.0, 0.0, 4.2, spin)
 }
 
-impl ui.App<Msg> for Smoke {
-    fn draw(s: Smoke, mut v: ui.View<Msg>) {
-        // Containers accept trailing `{ v => ... }` blocks with inline `v.style(...)`
-        // (and `Box.snap: true` when suppressing motion from an ancestor `animate`/`fade_exit`).
-        v.col("root", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(24.0) }), gap: 16.0 }) { v =>
-            v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods { cmd: true, ctrl: true }, Msg.Fullscreen)
-            if std.os.target_os() == 2u8 {
-                v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods { cmd: true }, Msg.Fullscreen)
+priv fn smoke_draw(s: Smoke, mut v: ui.View<Msg>) {
+    // Containers accept trailing `{ v => ... }` blocks with inline `v.style(...)`
+    // (and `Box.snap: true` when suppressing motion from an ancestor `animate`/`fade_exit`).
+    v.col("root", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(24.0) }), gap: 16.0 }) { v =>
+        v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods { cmd: true, ctrl: true }, Msg.Fullscreen)
+        if std.os.target_os() == 2u8 {
+            v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods { cmd: true }, Msg.Fullscreen)
+        }
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+        v.text("title", "Blood native UI", v.style(ui.Style { font: ui.Font { scale: 1.6, face: ui.FACE_USER } }))
+        v.text("caption", "ui frames through owned native GPU", ui.StyleId.none())
+        v.canvas("wire", ui.Size { w: 580.0, h: 80.0 }) { mut c, _ =>
+            ui.smoke.wire_paint(ui.smoke.Wire { lit: 1.0 }, mut c)
+        }
+        v.row("media", ui.Box { h: .Hug, gap: 16.0 }) { v =>
+            v.stack("pane", ui.Box { w: .Fixed { pt: 128.0 }, h: .Fixed { pt: 96.0 } }) { v =>
+                v.image("checker", ui.Size { w: 128.0, h: 96.0 }, s.image)
+                v.rect("lens", ui.Box { style: v.style(ui.Style { radius: 12.0, squircle: true, overlay: true, frost: 1.0, glass: ui.Glass.Surface }), w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 96.0 } })
             }
-            v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
-            v.text("title", "Blood native UI", v.style(ui.Style { font: ui.Font { scale: 1.6, face: ui.FACE_USER } }))
-            v.text("caption", "ui frames through owned native GPU", ui.StyleId.none())
-            v.canvas("wire", ui.Size { w: 580.0, h: 80.0 }) { mut c, _ =>
-                ui.smoke.wire_paint(ui.smoke.Wire { lit: 1.0 }, mut c)
-            }
-            v.row("media", ui.Box { h: .Hug, gap: 16.0 }) { v =>
-                v.stack("pane", ui.Box { w: .Fixed { pt: 128.0 }, h: .Fixed { pt: 96.0 } }) { v =>
-                    v.image("checker", ui.Size { w: 128.0, h: 96.0 }, s.image)
-                    v.rect("lens", ui.Box { style: v.style(ui.Style { radius: 12.0, squircle: true, overlay: true, frost: 1.0, glass: ui.Glass.Surface }), w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 96.0 } })
-                }
-                v.image("live", ui.Size { w: 96.0, h: 96.0 }, s.live)
-                v.system_symbol("sym", "star.fill", 32.0, 22.0, 2u8, ui.IconTint.Color { color: ui.Color.srgb(90u8, 200u8, 255u8, 1.0) })
-                v.icon("folder", "folder", ui.Size { w: 32.0, h: 32.0 }, ui.IconSpec { kind: ui.IconKind.File, tint: ui.IconTint.Native { alpha: 1.0 } })
-                v.icon("fire", "🔥", ui.Size { w: 32.0, h: 32.0 }, ui.IconSpec { kind: ui.IconKind.Emoji, tint: ui.IconTint.Native { alpha: 1.0 } })
-            }
+            v.image("live", ui.Size { w: 96.0, h: 96.0 }, s.live)
+            v.system_symbol("sym", "star.fill", 32.0, 22.0, 2u8, ui.IconTint.Color { color: ui.Color.srgb(90u8, 200u8, 255u8, 1.0) })
+            v.icon("folder", "folder", ui.Size { w: 32.0, h: 32.0 }, ui.IconSpec { kind: ui.IconKind.File, tint: ui.IconTint.Native { alpha: 1.0 } })
+            v.icon("fire", "🔥", ui.Size { w: 32.0, h: 32.0 }, ui.IconSpec { kind: ui.IconKind.Emoji, tint: ui.IconTint.Native { alpha: 1.0 } })
         }
     }
-    fn on(mut s: Smoke, msg: Msg, mut cmds: ui.Cmds<Msg>) {
-        match msg {
-            Msg.Fullscreen => { s.fullscreens += 1; cmds.fullscreen() }
-            Msg.Quit => cmds.quit()
-        }
+}
+
+priv fn smoke_on(mut s: Smoke, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Fullscreen => { s.fullscreens += 1; cmds.fullscreen() }
+        .Quit => cmds.quit()
     }
+    cmds
 }
 
 /// `side` by `side` opaque sRGB texels in 8-texel blue and green squares.
@@ -274,8 +274,8 @@ pub fn run() -> u8 needs { ui.WindowHost } {
     let text = ui.OutlineText { advance: 8.5 }
 
     // Initial offscreen render + pure-Blood pixel readback verification across text, strokes, image, and external texture.
-    w.input(mut app, ui.Input.Tick { now_ns: 500000000u64 })
-    let init_kind = w.step(app, mut sh, text)
+    w.input_with(mut app, .Tick { now_ns: 500000000u64 }, smoke_draw, smoke_on)
+    let init_kind = w.step_with(app, mut sh, text, smoke_draw)
     if !(init_kind is ui.engine.FrameKind.Idle) {
         let _ = sh.present_offscreen(mut w, init_kind, w.wants_frame())
         if should_verify_offscreen(std.os.target_os(), sh.pixel_size()) && !verify_offscreen_frame(w, sh) {
@@ -289,10 +289,10 @@ pub fn run() -> u8 needs { ui.WindowHost } {
     while open {
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
-            sh.poll_inputs(12u64, mut into, mut w, mut app, text)
+            sh.poll_inputs_with(12u64, mut into, mut w, mut app, text, smoke_draw, smoke_on)
         }
         if open {
-            let kind = w.step(app, mut sh, text)
+            let kind = w.step_with(app, mut sh, text, smoke_draw)
             if !(kind is ui.engine.FrameKind.Idle) {
                 let _ = sh.present(mut w, kind, w.wants_frame())
             }

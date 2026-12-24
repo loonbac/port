@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compila el binario de PORT escrito en Blood (`port.ui.main.main`) sin pasar
 # por el paquete de Nix (`nix build .#port-blood`), usando la toolchain Blood
-# 0.0.19 instalada en la máquina (por defecto `$HOME/.local/blood/blood`, o la
+# 0.0.22 instalada en la máquina (por defecto `$HOME/.local/blood/blood`, o la
 # ruta de `$BLOOD`).
 #
 # Uso:  scripts/build-blood.sh [SALIDA]
