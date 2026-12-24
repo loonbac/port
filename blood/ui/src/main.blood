@@ -553,20 +553,25 @@ priv fn refresh_frame(session: u64) -> port.term_core.frame.Frame needs { pty.Pt
 /// Pump the session up to `max_rounds` budgets in one box session and
 /// report whether the active session changed. Batching lets a flood
 /// drain several MiB before the caller rebuilds the frame once.
-priv fn pump_batch(session: u64, max_rounds: u64) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+/// Pump status: 0 = quiet, 1 = changed, 2 = saturated (hit max_rounds
+/// with data still flowing — the caller should tick again immediately).
+priv fn pump_batch(session: u64, max_rounds: u64) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
-    let changed = false
+    let status = 0u64
     let i = 0u64
     while i < max_rounds {
         if mgr.pump() {
-            changed = true
+            status = 1u64
+            if i + 1u64 >= max_rounds {
+                status = 2u64
+            }
         } else {
             break
         }
         i += 1u64
     }
     std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
-    changed
+    status
 }
 
 /// Rebuild the active frame without pumping (the tick already pumped).
@@ -1140,6 +1145,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
     let last_tick_ns: u64 = std.sys.Clock.now()
     let pump_interval_ns = PUMP_INTERVAL_NS
+    let pump_saturated = false
     let running = true
     while running {
         let now_ns: u64 = std.sys.Clock.now()
@@ -1199,10 +1205,14 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             // Batch the pump (up to 8 budgets) and rebuild the frame
             // once; skip rebuild + invalidate entirely on idle ticks
             // (nothing changed = no pixels to repaint).
-            let pumped = pump_batch(state.session, 8u64)
-            // Adaptive interval: while data flows, tick again in 2ms so
-            // serial query/echo latency is not quantized to 16ms; go
-            // back to the idle interval as soon as a tick is quiet.
+            let rounds = if pump_saturated { 64u64 } else { 8u64 }
+            let pump_status = pump_batch(state.session, rounds)
+            let pumped = pump_status != 0u64
+            pump_saturated = pump_status == 2u64
+            // Adaptive interval: any data drops to 2ms so serial
+            // query/echo latency is not quantized to 16ms; a quiet
+            // tick restores the idle interval. Saturation widens the
+            // next pump batch instead of spinning the whole tick.
             if pumped {
                 pump_interval_ns = ACTIVE_INTERVAL_NS
             } else {
