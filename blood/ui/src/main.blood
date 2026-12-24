@@ -152,10 +152,9 @@ pub struct AppState {
     // Per-row segment cache (hot-box handle, 0 = disabled): clean rows
     // skip re-deriving segments every frame (L81).
     seg_cache: u64
-    // Plugin paint surface (hot boxes): plugins push PaintCmds on tick;
+    // Plugin paint surface (hot box): plugins push PaintCmds on tick;
     // draw drains them. 0 = disabled.
     paint_box: u64
-    frame_info_box: u64
     // Plugin menu (both shifts): modal list of discovered hot images.
     menu_open: bool
     menu_sel: u64
@@ -565,9 +564,10 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         if s.paint_box != 0u64 {
-            let cmds = std.hot.box_take<Vec<port.hot_plugins.paint.PaintCmd>>(s.paint_box)
-            let empty: Vec<port.hot_plugins.paint.PaintCmd> = []
-            std.hot.box_put<Vec<port.hot_plugins.paint.PaintCmd>>(s.paint_box, empty)
+            let ctx = std.hot.box_take<port.hot_plugins.paint.TickCtx>(s.paint_box)
+            let cmds = ctx.cmds
+            ctx.cmds = []
+            std.hot.box_put<port.hot_plugins.paint.TickCtx>(s.paint_box, move ctx)
             if cmds.len() > 0u64 {
                 let grid_h = m.cell_height * s.frame.rows.len().to_f32()
                 v.stack("plugpaint", ui.Box { w: .Fixed { pt: row_w }, h: .Fixed { pt: grid_h }, gap: 0.0, style: clip_st }) { mut v =>
@@ -1181,11 +1181,8 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
     let host_hash = port.ui.hot_plugins.self_state_abi_hash()
     let hot = port.ui.hot_plugins.load_all(hot_dir.clone(), loaded.configs, host_hash)
     let paint_entries: Vec<port.hot_plugins.paint.PaintCmd> = []
-    let paint_box = match std.hot.try_box_new<Vec<port.hot_plugins.paint.PaintCmd>>(move paint_entries) {
-        .Ok(handle) => handle,
-        .Err(_) => 0u64,
-    }
-    let frame_info_box = match std.hot.try_box_new<port.hot_plugins.paint.FrameInfo>(port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 0u64, cursor_col: 0u64, cursor_visible: false, display_offset: 0u64 }) {
+    let paint_ctx = port.hot_plugins.paint.TickCtx { cmds: paint_entries, info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 0u64, cursor_col: 0u64, cursor_visible: false, display_offset: 0u64 } }
+    let paint_box = match std.hot.try_box_new<port.hot_plugins.paint.TickCtx>(move paint_ctx) {
         .Ok(handle) => handle,
         .Err(_) => 0u64,
     }
@@ -1194,7 +1191,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
         .Ok(handle) => handle,
         .Err(_) => 0u64,
     }
-    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, paint_box: paint_box, frame_info_box: frame_info_box, menu_open: false, menu_sel: 0u64, menu_items: [], menu_input: false, menu_input_text: "" }
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, paint_box: paint_box, menu_open: false, menu_sel: 0u64, menu_items: [], menu_input: false, menu_input_text: "" }
     let code = run_window(mut state)
     // Unload every hot image now that the window closed (before the process
     // may continue on other paths).
@@ -1560,8 +1557,9 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             }
             // Hot plugin tick hooks (and image mtime reload) before the
             // pump, so a plugin can mutate its state first.
-            if state.frame_info_box != 0u64 {
-                let info = port.hot_plugins.paint.FrameInfo {
+            if state.paint_box != 0u64 {
+                let ctx = std.hot.box_take<port.hot_plugins.paint.TickCtx>(state.paint_box)
+                ctx.info = port.hot_plugins.paint.FrameInfo {
                     cols: state.frame.columns,
                     rows: state.frame.rows.len(),
                     cursor_row: if state.frame.cursor is .Some(c) { c.row } else { 0u64 },
@@ -1569,8 +1567,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                     cursor_visible: state.frame.cursor is .Some(_),
                     display_offset: state.frame.display_offset,
                 }
-                let _old = std.hot.box_take<port.hot_plugins.paint.FrameInfo>(state.frame_info_box)
-                std.hot.box_put<port.hot_plugins.paint.FrameInfo>(state.frame_info_box, move info)
+                std.hot.box_put<port.hot_plugins.paint.TickCtx>(state.paint_box, move ctx)
             }
             let hot = port.ui.hot_plugins.tick_all(move state.hot, state.paint_box)
             state.hot = hot

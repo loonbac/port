@@ -31,6 +31,14 @@ pub struct FrameInfo {
     pub display_offset: u64
 }
 
+/// Per-tick context shared through ONE hot box (the tick `arg`): the
+/// host publishes `info` before calling hooks; the plugin pushes into
+/// `cmds` during its tick; the draw drains `cmds` after its own layers.
+pub struct TickCtx {
+    pub cmds: Vec<PaintCmd>
+    pub info: FrameInfo
+}
+
 pub fn color(a: u8, r: u8, g: u8, b: u8) -> u32 {
     a.to_u32() * 16777216u32 + r.to_u32() * 65536u32 + g.to_u32() * 256u32 + b.to_u32()
 }
