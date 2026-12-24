@@ -169,6 +169,101 @@ pub struct Segment {
     pub pinned: bool
 }
 
+/// One cached row's segments, keyed by `row_signature` (L81). Lives in a
+/// hot box owned by the window state; `valid` distinguishes an empty
+/// slot from a cached signature that happens to be 0.
+pub struct SegCacheEntry {
+    pub sig: u64
+    pub valid: bool
+    pub segs: Vec<Segment>
+}
+
+pub fn clone_segments(segs: Vec<Segment>) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for seg in segs {
+        out.push(Segment {
+            text: seg.text.clone(),
+            style: seg.style,
+            col: seg.col,
+            cols: seg.cols,
+            pinned: seg.pinned,
+        })
+    }
+    out
+}
+
+priv fn sig_mix(h: u64, v: u64) -> u64 {
+    std.u64.wrapping_mul(h ^ v, 1099511628211u64)
+}
+
+/// FNV-1a signature over every input `row_segments_with_policy` reads:
+/// run texts/styles/widths, columns, cursor cell on this row, selection
+/// span, and the policy's highlight inputs. Equal signatures must yield
+/// equal segment lists; any input change flips the signature.
+pub fn row_signature(
+    row: port.term_core.frame.Row,
+    columns: u64,
+    cursor: Option<port.term_core.frame.Cursor>,
+    row_index: u64,
+    policy: port.term_core.session_mouse.MousePolicy,
+) -> u64 {
+    let h = 14695981039346656037u64
+    h = sig_mix(h, columns)
+    h = sig_mix(h, row_index)
+    let cur = 0u64
+    if cursor is .Some(c) {
+        if c.visible && row_index == c.row && !(c.shape is .Hidden) {
+            cur = 1u64 + c.column
+            let sh = match c.shape {
+                .Block => 1u64,
+                .Beam => 2u64,
+                .Underline => 3u64,
+                .Hidden => 0u64,
+            }
+            h = sig_mix(h, sh)
+        }
+    }
+    h = sig_mix(h, cur)
+    if row.selection is .Some(sel) {
+        h = sig_mix(h, sel.start)
+        h = sig_mix(h, sel.end)
+    } else {
+        h = sig_mix(h, 18446744073709551615u64)
+    }
+    h = sig_mix(h, policy.highlight.r.to_u64())
+    h = sig_mix(h, policy.highlight.g.to_u64())
+    h = sig_mix(h, policy.highlight.b.to_u64())
+    h = sig_mix(h, (policy.highlight_opacity * 1000000.0).to_u64())
+    for run in row.runs {
+        h = sig_mix(h, run.columns)
+        h = sig_mix(h, run.style.fg.r.to_u64())
+        h = sig_mix(h, run.style.fg.g.to_u64())
+        h = sig_mix(h, run.style.fg.b.to_u64())
+        h = sig_mix(h, run.style.bg.r.to_u64())
+        h = sig_mix(h, run.style.bg.g.to_u64())
+        h = sig_mix(h, run.style.bg.b.to_u64())
+        let flags = 0u64
+        if run.style.bold {
+            flags += 1u64
+        }
+        if run.style.italic {
+            flags += 2u64
+        }
+        if run.style.underline {
+            flags += 4u64
+        }
+        if run.style.reverse {
+            flags += 8u64
+        }
+        h = sig_mix(h, flags)
+        for i in 0..run.text.len() {
+            h = sig_mix(h, run.text.byte(i).to_u64())
+        }
+        h = sig_mix(h, 0xffu64)
+    }
+    h
+}
+
 /// Style of the cursor cell: Block swaps fg/bg (classic inverted cursor);
 /// Beam and Underline paint the cell with the cursor color as background.
 pub fn cursor_cell_style(style: port.term_core.frame.Style, shape: port.term_core.frame.CursorShape) -> port.term_core.frame.Style {

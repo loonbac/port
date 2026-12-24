@@ -678,3 +678,28 @@ test "segment_placement_ignores_shaped_advance" (seed: u64, mut t: std.Tape) {
     // the icon's shaped advance is.
     assert next.x == icon.x + icon.w
 }
+
+test "row_signature_tracks_every_segment_input" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    let row = port.term_core.frame.Row { runs: [run("hola", plain)] }
+    let base = port.ui.term_view.row_signature(row, 10u64, .None, 0u64, policy)
+    assert port.ui.term_view.row_signature(row, 10u64, .None, 0u64, policy) == base
+    let row_text = port.term_core.frame.Row { runs: [run("hola!", plain)] }
+    assert port.ui.term_view.row_signature(row_text, 10u64, .None, 0u64, policy) != base
+    let bold = port.term_core.frame.Style { fg: plain.fg, bg: plain.bg, bold: true, italic: plain.italic, underline: plain.underline, reverse: plain.reverse }
+    let row_bold = port.term_core.frame.Row { runs: [run("hola", bold)] }
+    assert port.ui.term_view.row_signature(row_bold, 10u64, .None, 0u64, policy) != base
+    assert port.ui.term_view.row_signature(row, 11u64, .None, 0u64, policy) != base
+    let cur = port.term_core.frame.Cursor { row: 0u64, column: 2u64, shape: .Block, visible: true }
+    assert port.ui.term_view.row_signature(row, 10u64, .Some(cur), 0u64, policy) != base
+    let cur_else = port.term_core.frame.Cursor { row: 5u64, column: 2u64, shape: .Block, visible: true }
+    assert port.ui.term_view.row_signature(row, 10u64, .Some(cur_else), 0u64, policy) == base
+    let row_sel = port.term_core.frame.Row { runs: [run("hola", plain)], selection: .Some(port.term_core.frame.SelectionSpan { start: 1u64, end: 2u64 }) }
+    assert port.ui.term_view.row_signature(row_sel, 10u64, .None, 0u64, policy) != base
+    let policy2 = policy
+    policy2.highlight_opacity = 0.9
+    assert port.ui.term_view.row_signature(row, 10u64, .None, 0u64, policy2) != base
+}
