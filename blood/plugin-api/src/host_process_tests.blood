@@ -1,0 +1,185 @@
+//! Tests ported from `crates/plugin-api/src/host/process.rs` (`mod tests`,
+//! 7 tests).
+//!
+//! The external plugins of this contract are POSIX shebang executables
+//! (`#!/bin/sh`): the host launches them as system processes and speaks the
+//! JSON Lines protocol over the pipes. The probe's `mode` selects the
+//! behavior, like Rust's `PROBE` script did. The temp dir carrying the
+//! probe is closed by a `defer` on every exit of its test.
+
+namespace port.plugin_api.host_process_tests
+
+priv fn manifest(move executable: str) -> port.plugin_sdk.protocol.PluginManifest {
+    port.plugin_sdk.protocol.PluginManifest {
+        id: "probe",
+        name: "Probe",
+        version: "0.1.0",
+        executable: executable,
+        source: "test",
+        capabilities: [port.plugin_sdk.protocol.Capability.Appearance],
+    }
+}
+
+/// El plugin de prueba del anfitrión de Rust, como script.
+priv fn probe_script(move mode: str) -> str {
+    let head = "#!/bin/sh\n"
+    let body = match mode {
+        "crash" => "exit 3\n",
+        "garbage" => "printf 'esto no es json\\n'\nwhile IFS= read -r line; do :; done\nexit 0\n",
+        "silent" => "while IFS= read -r line; do :; done\n",
+        "ok" => "printf '{\"t\":\"ready\",\"name\":\"probe\",\"version\":\"0.1.0\",\"capabilities\":[\"appearance\"],\"bindings\":[{\"key\":\"t\",\"ctrl\":true,\"shift\":true,\"action\":\"new_tab\"}],\"appearance\":{\"opacity\":0.5}}\\n'\n",
+        _ => "",
+    }
+    let tail = "opacity=0\nconfigured=0\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *hello*)\n      if [ \"$$configured\" = 1 ]; then\n        printf '{\"t\":\"ready\",\"name\":\"probe\",\"version\":\"0.1.0\",\"capabilities\":[\"appearance\"],\"bindings\":[{\"key\":\"t\",\"ctrl\":true,\"shift\":true,\"action\":\"new_tab\"}],\"appearance\":{\"opacity\":0.5}}\\n'\n      fi\n      ;;\n    *configure*)\n      configured=1\n      opacity=$(printf '%s' \"$$line\" | sed -n 's/.*\"opacity\":\"\\([^\"]*\\)\".*/\\1/p')\n      printf '{\"t\":\"ack\"}\\n'\n      ;;\n    *invoke*)\n      seq=$(printf '%s' \"$$line\" | sed -n 's/.*\"seq\":\\([0-9]*\\).*/\\1/p')\n      printf '{\"t\":\"result\",\"seq\":%s,\"ok\":true,\"value\":{\"v\":1,\"opacity\":\"%s\"}}\\n' \"$$seq\" \"$$opacity\"\n      ;;\n  esac\ndone\n"
+    let out = head
+    out.push(body)
+    if mode == "ok" {
+        out.push(tail)
+    }
+    out
+}
+
+/// Escribe el ejecutable de prueba en `path`.
+priv fn write_probe_into(move path: str, move mode: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = probe_script(mode)
+    if !port.plugin_api.host.write_executable(path, body) {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: "" }
+    }
+    return
+}
+
+test "a_well_behaved_plugin_starts_and_answers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-probe-ok-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("probe")?
+        write_probe_into(path.clone(), "ok")?
+        let plugin = port.plugin_api.host_process.ExternalPlugin.start(manifest(path))?
+        // El plugin debería anunciar la capacidad.
+        assert port.plugin_api.host_process.ExternalPlugin.has(plugin, port.plugin_sdk.protocol.Capability.Appearance)
+        port.plugin_api.host_process.ExternalPlugin.shutdown(plugin)
+    }
+}
+
+test "invoking_a_running_plugin_returns_its_value" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-probe-invoke-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("probe")?
+        write_probe_into(path.clone(), "ok")?
+        let plugin = port.plugin_api.host_process.ExternalPlugin.start(manifest(path))?
+        let value = port.plugin_api.host_process.ExternalPlugin.invoke(mut plugin, "new_tab")
+        let .Some(value) = value else {
+            port.plugin_api.host_process.ExternalPlugin.abort(plugin)
+            // Debería devolver un valor.
+            assert false
+        }
+        let v: Option<std.json.Value> = try {
+            .Some(std.json.Value.get(value, "v")?)
+        } catch {
+            _ => .None
+        }
+        assert v == .Some(std.json.Value.from_u64(1))
+        port.plugin_api.host_process.ExternalPlugin.shutdown(plugin)
+    }
+}
+
+test "la_configuracion_llega_al_plugin_externo" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-probe-config-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("probe")?
+        write_probe_into(path.clone(), "ok")?
+        let plugin = port.plugin_api.host_process.ExternalPlugin.start(manifest(path))?
+
+        let block = port.plugin_api.config.PluginConfig.new()
+        block.set("opacity", "0.5")
+        let configs: Map<str, port.plugin_api.config.PluginConfig> = Map.new()
+        let _ = configs.put("probe", block)
+
+        // El bloque se aplica al plugin y se relee su declaración.
+        let plugin = port.plugin_api.host_process.ExternalPlugin.configure_from_config(plugin, configs)
+
+        let value = port.plugin_api.host_process.ExternalPlugin.invoke(mut plugin, "new_tab")
+        let .Some(value) = value else {
+            port.plugin_api.host_process.ExternalPlugin.abort(plugin)
+            assert false
+        }
+        let opacity: Option<std.json.Value> = try {
+            .Some(std.json.Value.get(value, "opacity")?)
+        } catch {
+            _ => .None
+        }
+        // El bloque debe llegar al plugin.
+        assert opacity == .Some(std.json.Value.Str { value: "0.5" })
+        port.plugin_api.host_process.ExternalPlugin.shutdown(plugin)
+    }
+}
+
+test "a_silent_plugin_times_out_instead_of_hanging" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-probe-silent-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("probe")?
+        write_probe_into(path.clone(), "silent")?
+        let started = std.sys.Clock.now()
+        let failed = try {
+            let p = port.plugin_api.host_process.ExternalPlugin.start(manifest(path))?
+            p.abort()
+            false
+        } catch {
+            _ => true
+        }
+        let elapsed = std.sys.Clock.now() - started
+        // El timeout tiene que cortar, no esperar indefinidamente.
+        assert failed
+        assert elapsed < 2000000000
+    }
+}
+
+test "a_plugin_that_crash_on_start_reports_an_error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-probe-crash-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("probe")?
+        write_probe_into(path.clone(), "crash")?
+        let failed = try {
+            let p = port.plugin_api.host_process.ExternalPlugin.start(manifest(path))?
+            p.abort()
+            false
+        } catch {
+            _ => true
+        }
+        assert failed
+    }
+}
+
+test "a_plugin_that_speaks_nonsense_is_rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-probe-garbage-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("probe")?
+        write_probe_into(path.clone(), "garbage")?
+        let failed = try {
+            let p = port.plugin_api.host_process.ExternalPlugin.start(manifest(path))?
+            p.abort()
+            false
+        } catch {
+            _ => true
+        }
+        assert failed
+    }
+}
+
+test "a_missing_executable_is_an_error_not_a_panic" {
+    provide { std.sys.Host } {
+        let failed = try {
+            let p = port.plugin_api.host_process.ExternalPlugin.start(manifest("/no/existe/port-plugin-fantasma"))?
+            p.abort()
+            false
+        } catch {
+            _ => true
+        }
+        assert failed
+    }
+}

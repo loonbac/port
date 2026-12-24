@@ -1,0 +1,227 @@
+namespace port.plugin_sdk.runtime_tests
+
+pub struct Demo {}
+
+impl port.plugin_sdk.runtime.Plugin for Demo {
+    fn name(p: Self) -> str { "demo" }
+    fn version(p: Self) -> str { "0.1.0" }
+    fn capabilities(p: Self) -> Vec<port.plugin_sdk.protocol.Capability> {
+        [port.plugin_sdk.protocol.Capability.Input]
+    }
+    fn bindings(p: Self) -> Vec<port.plugin_sdk.protocol.Binding> {
+        [
+            port.plugin_sdk.protocol.Binding {
+                key: "t",
+                ctrl: true,
+                alt: false,
+                shift: true,
+                action: "nuevo",
+            },
+        ]
+    }
+    fn invoke(p: Self, action: str, params: std.json.Value) -> Option<std.json.Value> {
+        if action == "nuevo" {
+            let raw = "{\"ok\":true}"
+            .Some(std.json.Value.parse(raw) ?? std.json.Value.Null)
+        } else {
+            .None
+        }
+    }
+}
+
+pub struct Configurable {
+    pub opacity: Option<f32> = .None
+}
+
+impl port.plugin_sdk.runtime.Plugin for Configurable {
+    fn name(p: Self) -> str { "configurable" }
+    fn version(p: Self) -> str { "0.1.0" }
+    fn configure(mut p: Self, values: Map<str, str>) {
+        match values.get_view("opacity") {
+            .Some(raw) => {
+                let parsed: Option<f32> = try {
+                    .Some(std.num.parse_f32(raw)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                p.opacity = parsed
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Runs the loop over captured input and returns the decoded replies.
+/// The caller supplies the `std.sys.Stdio.Capture` layer.
+priv fn drive(
+    mut plugin: Demo,
+    input: str,
+) -> (Result<(), port.plugin_sdk.runtime.Disconnected>, Vec<port.plugin_sdk.protocol.PluginReply>)
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.feed_text(input)
+    let result = port.plugin_sdk.runtime.run(mut plugin)
+    let text = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let replies: Vec<port.plugin_sdk.protocol.PluginReply> = []
+    if text.len() > 0 {
+        for line in text.split("\n") {
+            if line.len() > 0 {
+                match port.plugin_sdk.protocol.decode_plugin_reply(line) {
+                    .Some(reply) => replies.push(reply),
+                    .None => {}
+                }
+            }
+        }
+    }
+    (result, replies)
+}
+
+test "ready_describes_the_plugin" {
+    let demo = Demo {}
+    match demo.ready() {
+        .Ready { name, version, capabilities, bindings, appearance } => {
+            assert name == "demo"
+            assert version == "0.1.0"
+            assert capabilities.len() == 1
+            assert capabilities[0] == .Input
+            assert bindings.len() == 1
+            assert bindings[0].matches("t", true, false, true)
+            assert appearance.opacity == .None
+        }
+        _ => assert false,
+    }
+}
+
+test "invoke_reports_unknown_actions_as_unsupported" {
+    let demo = Demo {}
+    assert demo.invoke("nuevo", std.json.Value.Null) is .Some(_)
+    assert demo.invoke("otro", std.json.Value.Null) is .None
+}
+
+test "the_plugin_answers_only_when_greeted" {
+    provide { std.sys.Stdio.Capture } {
+        let (_, empty) = drive(mut Demo {}, "")
+        assert empty.len() == 0
+    }
+    provide { std.sys.Stdio.Capture } {
+        let (_, replies) = drive(mut Demo {}, "{\"t\":\"hello\",\"api\":1}\n")
+        assert replies.len() == 1
+        assert replies[0] is .Ready { .. }
+    }
+}
+
+test "a_greeting_is_not_left_sitting_in_the_queue" {
+    provide { std.sys.Stdio.Capture } {
+        let (_, replies) = drive(
+            mut Demo {},
+            "{\"t\":\"hello\",\"api\":1}\n{\"t\":\"invoke\",\"seq\":9,\"action\":\"nuevo\"}\n",
+        )
+        assert replies.len() == 2
+        assert replies[0] is .Ready { .. }
+        match replies[1] {
+            .Result { seq, ok, value } => {
+                assert seq == 9
+                assert ok
+                assert value.get_view("ok") is .Some(.Bool { value: true })
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "an_invoke_gets_an_answer_carrying_the_same_sequence" {
+    provide { std.sys.Stdio.Capture } {
+        let (_, replies) = drive(
+            mut Demo {},
+            "{\"t\":\"hello\",\"api\":1}\n{\"t\":\"invoke\",\"seq\":7,\"action\":\"nuevo\"}\n",
+        )
+        assert replies.len() == 2
+        match replies[1] {
+            .Result { seq, ok, value } => {
+                assert seq == 7
+                assert ok
+                match value.get_view("ok") {
+                    .Some(flag) => assert flag is .Bool { value: true },
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "an_unknown_action_answers_unsupported_instead_of_ignoring" {
+    provide { std.sys.Stdio.Capture } {
+        let (_, replies) = drive(
+            mut Demo {},
+            "{\"t\":\"hello\",\"api\":1}\n{\"t\":\"invoke\",\"seq\":1,\"action\":\"nada\"}\n",
+        )
+        assert replies.len() == 2
+        match replies[1] {
+            .Result { seq, ok, value } => {
+                assert seq == 1
+                assert !ok
+                assert value is .Null
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "a_garbled_line_does_not_kill_the_loop" {
+    provide { std.sys.Stdio.Capture } {
+        let (_, replies) = drive(
+            mut Demo {},
+            "esto no es json\n{\"t\":\"hello\",\"api\":1}\n{\"t\":\"invoke\",\"seq\":3,\"action\":\"nuevo\"}\n",
+        )
+        assert replies.len() == 2
+        match replies[1] {
+            .Result { seq, .. } => assert seq == 3,
+            _ => assert false,
+        }
+    }
+}
+
+test "blank_lines_are_skipped" {
+    provide { std.sys.Stdio.Capture } {
+        let (result, replies) = drive(mut Demo {}, "\n\n{\"t\":\"shutdown\"}\n")
+        assert replies.len() == 0
+        assert result is .Ok(_)
+    }
+}
+
+test "configure_is_acknowledged_and_reaches_the_plugin" {
+    let plugin = Configurable {}
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(
+            "{\"t\":\"hello\",\"api\":1}\n{\"t\":\"configure\",\"values\":{\"opacity\":\"0.5\"}}\n",
+        )
+        let _ = port.plugin_sdk.runtime.run(mut plugin)
+        assert plugin.opacity == .Some(0.5)
+        let text = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let replies: Vec<port.plugin_sdk.protocol.PluginReply> = []
+        for line in text.split("\n") {
+            if line.len() > 0 {
+                match port.plugin_sdk.protocol.decode_plugin_reply(line) {
+                    .Some(reply) => replies.push(reply),
+                    .None => {}
+                }
+            }
+        }
+        assert replies.len() == 2
+        assert replies[1] is .Ack
+    }
+}
+
+test "shutdown_ends_the_loop_cleanly" {
+    provide { std.sys.Stdio.Capture } {
+        let (result, _) = drive(mut Demo {}, "{\"t\":\"shutdown\"}\n")
+        assert result is .Ok(_)
+    }
+}
+
+test "a_closed_pipe_ends_the_loop_instead_of_looping_forever" {
+    provide { std.sys.Stdio.Capture } {
+        let (result, _) = drive(mut Demo {}, "")
+        assert result is .Err(_)
+    }
+}

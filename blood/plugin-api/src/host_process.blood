@@ -1,0 +1,436 @@
+//! Host of external plugins: processes that speak the protocol over stdio.
+//!
+//! # The requirement that rules the design
+//!
+//! The terminal can never block on a plugin. A hung, slow or simply broken
+//! plugin has to degrade to "contributes nothing", never to "the terminal
+//! freezes". That is why no wait here is unbounded: every request carries
+//! the `DEFAULT_TIMEOUT_MS` budget and, if the answer does not arrive, the
+//! core continues as if the plugin were not there.
+//!
+//! # Why nothing is asked on every key
+//!
+//! The plugin declares in its greeting which combinations it wants. The core
+//! keeps them (the cached declarations) and resolves them locally, so the
+//! usual typing route touches no pipe. Only when a combination matches is
+//! the owning plugin consulted, with a deadline.
+//!
+//! # Adaptations from Rust
+//!
+//! - Rust spawned the child with `Command + Stdio::piped()` and ran a reader
+//!   thread feeding a channel; Blood's user code has no thread API, so the
+//!   read loop is replaced by deadline reads on `std.sys.IoChild`
+//!   (`std.sys.spawn_io` with `SpawnOptions.piped()`): each `recv` reads up
+//!   to the budget, decodes complete lines in order, answers with the first
+//!   and stashes later ones, keeping the Rust queue semantics.
+//! - `IoChild` is linear, so `ExternalPlugin` is a `linear struct`: it is
+//!   consumed exactly once by `shutdown`/`abort`, which is what Rust's
+//!   `Drop` did.
+//! - Rust retried the spawn five times on `ExecutableFileBusy`; Blood's
+//!   `IoKind` does not expose that kind, so the retry loop is dropped.
+//! - Rust's `recv` blocked on a channel with `recv_timeout`; here the
+//!   deadline is checked against the clock before every read.
+//! - `start`/`reload` consume the failed process explicitly before
+//!   propagating the error; Rust's `Drop` covered it.
+//! - A failed re-read in `configure_externals` keeps the plugin alive with
+//!   its previous declarations, as in Rust.
+
+namespace port.plugin_api.host_process
+
+/// Un plugin en ejecución.
+pub linear struct ExternalPlugin {
+    manifest: port.plugin_sdk.protocol.PluginManifest
+    child: std.sys.IoChild
+    /// Respuestas que llegaron sin que nadie las pidiera todavía.
+    ///
+    /// Un plugin puede contestar de más (un acuse, un evento) y ese mensaje
+    /// no puede descartarse: si se tirara, la respuesta de la petición
+    /// siguiente sería leída en su lugar.
+    pending: Vec<port.plugin_sdk.protocol.PluginReply> = []
+    /// Texto leído que aún no cierra línea.
+    partial: str = ""
+    seq: u64 = 1
+    /// Llegan tras arrancar: el saludo las rellena.
+    capabilities: Vec<port.plugin_sdk.protocol.Capability> = []
+    bindings: Vec<port.plugin_sdk.protocol.Binding> = []
+    appearance: port.plugin_sdk.protocol.Appearance = port.plugin_sdk.protocol.Appearance.default()
+}
+
+/// The declaration snapshot the registry keeps for live externals.
+pub struct ExternalDeclaration {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub capabilities: Vec<port.plugin_sdk.protocol.Capability>
+    pub bindings: Vec<port.plugin_sdk.protocol.Binding>
+    pub appearance: port.plugin_sdk.protocol.Appearance
+}
+
+/// Kills the plugin's process and consumes the handle (Rust's `Drop`).
+pub fn ExternalPlugin.abort(move e: ExternalPlugin) needs { std.sys.Process } {
+    let ExternalPlugin { child, .. } = e
+    child.abort()
+    return
+}
+
+/// Shuts the plugin down: announces the closing window and closes the
+/// process (Rust's `Drop`).
+pub fn ExternalPlugin.shutdown(move e: ExternalPlugin) needs { std.sys.Process } {
+    let quiet = e.send_quiet(port.plugin_sdk.protocol.HostRequest.Shutdown)
+    let _ = quiet
+    let ExternalPlugin { child, .. } = e
+    child.abort()
+    return
+}
+
+/// Starts the plugin and reads its greeting.
+///
+/// Si no arranca, no habla el protocolo o se pasa del plazo, devuelve el
+/// error en lugar de propagar un pánico: un plugin roto no puede tumbar la
+/// terminal al arrancar.
+pub fn ExternalPlugin.start(move manifest: port.plugin_sdk.protocol.PluginManifest) -> ExternalPlugin needs { std.sys.Process, std.sys.Clock } fails { port.plugin_api.host.PluginError } {
+    let cmd = std.sys.command(manifest.executable.clone())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        _ => return fail port.plugin_api.host.PluginError.Spawn { executable: manifest.executable.clone(), source: "no se pudo lanzar" }
+    }
+    let plugin = ExternalPlugin {
+        manifest: manifest,
+        child: child,
+    }
+    let handshaken = ExternalPlugin.handshake_owned(plugin)
+    match handshaken {
+        .Ok(p) => return p,
+        .Err((e, err)) => {
+            e.abort()
+            return fail err
+        }
+    }
+}
+
+/// Sends the greeting and waits for the plugin to identify itself.
+///
+/// The plugin travels in and out: on the failure path it comes back whole
+/// (with what the greeting filled in) for the caller to consume, which is
+/// the order Rust's `Drop` followed.
+priv fn ExternalPlugin.handshake_owned(move e: ExternalPlugin) -> Result<ExternalPlugin, (ExternalPlugin, port.plugin_api.host.PluginError)> needs { std.sys.Process, std.sys.Clock } {
+    let the_id = e.manifest.id.clone()
+    let hello = port.plugin_sdk.protocol.HostRequest.Hello { api: port.plugin_sdk.protocol.PROTOCOL_VERSION }
+    let sent = e.send_quiet(hello)
+    if !sent {
+        return .Err((e, port.plugin_api.host.PluginError.Closed { id: the_id }))
+    }
+    let reply = e.recv_quiet()
+    match reply {
+        .Ok(.Ready { capabilities, bindings, appearance, .. }) => {
+            // El saludo es la única fuente de identidad y de lo que el
+            // plugin puede hacer: se guarda aquí para no volver a
+            // preguntárselo en cada pulsación.
+            e.capabilities = capabilities
+            e.bindings = bindings
+            e.appearance = appearance
+            .Ok(e)
+        }
+        .Ok(other) => {
+            let shown = port.plugin_sdk.protocol.encode_plugin_reply(other)
+            let message = "se esperaba Ready, llegó "
+            message.push(shown)
+            .Err((e, port.plugin_api.host.PluginError.Protocol { message: message }))
+        }
+        .Err(err) => {
+            .Err((e, err))
+        }
+    }
+}
+
+/// Re-reads what the plugin declares, without restarting its process.
+///
+/// Aplicar la configuración puede cambiar la apariencia, los atajos y las
+/// capacidades que un plugin anuncia, y la copia cacheada es la del saludo
+/// inicial: sin esta relectura, `opacity` o `family` escritos en
+/// `config.md` no llegarían nunca a `effective_opacity` ni a
+/// `effective_font_family`.
+pub fn ExternalPlugin.refresh_declaration(move e: ExternalPlugin) -> ExternalPlugin needs { std.sys.Process, std.sys.Clock } fails { port.plugin_api.host.PluginError } {
+    let handshaken = ExternalPlugin.handshake_owned(e)
+    match handshaken {
+        .Ok(p) => return p,
+        .Err((e, err)) => {
+            e.abort()
+            return fail err
+        }
+    }
+}
+
+/// Like `refresh_declaration`, but keeps the plugin (whole) when the
+/// re-read fails, like `configure_externals` does in Rust: un fallo al
+/// releer no apaga el plugin; se conserva lo que ya había.
+priv fn ExternalPlugin.refresh_declaration_kept(move e: ExternalPlugin) -> ExternalPlugin needs { std.sys.Process, std.sys.Clock } {
+    let handshaken = ExternalPlugin.handshake_owned(e)
+    match handshaken {
+        .Ok(p) => return p,
+        .Err((back, _)) => return back,
+    }
+}
+
+/// Restarts the plugin's process.
+///
+/// Es lo que se usa tras recompilar en desarrollo: matar y volver a lanzar
+/// tarda unos milisegundos, frente a los segundos de recompilar, y mientras
+/// tanto el terminal sigue respondiendo con lo que ya tenía en cache. The
+/// old process is consumed and the fresh one is returned.
+pub fn ExternalPlugin.reload(move e: ExternalPlugin) -> ExternalPlugin needs { std.sys.Process, std.sys.Clock } fails { port.plugin_api.host.PluginError } {
+    let manifest = e.manifest.clone()
+    e.abort()
+    ExternalPlugin.start(manifest)?
+}
+
+/// Writes one request line to the plugin's stdin.
+priv fn ExternalPlugin.send(mut e: ExternalPlugin, request: port.plugin_sdk.protocol.HostRequest) -> bool needs { std.sys.Process } {
+    let line = port.plugin_sdk.protocol.encode_host_request(request)
+    let bytes = {
+        let all = std.bytes.Bytes.new()
+        all.push_str(line)
+        all.push_str("\n")
+        all
+    }
+    let wrote = try {
+        e.child.write_all(bytes)?
+        true
+    } catch {
+        _ => false,
+    }
+    wrote
+}
+
+/// `send` without propagating: a write failure degrades to false.
+priv fn ExternalPlugin.send_quiet(mut e: ExternalPlugin, request: port.plugin_sdk.protocol.HostRequest) -> bool needs { std.sys.Process } {
+    e.send(request)
+}
+
+/// Pops one stashed reply, if any.
+priv fn ExternalPlugin.pop_pending(mut e: ExternalPlugin) -> Option<port.plugin_sdk.protocol.PluginReply> {
+    if e.pending.is_empty() {
+        return .None
+    }
+    let first = try { std.Vec.remove(mut e.pending, 0)? } catch { _ => return .None }
+    .Some(first)
+}
+
+/// Reads the next reply, within the budget.
+///
+/// Complete lines are decoded in order; the first decodable one is returned
+/// and later ones are stashed. Lines that are not messages are discarded (a
+/// plugin writing a notice to stdout cannot take the session down). No
+/// bytes before the deadline mean the plugin closed: it degrades to a
+/// recoverable error.
+pub fn ExternalPlugin.recv_quiet(mut e: ExternalPlugin) -> Result<port.plugin_sdk.protocol.PluginReply, port.plugin_api.host.PluginError> needs { std.sys.Process, std.sys.Clock } {
+    let pending = e.pop_pending()
+    match pending {
+        .Some(ready) => return .Ok(ready),
+        .None => {},
+    }
+    let deadline = std.sys.Clock.now() + port.plugin_sdk.protocol.DEFAULT_TIMEOUT_MS * 1000000
+    let out = loop (found: Option<port.plugin_sdk.protocol.PluginReply> = .None) {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break .Err(port.plugin_api.host.PluginError.Timeout { id: e.manifest.id.clone() })
+        }
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        let got = try {
+            e.child.read_stdout_within(mut buf, (deadline - now))?
+        } catch {
+            _ => break .Err(port.plugin_api.host.PluginError.Closed { id: e.manifest.id.clone() })
+        }
+        if got == 0 {
+            break .Err(port.plugin_api.host.PluginError.Closed { id: e.manifest.id.clone() })
+        }
+        let chunk = buf.into_str_lossy()
+        e.partial.push(chunk)
+        let found = e.consume_lines()
+        if found is .Some(_) {
+            break .Ok(found ?? port.plugin_sdk.protocol.PluginReply.Ack)
+        }
+        continue(found)
+    }
+    out
+}
+
+/// Decodes the complete lines in `partial`: the first decodable one is
+/// returned, later ones are stashed, and the partial tail is kept.
+priv fn ExternalPlugin.consume_lines(mut e: ExternalPlugin) -> Option<port.plugin_sdk.protocol.PluginReply> needs { std.sys.Process } {
+    let out = loop (found: Option<port.plugin_sdk.protocol.PluginReply> = .None) {
+        let idx = try { std.text.find(e.partial, "\n")? } catch { _ => break found }
+        let line = e.partial[0..idx].clone()
+        let remainder = e.partial[idx + 1..e.partial.len()].clone()
+        e.partial = remainder
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            match port.plugin_sdk.protocol.decode_plugin_reply(trimmed) {
+                .Some(reply) => {
+                    if found is .None {
+                        break .Some(reply)
+                    }
+                    // A reply nobody asked for yet: kept, never dropped.
+                    e.pending.push(reply)
+                }
+                .None => {},
+            }
+        }
+        continue(found)
+    }
+    out
+}
+
+/// Runs an action and returns its value if the plugin answers in time.
+///
+/// Devolver `None` es un resultado legitimo: significa "este plugin no
+/// aporta nada aquí", no "algo fue mal".
+pub fn ExternalPlugin.invoke(mut e: ExternalPlugin, move action: str) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock } {
+    let seq = e.seq
+    e.seq += 1
+    let request = port.plugin_sdk.protocol.HostRequest.Invoke { seq: seq, action: action }
+    let sent = e.send_quiet(request)
+    if !sent {
+        return .None
+    }
+    let reply = e.recv_quiet()
+    let .Ok(reply) = reply else { return .None }
+    match reply {
+        .Result { seq: got, ok, value } => {
+            if got == seq {
+                if ok {
+                    return .Some(value.clone())
+                }
+                return .None
+            }
+            // Una respuesta de otra petición, o un evento: se aparta para no
+            // perderla y no se puede dar por respuesta de esta.
+            e.pending.push(reply)
+            .None
+        }
+        other => {
+            e.pending.push(other.clone())
+            .None
+        }
+    }
+}
+
+/// Applies the plugin's configuration block.
+///
+/// Consume el acuse: dejarlo en la tubería lo haría pasar por respuesta a la
+/// acción siguiente.
+pub fn ExternalPlugin.configure(mut e: ExternalPlugin, move values: Map<str, str>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let request = port.plugin_sdk.protocol.HostRequest.Configure { values: values }
+    if !e.send_quiet(request) {
+        return false
+    }
+    let reply = e.recv_quiet()
+    let .Ok(reply) = reply else { return false }
+    match reply {
+        .Ack => true,
+        other => {
+            e.pending.push(other)
+            false
+        }
+    }
+}
+
+/// Appearance the plugin declared at start-up.
+pub fn ExternalPlugin.appearance(e: view ExternalPlugin) -> port.plugin_sdk.protocol.Appearance {
+    e.appearance.clone()
+}
+
+/// Combinations declared at start-up, resolved locally by the core.
+pub fn ExternalPlugin.bindings(e: view ExternalPlugin) -> Vec<port.plugin_sdk.protocol.Binding> {
+    e.bindings.clone()
+}
+
+/// Capabilities declared at start-up.
+pub fn ExternalPlugin.capabilities(e: view ExternalPlugin) -> Vec<port.plugin_sdk.protocol.Capability> {
+    e.capabilities.clone()
+}
+
+/// `true` if the plugin announced this capability.
+pub fn ExternalPlugin.has(e: view ExternalPlugin, capability: port.plugin_sdk.protocol.Capability) -> bool {
+    e.capabilities.contains(capability)
+}
+
+/// Returns the action that corresponds to a key, if some plugin claims it.
+///
+/// The resolution is local: no pipe is touched unless there is a match, and
+/// then only the owning plugin is asked. Rust returned the owning handle;
+/// here the owning declaration's `id` travels instead.
+pub fn resolve_action(plugins: Vec<port.plugin_api.host_process.ExternalDeclaration>, key: str, ctrl: bool, alt: bool, shift: bool) -> Option<(str, str)> {
+    let out = loop (i: u64 = 0, found: Option<(str, str)> = .None) {
+        if i >= plugins.len() {
+            break found
+        }
+        let bindings = plugins[i].bindings.clone()
+        let inner = loop (b: u64 = 0, acc: Option<(str, str)> = found.clone()) {
+            if b >= bindings.len() {
+                break acc
+            }
+            if bindings[b].matches(key.clone(), ctrl, alt, shift) {
+                break .Some((plugins[i].id.clone(), bindings[b].action.clone()))
+            }
+            continue(b + 1, acc)
+        }
+        if inner is .Some(_) {
+            break inner
+        }
+        continue(i + 1, found)
+    }
+    out
+}
+
+/// The declaration snapshot the registry keeps for live externals.
+pub fn ExternalPlugin.declaration(e: view ExternalPlugin) -> port.plugin_api.host_process.ExternalDeclaration {
+    port.plugin_api.host_process.ExternalDeclaration {
+        id: e.manifest.id.clone(),
+        name: e.manifest.name.clone(),
+        version: e.manifest.version.clone(),
+        capabilities: e.capabilities.clone(),
+        bindings: e.bindings.clone(),
+        appearance: e.appearance.clone(),
+    }
+}
+
+/// Registration data of the plugin.
+pub fn ExternalPlugin.manifest_of(e: view ExternalPlugin) -> port.plugin_sdk.protocol.PluginManifest {
+    e.manifest.clone()
+}
+
+/// `true` if the plugin's process is still alive.
+pub fn ExternalPlugin.is_alive(mut e: ExternalPlugin) -> bool needs { std.sys.Process } {
+    let waited = try { e.child.try_wait()? } catch { _ => return false }
+    waited is .None
+}
+
+/// Sends one external plugin the configuration block of its id, and
+/// re-reads its declaration.
+///
+/// Un fallo al configurar no apaga el plugin: se registra y se continúa,
+/// igual que el resto de errores no críticos del anfitrión. La configuración
+/// es una comodidad, no un requisito para que el plugin funcione. Rust's
+/// `configure_externals` walked a list of shared handles; Blood's
+/// `Vec<ExternalPlugin>` is a list of linear handles, so the walk is the
+/// caller's (the host owns the list) and this is the per-plugin step.
+pub fn ExternalPlugin.configure_from_config(move e: ExternalPlugin, configs: Map<str, port.plugin_api.config.PluginConfig>) -> ExternalPlugin needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let id = e.manifest.id.clone()
+    match configs.lookup_str(id.clone()) {
+        .Some(block) => {
+            if !e.configure(block.values.clone()) {
+                std.sys.Stdio.eprintln("no se pudo configurar el plugin externo; se ignora")
+                // Keep the plugin: the failure is not fatal.
+                return e
+            }
+            // El bloque puede haber cambiado lo que el plugin declara: hay
+            // que releerlo para que la ventana use los valores configurados.
+            // Un fallo al releer no apaga el plugin; se conserva lo que ya
+            // había.
+            ExternalPlugin.refresh_declaration_kept(e)
+        }
+        .None => e,
+    }
+}

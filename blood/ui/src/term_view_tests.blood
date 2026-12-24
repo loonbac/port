@@ -1,0 +1,420 @@
+//! Pure tests for the PORT frame -> pkg/ui translation (`port.ui.term_view`).
+
+namespace port.ui.term_view_tests
+
+test "rgb_to_ui_maps_frame_rgb_to_linear_srgb" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let c = port.ui.term_view.rgb_to_ui(port.term_core.frame.Rgb.new(255u8, 0u8, 0u8))
+    assert c.a == 1.0
+    assert c.r == 1.0
+    assert c.g == 0.0
+    assert c.b == 0.0
+}
+
+test "rgb_to_ui_preserves_byte_values" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let c = port.ui.term_view.rgb_to_ui(port.term_core.frame.RGB_DEFAULT_FG)
+    let back_r = ui.linear_to_srgb_u8(c.r)
+    let back_g = ui.linear_to_srgb_u8(c.g)
+    let back_b = ui.linear_to_srgb_u8(c.b)
+    assert back_r == port.term_core.frame.RGB_DEFAULT_FG.r
+    assert back_g == port.term_core.frame.RGB_DEFAULT_FG.g
+    assert back_b == port.term_core.frame.RGB_DEFAULT_FG.b
+}
+
+test "grid_for_window_matches_metrics_for_initial_size" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let metrics = port.app.metrics.Metrics.new(13.0, 10.0)
+    let want = metrics.grid_for(900.0, 600.0)
+    let got = port.ui.term_view.grid_for_window(900.0, 600.0)
+    assert got.columns == want.columns
+    assert got.rows == want.rows
+    assert got.columns > 1 && got.rows > 1
+}
+
+test "grid_for_window_never_zero" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let got = port.ui.term_view.grid_for_window(1.0, 1.0)
+    assert got.columns == 1
+    assert got.rows == 1
+}
+
+priv fn run(text: str, style: port.term_core.frame.Style) -> port.term_core.frame.Run {
+    port.term_core.frame.Run {
+        text: text.clone(),
+        style: style,
+        columns: text.len,
+    }
+}
+
+test "row_text_joins_runs_in_order" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = port.term_core.frame.Style.plain()
+    let row = port.term_core.frame.Row {
+        runs: [run("hola", plain), run(" mundo", plain)],
+    }
+    assert port.ui.term_view.row_text(row) == "hola mundo"
+}
+
+test "row_line_pads_to_frame_columns" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = port.term_core.frame.Style.plain()
+    let row = port.term_core.frame.Row {
+        runs: [run("ab", plain)],
+    }
+    assert port.ui.term_view.row_line(row, 5u64) == "ab   "
+    assert port.ui.term_view.row_line(row, 2u64) == "ab"
+}
+
+test "row_style_uses_first_run_or_plain" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = port.term_core.frame.Style.plain()
+    let red = port.term_core.frame.Style {
+        fg: port.term_core.frame.Rgb.new(255u8, 0u8, 0u8),
+        bg: port.term_core.frame.Rgb.new(0u8, 0u8, 0u8),
+        bold: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+    }
+    let row = port.term_core.frame.Row { runs: [run("x", red)] }
+    assert port.ui.term_view.row_style(row) == red
+    let empty = port.term_core.frame.Row { runs: [] }
+    assert port.ui.term_view.row_style(empty) == plain
+}
+
+test "style_to_ui_carries_fg_bg_and_mono_font" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let style = port.term_core.frame.Style {
+        fg: port.term_core.frame.Rgb.new(200u8, 100u8, 50u8),
+        bg: port.term_core.frame.Rgb.new(10u8, 20u8, 30u8),
+        bold: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+    }
+    let out = port.ui.term_view.style_to_ui(style, ui.FACE_MONO)
+    let .Some(c) = out.color else { assert false; return }
+    assert ui.linear_to_srgb_u8(c.r) == 200u8
+    assert ui.linear_to_srgb_u8(c.g) == 100u8
+    assert ui.linear_to_srgb_u8(c.b) == 50u8
+    let .Some(b) = out.bg else { assert false; return }
+    assert ui.linear_to_srgb_u8(b.r) == 10u8
+    assert ui.linear_to_srgb_u8(b.g) == 20u8
+    assert ui.linear_to_srgb_u8(b.b) == 30u8
+    assert out.font.face == ui.FACE_MONO
+}
+
+test "style_to_ui_passes_registered_family_face_through" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let style = port.term_core.frame.Style.plain()
+    let out = port.ui.term_view.style_to_ui(style, ui.FACE_USER)
+    assert out.font.face == ui.FACE_USER
+}
+
+test "pack_keyin_roundtrips_named_and_char_keys" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let mods = ui.Mods {}
+    let enter = port.ui.term_view.pack_keyin(ui.KeyIn.Enter, mods, false)
+    assert enter != 0u32
+    let enter_key = port.ui.term_view.core_key_from_packed(enter)
+    assert enter_key is .Some(k) && k.key == "Enter"
+    let a = port.ui.term_view.pack_keyin(ui.KeyIn.Char { ch: 'a' }, mods, true)
+    let a_key = port.ui.term_view.core_key_from_packed(a)
+    assert a_key is .Some(k) && k.key == "a" && k.text is .Some("a")
+    let up = port.ui.term_view.pack_keyin(ui.KeyIn.Up, mods, false)
+    let up_key = port.ui.term_view.core_key_from_packed(up)
+    assert up_key is .Some(k) && k.key == "Up"
+}
+
+test "pack_keyin_roundtrips_ctrl_and_alt_modifiers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let ctrl = ui.Mods { cmd: true }
+    let packed = port.ui.term_view.pack_keyin(ui.KeyIn.Char { ch: 'c' }, ctrl, false)
+    let key = port.ui.term_view.core_key_from_packed(packed)
+    assert key is .Some(k) && k.ctrl && !k.alt && !k.shift
+    let .Some(ck) = key else { assert false; return }
+    let encoded = port.term_core.input.encode(ck, port.term_core.input.KEY_MODE_NORMAL)
+    assert encoded is .Some(bytes) && bytes.len() == 1u64 && bytes[0] == 3u8
+    let alt_mods = ui.Mods { opt: true }
+    let alt = port.ui.term_view.pack_keyin(ui.KeyIn.Char { ch: 'b' }, alt_mods, false)
+    let alt_key = port.ui.term_view.core_key_from_packed(alt)
+    assert alt_key is .Some(k) && k.alt
+}
+
+test "pack_text_decodes_utf8_scalars" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = ui.Mods {}
+    let ascii = port.ui.term_view.pack_text("z", plain)
+    assert port.ui.term_view.core_key_from_packed(ascii) is .Some(k) && k.key == "z"
+    let euro = port.ui.term_view.pack_text("€", plain)
+    let k = port.ui.term_view.core_key_from_packed(euro)
+    assert k is .Some(key) && key.key == "€"
+    assert port.ui.term_view.pack_text("", plain) == 0u32
+}
+
+test "pack_text_into_keeps_every_scalar" (seed: u64, mut t: std.Tape) {
+    let out: Vec<u32> = []
+    port.ui.term_view.pack_text_into(mut out, "ab", ui.Mods {})
+    assert out.len() == 2u64
+    let a = port.ui.term_view.core_key_from_packed(out[0])
+    let b = port.ui.term_view.core_key_from_packed(out[1])
+    assert a is .Some(ka) && ka.text is .Some("a")
+    assert b is .Some(kb) && kb.text is .Some("b")
+}
+
+priv fn plain_style() -> port.term_core.frame.Style {
+    port.term_core.frame.Style.plain()
+}
+
+priv fn colored(fg: port.term_core.frame.Rgb, bg: port.term_core.frame.Rgb) -> port.term_core.frame.Style {
+    port.term_core.frame.Style {
+        fg: fg,
+        bg: bg,
+        bold: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+    }
+}
+
+test "row_segments_keeps_each_run_style" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let red = colored(port.term_core.frame.Rgb.new(255u8, 0u8, 0u8), port.term_core.frame.RGB_DEFAULT_BG)
+    let row = port.term_core.frame.Row {
+        runs: [run("ab", plain), run("cd", red)],
+    }
+    let segs = port.ui.term_view.row_segments(row, 4u64, .None, 0u64)
+    assert segs.len() == 2u64
+    assert segs[0].text == "ab" && segs[0].style == plain
+    assert segs[1].text == "cd" && segs[1].style == red
+}
+
+test "row_segments_pads_to_columns_with_plain_style" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let red = colored(port.term_core.frame.Rgb.new(255u8, 0u8, 0u8), port.term_core.frame.RGB_DEFAULT_BG)
+    let row = port.term_core.frame.Row { runs: [run("ab", red)] }
+    let segs = port.ui.term_view.row_segments(row, 5u64, .None, 0u64)
+    assert segs.len() == 2u64
+    assert segs[0].text == "ab" && segs[0].style == red
+    assert segs[1].text == "   " && segs[1].style == plain
+    let empty = port.term_core.frame.Row { runs: [] }
+    let segs2 = port.ui.term_view.row_segments(empty, 3u64, .None, 0u64)
+    assert segs2.len() == 1u64
+    assert segs2[0].text == "   " && segs2[0].style == plain
+}
+
+test "row_segments_splits_cursor_cell_with_swapped_colors" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let row = port.term_core.frame.Row { runs: [run("abcd", plain)] }
+    let cur = port.term_core.frame.Cursor {
+        row: 0u64,
+        column: 2u64,
+        shape: port.term_core.frame.CursorShape.Block,
+        visible: true,
+    }
+    let segs = port.ui.term_view.row_segments(row, 4u64, .Some(cur), 0u64)
+    assert segs.len() == 3u64
+    assert segs[0].text == "ab" && segs[0].style == plain
+    assert segs[1].text == "c"
+    assert segs[1].style.fg == plain.bg && segs[1].style.bg == plain.fg
+    assert segs[2].text == "d" && segs[2].style == plain
+}
+
+test "row_segments_ignores_hidden_or_other_row_cursor" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let row = port.term_core.frame.Row { runs: [run("abcd", plain)] }
+    let hidden = port.term_core.frame.Cursor {
+        row: 0u64,
+        column: 2u64,
+        shape: port.term_core.frame.CursorShape.Hidden,
+        visible: false,
+    }
+    let segs = port.ui.term_view.row_segments(row, 4u64, .Some(hidden), 0u64)
+    assert segs.len() == 1u64
+    assert segs[0].text == "abcd" && segs[0].style == plain
+    let other = port.term_core.frame.Cursor {
+        row: 3u64,
+        column: 2u64,
+        shape: port.term_core.frame.CursorShape.Block,
+        visible: true,
+    }
+    let segs2 = port.ui.term_view.row_segments(row, 4u64, .Some(other), 0u64)
+    assert segs2.len() == 1u64
+}
+
+test "row_segments_beam_marks_cursor_with_plain_colors" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let row = port.term_core.frame.Row { runs: [run("ab", plain)] }
+    let cur = port.term_core.frame.Cursor {
+        row: 0u64,
+        column: 1u64,
+        shape: port.term_core.frame.CursorShape.Beam,
+        visible: true,
+    }
+    let segs = port.ui.term_view.row_segments(row, 2u64, .Some(cur), 0u64)
+    assert segs.len() == 2u64
+    assert segs[0].text == "a" && segs[0].style == plain
+    assert segs[1].text == "b"
+    assert segs[1].style.bg == plain.fg
+    assert segs[1].style.fg == plain.bg
+}
+
+test "wheel_lines_sign_follows_terminal_scroll" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.term_view.wheel_lines(-1.0) == 1i64
+    assert port.ui.term_view.wheel_lines(1.0) == -1i64
+    assert port.ui.term_view.wheel_lines(-3.0) == 3i64
+    assert port.ui.term_view.wheel_lines(0.0) == 0i64
+}
+
+test "pointer_cell_maps_points_to_one_based_cell" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let c = port.ui.term_view.pointer_cell(10.0, 10.0, 10.0, 7.8, 17.55)
+    assert c.column == 1u16 && c.row == 1u16
+    let c2 = port.ui.term_view.pointer_cell(10.0 + 7.8 + 1.0, 10.0 + 17.55 + 1.0, 10.0, 7.8, 17.55)
+    assert c2.column == 2u16 && c2.row == 2u16
+}
+
+test "pack_keyin_rejects_function_keys_out_of_range" (seed: u64, mut t: std.Tape) {
+    assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 1u8 }, ui.Mods {}, false) != 0u32
+    assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 12u8 }, ui.Mods {}, false) != 0u32
+    assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 0u8 }, ui.Mods {}, false) == 0u32
+    assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 13u8 }, ui.Mods {}, false) == 0u32
+}
+
+test "pack_keyin_packs_plain_letter_char" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let mods = ui.Mods {}
+    let packed = port.ui.term_view.pack_keyin(ui.KeyIn.Char { ch: 97u32 }, mods, false)
+    assert packed != 0u32
+    assert packed == 97u32
+    let key = port.ui.term_view.core_key_from_packed(packed)
+    match key {
+        .Some(k) => { assert k.key == "a" }
+        .None => { assert false }
+    }
+}
+
+test "resolve_family_name_prefers_configured" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.term_view.resolve_family_name(.Some("Obel Mono"), "Default") == "Obel Mono"
+    assert port.ui.term_view.resolve_family_name(.None, "FiraCode Nerd Font Mono") == "FiraCode Nerd Font Mono"
+}
+
+test "image_rect_maps_cell_to_logical_points" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let r = port.ui.term_view.image_rect(2u64, 3, 4u64, 2u64, 10.0, 8.0, 16.0)
+    assert r.x == 26.0
+    assert r.y == 58.0
+    assert r.w == 32.0
+    assert r.h == 32.0
+}
+
+test "image_rect_preserves_negative_row_origin" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let r = port.ui.term_view.image_rect(0u64, -2, 1u64, 1u64, 10.0, 8.0, 16.0)
+    assert r.x == 10.0
+    assert r.y == -22.0
+}
+
+test "image_is_behind_only_for_negative_z" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.term_view.image_is_behind(-1)
+    assert !port.ui.term_view.image_is_behind(0)
+    assert !port.ui.term_view.image_is_behind(1)
+}
+
+test "rgba_cache_hash_changes_with_content_and_id" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let a: [u8] = [1u8, 2u8, 3u8, 4u8]
+    let b: [u8] = [1u8, 2u8, 3u8, 5u8]
+    let ha = port.ui.term_view.rgba_cache_hash(7u32, 1u64, 1u64, a[0..4])
+    let hb = port.ui.term_view.rgba_cache_hash(7u32, 1u64, 1u64, b[0..4])
+    let hc = port.ui.term_view.rgba_cache_hash(8u32, 1u64, 1u64, a[0..4])
+    assert ha != hb
+    assert ha != hc
+}
+
+test "packed_from_core_key_round_trips_through_the_decoder" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    // Plain char (the packed form Msg.Key carries for a letter keypress).
+    match port.ui.term_view.core_key_from_packed(97u32) {
+        .Some(k) => assert port.ui.term_view.packed_from_core_key(k) == 97u32,
+        .None => assert false,
+    }
+    // Ctrl+char keeps the modifier and never gains the text bit.
+    match port.ui.term_view.core_key_from_packed(1u32 << 24u32 | 97u32) {
+        .Some(k) => assert port.ui.term_view.packed_from_core_key(k) == 1u32 << 24u32 | 97u32,
+        .None => assert false,
+    }
+    // Named keys and function keys round-trip through the name table.
+    match port.ui.term_view.core_key_from_packed(1u32 << 21u32 | 2u32) {
+        .Some(k) => assert port.ui.term_view.packed_from_core_key(k) == 1u32 << 21u32 | 2u32,
+        .None => assert false,
+    }
+    match port.ui.term_view.core_key_from_packed(1u32 << 21u32 | 105u32) {
+        .Some(k) => assert port.ui.term_view.packed_from_core_key(k) == 1u32 << 21u32 | 105u32,
+        .None => assert false,
+    }
+    // An unknown name packs to 0 (never a wrong key).
+    assert port.ui.term_view.packed_from_core_key(port.term_core.input.Key.new("NoSuchKey")) == 0u32
+}
+
+test "encoded_cache_hash_changes_with_bytes_and_id" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let a: [u8] = [137u8, 80u8, 78u8, 71u8]
+    let b: [u8] = [137u8, 80u8, 78u8, 72u8]
+    let ha = port.ui.term_view.encoded_cache_hash(7u32, a[0..4])
+    let hb = port.ui.term_view.encoded_cache_hash(7u32, b[0..4])
+    let hc = port.ui.term_view.encoded_cache_hash(8u32, a[0..4])
+    assert ha != hb
+    assert ha != hc
+    assert ha == port.ui.term_view.encoded_cache_hash(7u32, a[0..4])
+}
+
+
+test "decode_png_reads_the_live_kitty_fixture" {
+    let bytes: [u8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 0u8, 32u8, 8u8, 6u8, 0u8, 0u8, 0u8, 115u8, 122u8, 122u8, 244u8, 0u8, 0u8, 0u8, 45u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 237u8, 206u8, 33u8, 1u8, 0u8, 0u8, 8u8, 3u8, 176u8, 71u8, 36u8, 54u8, 173u8, 32u8, 198u8, 205u8, 196u8, 252u8, 146u8, 157u8, 171u8, 18u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 104u8, 7u8, 30u8, 184u8, 252u8, 92u8, 121u8, 216u8, 192u8, 143u8, 231u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8]
+    let decoded = port.ui.term_view.decode_png(bytes[0..102])
+    let .Some(img) = decoded else {
+        assert false
+        return
+    }
+    assert img.width == 32u64
+    assert img.height == 32u64
+    assert img.data.len() == 4096u64
+    assert img.data[0] == 0u8 && img.data[1] == 200u8 && img.data[2] == 80u8 && img.data[3] == 255u8
+}

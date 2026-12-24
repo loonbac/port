@@ -1,0 +1,109 @@
+//! Tests ported from `crates/plugin-api/src/config.rs` (`mod tests`, 6 tests).
+
+namespace port.plugin_api.config_tests
+
+test "parse_codeblocks_correctly" {
+    let content = "\n# Configuración general\n\nNotas del usuario aquí.\n\n```font-zoom\ndefault_size = 18\nstep = 2.0\n```\n\nTexto intermedio que debe ignorarse.\n\n```transparency\nopacity = 0.80\n# Comentario interno\nactive = true\n```\n"
+    let parsed = port.plugin_api.config.ConfigFile.parse(content)
+    assert parsed.len() == 2
+    let font_zoom = parsed.lookup_str("font-zoom") ?? port.plugin_api.config.PluginConfig.new()
+    assert font_zoom.get_f32("default_size") == .Some(18.0)
+    assert font_zoom.get_f32("step") == .Some(2.0)
+    let transparency = parsed.lookup_str("transparency") ?? port.plugin_api.config.PluginConfig.new()
+    assert transparency.get_f32("opacity") == .Some(0.80)
+    assert transparency.get_bool("active") == .Some(true)
+}
+
+test "update_existing_codeblock_in_place" {
+    let initial = "# Encabezado\n\n```font-zoom\ndefault_size = 14\n```\n\n```transparency\nopacity = 0.85\n```\n"
+    let updated_zoom = port.plugin_api.config.PluginConfig.new()
+    updated_zoom.set("default_size", "20")
+    let result = port.plugin_api.config.ConfigFile.update_or_append(initial, "font-zoom", updated_zoom)
+    assert result.contains("default_size = 20")
+    assert result.contains("```transparency\nopacity = 0.85\n```")
+    assert !result.contains("default_size = 14")
+}
+
+test "append_new_codeblock_if_not_present" {
+    let initial = "# Encabezado\n\n```font-zoom\ndefault_size = 14\n```\n"
+    let font_cfg = port.plugin_api.config.PluginConfig.new()
+    font_cfg.set("family", "JetBrainsMono")
+    let result = port.plugin_api.config.ConfigFile.update_or_append(initial, "font", font_cfg)
+    assert result.contains("```font-zoom\ndefault_size = 14\n```")
+    assert result.contains("```font\nfamily = JetBrainsMono\n```")
+}
+
+test "un_bloque_ausente_se_considera_habilitado" {
+    let configs: Map<str, port.plugin_api.config.PluginConfig> = Map.new()
+    assert port.plugin_api.config.ConfigFile.is_enabled(configs, "font")
+}
+
+// Runs the enabled-toggle scenario on a temp dir, closing the dir on every
+// exit path, and returning (content after disable, content after enable).
+priv fn scenario_set_enabled(move dir: std.r#test.TempDir) -> Option<(str, str)> needs { std.sys.Fs } {
+    let out: Option<(str, str)> = try {
+        let path = dir.join("config.md")?
+        std.sys.write_text(path, "```font\nfamily = JetBrainsMono\nsize = 16\n```\n")?
+        port.plugin_api.config.ConfigFile.set_enabled(path, "font", false)?
+        let after_disable = std.sys.Fs.read_text(path)?
+        port.plugin_api.config.ConfigFile.set_enabled(path, "font", true)?
+        let after_enable = std.sys.Fs.read_text(path)?
+        .Some((after_disable, after_enable))
+    } catch {
+        _ => .None
+    }
+    let _ = try { dir.close()? } catch { _ => {} }
+    out
+}
+
+test "el_estado_enabled_se_guarda_sin_perder_otras_claves" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-config-enabled-")?
+        let .Some((after_disable, after_enable)) = scenario_set_enabled(dir) else {
+            assert false
+        }
+        assert after_disable.contains("enabled = false")
+        assert after_disable.contains("family = JetBrainsMono") && after_disable.contains("size = 16")
+        let parsed = port.plugin_api.config.ConfigFile.parse(after_disable)
+        assert !port.plugin_api.config.ConfigFile.is_enabled(parsed, "font")
+        let parsed = port.plugin_api.config.ConfigFile.parse(after_enable)
+        assert port.plugin_api.config.ConfigFile.is_enabled(parsed, "font")
+    }
+}
+
+// Runs the unset-key scenario on a temp dir, closing the dir on every exit
+// path, and returning (content after unset, content after unset on an
+// absent plugin id).
+priv fn scenario_unset(move dir: std.r#test.TempDir) -> Option<(str, str)> needs { std.sys.Fs } {
+    let out: Option<(str, str)> = try {
+        let path = dir.join("config.md")?
+        std.sys.write_text(path, "```font\nenabled = false\nfamily = JetBrainsMono\n```\n")?
+        port.plugin_api.config.ConfigFile.unset(path, "font", "enabled")?
+        let after_unset = std.sys.Fs.read_text(path)?
+        port.plugin_api.config.ConfigFile.unset(path, "no-existe", "enabled")?
+        let after_absent = std.sys.Fs.read_text(path)?
+        .Some((after_unset, after_absent))
+    } catch {
+        _ => .None
+    }
+    let _ = try { dir.close()? } catch { _ => {} }
+    out
+}
+
+test "borrar_enabled_deja_la_configuracion_valida" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-config-unset-")?
+        let .Some((after_unset, after_absent)) = scenario_unset(dir) else {
+            assert false
+        }
+        assert !after_unset.contains("enabled")
+        assert after_unset.contains("family = JetBrainsMono")
+        // The file is still a valid block and the plugin is back to the
+        // default enabled state.
+        let parsed = port.plugin_api.config.ConfigFile.parse(after_unset)
+        assert parsed.contains_str("font")
+        assert port.plugin_api.config.ConfigFile.is_enabled(parsed, "font")
+        // Unsetting on an absent id must not invent an empty block.
+        assert !after_absent.contains("no-existe")
+    }
+}

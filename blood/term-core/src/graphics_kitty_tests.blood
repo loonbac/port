@@ -1,0 +1,345 @@
+namespace port.term_core.graphics_kitty_tests
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn invalid_utf8_case() -> Vec<u8> {
+    let out = bytes_of("G?")
+    out.push(0xfeu8)
+    append_bytes(mut out, bytes_of("=1;AAAA"))
+    out
+}
+
+priv fn append_bytes(mut dest: Vec<u8>, src: Vec<u8>) {
+    for i in 0..src.len() {
+        dest.push(src[i])
+    }
+}
+
+priv fn parse(s: str) -> port.term_core.graphics_kitty.Command {
+    port.term_core.graphics_kitty.Command.parse(bytes_of(s))
+}
+
+test "payload_must_start_with_g" {
+    let cmd = port.term_core.graphics_kitty.Command.parse(bytes_of("a=q"))
+    assert cmd == .Unsupported
+
+    let cmd_empty = port.term_core.graphics_kitty.Command.parse(bytes_of(""))
+    assert cmd_empty == .Unsupported
+}
+
+test "control_and_payload_separated_by_first_semicolon" {
+    let cmd = parse("Ga=T,f=100,t=f;/ruta/con;punto_y_coma/imagen.png")
+
+    if cmd is .Transmit(t) {
+        assert t.format == .Png
+        assert t.payload == port.term_core.graphics_kitty.Payload.File("/ruta/con;punto_y_coma/imagen.png")
+        assert t.display is .Some(_)
+    } else {
+        assert false
+    }
+}
+
+test "transmit_action_t_and_capital_t" {
+    let cmd_t = parse("Ga=t,f=100,i=10;AAAA")
+    if cmd_t is .Transmit(t) {
+        assert t.image == 10
+        assert t.format == .Png
+        assert t.payload == port.term_core.graphics_kitty.Payload.Inline([0u8, 0u8, 0u8])
+        assert t.display is .None
+    } else {
+        assert false
+    }
+
+    let cmd_cap_t = parse("Ga=T,f=100,i=10,c=5,r=3,z=-1,C=1;AAAA")
+    if cmd_cap_t is .Transmit(t) {
+        assert t.image == 10
+        assert t.format == .Png
+        let .Some(display) = t.display else {
+            assert false
+            return
+        }
+        assert display.image == 10
+        assert display.columns == .Some(5)
+        assert display.rows == .Some(3)
+        assert display.z == -1
+        assert display.no_cursor_move
+    } else {
+        assert false
+    }
+}
+
+test "transmit_defaults_to_capital_t_when_a_absent_but_data_present" {
+    let cmd = parse("Gf=100,i=42;AAAA")
+    if cmd is .Transmit(t) {
+        assert t.image == 42
+        assert t.format == .Png
+        let .Some(display) = t.display else {
+            assert false
+            return
+        }
+        assert display.image == 42
+    } else {
+        assert false
+    }
+
+    let fixture_no_data = parse("Gf=100,i=42")
+    assert fixture_no_data == .Unsupported
+}
+
+test "format_mappings_and_unsupported_formats" {
+    let cmd32 = parse("Ga=t,f=32,s=100,v=200;AAAA")
+    if cmd32 is .Transmit(t) {
+        assert t.format == .Rgba
+        assert t.width == 100
+        assert t.height == 200
+    } else {
+        assert false
+    }
+
+    let cmd24 = parse("Ga=t,f=24,s=50,v=80;AAAA")
+    if cmd24 is .Transmit(t) {
+        assert t.format == .Rgb
+        assert t.width == 50
+        assert t.height == 80
+    } else {
+        assert false
+    }
+
+    let cmd100 = parse("Ga=t,f=100;AAAA")
+    if cmd100 is .Transmit(t) {
+        assert t.format == .Png
+    } else {
+        assert false
+    }
+
+    let cmd_other = parse("Ga=t,f=99;AAAA")
+    assert cmd_other == .Unsupported
+}
+
+test "transmission_medium_inline_file_and_tempfile" {
+    let cmd_def = parse("Ga=t,f=100;AAAA")
+    if cmd_def is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.Inline([0u8, 0u8, 0u8])
+    } else {
+        assert false
+    }
+
+    let cmd_inline = parse("Ga=t,f=100,t=d;AAAA")
+    if cmd_inline is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.Inline([0u8, 0u8, 0u8])
+    } else {
+        assert false
+    }
+
+    let cmd_file = parse("Ga=t,f=100,t=f;/tmp/test.png")
+    if cmd_file is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.File("/tmp/test.png")
+    } else {
+        assert false
+    }
+
+    let cmd_temp = parse("Ga=t,f=100,t=t;/tmp/kitty-temp.png")
+    if cmd_temp is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.TempFile("/tmp/kitty-temp.png")
+    } else {
+        assert false
+    }
+
+    let cmd_unknown = parse("Ga=t,f=100,t=z;foo")
+    assert cmd_unknown == .Unsupported
+}
+
+test "display_action_p_requires_image_id" {
+    let cmd = parse("Ga=p,i=7,c=10,r=4,p=2,z=3")
+    assert cmd == .Display(port.term_core.graphics_kitty.Placement {
+        image: 7,
+        placement: .Some(2),
+        columns: .Some(10),
+        rows: .Some(4),
+        column_offset: 0,
+        row_offset: 0,
+        z: 3,
+        no_cursor_move: false,
+    })
+
+    let cmd_no_i = parse("Ga=p,c=10,r=4")
+    assert cmd_no_i == .Unsupported
+}
+
+test "delete_action_all_image_and_placement" {
+    let cmd_all_def = parse("Ga=d")
+    assert cmd_all_def == .Delete(.All)
+
+    let cmd_all_exp = parse("Ga=d,d=a")
+    assert cmd_all_exp == .Delete(.All)
+
+    let cmd_img = parse("Ga=d,d=i,i=15")
+    assert cmd_img == .Delete(.Image(15))
+
+    let cmd_img_no_i = parse("Ga=d,d=i")
+    assert cmd_img_no_i == .Unsupported
+
+    let cmd_plc = parse("Ga=d,d=p,i=15,p=3")
+    assert cmd_plc == .Delete(.Placement { image: 15, placement: 3 })
+
+    let cmd_plc_no_p = parse("Ga=d,d=p,i=15")
+    assert cmd_plc_no_p == .Unsupported
+
+    let cmd_plc_no_i = parse("Ga=d,d=p,p=3")
+    assert cmd_plc_no_i == .Unsupported
+
+    let cmd_invalid_d = parse("Ga=d,d=z")
+    assert cmd_invalid_d == .Unsupported
+}
+
+test "query_action_replies_ok_and_other_commands_reply_none" {
+    let cmd_q_i = parse("Ga=q,i=42")
+    assert cmd_q_i == .Query { image: .Some(42) }
+    assert cmd_q_i.reply() == .Some(bytes_of("\x1b_Gi=42;OK\x1b\\"))
+
+    let cmd_q_no_i = parse("Ga=q")
+    assert cmd_q_no_i == .Query { image: .None }
+    assert cmd_q_no_i.reply() == .Some(bytes_of("\x1b_Gi=0;OK\x1b\\"))
+
+    let cmd_transmit = parse("Ga=t,f=100;AAAA")
+    assert cmd_transmit.reply() == .None
+
+    let cmd_display = parse("Ga=p,i=1")
+    assert cmd_display.reply() == .None
+
+    let cmd_delete = parse("Ga=d")
+    assert cmd_delete.reply() == .None
+
+    let cmd_unsupported = port.term_core.graphics_kitty.Command.Unsupported
+    assert cmd_unsupported.reply() == .None
+}
+
+test "base64_decoding_tolerates_whitespace_and_padding_variants" {
+    let cmd_full = parse("Ga=t,f=100;TWFu")
+    if cmd_full is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.Inline(bytes_of("Man"))
+    } else {
+        assert false
+    }
+
+    let cmd_pad1 = parse("Ga=t,f=100;TWE=")
+    if cmd_pad1 is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.Inline(bytes_of("Ma"))
+    } else {
+        assert false
+    }
+
+    let cmd_unpad1 = parse("Ga=t,f=100;TWE")
+    if cmd_unpad1 is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.Inline(bytes_of("Ma"))
+    } else {
+        assert false
+    }
+
+    let cmd_pad2 = parse("Ga=t,f=100;TQ==")
+    if cmd_pad2 is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.Inline(bytes_of("M"))
+    } else {
+        assert false
+    }
+
+    let cmd_unpad2 = parse("Ga=t,f=100;TQ")
+    if cmd_unpad2 is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.Inline(bytes_of("M"))
+    } else {
+        assert false
+    }
+
+    let cmd_ws = parse("Ga=t,f=100; T\r\nW\tF u\n")
+    if cmd_ws is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.Inline(bytes_of("Man"))
+    } else {
+        assert false
+    }
+
+    let cmd_invalid = parse("Ga=t,f=100;TWFu!@#$")
+    assert cmd_invalid == .Unsupported
+
+    let cmd_bad_pad = parse("Ga=t,f=100;T=Qu")
+    assert cmd_bad_pad == .Unsupported
+}
+
+test "placement_geometry_keys_columns_rows_offsets_z_and_no_cursor_move" {
+    let cmd = parse("Ga=p,i=5,c=20,r=10,X=2,Y=4,z=-5,C=1")
+    assert cmd == .Display(port.term_core.graphics_kitty.Placement {
+        image: 5,
+        placement: .None,
+        columns: .Some(20),
+        rows: .Some(10),
+        column_offset: 2,
+        row_offset: 4,
+        z: -5,
+        no_cursor_move: true,
+    })
+
+    let cmd_xy = parse("Ga=p,i=5,c=20,r=10,x=100,y=200")
+    assert cmd_xy == .Display(port.term_core.graphics_kitty.Placement {
+        image: 5,
+        placement: .None,
+        columns: .Some(20),
+        rows: .Some(10),
+        column_offset: 0,
+        row_offset: 0,
+        z: 0,
+        no_cursor_move: false,
+    })
+}
+
+test "transmission_flags_more_and_quiet" {
+    let cmd = parse("Ga=t,f=100,m=1,q=2;AAAA")
+    if cmd is .Transmit(t) {
+        assert t.more
+        assert t.quiet
+    } else {
+        assert false
+    }
+
+    let cmd_def = parse("Ga=t,f=100;AAAA")
+    if cmd_def is .Transmit(t) {
+        assert !t.more
+        assert !t.quiet
+    } else {
+        assert false
+    }
+}
+
+test "malformed_input_sweep_never_panics" {
+    let cases: Vec<Vec<u8>> = [
+        bytes_of(""),
+        bytes_of("G"),
+        bytes_of("G;"),
+        bytes_of("G;;;"),
+        bytes_of("Ga"),
+        bytes_of("Ga="),
+        bytes_of("Ga=invalid"),
+        bytes_of("Ga=t"),
+        bytes_of("Ga=t,f=100"),
+        bytes_of("Ga=t,f=100;???"),
+        bytes_of("Ga=t,f=abc;AAAA"),
+        bytes_of("Ga=p,i=abc"),
+        bytes_of("Ga=d,d=i,i=notanumber"),
+        bytes_of("Ga=d,d=p,i=1,p=invalid"),
+        bytes_of("Ga=q,i=99999999999999999999999999"),
+        invalid_utf8_case(),
+        bytes_of("G,,,,;"),
+        bytes_of("Ga=T,z=abc;AAAA"),
+        bytes_of("Ga=T,C=invalid;AAAA"),
+    ]
+
+    for i in 0..cases.len() {
+        let cmd = port.term_core.graphics_kitty.Command.parse(cases[i])
+        assert cmd == .Unsupported
+        assert cmd.reply() == .None
+    }
+}

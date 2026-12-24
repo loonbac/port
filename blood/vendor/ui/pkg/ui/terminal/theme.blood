@@ -1,0 +1,219 @@
+namespace ui.terminal
+
+/// One 8-bit sRGB colour channel triple.
+@derive(Copy, Eq, Hash, Show)
+pub struct Srgb {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+/// Complete terminal palette for one appearance. Every colour a terminal cell can paint comes
+/// from here or from the xterm 256-colour cube that Theme.resolve_indexed owns.
+@derive(Eq, Show)
+pub struct Theme {
+    fg: Srgb,
+    bg: Srgb,
+    cursor: Srgb,
+    cursor_text: Srgb,
+    selection_bg: Srgb,
+    selection_alpha: f32,
+    match_bg: Srgb,
+    active_match_bg: Srgb,
+    link_color: Srgb,
+    ansi: [Srgb; 16],
+}
+
+/// Which of the two terminal appearances to use.
+@derive(Copy, Eq, Hash, Show)
+pub enum ThemeKind {
+    Dark,
+    Light,
+}
+
+/// Refined modern dark terminal palette: near-black cool ground, bright quiet text, and crisp
+/// Ghostty-inspired ANSI accents with enough separation for both truecolour and indexed use.
+pub fn Theme.dark() -> Theme {
+    Theme {
+        fg: Srgb { r: 224u8, g: 228u8, b: 235u8 },
+        bg: Srgb { r: 15u8, g: 17u8, b: 22u8 },
+        cursor: Srgb { r: 230u8, g: 236u8, b: 245u8 },
+        cursor_text: Srgb { r: 15u8, g: 17u8, b: 22u8 },
+        selection_bg: Srgb { r: 52u8, g: 78u8, b: 120u8 },
+        selection_alpha: 0.42,
+        match_bg: Srgb { r: 88u8, g: 72u8, b: 24u8 },
+        active_match_bg: Srgb { r: 154u8, g: 122u8, b: 36u8 },
+        link_color: Srgb { r: 99u8, g: 169u8, b: 255u8 },
+        ansi: [
+            Srgb { r: 24u8, g: 26u8, b: 33u8 },
+            Srgb { r: 224u8, g: 108u8, b: 117u8 },
+            Srgb { r: 152u8, g: 195u8, b: 121u8 },
+            Srgb { r: 229u8, g: 192u8, b: 123u8 },
+            Srgb { r: 97u8, g: 175u8, b: 239u8 },
+            Srgb { r: 198u8, g: 120u8, b: 221u8 },
+            Srgb { r: 86u8, g: 182u8, b: 194u8 },
+            Srgb { r: 171u8, g: 178u8, b: 191u8 },
+            Srgb { r: 74u8, g: 82u8, b: 97u8 },
+            Srgb { r: 255u8, g: 127u8, b: 137u8 },
+            Srgb { r: 186u8, g: 226u8, b: 154u8 },
+            Srgb { r: 247u8, g: 214u8, b: 144u8 },
+            Srgb { r: 130u8, g: 198u8, b: 255u8 },
+            Srgb { r: 220u8, g: 148u8, b: 242u8 },
+            Srgb { r: 116u8, g: 210u8, b: 222u8 },
+            Srgb { r: 238u8, g: 242u8, b: 248u8 },
+        ],
+    }
+}
+
+/// Light terminal palette with the same role structure: dark ink on a soft paper ground and
+/// saturated ANSI accents that stay legible on white.
+pub fn Theme.light() -> Theme {
+    Theme {
+        fg: Srgb { r: 31u8, g: 35u8, b: 40u8 },
+        bg: Srgb { r: 250u8, g: 251u8, b: 253u8 },
+        cursor: Srgb { r: 31u8, g: 35u8, b: 40u8 },
+        cursor_text: Srgb { r: 250u8, g: 251u8, b: 253u8 },
+        selection_bg: Srgb { r: 168u8, g: 201u8, b: 247u8 },
+        selection_alpha: 0.48,
+        match_bg: Srgb { r: 255u8, g: 235u8, b: 150u8 },
+        active_match_bg: Srgb { r: 255u8, g: 204u8, b: 64u8 },
+        link_color: Srgb { r: 18u8, g: 96u8, b: 214u8 },
+        ansi: [
+            Srgb { r: 31u8, g: 35u8, b: 40u8 },
+            Srgb { r: 207u8, g: 34u8, b: 46u8 },
+            Srgb { r: 26u8, g: 127u8, b: 55u8 },
+            Srgb { r: 154u8, g: 103u8, b: 0u8 },
+            Srgb { r: 9u8, g: 105u8, b: 218u8 },
+            Srgb { r: 130u8, g: 80u8, b: 223u8 },
+            Srgb { r: 14u8, g: 116u8, b: 144u8 },
+            Srgb { r: 175u8, g: 184u8, b: 193u8 },
+            Srgb { r: 87u8, g: 96u8, b: 106u8 },
+            Srgb { r: 164u8, g: 14u8, b: 38u8 },
+            Srgb { r: 17u8, g: 99u8, b: 41u8 },
+            Srgb { r: 125u8, g: 78u8, b: 0u8 },
+            Srgb { r: 5u8, g: 80u8, b: 174u8 },
+            Srgb { r: 102u8, g: 57u8, b: 186u8 },
+            Srgb { r: 11u8, g: 94u8, b: 117u8 },
+            Srgb { r: 234u8, g: 238u8, b: 242u8 },
+        ],
+    }
+}
+
+/// The theme matching a ThemeKind.
+pub fn Theme.for_kind(kind: ThemeKind) -> Theme {
+    match kind {
+        ThemeKind.Dark => Theme.dark(),
+        ThemeKind.Light => Theme.light(),
+    }
+}
+
+/// The single source of truth for xterm 256-colour index 0..255 to sRGB. Indices 0..15 come
+/// from the theme's ANSI table, 16..231 from the 6x6x6 cube, and 232..255 from the 24 greys.
+pub fn Theme.resolve_indexed(t: Theme, idx: u8) -> Srgb {
+    if idx < 16u8 {
+        t.ansi[idx.to_u64()]
+    } else if idx < 232u8 {
+        let n: u32 = idx.to_u32() - 16u32
+        let r: u8 = th_cube(n / 36u32)
+        let g: u8 = th_cube((n / 6u32) % 6u32)
+        let b: u8 = th_cube(n % 6u32)
+        Srgb { r, g, b }
+    } else {
+        let v: u8 = (8u32 + 10u32 * (idx.to_u32() - 232u32)).to_u8()
+        Srgb { r: v, g: v, b: v }
+    }
+}
+
+priv fn th_cube(step: u32) -> u8 {
+    if step == 0u32 { 0u8 } else { (55u32 + 40u32 * step).to_u8() }
+}
+
+/// Convert an sRGB colour and alpha to a UI colour.
+pub fn srgb_to_ui(c: Srgb, a: f32) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, a)
+}
+
+/// Scale a colour toward black for SGR dim/faint text (about 65 percent brightness).
+pub fn srgb_dim(c: Srgb) -> Srgb {
+    Srgb {
+        r: th_dim_channel(c.r),
+        g: th_dim_channel(c.g),
+        b: th_dim_channel(c.b),
+    }
+}
+
+priv fn th_dim_channel(c: u8) -> u8 {
+    let scaled: u32 = c.to_u32() * 65u32 + 50u32
+    (scaled / 100u32).to_u8()
+}
+
+/// Blend `fg` toward `bg` for SGR dim/faint text (62 percent foreground, 38 percent background)
+/// so dim text stays softer on both dark and light grounds.
+pub fn srgb_dim_toward(fg: Srgb, bg: Srgb) -> Srgb {
+    Srgb {
+        r: th_dim_blend(fg.r, bg.r),
+        g: th_dim_blend(fg.g, bg.g),
+        b: th_dim_blend(fg.b, bg.b),
+    }
+}
+
+priv fn th_dim_blend(fg: u8, bg: u8) -> u8 {
+    let num: u32 = fg.to_u32() * 62u32 + bg.to_u32() * 38u32 + 50u32
+    (num / 100u32).to_u8()
+}
+
+/// WCAG 2 relative luminance of a colour using the shared sRGB-to-linear lookup table.
+priv fn th_luminance(c: Srgb) -> f32 {
+    0.2126 * ui.srgb_u8_to_linear(c.r)
+        + 0.7152 * ui.srgb_u8_to_linear(c.g)
+        + 0.0722 * ui.srgb_u8_to_linear(c.b)
+}
+
+priv fn th_contrast_from_lum(la: f32, lb: f32) -> f32 {
+    let hi: f32 = if la >= lb { la } else { lb }
+    let lo: f32 = if la >= lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// WCAG contrast ratio between two opaque colours, always at least 1.0.
+pub fn srgb_contrast_ratio(a: Srgb, b: Srgb) -> f32 {
+    th_contrast_from_lum(th_luminance(a), th_luminance(b))
+}
+
+/// Nudge foreground fg toward white or black (whichever reaches farther against bg) until
+/// it meets min_ratio. A ratio at or below 1.0 leaves fg untouched.
+pub fn ensure_min_contrast(fg: Srgb, bg: Srgb, min_ratio: f32) -> Srgb {
+    if !(min_ratio > 1.0) {
+        return fg
+    }
+    let bg_lum: f32 = th_luminance(bg)
+    if th_contrast_from_lum(th_luminance(fg), bg_lum) >= min_ratio {
+        return fg
+    }
+    let white: Srgb = Srgb { r: 255u8, g: 255u8, b: 255u8 }
+    let black: Srgb = Srgb { r: 0u8, g: 0u8, b: 0u8 }
+    let toward_white: f32 = th_contrast_from_lum(th_luminance(white), bg_lum)
+    let toward_black: f32 = th_contrast_from_lum(th_luminance(black), bg_lum)
+    let target: Srgb = if toward_white >= toward_black { white } else { black }
+    let step: u64 = 1u64
+    while step <= 255u64 {
+        let k: u8 = step.to_u8()
+        let cand: Srgb = Srgb {
+            r: th_mix_channel(fg.r, target.r, k),
+            g: th_mix_channel(fg.g, target.g, k),
+            b: th_mix_channel(fg.b, target.b, k),
+        }
+        if th_contrast_from_lum(th_luminance(cand), bg_lum) >= min_ratio {
+            return cand
+        }
+        step = step + 1u64
+    }
+    target
+}
+
+priv fn th_mix_channel(from: u8, to: u8, t: u8) -> u8 {
+    let k: u32 = t.to_u32()
+    let inv: u32 = 255u32 - k
+    let num: u32 = from.to_u32() * inv + to.to_u32() * k + 127u32
+    (num / 255u32).to_u8()
+}

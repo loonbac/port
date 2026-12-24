@@ -1,0 +1,28 @@
+namespace port.term_core.sysinfo_tests
+
+test "parse_stat_pgrp_handles_parens_and_spaces_in_comm" {
+    let stat = "1234 (my (weird) proc) S 1000 1234 1000 0 -1 4194304"
+    assert port.term_core.sysinfo.parse_stat_pgrp(stat) == .Some(1234)
+}
+
+test "parse_stat_pgrp_returns_none_on_malformed" {
+    assert port.term_core.sysinfo.parse_stat_pgrp("no parens here") == .None
+    assert port.term_core.sysinfo.parse_stat_pgrp("1 (x) S 1") == .None
+}
+
+test "parse_children_splits_whitespace" {
+    let kids = port.term_core.sysinfo.parse_children("101 202\n303  bad 404")
+    assert kids == [101u32, 202u32, 303u32, 404u32]
+    assert port.term_core.sysinfo.parse_children("") == []
+}
+
+test "normalize_comm_trims_and_lowercases" {
+    assert port.term_core.sysinfo.normalize_comm("  Fish\n") == .Some("fish")
+    assert port.term_core.sysinfo.normalize_comm("   \n") == .None
+}
+
+test "foreground_group_invalid_fd_returns_none" {
+    provide { port.term_core.sysinfo.PosixSysinfo } {
+        assert port.term_core.sysinfo.foreground_group(-1) == .None
+    }
+}

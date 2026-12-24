@@ -1,0 +1,496 @@
+namespace port.term_core.graphics_tests
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn raw_bytes() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out
+}
+
+priv fn check_pixel(rgba: Vec<u8>, offset: u64, r: u8, g: u8, b: u8, a: u8) {
+    assert rgba[offset] == r
+    assert rgba[offset + 1] == g
+    assert rgba[offset + 2] == b
+    assert rgba[offset + 3] == a
+}
+
+test "plain_bytes_pass_through_unchanged_and_in_order" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let scan = scanner.advance(bytes_of("hola"))
+    assert scan.plain == bytes_of("hola")
+    assert scan.events.len() == 0
+    assert scanner.pending_len() == 0
+}
+
+test "sixel_dcs_is_decoded_removed_from_plain_and_reported" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let fixture = bytes_of("pre\x1bPq#0;2;100;0;0~-~\x1b\\post")
+    let scan = scanner.advance(fixture)
+
+    assert scan.plain == bytes_of("prepost")
+    assert scan.events.len() == 1
+    let ev = scan.events[0]
+    if ev is .Sixel(img) {
+        assert img.width == 1
+        assert img.height == 12
+        // Each painted pixel uses color #0 (pure red: [255, 0, 0, 255]).
+        for i in 0..(img.rgba.len() / 4) {
+            check_pixel(img.rgba, i * 4, 255u8, 0u8, 0u8, 255u8)
+        }
+    } else {
+        assert false
+    }
+    assert scanner.pending_len() == 0
+}
+
+test "sixel_dcs_with_parameters_is_decoded" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let fixture = bytes_of("\x1bP0;1;8q#0;2;100;0;0~\x1b\\")
+    let scan = scanner.advance(fixture)
+
+    assert scan.plain.len() == 0
+    assert scan.events.len() == 1
+    let ev = scan.events[0]
+    if ev is .Sixel(img) {
+        assert img.width == 1
+        assert img.height == 6
+    } else {
+        assert false
+    }
+}
+
+test "non_sixel_dcs_reaches_plain_byte_for_byte" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let fixture = bytes_of("\x1bP1$$rhello\x1b\\")
+    let scan = scanner.advance(fixture)
+
+    assert scan.plain == fixture
+    assert scan.events.len() == 0
+    assert scanner.pending_len() == 0
+}
+
+test "xtgettcap_dcs_is_not_decoded_as_sixel" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let fixture = bytes_of("\x1bP+q696e646e\x1b\\")
+
+    let scan = scanner.advance(fixture)
+
+    assert scan.events.len() == 0
+    assert scan.plain == fixture
+    assert scanner.pending_len() == 0
+}
+
+test "kitty_apc_reported_with_payload_including_leading_g_without_st" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let fixture = bytes_of("\x1b_Gi=1;payload\x1b\\")
+    let scan = scanner.advance(fixture)
+
+    assert scan.plain.len() == 0
+    assert scan.events.len() == 1
+    let ev = scan.events[0]
+    if ev is .Kitty(payload) {
+        assert payload == bytes_of("Gi=1;payload")
+    } else {
+        assert false
+    }
+    assert scanner.pending_len() == 0
+}
+
+test "non_kitty_apc_reaches_plain_byte_for_byte" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let fixture = bytes_of("\x1b_other_apc\x1b\\")
+    let scan = scanner.advance(fixture)
+
+    assert scan.plain == fixture
+    assert scan.events.len() == 0
+    assert scanner.pending_len() == 0
+}
+
+test "sequence_aborted_by_can_or_sub_is_dropped_without_event" {
+    let scanner = port.term_core.graphics.Scanner.new()
+
+    let scan_can = scanner.advance(bytes_of("\x1bPq#0;2;100;0;0~\x18resto"))
+    assert scan_can.plain == bytes_of("resto")
+    assert scan_can.events.len() == 0
+    assert scanner.pending_len() == 0
+
+    let scan_sub = scanner.advance(bytes_of("\x1b_Gi=1;payload\x1aresto"))
+    assert scan_sub.plain == bytes_of("resto")
+    assert scan_sub.events.len() == 0
+    assert scanner.pending_len() == 0
+}
+
+test "sequence_split_across_three_calls" {
+    let scanner = port.term_core.graphics.Scanner.new()
+
+    let scan1 = scanner.advance(bytes_of("abc\x1bP"))
+    assert scan1.plain == bytes_of("abc")
+    assert scan1.events.len() == 0
+    assert scanner.pending_len() == 2
+
+    let scan2 = scanner.advance(bytes_of("q#0;2;100;0;0~"))
+    assert scan2.plain.len() == 0
+    assert scan2.events.len() == 0
+    assert scanner.pending_len() == 16
+
+    let scan3 = scanner.advance(bytes_of("-~\x1b\\xyz"))
+    assert scan3.plain == bytes_of("xyz")
+    assert scan3.events.len() == 1
+    assert scanner.pending_len() == 0
+
+    let ev = scan3.events[0]
+    if ev is .Sixel(img) {
+        assert img.width == 1
+        assert img.height == 12
+    } else {
+        assert false
+    }
+}
+
+test "max_pending_sequence_exceeded_drops_pending_and_recovers" {
+    let scanner = port.term_core.graphics.Scanner.new()
+
+    let _ = scanner.advance(bytes_of("\x1bPq"))
+    let huge: Vec<u8> = std.Vec.filled(port.term_core.graphics.MAX_PENDING_SEQUENCE + 10, '~')
+    let _ = scanner.advance(huge)
+
+    assert scanner.pending_len() == 0
+
+    let scan = scanner.advance(bytes_of("\x1bPq#0;2;100;0;0~\x1b\\"))
+    assert scan.events.len() == 1
+    assert scanner.pending_len() == 0
+}
+
+test "sixel_palette_definition_rgb_percentages_and_selection" {
+    let scanner = port.term_core.graphics.Scanner.new()
+
+    let fixture = bytes_of("\x1bPq#0;2;100;0;0#0~#1;2;0;100;0#1~#2;2;0;0;100#2~#3;2;150;200;120#3~\x1b\\")
+    let scan = scanner.advance(fixture)
+    assert scan.events.len() == 1
+
+    let ev = scan.events[0]
+    if ev is .Sixel(img) {
+        assert img.width == 4
+        assert img.height == 6
+
+        // Column 0: pure red.
+        for row in 0..6 {
+            let idx = row * img.width * 4
+            check_pixel(img.rgba, idx, 255u8, 0u8, 0u8, 255u8)
+        }
+        // Column 1: pure green.
+        for row in 0..6 {
+            let idx = (row * img.width + 1) * 4
+            check_pixel(img.rgba, idx, 0u8, 255u8, 0u8, 255u8)
+        }
+        // Column 2: pure blue.
+        for row in 0..6 {
+            let idx = (row * img.width + 2) * 4
+            check_pixel(img.rgba, idx, 0u8, 0u8, 255u8, 255u8)
+        }
+        // Column 3: white by clamp.
+        for row in 0..6 {
+            let idx = (row * img.width + 3) * 4
+            check_pixel(img.rgba, idx, 255u8, 255u8, 255u8, 255u8)
+        }
+    } else {
+        assert false
+    }
+}
+
+test "sixel_default_vt340_palette_and_undefined_entry" {
+    let scanner = port.term_core.graphics.Scanner.new()
+
+    let fixture = bytes_of("\x1bPq#1~#2~#99~\x1b\\")
+    let scan = scanner.advance(fixture)
+    assert scan.events.len() == 1
+
+    let ev = scan.events[0]
+    if ev is .Sixel(img) {
+        assert img.width == 3
+        assert img.height == 6
+
+        check_pixel(img.rgba, 0, 51u8, 51u8, 204u8, 255u8)
+        check_pixel(img.rgba, 4, 204u8, 33u8, 33u8, 255u8)
+        check_pixel(img.rgba, 8, 0u8, 0u8, 0u8, 255u8)
+    } else {
+        assert false
+    }
+}
+
+test "sixel_repeat_operator" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let fixture = bytes_of("\x1bPq#0;2;100;0;0#0!3~\x1b\\")
+    let scan = scanner.advance(fixture)
+    assert scan.events.len() == 1
+
+    let ev = scan.events[0]
+    if ev is .Sixel(img) {
+        assert img.width == 3
+        assert img.height == 6
+        for i in 0..(img.rgba.len() / 4) {
+            check_pixel(img.rgba, i * 4, 255u8, 0u8, 0u8, 255u8)
+        }
+    } else {
+        assert false
+    }
+}
+
+test "sixel_newline_and_carriage_return" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let fixture = bytes_of("\x1bPq#0;2;100;0;0#0~$-#1;2;0;0;100#1~\x1b\\")
+    let scan = scanner.advance(fixture)
+    assert scan.events.len() == 1
+
+    let ev = scan.events[0]
+    if ev is .Sixel(img) {
+        assert img.width == 1
+        assert img.height == 12
+
+        // Rows 0..6: red.
+        for row in 0..6 {
+            let idx = row * 4
+            check_pixel(img.rgba, idx, 255u8, 0u8, 0u8, 255u8)
+        }
+        // Rows 6..12: blue.
+        for row in 6..12 {
+            let idx = row * 4
+            check_pixel(img.rgba, idx, 0u8, 0u8, 255u8, 255u8)
+        }
+    } else {
+        assert false
+    }
+}
+
+test "sixel_vertical_pixels_bit_mapping" {
+    let scanner = port.term_core.graphics.Scanner.new()
+
+    // '@' (0x40 - 0x3f = 1, bit 0), 'A' (0x41 - 0x3f = 2, bit 1),
+    // '_' (0x5f - 0x3f = 32, bit 5).
+    let fixture = bytes_of("\x1bPq#0;2;100;0;0#0@A_\x1b\\")
+    let scan = scanner.advance(fixture)
+    assert scan.events.len() == 1
+
+    let ev = scan.events[0]
+    if ev is .Sixel(img) {
+        assert img.width == 3
+        assert img.height == 6
+
+        // Column 0 ('@'): row 0 red, rows 1..6 black.
+        check_pixel(img.rgba, 0, 255u8, 0u8, 0u8, 255u8)
+        for row in 1..6 {
+            let idx = row * 3 * 4
+            check_pixel(img.rgba, idx, 0u8, 0u8, 0u8, 255u8)
+        }
+
+        // Column 1 ('A'): row 1 red, rows 0, 2..6 black.
+        check_pixel(img.rgba, 16, 255u8, 0u8, 0u8, 255u8)
+        for row in 0..6 {
+            if row != 1 {
+                let idx = (row * 3 + 1) * 4
+                check_pixel(img.rgba, idx, 0u8, 0u8, 0u8, 255u8)
+            }
+        }
+
+        // Column 2 ('_'): row 5 red, rows 0..5 black.
+        check_pixel(img.rgba, 17 * 4, 255u8, 0u8, 0u8, 255u8)
+        for row in 0..5 {
+            let idx = (row * 3 + 2) * 4
+            check_pixel(img.rgba, idx, 0u8, 0u8, 0u8, 255u8)
+        }
+    } else {
+        assert false
+    }
+}
+
+test "sixel_output_size_rules" {
+    let scanner = port.term_core.graphics.Scanner.new()
+
+    // Band 1 paints no pixel: height must be exactly 6 (last band with a pixel).
+    let fixture1 = bytes_of("\x1bPq#0;2;100;0;0#0~-\x1b\\")
+    let scan1 = scanner.advance(fixture1)
+    let ev1 = scan1.events[0]
+    if ev1 is .Sixel(img) {
+        assert img.width == 1
+        assert img.height == 6
+    } else {
+        assert false
+    }
+
+    // Columns 0 and 1 are '?' (val = 0, nothing painted). Column 2 is '~'.
+    // Width must be rightmost painted column (2) + 1 = 3.
+    let fixture2 = bytes_of("\x1bPq#0;2;100;0;0#0!2?~\x1b\\")
+    let scan2 = scanner.advance(fixture2)
+    let ev2 = scan2.events[0]
+    if ev2 is .Sixel(img) {
+        assert img.width == 3
+        assert img.height == 6
+        check_pixel(img.rgba, 0, 0u8, 0u8, 0u8, 255u8)
+        check_pixel(img.rgba, 4, 0u8, 0u8, 0u8, 255u8)
+        check_pixel(img.rgba, 8, 255u8, 0u8, 0u8, 255u8)
+    } else {
+        assert false
+    }
+}
+
+test "sixel_raster_attributes_and_unknown_bytes_ignored" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let fixture = bytes_of("\x1bPq\"1;1;100;100#0;2;100;0;0#0   ~ \x1b\\")
+    let scan = scanner.advance(fixture)
+    assert scan.events.len() == 1
+
+    let ev = scan.events[0]
+    if ev is .Sixel(img) {
+        assert img.width == 1
+        assert img.height == 6
+    } else {
+        assert false
+    }
+}
+
+test "ansi_escape_sequences_pass_through_intact" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let text = bytes_of("\x1b[31mrojo\x1b[0m normal")
+    let scan = scanner.advance(text)
+    assert scan.plain == text
+    assert scan.events.len() == 0
+    assert scanner.pending_len() == 0
+}
+
+test "multiple_events_in_a_single_advance_call" {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let stream = bytes_of("inicio \x1bPq#0;2;100;0;0~-~\x1b\\ medio \x1b_Gi=42;payload\x1b\\ fin")
+    let scan = scanner.advance(stream)
+
+    assert scan.plain == bytes_of("inicio  medio  fin")
+    assert scan.events.len() == 2
+
+    let ev0 = scan.events[0]
+    if ev0 is .Sixel(img) {
+        assert img.width == 1
+        assert img.height == 12
+    } else {
+        assert false
+    }
+
+    let ev1 = scan.events[1]
+    if ev1 is .Kitty(payload) {
+        assert payload == bytes_of("Gi=42;payload")
+    } else {
+        assert false
+    }
+    assert scanner.pending_len() == 0
+}
+
+test "sixel_malformed_body_returns_no_image_and_never_panics" {
+    let scanner = port.term_core.graphics.Scanner.new()
+
+    let scan = scanner.advance(bytes_of("\x1bPq\x1b\\"))
+    assert scan.events.len() == 0
+
+    let scan = scanner.advance(bytes_of("\x1bPq????\x1b\\"))
+    assert scan.events.len() == 0
+
+    let scan = scanner.advance(bytes_of("\x1bPq!@#$%\x1b\\"))
+    assert scan.events.len() == 0
+}
+
+/// Exact live failing fixture from L44: kitty f=100, 32x32 green PNG,
+/// Base64 payload, `c=6 r=6`, 174 bytes total.
+priv const KITTY_PNG_PAYLOAD: str = "\x1b_Ga=T,f=100,s=32,v=32,i=77,c=6,r=6;iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAALUlEQVR4nO3OIQEAAAgDsEckNq0gxs3E/JKdqxIQEBAQEBAQEBAQEBAQEGgHHrj8XHnYwI/nAAAAAElFTkSuQmCC\x1b\\"
+
+priv fn kitty_png_placement(mut scanner: port.term_core.graphics.Scanner, mut store: port.term_core.graphics_store.Store) -> Option<port.term_core.graphics_store.PlacedImage> needs { std.sys.Fs } {
+    let fixture = bytes_of(KITTY_PNG_PAYLOAD)
+    let scan = scanner.advance(fixture)
+    if scan.events.len() != 1 {
+        return .None
+    }
+    if scan.events[0] is .Kitty(payload) {
+        let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+        let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+            line: 0i64,
+            row: 0u64,
+            column: 0u64,
+            alternate: false,
+        })
+    } else {
+        return .None
+    }
+    let images = store.visible(0i64, 24u64)
+    if images.len() == 0 {
+        return .None
+    }
+    .Some(images[0].clone())
+}
+
+test "kitty_png_payload_through_scanner_parse_and_store_is_encoded_png" {
+    provide { std.sys.Host } {
+        let scanner = port.term_core.graphics.Scanner.new()
+        let store = port.term_core.graphics_store.Store.new()
+        let placed = kitty_png_placement(mut scanner, mut store)
+        let .Some(img) = placed else {
+            assert false
+            return
+        }
+        assert img.image == 77u32
+        assert img.columns == 6u64
+        assert img.rows == 6u64
+        if img.pixels is .Encoded { format, bytes } {
+            assert format == .Png
+            assert bytes.len() == 102u64
+            assert bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+        } else {
+            assert false
+        }
+    }
+}
+
+test "kitty_png_payload_split_in_seven_byte_chunks_still_reaches_store" {
+    provide { std.sys.Host } {
+        let fixture = bytes_of(KITTY_PNG_PAYLOAD)
+        let scanner = port.term_core.graphics.Scanner.new()
+        let store = port.term_core.graphics_store.Store.new()
+        let events: Vec<u8> = []
+        let at = 0u64
+        while at < fixture.len() {
+            let end = if at + 7u64 > fixture.len() { fixture.len() } else { at + 7u64 }
+            let chunk: [u8] = fixture[at..end]
+            let scan = scanner.advance(chunk)
+            assert scan.plain.len() == 0
+            for i in 0..scan.events.len() {
+                if scan.events[i] is .Kitty(payload) {
+                    let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+                    let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+                        line: 0i64,
+                        row: 0u64,
+                        column: 0u64,
+                        alternate: false,
+                    })
+                    events.push(1u8)
+                } else {
+                    events.push(2u8)
+                }
+            }
+            at = end
+        }
+        assert events.len() == 1u64
+        assert scanner.pending_len() == 0
+        let images = store.visible(0i64, 24u64)
+        assert images.len() == 1u64
+        let img = images[0]
+        assert img.image == 77u32
+        assert img.columns == 6u64 && img.rows == 6u64
+        if img.pixels is .Encoded { format, bytes } {
+            assert format == .Png
+            assert bytes.len() == 102u64
+        } else {
+            assert false
+        }
+    }
+}

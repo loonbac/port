@@ -1,0 +1,761 @@
+/// Pure translation from `pkg/ui`'s cross-platform `HostEvent` wire format into typed `PaneInput`
+/// values, plus monospace cell-grid geometry and multi-click tracking (`namespace ui.terminal`).
+namespace ui.terminal
+
+priv const in_CLICK_WINDOW_NS: u64 = 400_000_000u64
+priv const in_CLICK_RADIUS_SQ: f32 = 16.0
+priv const in_MAX_GRID_DIM: u64 = 10_000u64
+priv const in_HOST_KEY_INSERT: i32 = 63271i32
+priv const in_HOST_MOD_CMD: u32 = 1u32
+priv const in_HOST_MOD_SHIFT: u32 = 2u32
+priv const in_HOST_MOD_OPT: u32 = 4u32
+priv const in_HOST_MOD_CTRL: u32 = 8u32
+priv const in_HOST_MOD_MASK: u32 = in_HOST_MOD_CMD | in_HOST_MOD_SHIFT | in_HOST_MOD_OPT | in_HOST_MOD_CTRL
+priv const in_DISCRETE_WHEEL_PT: f32 = 40.0
+priv const in_DISCRETE_LINES_PER_STEP: f32 = 3.0
+priv const in_DEFAULT_CELL_W: f32 = 8.4
+priv const in_DEFAULT_CELL_H: f32 = 18.0
+priv const in_DEFAULT_ASCENT: f32 = 13.5
+priv const in_DEFAULT_DESCENT: f32 = 4.5
+priv const in_DEFAULT_PAD_X: f32 = 10.0
+priv const in_DEFAULT_PAD_Y: f32 = 8.0
+priv const in_MAX_SCROLL_LINES: i64 = 1_000i64
+
+/// Host OS family governing how `HostEvent.mods` bit 1 (`MOD_PRIMARY`) and bit 8 map to `Ctrl`
+/// versus `Super`.
+@derive(Copy, Eq, Hash, Show)
+pub enum HostPlatform {
+    MacOs,
+    Other,
+}
+
+/// Returns the compile-time target platform (`MacOs` on Darwin, `Other` on Linux/Windows/Wasm).
+pub fn HostPlatform.current() -> HostPlatform {
+    if std.os.target_os() == 1u8 { HostPlatform.MacOs } else { HostPlatform.Other }
+}
+
+/// Measured geometry of one monospace terminal cell and outer pane padding, in logical points.
+@derive(Copy, Eq, Show)
+pub struct CellMetrics {
+    cell_w: f32,
+    cell_h: f32,
+    ascent: f32,
+    descent: f32,
+    pad_x: f32,
+    pad_y: f32,
+    scale_factor: f32 = 1.0,
+}
+
+/// Default monospace cell metrics used before a native window supplies font measurements.
+pub fn CellMetrics.default_mono() -> CellMetrics {
+    CellMetrics {
+        cell_w: in_DEFAULT_CELL_W,
+        cell_h: in_DEFAULT_CELL_H,
+        ascent: in_DEFAULT_ASCENT,
+        descent: in_DEFAULT_DESCENT,
+        pad_x: in_DEFAULT_PAD_X,
+        pad_y: in_DEFAULT_PAD_Y,
+        scale_factor: 1.0,
+    }
+}
+
+priv fn in_clamp_nonneg(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || !(v > 0.0) { 0.0 } else { v }
+}
+
+priv fn in_dim_count(usable: f32, cell: f32) -> u64 {
+    if !std.f32.is_finite(usable) || !std.f32.is_finite(cell) || !(usable > 0.0) || !(cell > 0.0) {
+        return 1u64
+    }
+    let ratio: f64 = usable.to_f64() / cell.to_f64()
+    if !(ratio >= 1.0) {
+        return 1u64
+    }
+    if ratio >= in_MAX_GRID_DIM.to_f64() {
+        return in_MAX_GRID_DIM
+    }
+    ratio.to_u64()
+}
+
+priv fn in_clamp_index(pos: f32, pad: f32, cell: f32, limit: u64) -> u64 {
+    if limit <= 1u64 || !std.f32.is_finite(pos) || !std.f32.is_finite(cell) || !(cell > 0.0) {
+        return 0u64
+    }
+    let safe_pad: f32 = in_clamp_nonneg(pad)
+    let local: f64 = pos.to_f64() - safe_pad.to_f64()
+    if !(local > 0.0) {
+        return 0u64
+    }
+    let raw: f64 = local / cell.to_f64()
+    if !(raw > 0.0) {
+        return 0u64
+    }
+    let max_idx: u64 = limit - 1u64
+    if raw >= max_idx.to_f64() {
+        max_idx
+    } else {
+        raw.to_u64()
+    }
+}
+
+/// Number of terminal rows and columns that fit inside `(view_w, view_h)` logical points.
+/// Always clamps to at least `1x1`, including when any input or cell dimension is zero, negative,
+/// or non-finite.
+pub fn CellMetrics.grid_for(metrics: CellMetrics, view_w: f32, view_h: f32) -> vt.GridSize {
+    let pad_x: f32 = in_clamp_nonneg(metrics.pad_x)
+    let pad_y: f32 = in_clamp_nonneg(metrics.pad_y)
+    let usable_w: f32 = in_clamp_nonneg(view_w) - pad_x * 2.0
+    let usable_h: f32 = in_clamp_nonneg(view_h) - pad_y * 2.0
+    let cols: u64 = in_dim_count(usable_w, metrics.cell_w)
+    let rows: u64 = in_dim_count(usable_h, metrics.cell_h)
+    vt.GridSize.new(rows, cols)
+}
+
+/// Maps a point `(x_pt, y_pt)` inside the pane to a clamped 0-based `(col, row)` grid coordinate.
+pub fn CellMetrics.hit_cell(metrics: CellMetrics, x_pt: f32, y_pt: f32, size: vt.GridSize) -> (u64, u64) {
+    let col: u64 = in_clamp_index(x_pt, metrics.pad_x, metrics.cell_w, size.cols)
+    let row: u64 = in_clamp_index(y_pt, metrics.pad_y, metrics.cell_h, size.rows)
+    (col, row)
+}
+
+/// Number of sequential pointer presses within the double-click window and radius.
+@derive(Copy, Eq, Hash, Show)
+pub enum ClickKind {
+    Single,
+    Double,
+    Triple,
+}
+
+/// Pure multi-click detector over monotonic nanoseconds. Consecutive presses of the same button
+/// within 400 ms and 4 pt cycle `Single -> Double -> Triple -> Single`.
+@derive(Copy, Eq, Show)
+pub struct ClickTracker {
+    has_last: bool,
+    last_button: vt.MouseButton,
+    last_x: f32,
+    last_y: f32,
+    last_ns: u64,
+    count: u8,
+}
+
+/// Returns an empty tracker with no prior press recorded.
+pub fn ClickTracker.new() -> ClickTracker {
+    ClickTracker {
+        has_last: false,
+        last_button: vt.MouseButton.None,
+        last_x: 0.0,
+        last_y: 0.0,
+        last_ns: 0u64,
+        count: 0u8,
+    }
+}
+
+/// Records one pointer press and returns whether it is a single, double, or triple click.
+pub fn ClickTracker.record(
+    mut tracker: ClickTracker,
+    button: vt.MouseButton,
+    x_pt: f32,
+    y_pt: f32,
+    now_ns: u64,
+) -> ClickKind {
+    let coords_ok: bool = std.f32.is_finite(x_pt) && std.f32.is_finite(y_pt)
+    let same_button: bool = tracker.has_last && tracker.last_button == button
+    let in_time: bool = now_ns >= tracker.last_ns && (now_ns - tracker.last_ns) <= in_CLICK_WINDOW_NS
+    let in_radius: bool = if same_button && coords_ok && std.f32.is_finite(tracker.last_x) && std.f32.is_finite(tracker.last_y) {
+        let dx: f32 = x_pt - tracker.last_x
+        let dy: f32 = y_pt - tracker.last_y
+        dx * dx + dy * dy <= in_CLICK_RADIUS_SQ
+    } else {
+        false
+    }
+    let next_count: u8 = if same_button && in_time && in_radius {
+        if tracker.count == 1u8 { 2u8 } else if tracker.count == 2u8 { 3u8 } else { 1u8 }
+    } else {
+        1u8
+    }
+    tracker.has_last = coords_ok
+    tracker.last_button = button
+    tracker.last_x = x_pt
+    tracker.last_y = y_pt
+    tracker.last_ns = now_ns
+    tracker.count = next_count
+    if next_count == 2u8 {
+        ClickKind.Double
+    } else if next_count == 3u8 {
+        ClickKind.Triple
+    } else {
+        ClickKind.Single
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct InActiveKey {
+    host_a: i32,
+    host_b: i32,
+    scalar: u32,
+    used: bool,
+}
+
+priv fn in_empty_active_key() -> InActiveKey {
+    InActiveKey { host_a: 0i32, host_b: 0i32, scalar: 0u32, used: false }
+}
+
+/// Per-pane gesture state paired with `translate_host_event`: multi-click detection, fractional
+/// vertical line accumulators for precise and non-precise scroll events, tracked modifier bits
+/// from `EV_MODS`, and recently pressed non-named text keys so `EV_KEY_UP` matches the scalar
+/// emitted on press (all cleared on `EV_BLUR`).
+@derive(Eq, Show)
+pub struct InputTracker {
+    clicks: ClickTracker,
+    scroll_accum_y: f32,
+    discrete_scroll_accum_y: f32,
+    tracked_mods: u32,
+    priv active_keys: [InActiveKey; 8],
+    priv pending_press_a: i32,
+    priv pending_press_b: i32,
+    priv has_pending_press: bool,
+}
+
+/// Returns a fresh `InputTracker` with no prior clicks, pending scroll fraction, or modifiers.
+pub fn InputTracker.new() -> InputTracker {
+    InputTracker {
+        clicks: ClickTracker.new(),
+        scroll_accum_y: 0.0,
+        discrete_scroll_accum_y: 0.0,
+        tracked_mods: 0u32,
+        active_keys: [in_empty_active_key(); 8],
+        pending_press_a: 0i32,
+        pending_press_b: 0i32,
+        has_pending_press: false,
+    }
+}
+
+priv fn in_clear_active_keys(mut tracker: InputTracker) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        tracker.active_keys[i] = in_empty_active_key()
+        i += 1u64
+    }
+    tracker.pending_press_a = 0i32
+    tracker.pending_press_b = 0i32
+    tracker.has_pending_press = false
+}
+
+priv fn in_ascii_lower_u32(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+}
+
+priv fn in_remove_active_slot(mut tracker: InputTracker, idx: u64) -> u32 {
+    let scalar: u32 = tracker.active_keys[idx].scalar
+    let i: u64 = idx
+    while i + 1u64 < 8u64 {
+        tracker.active_keys[i] = tracker.active_keys[i + 1u64]
+        i += 1u64
+    }
+    tracker.active_keys[7u64] = in_empty_active_key()
+    scalar
+}
+
+priv fn in_record_active_key(mut tracker: InputTracker, host_a: i32, host_b: i32, scalar: u32) {
+    let is_keyed: bool = host_a > 0i32
+    // Drop any existing slot for the same physical/unshifted key (or matching unkeyed repeat) so
+    // the newest entry sits at the tail in arrival order without duplicating auto-repeats.
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let slot: InActiveKey = tracker.active_keys[i]
+        if !slot.used {
+            break
+        }
+        let same_key: bool = if is_keyed {
+            slot.host_a == host_a && (host_b == 0i32 || slot.host_b == 0i32 || slot.host_b == host_b)
+        } else {
+            slot.host_a == 0i32 && slot.scalar == scalar
+        }
+        if same_key {
+            let _ = in_remove_active_slot(mut tracker, i)
+            continue
+        }
+        i += 1u64
+    }
+    let count: u64 = 0u64
+    while count < 8u64 && tracker.active_keys[count].used {
+        count += 1u64
+    }
+    if count >= 8u64 {
+        let _ = in_remove_active_slot(mut tracker, 0u64)
+        count = 7u64
+    }
+    tracker.active_keys[count] = InActiveKey { host_a, host_b, scalar, used: true }
+}
+
+priv fn in_take_active_scalar(mut tracker: InputTracker, host_a: i32, host_b: i32) -> Option<u32> {
+    // 1. Exact match against a keyed press (paired EV_KEY + EV_TEXT, EV_TEXT.a, or chord EV_KEY).
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let slot: InActiveKey = tracker.active_keys[i]
+        if !slot.used { break }
+        if slot.host_a > 0i32 && slot.host_a == host_a && (host_b == 0i32 || slot.host_b == 0i32 || slot.host_b == host_b) {
+            return .Some(in_remove_active_slot(mut tracker, i))
+        }
+        i += 1u64
+    }
+    // 2. Hardware keycode match among keyed presses when the host reported a shifted scalar in a.
+    if host_b != 0i32 {
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let slot: InActiveKey = tracker.active_keys[j]
+            if !slot.used { break }
+            if slot.host_a > 0i32 && slot.host_b == host_b {
+                return .Some(in_remove_active_slot(mut tracker, j))
+            }
+            j += 1u64
+        }
+    }
+    // If a suppressed EV_KEY for this key never produced EV_TEXT, clear it without consuming an
+    // unrelated unkeyed EV_TEXT entry.
+    if tracker.has_pending_press
+        && tracker.pending_press_a == host_a
+        && (host_b == 0i32 || tracker.pending_press_b == 0i32 || tracker.pending_press_b == host_b)
+    {
+        tracker.has_pending_press = false
+        tracker.pending_press_a = 0i32
+        tracker.pending_press_b = 0i32
+        return .None
+    }
+    // 3. Direct case-insensitive scalar match among unkeyed EV_TEXT presses (host sent a == 0).
+    if host_a > 0i32 {
+        let want: u32 = in_ascii_lower_u32(host_a.to_u32())
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let slot: InActiveKey = tracker.active_keys[k]
+            if !slot.used { break }
+            if slot.host_a == 0i32 && in_ascii_lower_u32(slot.scalar) == want {
+                return .Some(in_remove_active_slot(mut tracker, k))
+            }
+            k += 1u64
+        }
+    }
+    // 4. Most recent unkeyed EV_TEXT scalar (covers hosts that emit standalone EV_TEXT with a == 0
+    //    for shifted symbols or layout characters before EV_KEY_UP).
+    let last_unkeyed: Option<u64> = .None
+    let m: u64 = 0u64
+    while m < 8u64 {
+        let slot: InActiveKey = tracker.active_keys[m]
+        if !slot.used { break }
+        if slot.host_a == 0i32 {
+            last_unkeyed = .Some(m)
+        }
+        m += 1u64
+    }
+    if last_unkeyed is .Some(idx) {
+        return .Some(in_remove_active_slot(mut tracker, idx))
+    }
+    .None
+}
+
+/// Typed input event consumed by `PaneState.handle_input`.
+@derive(Eq, Show)
+pub enum PaneInput {
+    Key(vt.KeyEvent),
+    Mouse(vt.MouseEvent),
+    Scroll { delta_lines: i64, mods: vt.KeyMods, col: u64, row: u64, x_pt: f32, y_pt: f32 },
+    Focus(bool),
+    Preedit { text: str, cursor: u64 },
+    Commit { text: str, composed: bool, repeat: bool = false },
+    PointerMove { col: u64, row: u64, x_pt: f32, y_pt: f32, mods: vt.KeyMods },
+    PointerDown { button: vt.MouseButton, col: u64, row: u64, x_pt: f32, y_pt: f32, clicks: ClickKind, mods: vt.KeyMods },
+    PointerUp { button: vt.MouseButton, col: u64, row: u64, x_pt: f32, y_pt: f32, mods: vt.KeyMods },
+    Resize { width_pt: f32, height_pt: f32 },
+    Paste(str),
+    Copy,
+    OpenFind,
+    CloseOverlay,
+    JumpPrompt(i64),
+}
+
+/// Converts `HostEvent.mods` low bits for an explicit `platform`.
+/// On `MacOs`, bit 1 (`MOD_PRIMARY`) is `Super` (Cmd) and bit 8 is `Ctrl`.
+/// On `Other` (Linux/Windows), bit 1 (`MOD_PRIMARY`) is `Ctrl` and bit 8 is `Super` (Logo/Win).
+/// Higher wheel-phase bits on `EV_SCROLL` are ignored.
+/// `HostEvent.mods` carries a single Alt/Option bit, so `alt_side` defaults to `.Either`.
+pub fn mods_from_host_for(bits: u32, platform: HostPlatform) -> vt.KeyMods {
+    let bit1: bool = (bits & in_HOST_MOD_CMD) != 0u32
+    let bit8: bool = (bits & in_HOST_MOD_CTRL) != 0u32
+    let (ctrl, super_key) = match platform {
+        .MacOs => (bit8, bit1),
+        .Other => (bit1, bit8),
+    }
+    vt.KeyMods {
+        shift: (bits & in_HOST_MOD_SHIFT) != 0u32,
+        alt: (bits & in_HOST_MOD_OPT) != 0u32,
+        ctrl,
+        super_key,
+        caps_lock: false,
+        num_lock: false,
+        alt_side: .Either,
+    }
+}
+
+/// Converts `HostEvent.mods` low bits using `HostPlatform.current()`.
+pub fn mods_from_host(bits: u32) -> vt.KeyMods {
+    mods_from_host_for(bits, HostPlatform.current())
+}
+
+priv fn in_is_named_key(code: i32) -> bool {
+    code == ui.engine.HOST_KEY_TAB
+        || code == ui.engine.HOST_KEY_ENTER
+        || code == 10i32
+        || code == ui.engine.HOST_KEY_ESCAPE
+        || code == ui.engine.HOST_KEY_SPACE
+        || code == ui.engine.HOST_KEY_BACKSPACE
+        || code == 8i32
+        || code == ui.engine.HOST_KEY_UP
+        || code == ui.engine.HOST_KEY_DOWN
+        || code == ui.engine.HOST_KEY_LEFT
+        || code == ui.engine.HOST_KEY_RIGHT
+        || code == in_HOST_KEY_INSERT
+        || code == ui.engine.HOST_KEY_DELETE
+        || code == ui.engine.HOST_KEY_HOME
+        || code == ui.engine.HOST_KEY_END
+        || code == ui.engine.HOST_KEY_PAGE_UP
+        || code == ui.engine.HOST_KEY_PAGE_DOWN
+        || (code >= ui.engine.HOST_KEY_F1 && code <= ui.engine.HOST_KEY_F12)
+}
+
+/// Translates a `HostEvent.a` key code (named `HOST_KEY_*` scalar or Unicode code point) into a
+/// `vt.Key`. Ctrl-encoded C0 control values `1..=26` normalize back to lowercase ASCII letters
+/// when `mods.ctrl` is held (including `10` -> `Char('j')` so `Ctrl+J` is distinct from `Enter`).
+pub fn key_from_host(code: i32, mods: vt.KeyMods) -> Option<vt.Key> {
+    if code <= 0i32 {
+        return .None
+    }
+    if code == ui.engine.HOST_KEY_TAB { return .Some(vt.Key.Tab) }
+    if code == ui.engine.HOST_KEY_ENTER { return .Some(vt.Key.Enter) }
+    if code == 10i32 {
+        return if mods.ctrl { .Some(vt.Key.Char(106u32)) } else { .Some(vt.Key.Enter) }
+    }
+    if code == ui.engine.HOST_KEY_ESCAPE { return .Some(vt.Key.Escape) }
+    if code == ui.engine.HOST_KEY_SPACE { return .Some(vt.Key.Char(32u32)) }
+    if code == ui.engine.HOST_KEY_BACKSPACE || code == 8i32 { return .Some(vt.Key.Backspace) }
+    if code == ui.engine.HOST_KEY_UP { return .Some(vt.Key.Up) }
+    if code == ui.engine.HOST_KEY_DOWN { return .Some(vt.Key.Down) }
+    if code == ui.engine.HOST_KEY_LEFT { return .Some(vt.Key.Left) }
+    if code == ui.engine.HOST_KEY_RIGHT { return .Some(vt.Key.Right) }
+    if code == in_HOST_KEY_INSERT { return .Some(vt.Key.Insert) }
+    if code == ui.engine.HOST_KEY_DELETE { return .Some(vt.Key.Delete) }
+    if code == ui.engine.HOST_KEY_HOME { return .Some(vt.Key.Home) }
+    if code == ui.engine.HOST_KEY_END { return .Some(vt.Key.End) }
+    if code == ui.engine.HOST_KEY_PAGE_UP { return .Some(vt.Key.PageUp) }
+    if code == ui.engine.HOST_KEY_PAGE_DOWN { return .Some(vt.Key.PageDown) }
+    if code >= ui.engine.HOST_KEY_F1 && code <= ui.engine.HOST_KEY_F12 {
+        let num: u8 = ((code - ui.engine.HOST_KEY_F1) + 1i32).to_u8()
+        return .Some(vt.Key.F(num))
+    }
+    if mods.ctrl && code >= 1i32 && code <= 26i32 {
+        return .Some(vt.Key.Char((code + 96i32).to_u32()))
+    }
+    if code >= 32i32 && (code < 0xF700i32 || code > 0xF8FFi32) && code <= 0x10FFFFi32 {
+        if code >= 0xD800i32 && code <= 0xDFFFi32 {
+            return .None
+        }
+        return .Some(vt.Key.Char(code.to_u32()))
+    }
+    .None
+}
+
+priv fn in_is_ascii_letter(code: i32, lower: i32) -> bool {
+    code == lower || code == (lower - 32i32)
+}
+
+/// Pane state flags consulted when resolving keyboard shortcuts and platform modifier bits.
+@derive(Copy, Eq, Hash, Show)
+pub struct InputContext {
+    overlay_open: bool = false,
+    has_selection: bool = false,
+    platform: HostPlatform = HostPlatform.current(),
+}
+
+/// Recognizes pane-level keyboard shortcuts before key encoding.
+/// `MacOs`: `Cmd+F/C/V/Up/Down` (plus `Ctrl+Shift+F/V` and `Ctrl+Shift+C` with a selection).
+/// `Other` (Linux/Windows): `Ctrl+Shift+F/C/V/Up/Down`, leaving plain `Ctrl+C/V/F/D` to the PTY.
+/// `Paste("")` prompts `PaneState` to emit `PaneAction.RequestPaste`.
+pub fn shortcut_from_host(
+    code: i32,
+    mods: vt.KeyMods,
+    context: InputContext,
+) -> Option<PaneInput> {
+    if context.overlay_open && code == ui.engine.HOST_KEY_ESCAPE && !mods.ctrl && !mods.alt && !mods.super_key {
+        return .Some(PaneInput.CloseOverlay)
+    }
+    let ctrl_shift: bool = mods.ctrl && mods.shift && !mods.super_key && !mods.alt
+    match context.platform {
+        .MacOs => {
+            let cmd_only: bool = mods.super_key && !mods.shift && !mods.ctrl && !mods.alt
+            if (cmd_only || ctrl_shift) && in_is_ascii_letter(code, 102i32) {
+                return .Some(PaneInput.OpenFind)
+            }
+            if cmd_only && in_is_ascii_letter(code, 99i32) {
+                return .Some(PaneInput.Copy)
+            }
+            if ctrl_shift && context.has_selection && in_is_ascii_letter(code, 99i32) {
+                return .Some(PaneInput.Copy)
+            }
+            if (cmd_only || ctrl_shift) && in_is_ascii_letter(code, 118i32) {
+                return .Some(PaneInput.Paste(""))
+            }
+            if cmd_only && code == ui.engine.HOST_KEY_UP {
+                return .Some(PaneInput.JumpPrompt(-1i64))
+            }
+            if cmd_only && code == ui.engine.HOST_KEY_DOWN {
+                return .Some(PaneInput.JumpPrompt(1i64))
+            }
+            .None
+        }
+        .Other => {
+            if !ctrl_shift {
+                return .None
+            }
+            if in_is_ascii_letter(code, 102i32) { return .Some(PaneInput.OpenFind) }
+            if in_is_ascii_letter(code, 99i32) { return .Some(PaneInput.Copy) }
+            if in_is_ascii_letter(code, 118i32) { return .Some(PaneInput.Paste("")) }
+            if code == ui.engine.HOST_KEY_UP { return .Some(PaneInput.JumpPrompt(-1i64)) }
+            if code == ui.engine.HOST_KEY_DOWN { return .Some(PaneInput.JumpPrompt(1i64)) }
+            .None
+        }
+    }
+}
+
+priv fn in_accum_scroll(delta: f32, mut accum_y: f32) -> i64 {
+    if !std.f32.is_finite(accum_y) {
+        accum_y = 0.0
+    }
+    if std.f32.is_finite(delta) {
+        let next: f32 = accum_y + delta
+        accum_y = if std.f32.is_finite(next) { next } else { 0.0 }
+    }
+    let limit: f32 = in_MAX_SCROLL_LINES.to_f32()
+    if !std.f32.is_finite(accum_y) {
+        accum_y = 0.0
+        0i64
+    } else if accum_y >= limit {
+        accum_y = 0.0
+        in_MAX_SCROLL_LINES
+    } else if accum_y <= -limit {
+        accum_y = 0.0
+        -in_MAX_SCROLL_LINES
+    } else if accum_y >= 1.0 || accum_y <= -1.0 {
+        let trunc_v: f32 = std.f32.trunc(accum_y)
+        accum_y = accum_y - trunc_v
+        trunc_v.to_i64()
+    } else {
+        0i64
+    }
+}
+
+priv fn in_scroll_lines(raw_b: i32, mods: u32, cell_h: f32, mut tracker: InputTracker) -> i64 {
+    let precise: bool = ui.engine.wheel_precise(mods)
+    if precise {
+        let phase: ui.ScrollPhase = ui.engine.wheel_phase(mods)
+        if phase is ui.ScrollPhase.Began || !std.f32.is_finite(tracker.scroll_accum_y) {
+            tracker.scroll_accum_y = 0.0
+        }
+        let delta: f32 = if raw_b != 0i32 {
+            let dy_pt: f32 = raw_b.to_f32() / 16.0
+            let step: f32 = if std.f32.is_finite(cell_h) && cell_h >= 1.0 { cell_h } else { in_DEFAULT_CELL_H }
+            dy_pt / step
+        } else {
+            0.0
+        }
+        let whole: i64 = in_accum_scroll(delta, mut tracker.scroll_accum_y)
+        if (phase is ui.ScrollPhase.Ended) || (phase is ui.ScrollPhase.Cancelled) {
+            tracker.scroll_accum_y = 0.0
+        }
+        return whole
+    }
+    if raw_b == 0i32 {
+        return 0i64
+    }
+    let dy_pt: f32 = raw_b.to_f32() / 16.0
+    let raw_lines: f32 = (dy_pt / in_DISCRETE_WHEEL_PT) * in_DISCRETE_LINES_PER_STEP
+    in_accum_scroll(raw_lines, mut tracker.discrete_scroll_accum_y)
+}
+
+priv fn in_make_key_event(key: vt.Key, mods: vt.KeyMods, action: vt.KeyAction, text: str) -> vt.KeyEvent {
+    vt.KeyEvent {
+        key,
+        mods,
+        action,
+        text: text.clone(),
+        shifted_key: .None,
+        base_layout_key: .None,
+    }
+}
+
+/// Translates one `ui.engine.HostEvent` into a `PaneInput`, or `None` when the event does not map
+/// to a pane input (such as ticks, menu actions, sub-line precise scroll fragments, or unmodified
+/// printable `EV_KEY` events because printable text is owned solely by `EV_TEXT` / `EV_COMMIT`).
+/// Named keys (including `Space`, which no `pkg/ui` shell duplicates as `EV_TEXT`) and chords with
+/// `Ctrl`, `Alt`, or `Super` are owned by `EV_KEY`.
+/// For `EV_PREEDIT` and `EV_COMMIT`, the caller supplies the staged UTF-8 `ime_text` fetched from
+/// `Window.ime_preedit` or `Window.ime_commit`.
+pub fn translate_host_event(
+    ev: ui.engine.HostEvent,
+    metrics: CellMetrics,
+    size: vt.GridSize,
+    pointer_x_pt: f32,
+    pointer_y_pt: f32,
+    context: InputContext,
+    ime_text: str,
+    mut tracker: InputTracker,
+) -> Option<PaneInput> {
+    if ev.kind == ui.engine.EV_RESIZE {
+        let width_pt: f32 = in_clamp_nonneg(ev.a.to_f32() / 16.0)
+        let height_pt: f32 = in_clamp_nonneg(ev.b.to_f32() / 16.0)
+        return .Some(PaneInput.Resize { width_pt, height_pt })
+    }
+    if ev.kind == ui.engine.EV_FOCUS {
+        return .Some(PaneInput.Focus(true))
+    }
+    if ev.kind == ui.engine.EV_BLUR {
+        tracker.tracked_mods = 0u32
+        in_clear_active_keys(mut tracker)
+        return .Some(PaneInput.Focus(false))
+    }
+    if ev.kind == ui.engine.EV_MODS {
+        tracker.tracked_mods = ev.mods & in_HOST_MOD_MASK
+        return .None
+    }
+    if ev.kind == ui.engine.EV_MOVE {
+        let x_pt: f32 = ev.a.to_f32() / 16.0
+        let y_pt: f32 = ev.b.to_f32() / 16.0
+        let (col, row) = metrics.hit_cell(x_pt, y_pt, size)
+        return .Some(PaneInput.PointerMove { col, row, x_pt, y_pt, mods: mods_from_host_for(ev.mods | tracker.tracked_mods, context.platform) })
+    }
+    if ev.kind == ui.engine.EV_DOWN {
+        let x_pt: f32 = ev.a.to_f32() / 16.0
+        let y_pt: f32 = ev.b.to_f32() / 16.0
+        let (col, row) = metrics.hit_cell(x_pt, y_pt, size)
+        let button: vt.MouseButton = vt.MouseButton.Left
+        let kind: ClickKind = tracker.clicks.record(button, x_pt, y_pt, ev.t_ns)
+        return .Some(PaneInput.PointerDown { button, col, row, x_pt, y_pt, clicks: kind, mods: mods_from_host_for(ev.mods | tracker.tracked_mods, context.platform) })
+    }
+    if ev.kind == ui.engine.EV_UP {
+        let x_pt: f32 = ev.a.to_f32() / 16.0
+        let y_pt: f32 = ev.b.to_f32() / 16.0
+        let (col, row) = metrics.hit_cell(x_pt, y_pt, size)
+        return .Some(PaneInput.PointerUp { button: vt.MouseButton.Left, col, row, x_pt, y_pt, mods: mods_from_host_for(ev.mods | tracker.tracked_mods, context.platform) })
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        let delta_lines: i64 = in_scroll_lines(ev.b, ev.mods, metrics.cell_h, mut tracker)
+        if delta_lines == 0i64 {
+            return .None
+        }
+        let (col, row) = metrics.hit_cell(pointer_x_pt, pointer_y_pt, size)
+        return .Some(PaneInput.Scroll {
+            delta_lines,
+            mods: mods_from_host_for(ev.mods | tracker.tracked_mods, context.platform),
+            col,
+            row,
+            x_pt: pointer_x_pt,
+            y_pt: pointer_y_pt,
+        })
+    }
+    if ev.kind == ui.engine.EV_KEY {
+        let mods: vt.KeyMods = mods_from_host_for(ev.mods, context.platform)
+        let is_repeat: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+        let action: vt.KeyAction = if is_repeat { vt.KeyAction.Repeat } else { vt.KeyAction.Press }
+        let is_named: bool = in_is_named_key(ev.a)
+        if shortcut_from_host(ev.a, mods, context) is .Some(sc) {
+            if !(is_repeat && (sc is PaneInput.CloseOverlay)) {
+                tracker.has_pending_press = false
+                if !is_named && key_from_host(ev.a, mods) is .Some(vt.Key.Char(cp)) && ev.a > 0i32 {
+                    in_record_active_key(mut tracker, ev.a, ev.b, cp)
+                }
+                return .Some(sc)
+            }
+        }
+        let has_chord_mod: bool = mods.ctrl || mods.alt || mods.super_key
+        if !is_named && !has_chord_mod {
+            // Printable text without Ctrl/Alt/Super arrives via EV_TEXT or EV_COMMIT; remember the
+            // unshifted/hardware key so the following EV_TEXT pairs with its EV_KEY_UP.
+            if ev.a > 0i32 {
+                tracker.pending_press_a = ev.a
+                tracker.pending_press_b = ev.b
+                tracker.has_pending_press = true
+            }
+            return .None
+        }
+        tracker.has_pending_press = false
+        let .Some(key) = key_from_host(ev.a, mods) else { return .None }
+        if !is_named && key is vt.Key.Char(cp) && ev.a > 0i32 {
+            in_record_active_key(mut tracker, ev.a, ev.b, cp)
+        }
+        let text: str = if ev.a == ui.engine.HOST_KEY_SPACE && !has_chord_mod {
+            " "
+        } else {
+            ""
+        }
+        return .Some(PaneInput.Key(in_make_key_event(key, mods, action, text)))
+    }
+    if ev.kind == ui.engine.EV_KEY_UP {
+        let mods: vt.KeyMods = mods_from_host_for(ev.mods, context.platform)
+        let .Some(raw_key) = key_from_host(ev.a, mods) else {
+            if tracker.has_pending_press && tracker.pending_press_a == ev.a {
+                tracker.has_pending_press = false
+            }
+            return .None
+        }
+        let key: vt.Key = if !in_is_named_key(ev.a) && raw_key is vt.Key.Char(_) {
+            match in_take_active_scalar(mut tracker, ev.a, ev.b) {
+                .Some(paired) => vt.Key.Char(paired),
+                .None => raw_key,
+            }
+        } else {
+            raw_key
+        }
+        return .Some(PaneInput.Key(in_make_key_event(key, mods, vt.KeyAction.Release, "")))
+    }
+    if ev.kind == ui.engine.EV_TEXT {
+        if ev.b < 32i32 || ev.b == 127i32
+            || (ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32)
+            || (ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32)
+            || ev.b > 0x10FFFFi32
+        {
+            return .None
+        }
+        let mods: vt.KeyMods = mods_from_host_for(ev.mods, context.platform)
+        let action: vt.KeyAction = if (ev.mods & ui.engine.MOD_REPEAT) != 0u32 { vt.KeyAction.Repeat } else { vt.KeyAction.Press }
+        let cp: u32 = ev.b.to_u32()
+        if ev.a > 0i32 && !in_is_named_key(ev.a) {
+            let host_b: i32 = if tracker.has_pending_press && tracker.pending_press_a == ev.a {
+                tracker.pending_press_b
+            } else {
+                0i32
+            }
+            tracker.has_pending_press = false
+            in_record_active_key(mut tracker, ev.a, host_b, cp)
+        } else if tracker.has_pending_press {
+            let host_a: i32 = tracker.pending_press_a
+            let host_b: i32 = tracker.pending_press_b
+            tracker.has_pending_press = false
+            in_record_active_key(mut tracker, host_a, host_b, cp)
+        } else {
+            in_record_active_key(mut tracker, 0i32, 0i32, cp)
+        }
+        let text: str = std.text.from_scalar(cp)
+        return .Some(PaneInput.Key(in_make_key_event(vt.Key.Char(cp), mods, action, text)))
+    }
+    if ev.kind == ui.engine.EV_PREEDIT {
+        if ev.mods == 0u32 || ime_text.len() == 0u64 {
+            return .Some(PaneInput.Preedit { text: "", cursor: 0u64 })
+        }
+        let cursor: u64 = if ev.b > 0i32 { ev.b.to_u64() } else if ev.a > 0i32 { ev.a.to_u64() } else { 0u64 }
+        return .Some(PaneInput.Preedit { text: ime_text.clone(), cursor })
+    }
+    if ev.kind == ui.engine.EV_COMMIT {
+        let composed: bool = (ev.mods & ui.engine.COMMIT_COMPOSED) != 0u32
+        let repeat: bool = !composed && (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+        return .Some(PaneInput.Commit { text: ime_text.clone(), composed, repeat })
+    }
+    .None
+}

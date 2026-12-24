@@ -1,0 +1,195 @@
+//! Plugin side: the loop that talks to the core.
+//!
+//! An external plugin is written in a few lines. It declares what it does and
+//! which keys it wants, and [`serve`] handles the loop:
+//!
+//! ```blood
+//! namespace my.plugin
+//!
+//! pub struct MiPlugin {}
+//!
+//! impl port.plugin_sdk.runtime.Plugin for MiPlugin {
+//!     fn name(p: Self) -> str { "mi-plugin" }
+//!     fn version(p: Self) -> str { "0.1.0" }
+//!     fn capabilities(p: Self) -> Vec<port.plugin_sdk.protocol.Capability> {
+//!         [port.plugin_sdk.protocol.Capability.Appearance]
+//!     }
+//!     fn appearance(p: Self) -> port.plugin_sdk.protocol.Appearance {
+//!         port.plugin_sdk.protocol.Appearance { opacity: .Some(0.92) }
+//!     }
+//!     fn invoke(p: Self, action: str, params: std.json.Value) -> Option<std.json.Value> {
+//!         match action {
+//!             "saludar" => .Some(std.json.Value.Str { value: "hola" }),
+//!             _ => .None,
+//!         }
+//!     }
+//! }
+//!
+//! pub fn main() -> u8 {
+//!     port.plugin_sdk.runtime.serve(MiPlugin {})
+//!     0
+//! }
+//! ```
+//!
+//! Input and output blocking is intentional: this is the plugin process's
+//! thread, not a terminal thread. The core always waits with a deadline, so a
+//! slow loop degrades to "the plugin does not answer", never to "PORT
+//! freezes".
+
+namespace port.plugin_sdk.runtime
+
+/// What a plugin declares and what it knows how to do.
+///
+/// The default methods cover the minimal case: a plugin with no appearance and
+/// no keys only needs `name` and `version`.
+pub trait Plugin {
+    /// Human-readable name.
+    fn name(p: Self) -> str;
+
+    /// Semantic version.
+    fn version(p: Self) -> str;
+
+    /// What this plugin can do.
+    fn capabilities(p: Self) -> Vec<port.plugin_sdk.protocol.Capability> {
+        []
+    }
+
+    /// Combinations this plugin claims.
+    fn bindings(p: Self) -> Vec<port.plugin_sdk.protocol.Binding> {
+        []
+    }
+
+    /// Initial visual state.
+    fn appearance(p: Self) -> port.plugin_sdk.protocol.Appearance {
+        port.plugin_sdk.protocol.Appearance {}
+    }
+
+    /// Runs an action.
+    ///
+    /// `None` means "this action is not mine or I cannot right now", not an
+    /// error.
+    fn invoke(p: Self, action: str, params: std.json.Value) -> Option<std.json.Value> {
+        .None
+    }
+
+    /// Receives the configuration block.
+    fn configure(mut p: Self, values: Map<str, str>) {}
+
+    /// Greeting sent in `Ready`.
+    fn ready(p: Self) -> port.plugin_sdk.protocol.PluginReply {
+        port.plugin_sdk.protocol.PluginReply.Ready {
+            name: port.plugin_sdk.runtime.Plugin.name(p),
+            version: port.plugin_sdk.runtime.Plugin.version(p),
+            capabilities: port.plugin_sdk.runtime.Plugin.capabilities(p),
+            bindings: port.plugin_sdk.runtime.Plugin.bindings(p),
+            appearance: port.plugin_sdk.runtime.Plugin.appearance(p),
+        }
+    }
+}
+
+/// Loop exit error, for when the core disconnects.
+pub struct Disconnected {}
+
+priv fn write_reply(
+    mut writer: std.io.StdoutWriter,
+    reply: port.plugin_sdk.protocol.PluginReply,
+) -> Result<(), Disconnected> needs { std.sys.Stdio } {
+    let line = port.plugin_sdk.protocol.encode_plugin_reply(reply)
+    let written: Result<(), Disconnected> = try {
+        writer.write_str(line)?
+        writer.write_str("\n")?
+        writer.flush()?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(Disconnected {}),
+    }
+    written
+}
+
+priv fn next_input_line(
+    mut reader: std.io.StdinLineReader,
+) -> Result<Option<str>, Disconnected> needs { std.sys.Stdio } {
+    let read: Result<Option<str>, Disconnected> = try {
+        .Ok(reader.next_line()?)
+    } catch {
+        std.sys.IoError { .. } => .Err(Disconnected {}),
+        std.Malformed { .. } => .Err(Disconnected {}),
+        std.io.TooLong { .. } => .Err(Disconnected {}),
+    }
+    read
+}
+
+/// Runs the plugin loop until the core closes the connection.
+///
+/// The greeting is started by the core with a `Hello`; the plugin never
+/// announces itself. If it announced on connect, that extra `Ready` would sit
+/// in the queue and the core would read it as the reply to the next request.
+pub fn run<P: Plugin>(mut plugin: P) -> Result<(), Disconnected> needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    let writer = std.io.StdoutWriter.new()
+    loop (tick: bool = false) {
+        let maybe = match next_input_line(mut reader) {
+            .Ok(line) => line,
+            .Err(e) => return .Err(e),
+        }
+        let .Some(line) = maybe else { return .Err(Disconnected {}) }
+        if line.trim().is_empty() {
+            continue(true)
+        }
+        let .Some(request) = port.plugin_sdk.protocol.decode_host_request(line) else {
+            // An unreadable request is no reason to die: the core may have
+            // sent something from a later version.
+            continue(true)
+        }
+        match request {
+            .Hello { .. } => {
+                let reply = port.plugin_sdk.runtime.Plugin.ready(plugin)
+                match write_reply(mut writer, reply) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .Configure { values } => {
+                port.plugin_sdk.runtime.Plugin.configure(mut plugin, values)
+                match write_reply(mut writer, port.plugin_sdk.protocol.PluginReply.Ack) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .Invoke { seq, action } => {
+                let params = std.json.Value.parse("{}") ?? std.json.Value.Null
+                let outcome = match port.plugin_sdk.runtime.Plugin.invoke(plugin, action, params) {
+                    .Some(value) => port.plugin_sdk.protocol.PluginReply.Result {
+                        seq,
+                        ok: true,
+                        value,
+                    },
+                    .None => port.plugin_sdk.protocol.PluginReply.Result {
+                        seq,
+                        ok: false,
+                        value: std.json.Value.Null,
+                    },
+                }
+                match write_reply(mut writer, outcome) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .Shutdown => return .Ok(()),
+        }
+        continue(true)
+    }
+}
+
+/// Runs the plugin loop until the core closes the connection.
+///
+/// `plugin` is mutable because [`Plugin::configure`] may change its state; the
+/// rest of the loop only needs a read borrow.
+pub fn serve<P: Plugin>(mut plugin: P) needs { std.sys.Stdio } {
+    match run(mut plugin) {
+        .Ok(_) => {}
+        // The core is gone. Returning is the right thing: an orphan plugin
+        // burning CPU with nobody to attend it is useless.
+        .Err(_) => {}
+    }
+}

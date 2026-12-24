@@ -1,0 +1,46 @@
+//! Tests ported from `crates/port-app/src/metrics.rs` (`mod tests`, 5 tests).
+
+namespace port.app.metrics_tests
+
+test "cell_width_follows_the_font_advance" {
+    let metrics = port.app.metrics.Metrics.new(14.0, 0.0)
+    let diff = metrics.cell_width - 8.4
+    assert diff < 0.001 && diff > -0.001
+    assert metrics.cell_height == 19.0
+}
+
+test "grid_counts_whole_cells_and_ignores_the_remainder" {
+    let metrics = port.app.metrics.Metrics.new(14.0, 0.0)
+    // 8.4 px de ancho y 19 px de alto por celda.
+    let grid = metrics.grid_for(8.4 * 80.0 + 3.0, 19.0 * 24.0 + 5.0)
+    assert grid.columns == 80
+    assert grid.rows == 24
+}
+
+test "padding_takes_space_away_from_the_grid" {
+    let without = port.app.metrics.Metrics.new(14.0, 0.0)
+    let with = port.app.metrics.Metrics.new(14.0, 10.0)
+    let width = 8.4 * 100.0
+    let height = 19.0 * 40.0
+
+    // 840 - 20 = 820 px útiles, que son 97 celdas de 8.4 y no 98.
+    assert with.grid_for(width, height).columns == 97
+    assert with.grid_for(width, height).rows == 38
+    // el margen debe reducir la rejilla, no solo dibujarse
+    assert with.grid_for(width, height).columns < without.grid_for(width, height).columns
+}
+
+test "content_size_never_goes_below_one_cell" {
+    let metrics = port.app.metrics.Metrics.new(14.0, 10.0)
+    let (width, height) = metrics.content_size(4.0, 4.0)
+    assert width == metrics.cell_width
+    assert height == metrics.cell_height
+    assert metrics.grid_for(4.0, 4.0).columns == 1
+}
+
+test "a_window_too_small_still_gets_a_usable_grid" {
+    let metrics = port.app.metrics.Metrics.new(14.0, 0.0)
+    let grid = metrics.grid_for(1.0, 1.0)
+    assert grid.columns == 1
+    assert grid.rows == 1
+}

@@ -1,0 +1,24 @@
+namespace port.term_core.overlay_tests
+
+test "an_empty_payload_turns_every_layer_on" {
+    assert port.term_core.overlay.Flags.parse("") == port.term_core.overlay.FLAGS_ALL
+    assert port.term_core.overlay.Flags.parse("  ") == port.term_core.overlay.FLAGS_ALL
+}
+
+test "off_is_off_whatever_the_case" {
+    assert port.term_core.overlay.Flags.parse("OFF") == port.term_core.overlay.FLAGS_NONE
+    assert port.term_core.overlay.Flags.parse(" 0 ") == port.term_core.overlay.FLAGS_NONE
+}
+
+test "a_list_turns_on_only_the_named_layers" {
+    let flags = port.term_core.overlay.Flags.parse("grid, hud")
+    assert flags.grid && flags.hud
+    assert flags.any()
+    let only_hud = port.term_core.overlay.Flags.parse("hud")
+    assert only_hud.hud && !only_hud.grid
+    assert !port.term_core.overlay.FLAGS_NONE.any()
+}
+
+test "an_unknown_layer_turns_on_nothing" {
+    assert port.term_core.overlay.Flags.parse("lasers") == port.term_core.overlay.FLAGS_NONE
+}

@@ -1,0 +1,58 @@
+//! Shared helpers for the session contract tests (real shell, real PTY).
+
+namespace port.term_core.session_test_helpers
+
+pub fn plain_shell() -> port.term_core.pty.PtyConfig {
+    port.term_core.pty.PtyConfig { command: "/bin/sh", args: [], cwd: .None, env: [] }
+}
+
+pub fn frame_text(frame: port.term_core.frame.Frame) -> str {
+    let out = ""
+    for r in 0..frame.rows.len() {
+        if r > 0 {
+            out.push_byte('\n')
+        }
+        for k in 0..frame.rows[r].runs.len() {
+            out.push(frame.rows[r].runs[k].text)
+        }
+    }
+    out
+}
+
+pub fn text_of(mut s: port.term_core.session.Session) -> str needs { std.sys.Fs } {
+    frame_text(s.frame())
+}
+
+pub fn pump_until_quiet(
+    mut s: port.term_core.session.Session,
+    quiet_iters: u64,
+    max_iters: u64,
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Host } {
+    let quiet = 0u64
+    let iters = 0u64
+    while iters < max_iters && quiet < quiet_iters {
+        if s.pump() {
+            quiet = 0u64
+        } else {
+            quiet += 1u64
+            std.time.sleep(std.time.millis(10))
+        }
+        iters += 1u64
+    }
+    text_of(mut s)
+}
+
+pub fn fill_history(
+    mut s: port.term_core.session.Session,
+    lines: u64,
+) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Host } {
+    let bytes: Vec<u8> = []
+    for index in 0..lines {
+        let line = "historial-$index\r\n"
+        for i in 0..line.len() {
+            bytes.push(line.byte(i))
+        }
+    }
+    let _ = try { s.write(bytes)? } catch { _ => {} }
+    let _ = pump_until_quiet(mut s, 20, 1000)
+}

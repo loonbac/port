@@ -1,0 +1,64 @@
+namespace ui.checklist
+
+const ITEMS: [str; 4] = [
+    "Tests pass", "Changelog written", "Version updated", "Docs reviewed",
+]
+
+@derive(Copy, Eq) enum Msg { Toggle(u64), Publish }
+@derive(Copy) struct State {
+    done: [bool; 4] = [true, true, true, false]
+    published: bool = false
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let done: u64 = 0
+    for ok in s.done { if ok { done += 1 } }
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(28.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let pill = ui.Style { corners: .Capsule, bg: .Some(t.border), clip_children: true }
+    let fill = v.style(ui.Style { bg: .Some(t.accent), ..pill })
+    let card = v.style(ui.Style {
+        radius: 12.0, corners: .Squircle, bg: .Some(t.surface)
+        border_w: 1.0, border: .Some(t.border), clip_children: true
+    })
+    let btn = ui.kit.ButtonStyle {
+        kind: .Primary, size: .Lg, radius: 10.0, fill: true
+        disabled: done < 4 || s.published
+    }
+    let label = if s.published { "Published" } else { "Publish" }
+    let bar_w = 344.0 * done.to_f32() / 4.0
+    v.col("root", ui.Box { h: .Fill, gap: 20.0, style: root }) { mut v =>
+        v.col("top", ui.Box { gap: 10.0 }) { mut v =>
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                v.text("title", "Release checklist", title)
+                v.space()
+                v.text("count", "${done} of 4", muted)
+            }
+            v.col("bar", ui.Box { h: .Fixed(6.0), style: v.style(pill) }) { mut v =>
+                v.rect("fill", ui.Box { w: .Fixed(bar_w), h: .Fill, style: fill })
+                v.spring_size()
+            }
+        }
+        v.col("card", ui.Box { style: card }) { mut v =>
+            for i in 0..4u64 {
+                if i > 0 { ui.kit.divider_h(mut v, "d${i}", .Dark) }
+                ui.kit.switch(mut v, ITEMS[i], ITEMS[i], s.done[i], .Toggle(i), .Dark)
+            }
+        }
+        ui.kit.button(mut v, "publish", label, btn, .Dark, .Publish)
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Toggle(i) => { s.done[i] = !s.done[i]; s.published = false }
+        .Publish => s.published = true
+    }
+    move cmds
+}
+
+pub fn main() -> u8 needs { ui.WindowHost } {
+    ui.run("Release checklist", 400.0, 350.0, State {}, draw, on)
+}

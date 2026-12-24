@@ -1,0 +1,358 @@
+/// Coalesced Darwin main-queue completion adapter over `ui.inbox` and `objc`.
+///
+/// `DarwinInboxAdapter` lives on the UI/main thread and owns a fixed-capacity `ui.inbox.TicketTable`.
+/// Producers post only POD `(Ticket, Outcome)` completions (directly or via a `CompletionSender`
+/// cloned with `clone_sender` and moved into a background task) into a bounded staging ring guarded
+/// by `Shared<Mutex<Staging>>`. No Blood object pointers cross threads, and no global state or C
+/// glue is used.
+///
+/// Wake coalescing and lost-wake prevention:
+/// - The first post that observes `wake_pending == false` flips it to `true` under the mutex,
+///   releases the mutex, and calls `objc.dispatch_async_main_f(wake_ctx, wake_fn)`.
+/// - Subsequent posts while `wake_pending == true` enqueue without calling `dispatch_async_main_f`.
+/// - `flush_on_main` clears `wake_pending = false` and drains the entire staging ring into its
+///   pre-allocated scratch buffer inside a single mutex hold before feeding `TicketTable.finish`.
+///   Any post arriving after that lock releases sees `wake_pending == false` and schedules a fresh
+///   wake, so no completion can be stranded.
+namespace ui.inbox.darwin
+
+/// Verdict returned when posting a completion into the bounded staging ring.
+/// Only `Queued` transfers responsibility for any `payload_id` inside `outcome` to the adapter
+/// (until returned via `drain`, `dropped`, or `rejected`). For `Full` and `Closed`, the caller
+/// must dispose any associated `payload_id` immediately.
+@derive(Copy, Eq, Show)
+pub enum PostStatus {
+    /// Enqueued into the staging ring.
+    /// `wake_scheduled` is `true` when this post transitioned `wake_pending` from `false` to `true`.
+    /// `dispatched` is `true` when `objc.dispatch_async_main_f` accepted a non-null wake callback
+    /// on a Darwin target (`false` when no callback was configured, it was null, or off Darwin).
+    Queued { wake_scheduled: bool, dispatched: bool },
+    /// The staging ring is at capacity (`max_tickets`); the completion was not stored.
+    Full,
+    /// The adapter has been closed; the completion was not stored.
+    Closed,
+}
+
+/// A staged completion rejected by `TicketTable.finish` (during `flush_on_main`) or discarded
+/// because the adapter closed before flushing. The caller retains ownership of any `payload_id`
+/// inside `outcome` and must dispose it once.
+@derive(Copy, Eq, Show)
+pub struct RejectedCompletion {
+    pub ticket: ui.inbox.Ticket,
+    pub outcome: ui.inbox.Outcome,
+    pub status: ui.inbox.FinishStatus,
+}
+
+@derive(Copy)
+priv struct StagedCompletion {
+    priv ticket: ui.inbox.Ticket,
+    priv outcome: ui.inbox.Outcome,
+}
+
+priv struct Staging {
+    priv ring: Vec<StagedCompletion>,
+    priv head: u64,
+    priv len: u64,
+    priv wake_pending: bool,
+    priv closed: bool,
+    priv wake_ctx: Option<std.ffi.Ptr<u8>>,
+    priv wake_fn: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>,
+}
+
+@derive(Copy)
+priv enum StageStep {
+    Full,
+    Closed,
+    Queued {
+        wake_scheduled: bool,
+        wake_ctx: Option<std.ffi.Ptr<u8>>,
+        wake_fn: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>,
+    },
+}
+
+priv fn build_staging(
+    max_tickets: u32,
+    wake_ctx: Option<std.ffi.Ptr<u8>>,
+    wake_fn: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>,
+) -> Staging {
+    let cap = max_tickets.to_u64()
+    let ring: Vec<StagedCompletion> = Vec.with_capacity(cap)
+    let blank = StagedCompletion {
+        ticket: ui.inbox.Ticket.from_raw(0u64),
+        outcome: ui.inbox.Outcome.Cancelled,
+    }
+    for _ in 0..cap {
+        ring.push(blank)
+    }
+    Staging {
+        ring,
+        head: 0u64,
+        len: 0u64,
+        wake_pending: false,
+        closed: false,
+        wake_ctx,
+        wake_fn,
+    }
+}
+
+priv fn stage_push(mut st: Staging, ticket: ui.inbox.Ticket, outcome: ui.inbox.Outcome) -> StageStep {
+    if st.closed { return StageStep.Closed }
+    let cap = st.ring.len()
+    if cap == 0u64 || st.len >= cap { return StageStep.Full }
+    let tail = (st.head + st.len) % cap
+    st.ring[tail] = StagedCompletion { ticket, outcome }
+    st.len += 1u64
+    let wake_scheduled = !st.wake_pending
+    if wake_scheduled {
+        st.wake_pending = true
+    }
+    StageStep.Queued {
+        wake_scheduled,
+        wake_ctx: st.wake_ctx,
+        wake_fn: st.wake_fn,
+    }
+}
+
+priv fn stage_drain(mut st: Staging, mut out: Vec<StagedCompletion>) {
+    let cap = st.ring.len()
+    if cap == 0u64 || st.len == 0u64 { return }
+    for i in 0..st.len {
+        let pos = (st.head + i) % cap
+        out.push(st.ring[pos])
+    }
+    st.head = 0u64
+    st.len = 0u64
+}
+
+priv fn post_to_staging(
+    staging: view std.sync.Shared<std.sync.Mutex<Staging>>,
+    ticket: ui.inbox.Ticket,
+    outcome: ui.inbox.Outcome,
+) -> PostStatus needs { objc.MainQueueSys } {
+    let step = std.sync.Shared.with_mutex<Staging, StageStep>(staging, |mut st: Staging| -> StageStep {
+        stage_push(mut st, ticket, outcome)
+    })
+    match step {
+        StageStep.Full => PostStatus.Full
+        StageStep.Closed => PostStatus.Closed
+        StageStep.Queued { wake_scheduled, wake_ctx, wake_fn } => {
+            let dispatched = if wake_scheduled {
+                match wake_fn {
+                    .Some(cb) => objc.dispatch_async_main_f(wake_ctx, cb)
+                    .None => false
+                }
+            } else {
+                false
+            }
+            PostStatus.Queued { wake_scheduled, dispatched }
+        }
+    }
+}
+
+/// Portable, linear producer handle for posting POD completions into a `DarwinInboxAdapter` from
+/// background tasks or threads. Transfer across a `fork {}` boundary via
+/// `std.sync.Channel<CompletionSender>` (clone with `clone_sender` first when spawning multiple
+/// workers), and release each handle explicitly with `release`.
+pub linear struct CompletionSender {
+    priv staging: std.sync.Shared<std.sync.Mutex<Staging>>,
+}
+
+/// Clones a new `CompletionSender` pointing at the same bounded staging ring (atomic RC bump,
+/// zero heap allocation).
+pub fn CompletionSender.clone_sender(s: CompletionSender) -> CompletionSender {
+    CompletionSender { staging: std.sync.Shared.share<std.sync.Mutex<Staging>>(s.staging) }
+}
+
+/// Posts a POD completion into the staging ring and dispatches a coalesced main-queue wakeup if
+/// none is currently pending. Never holds the staging mutex while calling into `libdispatch`.
+pub fn CompletionSender.post(
+    s: CompletionSender,
+    ticket: ui.inbox.Ticket,
+    outcome: ui.inbox.Outcome,
+) -> PostStatus needs { objc.MainQueueSys } {
+    post_to_staging(s.staging, ticket, outcome)
+}
+
+/// Returns `true` once the owning `DarwinInboxAdapter` has been closed.
+pub fn CompletionSender.is_closed(s: CompletionSender) -> bool {
+    std.sync.Shared.with_mutex<Staging, bool>(s.staging, |mut st: Staging| -> bool { st.closed })
+}
+
+/// Releases this producer's reference to the shared staging ring.
+pub fn CompletionSender.release(move s: CompletionSender) {
+    let CompletionSender { staging } = move s
+    std.sync.Shared.release_mutex<Staging>(move staging)
+}
+
+/// Main-thread-owned completion adapter pairing a `ui.inbox.TicketTable` with a bounded,
+/// coalesced Darwin main-queue staging ring. Must be shut down explicitly with `close`.
+pub linear struct DarwinInboxAdapter {
+    priv table: ui.inbox.TicketTable,
+    priv staging: std.sync.Shared<std.sync.Mutex<Staging>>,
+    priv scratch: Vec<StagedCompletion>,
+}
+
+/// Creates a new adapter with fixed endpoint and ticket capacities and no wake callback.
+/// Posts still coalesce `wake_pending`; the host calls `flush_on_main` directly to commit them.
+pub fn DarwinInboxAdapter.new(max_endpoints: u32, max_tickets: u32) -> DarwinInboxAdapter {
+    DarwinInboxAdapter.with_wake(max_endpoints, max_tickets, .None, .None)
+}
+
+/// Creates a new adapter whose coalesced wake transitions invoke `wake_fn(wake_ctx)` on Darwin's
+/// main dispatch queue via `objc.dispatch_async_main_f`.
+///
+/// `wake_ctx` is forwarded unchanged to `wake_fn`; never pass a Blood object pointer. When `.Some`,
+/// its pointee must remain valid until `close` has returned, all `CompletionSender` handles have
+/// stopped posting, and any already-dispatched main-queue `wake_fn` invocation has completed.
+/// `wake_fn` is a `@c_fn` and receives no automatic Blood `Arena` or `AutoreleasePool`.
+pub fn DarwinInboxAdapter.with_wake(
+    max_endpoints: u32,
+    max_tickets: u32,
+    wake_ctx: Option<std.ffi.Ptr<u8>>,
+    wake_fn: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>,
+) -> DarwinInboxAdapter {
+    let table = ui.inbox.TicketTable.new(max_endpoints, max_tickets)
+    let staging = std.sync.Shared.new_mutex<Staging>(build_staging(max_tickets, wake_ctx, wake_fn))
+    let scratch: Vec<StagedCompletion> = Vec.with_capacity(max_tickets.to_u64())
+    DarwinInboxAdapter { table, staging, scratch }
+}
+
+/// Maximum concurrent tickets (and staging ring capacity).
+pub fn DarwinInboxAdapter.capacity(a: DarwinInboxAdapter) -> u32 { a.table.capacity() }
+
+/// Number of ticket slots currently held (in-flight, cancelling, or awaiting `drain`).
+pub fn DarwinInboxAdapter.active_count(a: DarwinInboxAdapter) -> u32 { a.table.active_count() }
+
+/// Number of accepted completions currently queued for `drain`.
+pub fn DarwinInboxAdapter.pending_count(a: DarwinInboxAdapter) -> u32 { a.table.pending_count() }
+
+/// Number of completions currently waiting in the staging ring for `flush_on_main`.
+pub fn DarwinInboxAdapter.staged_count(a: DarwinInboxAdapter) -> u32 {
+    std.sync.Shared.with_mutex<Staging, u32>(a.staging, |mut st: Staging| -> u32 { st.len.to_u32() })
+}
+
+/// Returns `true` when a coalesced main-queue wakeup has been armed and not yet cleared by `flush_on_main`.
+pub fn DarwinInboxAdapter.wake_pending(a: DarwinInboxAdapter) -> bool {
+    std.sync.Shared.with_mutex<Staging, bool>(a.staging, |mut st: Staging| -> bool { st.wake_pending })
+}
+
+/// Number of currently open endpoints.
+pub fn DarwinInboxAdapter.endpoint_count(a: DarwinInboxAdapter) -> u32 { a.table.endpoint_count() }
+
+/// Returns `true` when `ep` is currently open and matches its live generation.
+pub fn DarwinInboxAdapter.is_endpoint_open(a: DarwinInboxAdapter, ep: ui.inbox.Endpoint) -> bool {
+    a.table.is_endpoint_open(ep)
+}
+
+/// Opens a new endpoint, or returns `.None` when `max_endpoints` are already open.
+pub fn DarwinInboxAdapter.open_endpoint(mut a: DarwinInboxAdapter) -> Option<ui.inbox.Endpoint> {
+    a.table.open_endpoint()
+}
+
+/// Closes `ep`, marks its in-flight tickets `Cancelling`, and flushes any already-accepted
+/// undrained completions for `ep` into `dropped` for disposal.
+pub fn DarwinInboxAdapter.close_endpoint(
+    mut a: DarwinInboxAdapter,
+    ep: ui.inbox.Endpoint,
+    mut dropped: Vec<ui.inbox.Completed>,
+) -> u32 {
+    a.table.close_endpoint(ep, mut dropped)
+}
+
+/// Reserves one terminal-completion ticket owned by `ep`.
+pub fn DarwinInboxAdapter.reserve(
+    mut a: DarwinInboxAdapter,
+    ep: ui.inbox.Endpoint,
+) -> Result<ui.inbox.Ticket, ui.inbox.ReserveError> {
+    a.table.reserve(ep)
+}
+
+/// Marks an `InFlight` ticket as `Cancelling`. Its slot remains held until a producer completion
+/// is flushed through `flush_on_main`.
+pub fn DarwinInboxAdapter.cancel(mut a: DarwinInboxAdapter, ticket: ui.inbox.Ticket) -> bool {
+    a.table.cancel(ticket)
+}
+
+/// Mints a `CompletionSender` handle for posting completions from background tasks or threads.
+pub fn DarwinInboxAdapter.clone_sender(a: DarwinInboxAdapter) -> CompletionSender {
+    CompletionSender { staging: std.sync.Shared.share<std.sync.Mutex<Staging>>(a.staging) }
+}
+
+/// Posts a completion directly into the staging ring and dispatches a coalesced main-queue wakeup
+/// when `wake_pending` transitions from `false` to `true`.
+pub fn DarwinInboxAdapter.post_completion(
+    a: DarwinInboxAdapter,
+    ticket: ui.inbox.Ticket,
+    outcome: ui.inbox.Outcome,
+) -> PostStatus needs { objc.MainQueueSys } {
+    post_to_staging(a.staging, ticket, outcome)
+}
+
+/// Clears `wake_pending` and drains all staged completions on the main thread, committing each to
+/// `TicketTable.finish`. Every non-`Accepted` completion is appended to `rejected` so the caller
+/// can dispose its `payload_id` exactly once. Returns the number of accepted completions.
+pub fn DarwinInboxAdapter.flush_on_main(
+    mut a: DarwinInboxAdapter,
+    mut rejected: Vec<RejectedCompletion>,
+) -> u32 {
+    a.scratch.clear()
+    std.sync.Shared.with_mutex<Staging, ()>(a.staging, |mut st: Staging| {
+        st.wake_pending = false
+        stage_drain(mut st, mut a.scratch)
+    })
+    let accepted: u32 = 0u32
+    for i in 0..a.scratch.len() {
+        let item = a.scratch[i]
+        let status = a.table.finish(item.ticket, item.outcome)
+        if status is ui.inbox.FinishStatus.Accepted {
+            accepted += 1u32
+        } else {
+            rejected.push(RejectedCompletion {
+                ticket: item.ticket,
+                outcome: item.outcome,
+                status,
+            })
+        }
+    }
+    a.scratch.clear()
+    accepted
+}
+
+/// Drains up to `limit` accepted completions in FIFO order into `out`. Returns the count appended.
+pub fn DarwinInboxAdapter.drain(
+    mut a: DarwinInboxAdapter,
+    mut out: Vec<ui.inbox.Completed>,
+    limit: u32,
+) -> u32 {
+    a.table.drain(mut out, limit)
+}
+
+/// Closes the staging ring so future producer posts return `PostStatus.Closed`, releases the
+/// adapter's shared staging reference, flushes all undrained accepted completions into `dropped`,
+/// and appends any unflushed staged completions into `rejected` with `FinishStatus.Closed`.
+pub fn DarwinInboxAdapter.close(
+    move a: DarwinInboxAdapter,
+    mut dropped: Vec<ui.inbox.Completed>,
+    mut rejected: Vec<RejectedCompletion>,
+) {
+    let DarwinInboxAdapter { table, staging, scratch } = move a
+    scratch.clear()
+    std.sync.Shared.with_mutex<Staging, ()>(staging, |mut st: Staging| {
+        st.closed = true
+        st.wake_pending = false
+        stage_drain(mut st, mut scratch)
+    })
+    std.sync.Shared.release_mutex<Staging>(move staging)
+    let pending = table.pending_count()
+    if pending > 0u32 {
+        let _ = table.drain(mut dropped, pending)
+    }
+    for i in 0..scratch.len() {
+        let item = scratch[i]
+        rejected.push(RejectedCompletion {
+            ticket: item.ticket,
+            outcome: item.outcome,
+            status: ui.inbox.FinishStatus.Closed,
+        })
+    }
+}

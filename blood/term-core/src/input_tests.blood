@@ -1,0 +1,93 @@
+namespace port.term_core.input_tests
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn plain(key: str) -> Vec<u8> {
+    let .Some(b) = port.term_core.input.encode(
+        port.term_core.input.Key.new(key),
+        port.term_core.input.KEY_MODE_NORMAL,
+    ) else {
+        assert false
+        return []
+    }
+    b
+}
+
+test "plain_character_goes_through_as_utf8" {
+    let k = port.term_core.input.Key.new("a").with_text("a")
+    let res = port.term_core.input.encode(k, port.term_core.input.KEY_MODE_NORMAL)
+    assert res == .Some(bytes_of("a"))
+}
+
+test "shifted_character_uses_the_typed_character" {
+    let k = port.term_core.input.Key.new("A").with_text("A").with_shift()
+    let res = port.term_core.input.encode(k, port.term_core.input.KEY_MODE_NORMAL)
+    assert res == .Some(bytes_of("A"))
+}
+
+test "non_ascii_character_is_encoded_as_utf8" {
+    let k = port.term_core.input.Key.new("n").with_text("ñ")
+    let res = port.term_core.input.encode(k, port.term_core.input.KEY_MODE_NORMAL)
+    assert res == .Some(bytes_of("ñ"))
+}
+
+test "control_letter_becomes_the_control_code" {
+    let mode = port.term_core.input.KEY_MODE_NORMAL
+    assert port.term_core.input.encode(port.term_core.input.Key.new("c").with_ctrl(), mode) == .Some([0x03u8])
+    assert port.term_core.input.encode(port.term_core.input.Key.new("d").with_ctrl(), mode) == .Some([0x04u8])
+    assert port.term_core.input.encode(port.term_core.input.Key.new("z").with_ctrl(), mode) == .Some([0x1au8])
+}
+
+test "ctrl_space_is_nul" {
+    let mode = port.term_core.input.KEY_MODE_NORMAL
+    assert port.term_core.input.encode(port.term_core.input.Key.new(" ").with_ctrl(), mode) == .Some([0x00u8])
+}
+
+test "enter_backspace_and_tab" {
+    assert plain("Enter") == bytes_of("\r")
+    assert plain("Backspace") == [0x7fu8]
+    assert plain("Tab") == bytes_of("\t")
+    assert plain("Escape") == [0x1bu8]
+}
+
+test "arrows_in_normal_and_application_mode" {
+    assert plain("Up") == bytes_of("\x1b[A")
+    assert plain("Down") == bytes_of("\x1b[B")
+    assert plain("Right") == bytes_of("\x1b[C")
+    assert plain("Left") == bytes_of("\x1b[D")
+
+    let app = port.term_core.input.KEY_MODE_APPLICATION
+    assert port.term_core.input.encode(port.term_core.input.Key.new("Up"), app) == .Some(bytes_of("\x1bOA"))
+}
+
+test "navigation_keys" {
+    assert plain("Home") == bytes_of("\x1b[H")
+    assert plain("End") == bytes_of("\x1b[F")
+    assert plain("Delete") == bytes_of("\x1b[3~")
+    assert plain("PageUp") == bytes_of("\x1b[5~")
+    assert plain("PageDown") == bytes_of("\x1b[6~")
+}
+
+test "function_keys" {
+    assert plain("F1") == bytes_of("\x1bOP")
+    assert plain("F5") == bytes_of("\x1b[15~")
+    assert plain("F12") == bytes_of("\x1b[24~")
+}
+
+test "alt_prefixes_escape" {
+    let k = port.term_core.input.Key.new("f").with_alt().with_text("f")
+    let res = port.term_core.input.encode(k, port.term_core.input.KEY_MODE_NORMAL)
+    assert res == .Some(bytes_of("\x1bf"))
+}
+
+test "unhandled_key_sends_nothing" {
+    let mode = port.term_core.input.KEY_MODE_NORMAL
+    assert port.term_core.input.encode(port.term_core.input.Key.new("CapsLock"), mode) == .None
+    assert port.term_core.input.encode(port.term_core.input.Key.new("Meta"), mode) == .None
+}

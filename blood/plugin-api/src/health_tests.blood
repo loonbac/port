@@ -1,0 +1,127 @@
+//! Watchdog state-machine tests for the health port.
+//!
+//! The Rust `health.rs` had no inline tests; the watchdog contract tests live
+//! in `tests/registry_contract/watchdog.rs`, which needs the registry (a
+//! later slice). These pin the ported state machine itself: strike, decay,
+//! disable, cooldown and probe, driven through `invoke_hook` with the real
+//! clock. Timings use sleeps well above the budgets so they stay
+//! deterministic.
+
+namespace port.plugin_api.health_tests
+
+const BUDGET_1MS: u64 = 1000000
+
+const SLOW_CALL_SLEEP: i64 = 20
+
+const COOLDOWN_50MS: u64 = 50000000
+
+// One hook call that overruns a 1 ms budget by sleeping 20 ms.
+priv fn slow_call() -> u64 needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(SLOW_CALL_SLEEP))
+    7
+}
+
+// One hook call that answers immediately.
+priv fn fast_call() -> u64 {
+    7
+}
+
+test "un_plugin_deshabilitado_no_se_invoca" {
+    provide { std.sys.Host } {
+        let r = port.plugin_api.health.RegisteredPlugin.new("sleepy", COOLDOWN_50MS)
+        r.enabled = false
+        let out = r.invoke_hook(BUDGET_1MS, 99u64, { => fast_call() })
+        assert out == 99
+    }
+}
+
+test "un_retardo_aislado_pasa_a_slow_y_decae_a_ok" {
+    provide { std.sys.Host } {
+        let r = port.plugin_api.health.RegisteredPlugin.new("sleepy", COOLDOWN_50MS)
+        let out = r.invoke_hook(BUDGET_1MS, 99u64, { => slow_call() })
+        // The result is used even when the budget was exceeded.
+        assert out == 7
+        assert r.health == port.plugin_api.health.PluginHealth.Slow
+        let out = r.invoke_hook(BUDGET_1MS, 99u64, { => fast_call() })
+        assert out == 7
+        // An isolated delay never disables the plugin: the strike decays.
+        assert r.health == port.plugin_api.health.PluginHealth.Ok
+    }
+}
+
+test "dos_retrasos_consecutivos_deshabilitan" {
+    provide { std.sys.Host } {
+        let r = port.plugin_api.health.RegisteredPlugin.new("sleepy", COOLDOWN_50MS)
+        let _ = r.invoke_hook(BUDGET_1MS, 99u64, { => slow_call() })
+        assert r.health == port.plugin_api.health.PluginHealth.Slow
+        let _ = r.invoke_hook(BUDGET_1MS, 99u64, { => slow_call() })
+        assert r.health == port.plugin_api.health.PluginHealth.Disabled
+        assert r.disabled_at.is_some()
+    }
+}
+
+test "durante_el_enfriamiento_no_se_invoca" {
+    provide { std.sys.Host } {
+        let r = port.plugin_api.health.RegisteredPlugin.new("sleepy", COOLDOWN_50MS)
+        let _ = r.invoke_hook(BUDGET_1MS, 99u64, { => slow_call() })
+        let _ = r.invoke_hook(BUDGET_1MS, 99u64, { => slow_call() })
+        assert r.health == port.plugin_api.health.PluginHealth.Disabled
+        // Without waiting the cooldown, the hook is not run: fallback wins.
+        let out = r.invoke_hook(BUDGET_1MS, 99u64, { => fast_call() })
+        assert out == 99
+        assert r.health == port.plugin_api.health.PluginHealth.Disabled
+    }
+}
+
+test "la_prueba_tras_el_enfriamiento_recupera" {
+    provide { std.sys.Host } {
+        let r = port.plugin_api.health.RegisteredPlugin.new("sleepy", COOLDOWN_50MS)
+        let _ = r.invoke_hook(BUDGET_1MS, 99u64, { => slow_call() })
+        let _ = r.invoke_hook(BUDGET_1MS, 99u64, { => slow_call() })
+        assert r.health == port.plugin_api.health.PluginHealth.Disabled
+        std.time.sleep(std.time.millis(80i64))
+        // One probe call: it answers within the budget, so back to Ok.
+        let out = r.invoke_hook(BUDGET_1MS, 99u64, { => fast_call() })
+        assert out == 7
+        assert r.health == port.plugin_api.health.PluginHealth.Ok
+        assert r.disabled_at.is_none()
+    }
+}
+
+test "la_prueba_que_falla_renova_el_enfriamiento" {
+    provide { std.sys.Host } {
+        let r = port.plugin_api.health.RegisteredPlugin.new("sleepy", COOLDOWN_50MS)
+        let _ = r.invoke_hook(BUDGET_1MS, 99u64, { => slow_call() })
+        let _ = r.invoke_hook(BUDGET_1MS, 99u64, { => slow_call() })
+        std.time.sleep(std.time.millis(80i64))
+        // The probe overruns too: still disabled, cooldown renewed.
+        let out = r.invoke_hook(BUDGET_1MS, 99u64, { => slow_call() })
+        assert out == 7
+        assert r.health == port.plugin_api.health.PluginHealth.Disabled
+        // And it is not probed again until the renewed cooldown passes.
+        let out = r.invoke_hook(BUDGET_1MS, 99u64, { => fast_call() })
+        assert out == 99
+        assert r.health == port.plugin_api.health.PluginHealth.Disabled
+    }
+}
+
+test "is_probe_ready_y_can_invoke" {
+    provide { std.sys.Host } {
+        let r = port.plugin_api.health.RegisteredPlugin.new("sleepy", COOLDOWN_50MS)
+        let now = std.sys.Clock.now()
+        // Without a disable instant, no probe is due and invocation is free.
+        assert !r.is_probe_ready(now)
+        assert r.can_invoke(now)
+        let off = port.plugin_api.health.RegisteredPlugin.new("off", COOLDOWN_50MS)
+        off.enabled = false
+        assert !off.can_invoke(now)
+        // A freshly disabled plugin is not probe-ready yet.
+        let dis = port.plugin_api.health.RegisteredPlugin.new("dis", COOLDOWN_50MS)
+        dis.health = port.plugin_api.health.PluginHealth.Disabled
+        dis.disabled_at = .Some(now)
+        assert !dis.is_probe_ready(now + 1)
+        assert !dis.can_invoke(now + 1)
+        assert dis.is_probe_ready(now + COOLDOWN_50MS)
+        assert dis.can_invoke(now + COOLDOWN_50MS)
+    }
+}

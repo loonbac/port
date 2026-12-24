@@ -1,0 +1,591 @@
+//! Data the UI needs to render a terminal frame, plus the grid-to-frame builder.
+//!
+//! The UI never sees VT-grid internals: it receives a `Frame` with rows already
+//! grouped into same-style `Run`s. Grouping keeps rendering cheap (a 200-column
+//! row is typically a handful of runs, not 200 cells).
+//!
+//! Because Blood does not depend on Rust's `alacritty_terminal`, `build` and
+//! `build_with` operate on a library-independent `GridSnapshot` that later
+//! slices (VT parser / session) populate.
+
+namespace port.term_core.frame
+
+/// 8-bit per channel RGB color, independent of any UI library.
+@derive(Eq, Copy)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub fn Rgb.new(r: u8, g: u8, b: u8) -> Rgb {
+    Rgb { r: r, g: g, b: b }
+}
+
+/// Default text foreground color.
+pub const RGB_DEFAULT_FG: Rgb = Rgb { r: 0xc9u8, g: 0xd1u8, b: 0xd9u8 }
+
+/// Default background color.
+pub const RGB_DEFAULT_BG: Rgb = Rgb { r: 0x0du8, g: 0x11u8, b: 0x17u8 }
+
+/// Style of a contiguous text run.
+@derive(Eq, Copy)
+pub struct Style {
+    pub fg: Rgb = RGB_DEFAULT_FG
+    pub bg: Rgb = RGB_DEFAULT_BG
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub reverse: bool = false
+}
+
+pub fn Style.plain() -> Style {
+    Style {
+        fg: RGB_DEFAULT_FG,
+        bg: RGB_DEFAULT_BG,
+        bold: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+    }
+}
+
+/// Contiguous span of cells sharing the same style.
+@derive(Eq)
+pub struct Run {
+    pub text: str
+    pub style: Style
+    /// Width in terminal columns (may differ from `text.len()`).
+    pub columns: u64
+}
+
+/// Location of the cursor cell within a row's runs.
+@derive(Eq, Copy)
+pub struct CursorRun {
+    pub row: u64
+    pub run_index: u64
+}
+
+/// Visual shape of the cursor.
+@derive(Eq, Copy)
+pub enum CursorShape {
+    Block
+    Beam
+    Underline
+    Hidden
+}
+
+@derive(Eq, Copy)
+pub struct Cursor {
+    pub row: u64
+    pub column: u64
+    pub shape: CursorShape
+    pub visible: bool
+}
+
+/// Inclusive range of selected columns within a row.
+@derive(Eq, Copy)
+pub struct SelectionSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// A visible row, already grouped into runs.
+@derive(Eq)
+pub struct Row {
+    pub runs: Vec<Run> = []
+    /// Selected columns in viewport coordinates; `.None` if no cell is selected.
+    pub selection: Option<SelectionSpan> = .None
+}
+
+pub fn Row.width(row: Row) -> u64 {
+    let total = 0u64
+    for i in 0..row.runs.len() {
+        total += row.runs[i].columns
+    }
+    total
+}
+
+/// A complete frame: everything the UI renders and nothing more.
+@derive(Eq)
+pub struct Frame {
+    pub rows: Vec<Row>
+    pub columns: u64
+    pub cursor: Option<Cursor>
+    /// Exact run of the cursor cell, isolated so the UI can invert it directly.
+    pub cursor_run: Option<CursorRun>
+    /// How many lines the viewport is scrolled back from the bottom.
+    pub display_offset: u64
+    /// Visible images placed on top of or behind the grid.
+    pub images: Vec<port.term_core.graphics_store.PlacedImage>
+    /// Debug overlay flags and HUD counters from OSC 556.
+    pub debug: port.term_core.overlay.State
+}
+
+// ---------------------------------------------------------------------------
+// Grid snapshot types & color resolution (builder)
+// ---------------------------------------------------------------------------
+
+/// Named ANSI / terminal colors.
+@derive(Eq, Copy)
+pub enum NamedColor {
+    Black
+    Red
+    Green
+    Yellow
+    Blue
+    Magenta
+    Cyan
+    White
+    BrightBlack
+    BrightRed
+    BrightGreen
+    BrightYellow
+    BrightBlue
+    BrightMagenta
+    BrightCyan
+    BrightWhite
+    Foreground
+    BrightForeground
+    Background
+    Cursor
+    DimForeground
+    DimBlack
+    DimRed
+    DimGreen
+    DimYellow
+    DimBlue
+    DimMagenta
+    DimCyan
+    DimWhite
+}
+
+/// Color attached to a grid cell.
+@derive(Eq, Copy)
+pub enum Color {
+    Spec(Rgb)
+    Named(NamedColor)
+    Indexed(u8)
+}
+
+/// Cell style and layout flags.
+@derive(Eq, Copy)
+pub struct CellFlags {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub inverse: bool = false
+    pub wide_char: bool = false
+    pub wide_char_spacer: bool = false
+    pub leading_wide_char_spacer: bool = false
+}
+
+/// A single indexed cell in a `GridSnapshot`.
+@derive(Eq)
+pub struct GridCell {
+    /// Absolute buffer line (0-based; viewport row is `line + display_offset`).
+    pub line: i32
+    pub column: u64
+    /// Primary UTF-8 character (plus any zero-width combining marks).
+    pub text: str
+    pub fg: Color = .Named(.Foreground)
+    pub bg: Color = .Named(.Background)
+    pub flags: CellFlags = CellFlags {}
+}
+
+/// Cursor state in a `GridSnapshot`.
+@derive(Eq, Copy)
+pub struct GridCursor {
+    pub line: i32 = 0
+    pub column: u64 = 0
+    pub shape: CursorShape = .Block
+    pub show: bool = true
+}
+
+/// Inclusive selection range in absolute buffer coordinates.
+@derive(Eq, Copy)
+pub struct GridSelection {
+    pub start_line: i32
+    pub start_col: u64
+    pub end_line: i32
+    pub end_col: u64
+}
+
+/// Library-independent snapshot of a terminal grid ready to be translated into a `Frame`.
+@derive(Eq)
+pub struct GridSnapshot {
+    pub rows: u64
+    pub columns: u64
+    pub display_offset: u64 = 0
+    pub cursor: GridCursor = GridCursor {}
+    pub selection: Option<GridSelection> = .None
+    pub cells: Vec<GridCell> = []
+}
+
+priv fn palette_color(named: NamedColor) -> Rgb {
+    match named {
+        .Black => Rgb.new(0x48u8, 0x4fu8, 0x58u8),
+        .Red => Rgb.new(0xffu8, 0x7bu8, 0x72u8),
+        .Green => Rgb.new(0x3fu8, 0xb9u8, 0x50u8),
+        .Yellow => Rgb.new(0xd2u8, 0x99u8, 0x22u8),
+        .Blue => Rgb.new(0x58u8, 0xa6u8, 0xffu8),
+        .Magenta => Rgb.new(0xbcu8, 0x8cu8, 0xffu8),
+        .Cyan => Rgb.new(0x39u8, 0xc5u8, 0xcfu8),
+        .White => Rgb.new(0xb1u8, 0xbau8, 0xc4u8),
+        .BrightBlack => Rgb.new(0x6eu8, 0x76u8, 0x81u8),
+        .BrightRed => Rgb.new(0xffu8, 0xa1u8, 0x98u8),
+        .BrightGreen => Rgb.new(0x56u8, 0xd3u8, 0x64u8),
+        .BrightYellow => Rgb.new(0xe3u8, 0xb3u8, 0x41u8),
+        .BrightBlue => Rgb.new(0x79u8, 0xc0u8, 0xffu8),
+        .BrightMagenta => Rgb.new(0xd2u8, 0xa8u8, 0xffu8),
+        .BrightCyan => Rgb.new(0x56u8, 0xd4u8, 0xddu8),
+        .BrightWhite => Rgb.new(0xffu8, 0xffu8, 0xffu8),
+        _ => RGB_DEFAULT_FG,
+    }
+}
+
+priv fn named_color(named: NamedColor) -> Rgb {
+    match named {
+        .Foreground | .BrightForeground => RGB_DEFAULT_FG,
+        .Background => RGB_DEFAULT_BG,
+        .Cursor => Rgb.new(0x58u8, 0xa6u8, 0xffu8),
+        .DimForeground => Rgb.new(0x8bu8, 0x94u8, 0x9eu8),
+        .DimBlack => palette_color(.Black),
+        .DimRed => palette_color(.Red),
+        .DimGreen => palette_color(.Green),
+        .DimYellow => palette_color(.Yellow),
+        .DimBlue => palette_color(.Blue),
+        .DimMagenta => palette_color(.Magenta),
+        .DimCyan => palette_color(.Cyan),
+        .DimWhite => palette_color(.White),
+        other => palette_color(other),
+    }
+}
+
+priv fn cube_step(idx: u8) -> u8 {
+    match idx {
+        0 => 0u8,
+        1 => 95u8,
+        2 => 135u8,
+        3 => 175u8,
+        4 => 215u8,
+        _ => 255u8,
+    }
+}
+
+/// Resolve an xterm 256-color index (0-15 base, 16-231 6x6x6 cube, 232-255 grayscale).
+pub fn indexed_color(index: u8) -> Rgb {
+    if index <= 15u8 {
+        let named = match index {
+            0 => NamedColor.Black,
+            1 => NamedColor.Red,
+            2 => NamedColor.Green,
+            3 => NamedColor.Yellow,
+            4 => NamedColor.Blue,
+            5 => NamedColor.Magenta,
+            6 => NamedColor.Cyan,
+            7 => NamedColor.White,
+            8 => NamedColor.BrightBlack,
+            9 => NamedColor.BrightRed,
+            10 => NamedColor.BrightGreen,
+            11 => NamedColor.BrightYellow,
+            12 => NamedColor.BrightBlue,
+            13 => NamedColor.BrightMagenta,
+            14 => NamedColor.BrightCyan,
+            _ => NamedColor.BrightWhite,
+        }
+        return palette_color(named)
+    }
+    if index <= 231u8 {
+        let offset = index - 16u8
+        return Rgb.new(
+            cube_step(offset / 36u8),
+            cube_step((offset % 36u8) / 6u8),
+            cube_step(offset % 6u8),
+        )
+    }
+    let step = (index - 232u8).to_u32()
+    let level_u32 = 8u32 + step * 10u32
+    let level: u8 = if level_u32 > 255u32 { 255u8 } else { level_u32.to_u8() }
+    Rgb.new(level, level, level)
+}
+
+/// Translate a grid color to RGB.
+pub fn resolve_color(color: Color) -> Rgb {
+    match color {
+        .Spec(rgb) => rgb,
+        .Named(named) => named_color(named),
+        .Indexed(index) => indexed_color(index),
+    }
+}
+
+priv fn style_of(fg: Color, bg: Color, flags: CellFlags) -> Style {
+    let r_fg = resolve_color(fg)
+    let r_bg = resolve_color(bg)
+    if flags.inverse {
+        Style {
+            fg: r_bg,
+            bg: r_fg,
+            bold: flags.bold,
+            italic: flags.italic,
+            underline: flags.underline,
+            reverse: true,
+        }
+    } else {
+        Style {
+            fg: r_fg,
+            bg: r_bg,
+            bold: flags.bold,
+            italic: flags.italic,
+            underline: flags.underline,
+            reverse: false,
+        }
+    }
+}
+
+priv fn selection_contains(sel: GridSelection, line: i32, col: u64) -> bool {
+    if line < sel.start_line || line > sel.end_line {
+        return false
+    }
+    if sel.start_line == sel.end_line {
+        return col >= sel.start_col && col <= sel.end_col
+    }
+    if line == sel.start_line {
+        return col >= sel.start_col
+    }
+    if line == sel.end_line {
+        return col <= sel.end_col
+    }
+    true
+}
+
+priv fn append_spaces(mut runs: Vec<Run>, count: u64, force_new: bool) {
+    if count == 0 {
+        return
+    }
+    let plain = Style.plain()
+    if !force_new && runs.len() > 0 {
+        let last_idx = runs.len() - 1
+        if runs[last_idx].style == plain {
+            for _ in 0..count {
+                runs[last_idx].text.push_byte(' ')
+            }
+            runs[last_idx].columns += count
+            return
+        }
+    }
+    let text = ""
+    for _ in 0..count {
+        text.push_byte(' ')
+    }
+    runs.push(Run {
+        text: text,
+        style: plain,
+        columns: count,
+    })
+}
+
+priv fn trim_trailing_blanks(mut row: Row, protected: Option<u64>) {
+    let plain = Style.plain()
+    while row.runs.len() > 0 {
+        let index = row.runs.len() - 1
+        if protected == .Some(index) {
+            break
+        }
+        let last = row.runs[index]
+        if last.style.bg == plain.bg && !last.style.underline && !last.style.reverse {
+            let trimmed_len = last.text.len()
+            while trimmed_len > 0 && last.text.byte(trimmed_len - 1) == ' ' {
+                trimmed_len -= 1
+            }
+            if trimmed_len == 0 {
+                try {
+                    let _ = row.runs.pop()?
+                } catch {
+                    _ => {}
+                }
+                continue
+            }
+            if trimmed_len < last.text.len() {
+                let removed = last.text.len() - trimmed_len
+                let new_text = ""
+                for i in 0..trimmed_len {
+                    new_text.push_byte(last.text.byte(i))
+                }
+                row.runs[index].text = new_text
+                if row.runs[index].columns >= removed {
+                    row.runs[index].columns -= removed
+                } else {
+                    row.runs[index].columns = 0
+                }
+            }
+            break
+        } else {
+            break
+        }
+    }
+}
+
+/// Build the visible frame from a `GridSnapshot`.
+pub fn build(grid: GridSnapshot) -> Frame {
+    let rows_count = grid.rows
+    let columns = grid.columns
+    let display_offset = grid.display_offset
+    let show_cursor = grid.cursor.show
+
+    let rows: Vec<Row> = []
+    let current: Vec<Run> = []
+    let current_row: Option<i32> = .None
+    let last_column = 0u64
+    let current_span: Option<SelectionSpan> = .None
+
+    let cursor_row_i32 = grid.cursor.line + display_offset.to_i32()
+    let cursor_col = grid.cursor.column
+    let cursor_run: Option<CursorRun> = .None
+    let sealed_run = false
+
+    for i in 0..grid.cells.len() {
+        let cell = grid.cells[i]
+        let row_index = cell.line + display_offset.to_i32()
+
+        if current_row != .Some(row_index) {
+            if current_row is .Some(_) {
+                rows.push(Row {
+                    runs: current,
+                    selection: current_span,
+                })
+                current = []
+            }
+            current_row = .Some(row_index)
+            last_column = 0
+            sealed_run = false
+            current_span = .None
+        }
+
+        if grid.selection is .Some(range) {
+            if selection_contains(range, cell.line, cell.column) {
+                let col = cell.column
+                if current_span is .Some(sp) {
+                    let ns = if col < sp.start { col } else { sp.start }
+                    let ne = if col > sp.end { col } else { sp.end }
+                    current_span = .Some(SelectionSpan { start: ns, end: ne })
+                } else {
+                    current_span = .Some(SelectionSpan { start: col, end: col })
+                }
+            }
+        }
+
+        if cell.flags.wide_char_spacer || cell.flags.leading_wide_char_spacer {
+            last_column += 1
+            continue
+        }
+
+        let style = style_of(cell.fg, cell.bg, cell.flags)
+        let cell_columns: u64 = if cell.flags.wide_char { 2 } else { 1 }
+
+        if cell.text == " " && style.bg == RGB_DEFAULT_BG && !style.underline && !style.reverse {
+            style.fg = RGB_DEFAULT_FG
+        }
+
+        let on_cursor = show_cursor && row_index == cursor_row_i32 && cell.column == cursor_col
+
+        if cell.column > last_column {
+            let gap = cell.column - last_column
+            append_spaces(mut current, gap, sealed_run)
+            sealed_run = false
+        }
+
+        let merged = false
+        if !sealed_run && !on_cursor && current.len() > 0 {
+            let last_idx = current.len() - 1
+            if current[last_idx].style == style {
+                current[last_idx].text.push(cell.text)
+                current[last_idx].columns += cell_columns
+                merged = true
+            }
+        }
+
+        if !merged {
+            current.push(Run {
+                text: cell.text,
+                style: style,
+                columns: cell_columns,
+            })
+            if on_cursor {
+                let r_u64: u64 = if row_index < 0 { 0 } else { row_index.to_u64() }
+                cursor_run = .Some(CursorRun {
+                    row: r_u64,
+                    run_index: current.len() - 1,
+                })
+                sealed_run = true
+            } else {
+                sealed_run = false
+            }
+        }
+        last_column = cell.column + cell_columns
+    }
+
+    if current_row is .Some(_) {
+        rows.push(Row {
+            runs: current,
+            selection: current_span,
+        })
+    }
+
+    for idx in 0..rows.len() {
+        let protected: Option<u64> = if cursor_run is .Some(cr) {
+            if cr.row == idx { .Some(cr.run_index) } else { .None }
+        } else {
+            .None
+        }
+        trim_trailing_blanks(mut rows[idx], protected)
+    }
+
+    while rows.len() < rows_count {
+        rows.push(Row {})
+    }
+    while rows.len() > rows_count {
+        try {
+            let _ = rows.pop()?
+        } catch {
+            _ => break,
+        }
+    }
+
+    let cursor: Option<Cursor> = if show_cursor {
+        if cursor_row_i32 < 0 || cursor_row_i32.to_u64() >= rows_count {
+            .None
+        } else {
+            .Some(Cursor {
+                row: cursor_row_i32.to_u64(),
+                column: cursor_col,
+                shape: grid.cursor.shape,
+                visible: grid.cursor.shape != .Hidden,
+            })
+        }
+    } else {
+        .None
+    }
+
+    Frame {
+        rows: rows,
+        columns: columns,
+        cursor: cursor,
+        cursor_run: cursor_run,
+        display_offset: display_offset,
+        images: [],
+        debug: port.term_core.overlay.State {},
+    }
+}
+
+/// Build a frame and attach visible inline images.
+pub fn build_with(grid: GridSnapshot, images: Vec<port.term_core.graphics_store.PlacedImage>) -> Frame {
+    let frame = build(grid)
+    frame.images = images.clone()
+    frame
+}
+
+/// Free-function alias for `build`, matching the Rust API.
+pub fn frame_of(grid: GridSnapshot) -> Frame {
+    build(grid)
+}

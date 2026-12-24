@@ -1,0 +1,716 @@
+//! Pure translation from PORT terminal frames to pkg/ui values.
+//!
+//! Kept separate from the window loop so the mapping (colors, row text, grid
+//! sizing) is testable without a display or a PTY.
+
+namespace port.ui.term_view
+
+/// Initial window geometry and cell metrics shared by the window entry and tests.
+pub const FONT_SIZE_PT: f32 = 13.0
+pub const PAD_PT: f32 = 10.0
+pub const INITIAL_W: f32 = 900.0
+pub const INITIAL_H: f32 = 600.0
+
+/// Grid size for a window of `width` by `height` logical points.
+pub fn grid_for_window(width: f32, height: f32) -> port.term_core.session.GridSize {
+    let metrics = port.app.metrics.Metrics.new(FONT_SIZE_PT, PAD_PT)
+    metrics.grid_for(width, height)
+}
+
+/// Map a PORT frame RGB color to a pkg/ui linear sRGB color.
+pub fn rgb_to_ui(rgb: port.term_core.frame.Rgb) -> ui.Color {
+    ui.Color.srgb(rgb.r, rgb.g, rgb.b, 1.0)
+}
+
+/// Map a PORT frame style to a pkg/ui text style (foreground, background, the
+/// given font face). The face is the app-registered family slot when the
+/// configured family bound (see `main.blood run_window`), else the system mono.
+pub fn style_to_ui(style: port.term_core.frame.Style, face: u8) -> ui.Style {
+    ui.Style {
+        color: .Some(rgb_to_ui(style.fg)),
+        bg: .Some(rgb_to_ui(style.bg)),
+        font: ui.Font.sized(FONT_SIZE_PT, face),
+    }
+}
+
+/// Join a row's runs into one string (in cell order).
+pub fn row_text(row: port.term_core.frame.Row) -> str {
+    let out = ""
+    for i in 0..row.runs.len() {
+        std.text.push(mut out, row.runs[i].text)
+    }
+    out
+}
+
+/// Style of a row: the first run's style, or the plain terminal style for an empty row.
+pub fn row_style(row: port.term_core.frame.Row) -> port.term_core.frame.Style {
+    if row.runs.len() > 0 {
+        return row.runs[0].style
+    }
+    port.term_core.frame.Style.plain()
+}
+
+/// pkg/ui style for a row (convenience over `row_style` + `style_to_ui`).
+pub fn row_style_ui(row: port.term_core.frame.Row, face: u8) -> ui.Style {
+    style_to_ui(row_style(row), face)
+}
+
+// ---------------------------------------------------------------------------
+// Styled row segments (per-run styles + cursor cell + padding)
+// ---------------------------------------------------------------------------
+
+/// One styled piece of a rendered row: `text` drawn with `style`.
+@derive(Eq)
+pub struct Segment {
+    pub text: str
+    pub style: port.term_core.frame.Style
+}
+
+/// Style of the cursor cell: Block swaps fg/bg (classic inverted cursor);
+/// Beam and Underline paint the cell with the cursor color as background.
+pub fn cursor_cell_style(style: port.term_core.frame.Style, shape: port.term_core.frame.CursorShape) -> port.term_core.frame.Style {
+    if shape is .Block {
+        return port.term_core.frame.Style {
+            fg: style.bg,
+            bg: style.fg,
+            bold: style.bold,
+            italic: style.italic,
+            underline: style.underline,
+            reverse: style.reverse,
+        }
+    }
+    port.term_core.frame.Style {
+        fg: style.bg,
+        bg: style.fg,
+        bold: style.bold,
+        italic: style.italic,
+        underline: style.underline,
+        reverse: style.reverse,
+    }
+}
+
+/// Split a row's runs into styled segments for pkg/ui, applying the cursor
+/// cell (when the cursor is visible, on this row, and not `Hidden`) and
+/// padding the row to `columns` cells with a plain-styled spacer segment.
+/// `pad_pt` is the terminal node's padding: pointer coordinates include it.
+pub fn row_segments(
+    row: port.term_core.frame.Row,
+    columns: u64,
+    cursor: Option<port.term_core.frame.Cursor>,
+    row_index: u64,
+) -> Vec<port.ui.term_view.Segment> {
+    let out: Vec<port.ui.term_view.Segment> = []
+    let cur_col: Option<u64> = .None
+    let cur_shape = port.term_core.frame.CursorShape.Block
+    if cursor is .Some(c) {
+        if c.visible && row_index == c.row && !(c.shape is .Hidden) {
+            cur_col = .Some(c.column)
+            cur_shape = c.shape
+        }
+    }
+    let col = 0u64
+    for i in 0..row.runs.len() {
+        let r = row.runs[i]
+        let run_start = col
+        let run_end = col + r.columns
+        if cur_col is .Some(cc) {
+            if cc >= run_start && cc < run_end {
+                let before = cc - run_start
+                let byte_start = byte_offset_for_column(r.text, before)
+                let byte_end = byte_offset_for_column(r.text, before + 1u64)
+                if byte_start > 0u64 {
+                    out.push(port.ui.term_view.Segment {
+                        text: r.text[0..byte_start].clone(),
+                        style: r.style,
+                    })
+                }
+                let cell_text = if byte_end > byte_start { r.text[byte_start..byte_end].clone() } else { " ".clone() }
+                out.push(port.ui.term_view.Segment {
+                    text: cell_text,
+                    style: cursor_cell_style(r.style, cur_shape),
+                })
+                if byte_end < r.text.len() {
+                    out.push(port.ui.term_view.Segment {
+                        text: r.text[byte_end..r.text.len()].clone(),
+                        style: r.style,
+                    })
+                }
+            } else if r.text.len() > 0u64 {
+                out.push(port.ui.term_view.Segment { text: r.text.clone(), style: r.style })
+            }
+        } else if r.text.len() > 0u64 {
+            out.push(port.ui.term_view.Segment { text: r.text.clone(), style: r.style })
+        }
+        col = run_end
+    }
+    if col < columns {
+        let pad = columns - col
+        let spacer = ""
+        for _ in 0..pad {
+            spacer.push(" ")
+        }
+        out.push(port.ui.term_view.Segment {
+            text: spacer,
+            style: port.term_core.frame.Style.plain(),
+        })
+    }
+    out
+}
+
+/// Byte offset in `text` of the `column`-th cell (ASCII: one byte per cell;
+/// multi-byte scalars advance one cell per UTF-8 sequence).
+pub fn byte_offset_for_column(text: str, column: u64) -> u64 {
+    if column == 0u64 || text.len() == 0u64 {
+        return 0u64
+    }
+    let byte = 0u64
+    let cell = 0u64
+    while byte < text.len() && cell < column {
+        let b0 = text.byte(byte)
+        let width: u64 = if (b0 & 0x80u8) == 0u8 { 1u64 }
+            else if (b0 & 0xE0u8) == 0xC0u8 { 2u64 }
+            else if (b0 & 0xF0u8) == 0xE0u8 { 3u64 }
+            else if (b0 & 0xF8u8) == 0xF0u8 { 4u64 }
+            else { 1u64 }
+        byte += width
+        cell += 1u64
+    }
+    if byte > text.len() { text.len() } else { byte }
+}
+
+/// Wheel delta in lines for the terminal viewport: pkg/ui `+dy` is content
+/// down (toward the bottom), while terminal scroll is positive into history,
+/// so the sign flips; a non-zero delta never rounds to zero.
+pub fn wheel_lines(dy: f32) -> i64 {
+    let lines = 0.0f32 - dy
+    let rounded = lines.round()
+    if rounded != 0.0 {
+        return rounded.to_i64()
+    }
+    if lines > 0.0 {
+        return 1
+    }
+    if lines < 0.0 {
+        return -1
+    }
+    0
+}
+
+/// One-based terminal cell under a pointer at logical point `(x, y)` relative
+/// to the terminal node's origin (padding included at `pad_pt`).
+pub fn pointer_cell(x: f32, y: f32, pad_pt: f32, cell_width: f32, cell_height: f32) -> port.term_core.session_selection.CellPos {
+    let cw = if cell_width > 0.0 { cell_width } else { 1.0 }
+    let ch = if cell_height > 0.0 { cell_height } else { 1.0 }
+    let col = ((x - pad_pt) / cw).floor().to_i32() + 1
+    let row = ((y - pad_pt) / ch).floor().to_i32() + 1
+    port.term_core.session_selection.CellPos.new(col, row)
+}
+
+// ---------------------------------------------------------------------------
+// Packed key encoding for the Key message payload
+// ---------------------------------------------------------------------------
+
+priv const PACK_NAMED: u32 = 1u32 << 21u32
+priv const PACK_CTRL: u32 = 1u32 << 24u32
+priv const PACK_ALT: u32 = 1u32 << 25u32
+priv const PACK_SHIFT: u32 = 1u32 << 26u32
+priv const PACK_TEXT: u32 = 1u32 << 27u32
+
+priv const NAMED_TAB: u32 = 1u32
+priv const NAMED_ENTER: u32 = 2u32
+priv const NAMED_ESCAPE: u32 = 3u32
+priv const NAMED_BACKSPACE: u32 = 4u32
+priv const NAMED_SPACE: u32 = 5u32
+priv const NAMED_DELETE: u32 = 6u32
+priv const NAMED_HOME: u32 = 7u32
+priv const NAMED_END: u32 = 8u32
+priv const NAMED_PAGEUP: u32 = 9u32
+priv const NAMED_PAGEDOWN: u32 = 10u32
+priv const NAMED_LEFT: u32 = 11u32
+priv const NAMED_RIGHT: u32 = 12u32
+priv const NAMED_UP: u32 = 13u32
+priv const NAMED_DOWN: u32 = 14u32
+priv const NAMED_F_BASE: u32 = 100u32
+
+/// Modifier flags from a pkg/ui `Mods`. On Linux (`target_os() == 0`) the
+/// shell maps physical Ctrl to `mods.cmd` (`MOD_PRIMARY`) and Super to
+/// `mods.ctrl`; on macOS Ctrl is `mods.ctrl`. PORT has no Super modifier.
+priv fn mod_bits(mods: ui.Mods) -> u32 {
+    let ctrl = mods.ctrl
+    if std.os.target_os() == 0u8 {
+        ctrl = mods.cmd
+    }
+    let bits: u32 = 0u32
+    if ctrl { bits |= PACK_CTRL }
+    if mods.opt { bits |= PACK_ALT }
+    if mods.shift { bits |= PACK_SHIFT }
+    bits
+}
+
+priv fn named_id(key: ui.KeyIn) -> u32 {
+    match key {
+        .Tab => NAMED_TAB
+        .Enter => NAMED_ENTER
+        .Escape => NAMED_ESCAPE
+        .Backspace => NAMED_BACKSPACE
+        .Space => NAMED_SPACE
+        .Delete => NAMED_DELETE
+        .Home => NAMED_HOME
+        .End => NAMED_END
+        .PageUp => NAMED_PAGEUP
+        .PageDown => NAMED_PAGEDOWN
+        .Left => NAMED_LEFT
+        .Right => NAMED_RIGHT
+        .Up => NAMED_UP
+        .Down => NAMED_DOWN
+        .F { n } => if n >= 1u8 && n <= 12u8 { NAMED_F_BASE + n.to_u32() } else { 0u32 }
+        .Char { ch } => ch
+        .Hotkey { id } => 0u32
+    }
+}
+
+/// Pack a pkg/ui key event into the u32 carried by `Msg.Key`.
+pub fn pack_keyin(key: ui.KeyIn, mods: ui.Mods, is_text: bool) -> u32 {
+    if key is .Hotkey { .. } {
+        return 0u32
+    }
+    let out = mod_bits(mods)
+    if key is .Char { ch } {
+        if ch == 0u32 || ch > 0x10FFFFu32 {
+            return 0u32
+        }
+        if is_text { out |= PACK_TEXT }
+        return out | ch
+    }
+    let id = named_id(key)
+    if id == 0u32 {
+        return 0u32
+    }
+    out | PACK_NAMED | id
+}
+
+/// Pack a committed UTF-8 text event (first scalar only) into `Msg.Key`.
+pub fn pack_text(text: str, mods: ui.Mods) -> u32 {
+    if text.len() == 0u64 {
+        return 0u32
+    }
+    let b0 = text.byte(0)
+    let scalar: u32 = if (b0 & 0x80u8) == 0u8 {
+        b0.to_u32()
+    } else if (b0 & 0xE0u8) == 0xC0u8 {
+        if text.len() < 2u64 { return 0u32 }
+        let b1 = text.byte(1)
+        ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+    } else if (b0 & 0xF0u8) == 0xE0u8 {
+        if text.len() < 3u64 { return 0u32 }
+        let b1 = text.byte(1)
+        let b2 = text.byte(2)
+        ((b0 & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+    } else if (b0 & 0xF8u8) == 0xF0u8 {
+        if text.len() < 4u64 { return 0u32 }
+        let b1 = text.byte(1)
+        let b2 = text.byte(2)
+        let b3 = text.byte(3)
+        ((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3Fu8).to_u32() << 12u32)
+            | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32()
+    } else {
+        return 0u32
+    }
+    pack_keyin(ui.KeyIn.Char { ch: scalar }, mods, true)
+}
+
+/// Pack every UTF-8 scalar of a text event into `out` (one packed key per scalar).
+pub fn pack_text_into(mut out: Vec<u32>, text: str, mods: ui.Mods) {
+    let start = 0u64
+    while start < text.len() {
+        let b0 = text.byte(start)
+        let len: u64 = if (b0 & 0x80u8) == 0u8 { 1u64 }
+            else if (b0 & 0xE0u8) == 0xC0u8 { 2u64 }
+            else if (b0 & 0xF0u8) == 0xE0u8 { 3u64 }
+            else if (b0 & 0xF8u8) == 0xF0u8 { 4u64 }
+            else { 1u64 }
+        if start + len > text.len() {
+            break
+        }
+        let packed = pack_text(text[start..start + len], mods)
+        if packed != 0u32 {
+            out.push(packed)
+        }
+        start += len
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Image placement helpers (T6 polish slice 2)
+// ---------------------------------------------------------------------------
+
+/// Placement of one frame image in logical points relative to the terminal node origin.
+@derive(Eq, Copy)
+pub struct ImageRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// True when an image belongs to the behind-text layer (kitty z < 0).
+pub fn image_is_behind(z: i32) -> bool {
+    z < 0
+}
+
+/// Logical-point rectangle for a placed image, anchored at the grid origin
+/// (padding + column/row * cell metrics). Negative rows are preserved so the
+/// view can clip them.
+pub fn image_rect(column: u64, row: i32, columns: u64, rows: u64, pad_pt: f32, cell_w: f32, cell_h: f32) -> port.ui.term_view.ImageRect {
+    let x = pad_pt + (column.to_f32() * cell_w)
+    let y = pad_pt + (row.to_f32() * cell_h)
+    let w = columns.to_f32() * cell_w
+    let h = rows.to_f32() * cell_h
+    port.ui.term_view.ImageRect { x, y, w, h }
+}
+
+/// FNV-1a mix step for a u64 value.
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    std.u64.wrapping_mul(x, 1099511628211u64)
+}
+
+/// Stable-ish content hash for an RGBA image buffer: mixes id, dimensions, byte
+/// length and a sparse sample so unchanged uploads can be skipped.
+pub fn rgba_cache_hash(id: u32, width: u64, height: u64, data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv_mix_u64(h, id.to_u64())
+    h = fnv_mix_u64(h, width)
+    h = fnv_mix_u64(h, height)
+    h = fnv_mix_u64(h, data.len())
+    let step: u64 = if data.len() > 64u64 { data.len() / 64u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < data.len() {
+        h = fnv_mix_u64(h, data[i].to_u64())
+        i += step
+    }
+    h
+}
+
+/// Stable-ish content hash for an encoded (PNG) image: mixes id, byte length
+/// and a sparse sample of the encoded bytes so unchanged uploads can be
+/// skipped without decoding.
+pub fn encoded_cache_hash(id: u32, bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv_mix_u64(h, 0x656E636F64656421u64)
+    h = fnv_mix_u64(h, id.to_u64())
+    h = fnv_mix_u64(h, bytes.len())
+    let step: u64 = if bytes.len() > 64u64 { bytes.len() / 64u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = fnv_mix_u64(h, bytes[i].to_u64())
+        i += step
+    }
+    h
+}
+
+/// Decode a PNG image to tightly-packed straight RGBA8 via `pkg/image`
+/// (`image.decode_into`, which returns the header and appends pixels onto the
+/// output vector). Returns `None` on any decode error (malformed, unsupported
+/// or pixel-limit) so the window can skip the image without trapping.
+pub fn decode_png(bytes: [u8]) -> Option<port.ui.term_view.DecodedRgba> {
+    let out: Vec<u8> = []
+    let header = try {
+        image.decode_into(bytes, image.Caps.default(), mut out)?
+    } catch {
+        _ => return .None,
+    }
+    .Some(port.ui.term_view.DecodedRgba {
+        width: header.w.to_u64(),
+        height: header.h.to_u64(),
+        data: move out,
+    })
+}
+
+/// Decoded RGBA8 PNG image (output of `decode_png`).
+pub struct DecodedRgba {
+    pub width: u64
+    pub height: u64
+    pub data: Vec<u8>
+}
+
+/// Resolve the configured font family, falling back to `default_name`.
+pub fn resolve_family_name(configured: Option<str>, default_name: str) -> str {
+    match configured {
+        .Some(f) => f.clone(),
+        .None => default_name.clone(),
+    }
+}
+
+/// Decode the u32 from `Msg.Key` back into a PORT core key.
+pub fn core_key_from_packed(packed: u32) -> Option<port.term_core.input.Key> {
+    if packed == 0u32 {
+        return .None
+    }
+    let ctrl = (packed & PACK_CTRL) != 0u32
+    let alt = (packed & PACK_ALT) != 0u32
+    let shift = (packed & PACK_SHIFT) != 0u32
+    let is_text = (packed & PACK_TEXT) != 0u32
+    let named = (packed & PACK_NAMED) != 0u32
+    let code = packed & 0x1FFFFFu32
+    let key = if named {
+        let name = named_name(code)
+        if name.len() == 0u64 { return .None }
+        port.term_core.input.Key.new(name)
+    } else {
+        if code == 0u32 || code > 0x10FFFFu32 {
+            return .None
+        }
+        let ch = std.text.from_scalar(code)
+        let k = port.term_core.input.Key.new(ch)
+        if is_text || (!ctrl && !alt) {
+            k.with_text(ch)
+        } else {
+            k
+        }
+    }
+    .Some(apply_mods(key, ctrl, alt, shift))
+}
+
+priv fn named_name(id: u32) -> str {
+    match id {
+        NAMED_TAB => "Tab"
+        NAMED_ENTER => "Enter"
+        NAMED_ESCAPE => "Escape"
+        NAMED_BACKSPACE => "Backspace"
+        NAMED_SPACE => " "
+        NAMED_DELETE => "Delete"
+        NAMED_HOME => "Home"
+        NAMED_END => "End"
+        NAMED_PAGEUP => "PageUp"
+        NAMED_PAGEDOWN => "PageDown"
+        NAMED_LEFT => "Left"
+        NAMED_RIGHT => "Right"
+        NAMED_UP => "Up"
+        NAMED_DOWN => "Down"
+        _ => {
+            if id >= NAMED_F_BASE + 1u32 && id <= NAMED_F_BASE + 12u32 {
+                let n = id - NAMED_F_BASE
+                let out = "F"
+                std.text.push_u64(mut out, n.to_u64())
+                return out
+            }
+            ""
+        }
+    }
+}
+
+/// Inverse of `named_name`: the NAMED_* id of a named key, or 0 for a plain
+/// character key.
+priv fn named_code_of_name(name: str) -> u32 {
+    if name == "Tab" {
+        return NAMED_TAB
+    }
+    if name == "Enter" {
+        return NAMED_ENTER
+    }
+    if name == "Escape" {
+        return NAMED_ESCAPE
+    }
+    if name == "Backspace" {
+        return NAMED_BACKSPACE
+    }
+    if name == " " {
+        return NAMED_SPACE
+    }
+    if name == "Delete" {
+        return NAMED_DELETE
+    }
+    if name == "Home" {
+        return NAMED_HOME
+    }
+    if name == "End" {
+        return NAMED_END
+    }
+    if name == "PageUp" {
+        return NAMED_PAGEUP
+    }
+    if name == "PageDown" {
+        return NAMED_PAGEDOWN
+    }
+    if name == "Left" {
+        return NAMED_LEFT
+    }
+    if name == "Right" {
+        return NAMED_RIGHT
+    }
+    if name == "Up" {
+        return NAMED_UP
+    }
+    if name == "Down" {
+        return NAMED_DOWN
+    }
+    let n = 1u32
+    while n <= 12u32 {
+        let fname = "F"
+        std.text.push_u64(mut fname, n.to_u64())
+        if name == fname {
+            return NAMED_F_BASE + n
+        }
+        n += 1u32
+    }
+    0u32
+}
+
+/// First UTF-8 scalar of `s`, or 0 when there is none (the char half of
+/// `pack_text` without the text flag, for keys that name their scalar).
+priv fn first_scalar(s: str) -> u32 {
+    if s.len() == 0u64 {
+        return 0u32
+    }
+    let b0 = s.byte(0)
+    if (b0 & 0x80u8) == 0u8 {
+        return b0.to_u32()
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 {
+        if s.len() < 2u64 {
+            return 0u32
+        }
+        let b1 = s.byte(1)
+        return ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 {
+        if s.len() < 3u64 {
+            return 0u32
+        }
+        let b1 = s.byte(1)
+        let b2 = s.byte(2)
+        return ((b0 & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 {
+        if s.len() < 4u64 {
+            return 0u32
+        }
+        let b1 = s.byte(1)
+        let b2 = s.byte(2)
+        let b3 = s.byte(3)
+        return ((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3Fu8).to_u32() << 12u32)
+            | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32()
+    }
+    0u32
+}
+
+/// Pack a PORT core key into the u32 the hot plugin hook protocol carries
+/// (the inverse view of `core_key_from_packed`): modifier bits, plus either
+/// the named-key id or the first scalar of the key name. The text bit is
+/// never set (a plain char decodes back with `with_text` through the
+/// no-modifier branch, and a modifier chord stays text-less). Returns 0 for
+/// a key that cannot be packed.
+pub fn packed_from_core_key(key: port.term_core.input.Key) -> u32 {
+    let bits: u32 = 0u32
+    if key.ctrl {
+        bits |= PACK_CTRL
+    }
+    if key.alt {
+        bits |= PACK_ALT
+    }
+    if key.shift {
+        bits |= PACK_SHIFT
+    }
+    let named = named_code_of_name(key.key)
+    if named != 0u32 {
+        return bits | PACK_NAMED | named
+    }
+    let scalar = first_scalar(key.key)
+    if scalar == 0u32 || scalar > 0x10FFFFu32 {
+        return 0u32
+    }
+    // Only a name that is exactly one scalar is a character key; anything
+    // else (a multi-scalar name no decoder produces) packs to 0.
+    let expect: u64 = if scalar < 0x80u32 { 1u64 }
+        else if scalar < 0x800u32 { 2u64 }
+        else if scalar < 0x10000u32 { 3u64 }
+        else { 4u64 }
+    if key.key.len() != expect {
+        return 0u32
+    }
+    bits | scalar
+}
+
+/// Join a row's runs and pad with spaces to `columns` terminal cells, so every
+/// row spans the frame width.
+pub fn row_line(row: port.term_core.frame.Row, columns: u64) -> str {
+    let out = row_text(row)
+    let width = port.term_core.frame.Row.width(row)
+    if width < columns {
+        let pad = columns - width
+        for _ in 0..pad {
+            std.text.push(mut out, " ")
+        }
+    }
+    out
+}
+
+/// Translate a raw pkg/ui `HostEvent` key/text payload into a PORT core key.
+///
+/// Linux shell modifier bits (see `ui/linux/shell_linux.h`): bit 0 is Ctrl
+/// (`MOD_PRIMARY`), bit 1 Shift, bit 2 Alt, bit 3 Super.
+pub fn key_from_host(kind: u32, mods: u32, a: i32, b: i32) -> Option<port.term_core.input.Key> {
+    let ctrl = (mods & 1u32) != 0u32
+    let shift = (mods & 2u32) != 0u32
+    let alt = (mods & 4u32) != 0u32
+    if kind == ui.engine.EV_TEXT {
+        if b < 32 || b == 127 || (b >= 0xD800 && b <= 0xDFFF) || (b >= 0xF700 && b <= 0xF8FF) || b > 0x10FFFF {
+            return .None
+        }
+        let ch = std.text.from_scalar(b.to_u32())
+        let key = port.term_core.input.Key.new(ch).with_text(ch)
+        return .Some(apply_mods(key, ctrl, alt, shift))
+    }
+    if kind == ui.engine.EV_KEY {
+        if a <= 0 {
+            return .None
+        }
+        if named_key_name(a) is .Some(name) {
+            let key = port.term_core.input.Key.new(name)
+            return .Some(apply_mods(key, ctrl, alt, shift))
+        }
+        if a >= 32 && (a < 0xF700 || a > 0xF8FF)
+            && !(a >= 0xD800 && a <= 0xDFFF) && a <= 0x10FFFF {
+            let ch = std.text.from_scalar(a.to_u32())
+            let key = port.term_core.input.Key.new(ch)
+            return .Some(apply_mods(key, ctrl, alt, shift))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn apply_mods(key: port.term_core.input.Key, ctrl: bool, alt: bool, shift: bool) -> port.term_core.input.Key {
+    port.term_core.input.Key {
+        key: key.key.clone(),
+        text: key.text.clone(),
+        ctrl: key.ctrl || ctrl,
+        alt: key.alt || alt,
+        shift: key.shift || shift,
+    }
+}
+
+priv fn named_key_name(code: i32) -> Option<str> {
+    if code == ui.engine.HOST_KEY_TAB { return .Some("Tab") }
+    if code == ui.engine.HOST_KEY_ENTER { return .Some("Enter") }
+    if code == ui.engine.HOST_KEY_ESCAPE { return .Some("Escape") }
+    if code == ui.engine.HOST_KEY_BACKSPACE { return .Some("Backspace") }
+    if code == ui.engine.HOST_KEY_SPACE { return .Some(" ") }
+    if code == ui.engine.HOST_KEY_UP { return .Some("Up") }
+    if code == ui.engine.HOST_KEY_DOWN { return .Some("Down") }
+    if code == ui.engine.HOST_KEY_LEFT { return .Some("Left") }
+    if code == ui.engine.HOST_KEY_RIGHT { return .Some("Right") }
+    if code == ui.engine.HOST_KEY_DELETE { return .Some("Delete") }
+    if code == ui.engine.HOST_KEY_HOME { return .Some("Home") }
+    if code == ui.engine.HOST_KEY_END { return .Some("End") }
+    if code == ui.engine.HOST_KEY_PAGE_UP { return .Some("PageUp") }
+    if code == ui.engine.HOST_KEY_PAGE_DOWN { return .Some("PageDown") }
+    if code >= ui.engine.HOST_KEY_F1 && code <= ui.engine.HOST_KEY_F12 {
+        let n = (code - ui.engine.HOST_KEY_F1 + 1i32).to_u64()
+        let name = "F"
+        std.text.push_u64(mut name, n)
+        return .Some(name)
+    }
+    .None
+}

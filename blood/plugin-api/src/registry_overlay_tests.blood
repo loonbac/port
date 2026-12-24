@@ -1,0 +1,104 @@
+//! Contract: per-frame overlay — the first plugin returning Some rules, no
+//! state stuck between frames, and needs_animation consults this hook too.
+//!
+//! Ported from `crates/plugin-api/tests/registry_contract/overlay.rs`
+//! (7 tests).
+
+namespace port.plugin_api.registry_overlay_tests
+
+/// Sin ningún plugin de overlay rige el passthrough: nadie aporta nada.
+test "sin_plugin_de_overlay_no_hay_overlay" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.9 },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.overlay(mut registry, port.plugin_api.registry_mocks.vista()) == .None
+    }
+}
+
+/// Un plugin de overlay aporta su overlay tal cual, con supresión incluida.
+test "un_plugin_de_overlay_aporta_su_overlay" {
+    provide { std.sys.Host } {
+        let esperado = port.plugin_api.registry_mocks.overlay_con_color(1u8, 2u8, 3u8)
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.OverlayFixed(
+            port.plugin_api.registry_mocks.MockOverlay { overlay_value: esperado.clone() },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.overlay(mut registry, port.plugin_api.registry_mocks.vista()) == esperado
+    }
+}
+
+/// Con dos plugins de overlay gana el primero que devuelve Some.
+test "con_dos_plugins_de_overlay_gana_el_primero" {
+    provide { std.sys.Host } {
+        let primero = port.plugin_api.registry_mocks.overlay_con_color(10u8, 0u8, 0u8)
+        let segundo = port.plugin_api.registry_mocks.overlay_con_color(0u8, 0u8, 90u8)
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.OverlayFixed(
+            port.plugin_api.registry_mocks.MockOverlay { overlay_value: primero.clone() },
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.OverlayFixed(
+            port.plugin_api.registry_mocks.MockOverlay { overlay_value: segundo },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.overlay(mut registry, port.plugin_api.registry_mocks.vista()) == primero
+    }
+}
+
+/// El None del primero cede ante el siguiente: solo el primer Some gana.
+test "el_none_del_primero_cede_ante_el_siguiente" {
+    provide { std.sys.Host } {
+        let segundo = port.plugin_api.registry_mocks.overlay_con_color(0u8, 0u8, 90u8)
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.OverlayFixed(
+            port.plugin_api.registry_mocks.MockOverlay {},
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.OverlayFixed(
+            port.plugin_api.registry_mocks.MockOverlay { overlay_value: segundo.clone() },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.overlay(mut registry, port.plugin_api.registry_mocks.vista()) == segundo
+    }
+}
+
+/// Un plugin de overlay deshabilitado no aporta: vuelve el passthrough.
+test "un_plugin_de_overlay_deshabilitado_no_aporta" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.OverlayFixed(
+            port.plugin_api.registry_mocks.MockOverlay { overlay_value: port.plugin_api.registry_mocks.overlay_con_color(1u8, 2u8, 3u8) },
+        ))
+        assert port.plugin_api.registry.PluginRegistry.set_enabled(mut registry, "overlay", false)
+        assert port.plugin_api.registry_hooks.PluginRegistry.overlay(mut registry, port.plugin_api.registry_mocks.vista()) == .None
+    }
+}
+
+/// El registro no guarda nada entre cuadros: un None tras un Some quita la
+/// supresión en ese mismo cuadro, que es la garantía del cuadro de
+/// transición.
+test "la_supresion_no_tiene_estado_pegado" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.OverlayIntermittent(
+            port.plugin_api.registry_mocks.MockIntermittent {},
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.overlay(mut registry, port.plugin_api.registry_mocks.vista()) == port.plugin_api.registry_mocks.overlay_con_color(1u8, 2u8, 3u8)
+        assert port.plugin_api.registry_hooks.PluginRegistry.overlay(mut registry, port.plugin_api.registry_mocks.vista()) == .None
+    }
+}
+
+/// needs_animation consulta también a los hooks de overlay, no solo a layout.
+test "needs_animation_consulta_tambien_al_overlay" {
+    provide { std.sys.Host } {
+        let animando = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut animando, port.plugin_api.registry_mocks.AnyTestPlugin.OverlayFixed(
+            port.plugin_api.registry_mocks.MockOverlay { animation: true },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.needs_animation(mut animando)
+
+        let quieto = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut quieto, port.plugin_api.registry_mocks.AnyTestPlugin.OverlayFixed(
+            port.plugin_api.registry_mocks.MockOverlay { overlay_value: port.plugin_api.registry_mocks.overlay_con_color(1u8, 2u8, 3u8) },
+        ))
+        assert !port.plugin_api.registry_hooks.PluginRegistry.needs_animation(mut quieto)
+    }
+}

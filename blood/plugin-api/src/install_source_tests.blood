@@ -1,0 +1,54 @@
+//! Tests ported from `crates/plugin-api/src/install/source.rs`
+//! (`mod tests`, 5 tests).
+
+namespace port.plugin_api.install_source_tests
+
+// --- Subdirectory selector in the source ---
+
+test "el_selector_con_almohadilla_separa_repositorio_y_subdirectorio" {
+    let (base, sub) = port.plugin_api.install_source.split_source("https://github.com/loonbac/port-plugins#plugins/font")
+    assert base == "https://github.com/loonbac/port-plugins"
+    assert sub == .Some("plugins/font")
+    let (base2, sub2) = port.plugin_api.install_source.split_source("/tmp/monorepo#plugins/font")
+    assert base2 == "/tmp/monorepo"
+    assert sub2 == .Some("plugins/font")
+}
+
+test "una_url_con_ruta_se_parte_con_la_heuristica_de_dos_segmentos" {
+    let (base, sub) = port.plugin_api.install_source.split_source("https://github.com/loonbac/port-plugins/plugins/font")
+    assert base == "https://github.com/loonbac/port-plugins"
+    assert sub == .Some("plugins/font")
+    let url = port.plugin_api.install_source.url_with_path("https://codeberg.org/loonbac/port-plugins/plugins/font")
+    let .Some((url_base, url_sub)) = url else { assert false; return }
+    assert url_base == "https://codeberg.org/loonbac/port-plugins"
+    assert url_sub == "plugins/font"
+    // The heuristic also applies to hosts that are not a git service, and
+    // there it can split the path wrong: that is why using `#` is documented
+    // for those cases.
+    let (_, weird) = port.plugin_api.install_source.split_source("https://git.interno.local/x/plugins/font")
+    assert weird == .Some("font")
+}
+
+test "una_url_sin_ruta_extra_no_lleva_subdirectorio" {
+    let (_, sub) = port.plugin_api.install_source.split_source("https://github.com/loonbac/port-plugins")
+    assert sub == .None
+    let (_, sub_git) = port.plugin_api.install_source.split_source("https://github.com/loonbac/port-plugins.git")
+    assert sub_git == .None
+}
+
+test "una_ruta_local_no_se_recorta_por_la_heuristica" {
+    let (_, sub) = port.plugin_api.install_source.split_source("/home/u/repos/mi-plugin")
+    assert sub == .None
+    let (_, sub_rel) = port.plugin_api.install_source.split_source("./crates/plugin-demo")
+    assert sub_rel == .None
+}
+
+test "el_selector_tiene_prioridad_sobre_la_heuristica" {
+    let (base, sub) = port.plugin_api.install_source.split_source("https://github.com/loonbac/port-plugins#plugins/font")
+    assert base == "https://github.com/loonbac/port-plugins"
+    assert sub == .Some("plugins/font")
+    // The repo's `.git` is not a subdirectory.
+    let (base_git, sub_git) = port.plugin_api.install_source.split_source("https://github.com/loonbac/port-plugins.git")
+    assert base_git == "https://github.com/loonbac/port-plugins.git"
+    assert sub_git == .None
+}

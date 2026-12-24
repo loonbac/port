@@ -1,0 +1,220 @@
+//! Health of a plugin and the watchdog policy over its hooks.
+//!
+//! This is the only place where a hook runs with its cost measured and a
+//! proportional, recoverable state machine applied:
+//!
+//! - `Ok`: initial state. Hooks run normally. If a call exceeds the budget
+//!   (`DEFAULT_HOOK_BUDGET_NS`), the plugin moves to `Slow`.
+//! - `Slow`: warned after one overrun. It keeps running:
+//!   - If the next call finishes within the budget, the strike decays and it
+//!     returns to `Ok` (an isolated delay never disables the plugin).
+//!   - If the next call overruns again (two consecutive strikes), it moves to
+//!     `Disabled` and the failure instant is recorded.
+//! - `Disabled`: the plugin stops running to protect the interface. After a
+//!   cooldown period (`DEFAULT_PROBE_COOLDOWN_NS`, ~10 s), a single probe
+//!   call is granted:
+//!   - If the probe answers within the budget, the plugin returns to `Ok`.
+//!   - If the probe overruns again, it stays `Disabled` for another cooldown.
+//! - If the user disables the plugin manually (`enabled == false`), it is
+//!   never invoked, whatever its health says.
+//!
+//! The registry that applies this policy arrives with the registry slice.
+//!
+//! # Adaptations from Rust
+//!
+//! - `RegisteredPlugin` held `Box<dyn Plugin>`; Blood has no trait objects
+//!   yet, so it stores the plugin's `id` (used in the warnings) and the
+//!   watchdog state. The registry slice wires the plugin value back in.
+//! - Time is `std.sys.Clock.now()` (u64 nanoseconds) instead of `Instant`.
+//! - Rust wrapped the call in `catch_unwind` so a plugin panic could not take
+//!   the terminal down. Blood has no panic isolation yet; the call runs
+//!   unguarded and the budget accounting is unchanged. Noted for the registry
+//!   slice.
+
+namespace port.plugin_api.health
+
+/// Time budget a hook may spend before counting as slow.
+///
+/// A hook building UI elements or querying state legitimately takes a few
+/// milliseconds; under a disk saturated by builds or system rebuilds, tens of
+/// milliseconds. 250 ms is the threshold where the plugin is really behaving
+/// anomalously or blocking the interactive experience. (Rust:
+/// `Duration::from_millis(250)`.)
+pub const DEFAULT_HOOK_BUDGET_NS: u64 = 250000000
+
+/// Default cooldown period after which a disabled plugin gets a probe call.
+/// (Rust: `Duration::from_secs(10)`.)
+pub const DEFAULT_PROBE_COOLDOWN_NS: u64 = 10000000000
+
+/// Health state of a plugin against the hook budget.
+@derive(Eq, Copy)
+pub enum PluginHealth {
+    /// All its hooks answer within the budget.
+    Ok
+    /// It went over the budget once. Still invoked, with a warning.
+    Slow
+    /// It went over the budget twice in a row. Temporarily disabled until the
+    /// cooldown passes and a probe succeeds.
+    Disabled
+}
+
+pub fn PluginHealth.default() -> PluginHealth {
+    PluginHealth.Ok
+}
+
+/// A registered plugin plus the watchdog state the registry drives.
+pub struct RegisteredPlugin {
+    /// Stable identifier of the plugin, for the warnings.
+    pub id: str
+    pub enabled: bool
+    pub health: PluginHealth
+    /// When the plugin was disabled (clock nanos), if it is disabled.
+    pub disabled_at: Option<u64>
+    pub cooldown_ns: u64
+}
+
+pub fn RegisteredPlugin.new(move id: str, cooldown_ns: u64) -> RegisteredPlugin {
+    RegisteredPlugin {
+        id: id,
+        enabled: true,
+        health: PluginHealth.Ok,
+        disabled_at: .None,
+        cooldown_ns: cooldown_ns,
+    }
+}
+
+/// Elapsed nanoseconds from `at` to `now`, saturating at 0 (Rust's
+/// `duration_since`, which cannot go backwards).
+priv fn elapsed_ns(now: u64, at: u64) -> u64 {
+    if now <= at {
+        return 0
+    }
+    now - at
+}
+
+/// Checks whether the cooldown period has passed for a probe call.
+pub fn RegisteredPlugin.is_probe_ready(r: RegisteredPlugin, now_ns: u64) -> bool {
+    match r.disabled_at {
+        .Some(at) => elapsed_ns(now_ns, at) >= r.cooldown_ns,
+        .None => false,
+    }
+}
+
+/// Checks whether the plugin may be invoked (enabled and in Ok/Slow, or in
+/// Disabled with the cooldown already served).
+pub fn RegisteredPlugin.can_invoke(r: RegisteredPlugin, now_ns: u64) -> bool {
+    if !r.enabled {
+        return false
+    }
+    if r.health == PluginHealth.Disabled {
+        return r.is_probe_ready(now_ns)
+    }
+    true
+}
+
+/// Runs a plugin hook call, measuring its cost and applying the watchdog
+/// policy with strike decay and recovery after cooldown:
+///
+/// - `enabled == false`: the plugin is not invoked and `fallback` is returned.
+/// - First strike: from `Ok` to `Slow`, warning on stderr, result still used.
+/// - Decay: in `Slow`, answering within the budget returns to `Ok`.
+/// - Second consecutive strike: from `Slow` to `Disabled`, recording the
+///   instant, result still used.
+/// - In `Disabled`:
+///   - Before the cooldown (`cooldown_ns`) has passed: not executed,
+///     `fallback` returned.
+///   - After it passed, one probe call is allowed:
+///     - Probe answers in time (<= `budget_ns`): back to `Ok`, result used.
+///     - Probe overruns (> `budget_ns`): stays `Disabled`, renewing the
+///       cooldown, result used.
+pub fn RegisteredPlugin.invoke_hook<T>(mut r: RegisteredPlugin, budget_ns: u64, move fallback: T, call: () -> T) -> T needs { std.sys.Clock, std.sys.Stdio } {
+    if !r.enabled {
+        return fallback
+    }
+    if r.health == PluginHealth.Disabled {
+        let now = std.sys.Clock.now()
+        let should_probe = r.is_probe_ready(now)
+        if !should_probe {
+            return fallback
+        }
+        // Mark the instant immediately so concurrent or reentrant calls do
+        // not launch multiple probes at once.
+        let now = std.sys.Clock.now()
+        r.disabled_at = .Some(now)
+        let start = std.sys.Clock.now()
+        let res = call()
+        let spent = elapsed_ns(std.sys.Clock.now(), start)
+        if spent <= budget_ns {
+            r.health = PluginHealth.Ok
+            r.disabled_at = .None
+            std.sys.Stdio.eprintln(warn_line(
+                "info: el plugin '",
+                r.id,
+                "' respondió en ",
+                spent,
+                budget_ns,
+                " (ns) tras el periodo de enfriamiento y vuelve a estado Ok",
+            ))
+        } else {
+            let now = std.sys.Clock.now()
+            r.disabled_at = .Some(now)
+            std.sys.Stdio.eprintln(warn_line(
+                "aviso: la prueba del plugin '",
+                r.id,
+                "' tras el periodo de enfriamiento superó el presupuesto (",
+                spent,
+                budget_ns,
+                ") y continúa deshabilitado",
+            ))
+        }
+        return res
+    }
+    let start = std.sys.Clock.now()
+    let res = call()
+    let spent = elapsed_ns(std.sys.Clock.now(), start)
+    if spent > budget_ns {
+        if r.health == PluginHealth.Ok {
+            r.health = PluginHealth.Slow
+            std.sys.Stdio.eprintln(warn_line(
+                "aviso: el plugin '",
+                r.id,
+                "' tardó ",
+                spent,
+                budget_ns,
+                " (presupuesto en ns) y pasa a estado Slow",
+            ))
+        } else if r.health == PluginHealth.Slow {
+            r.health = PluginHealth.Disabled
+            let now = std.sys.Clock.now()
+            r.disabled_at = .Some(now)
+            std.sys.Stdio.eprintln(warn_line(
+                "aviso: el plugin '",
+                r.id,
+                "' superó el presupuesto por segunda vez (",
+                spent,
+                budget_ns,
+                ") y ha sido deshabilitado",
+            ))
+        }
+    } else if r.health == PluginHealth.Slow {
+        // Strike decay: in Slow and answering within the budget, back to Ok.
+        r.health = PluginHealth.Ok
+    }
+    res
+}
+
+/// Builds one watchdog line for stderr: prefix + id + middle + spent ns +
+/// " > " style budget + suffix. The ns numbers are what `{:?}` printed in
+/// Rust for `Duration`s, now as nanoseconds.
+priv fn warn_line(prefix: str, id: str, middle: str, spent: u64, budget: u64, suffix: str) -> str {
+    let out = ""
+    out.push(prefix)
+    out.push(id)
+    out.push(middle)
+    out.push(std.text.show(spent))
+    out.push(" ns (presupuesto ")
+    out.push(std.text.show(budget))
+    out.push(" ns")
+    out.push(suffix)
+    out
+}

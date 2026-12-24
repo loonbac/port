@@ -1,0 +1,53 @@
+namespace port.term_core.session_selection_tests
+
+test "out_of_bounds_cell_clamps_to_first" {
+    assert port.term_core.session_selection.CellPos.new(0, 0) == port.term_core.session_selection.CellPos { column: 1u16, row: 1u16 }
+    assert port.term_core.session_selection.CellPos.new(-7, -3) == port.term_core.session_selection.CellPos { column: 1u16, row: 1u16 }
+}
+
+test "valid_cell_preserved" {
+    let c = port.term_core.session_selection.CellPos.new(80, 24)
+    assert c.column == 80u16 && c.row == 24u16
+}
+
+test "cell_to_abs_point_maps_viewport_and_scrollback" {
+    let p0 = port.term_core.session_selection.cell_to_abs_point(
+        0,
+        80,
+        24,
+        100,
+        port.term_core.session_selection.CellPos.new(1, 1),
+    )
+    assert p0.abs_row == 100 && p0.col == 0
+
+    let p1 = port.term_core.session_selection.cell_to_abs_point(
+        10,
+        80,
+        24,
+        100,
+        port.term_core.session_selection.CellPos.new(4, 6),
+    )
+    assert p1.abs_row == 95 && p1.col == 3
+}
+
+test "session_manager_forwards_scroll_and_selection" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let m = port.term_core.session.SessionManager.new(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 6),
+        )?
+        let pos = port.term_core.session_selection.CellPos.new(1, 1)
+        assert m.scroll(2)
+        assert m.frame().display_offset == 0u64
+        assert m.wheel(0, pos, false) == false
+        assert m.wheel(3, pos, false)
+        assert m.frame().display_offset == 0u64
+        m.select_start(pos)
+        let moved = port.term_core.session_selection.CellPos.new(4, 1)
+        m.select_update(moved)
+        let _ = m.selected_text()
+        m.clear_selection()
+        assert m.selected_text().len() == 0u64
+        m.close_all()
+    }
+}

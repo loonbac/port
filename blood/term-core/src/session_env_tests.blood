@@ -1,0 +1,21 @@
+//! Extra environment reaches the child process (from session_contract/main.rs).
+
+namespace port.term_core.session_env_tests
+
+test "extra env reaches the process" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let cfg = port.term_core.pty.PtyConfig {
+            command: "/bin/sh",
+            args: ["-c", "printf visto:%s \"$$PORT_ENV_DE_PRUEBA\""],
+            cwd: .None,
+            env: [("PORT_ENV_DE_PRUEBA", "si")],
+        }
+        let s = port.term_core.session.Session.spawn(
+            cfg,
+            port.term_core.session.GridSize.new(80, 24),
+        )?
+        let text = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 1000)
+        assert text.contains("visto:si")
+        let _ = s.kill_and_close()
+    }
+}

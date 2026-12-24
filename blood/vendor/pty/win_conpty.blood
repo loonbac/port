@@ -1,0 +1,1496 @@
+/// Pure-Blood Windows ConPTY backend for `pkg/pty` (`std.os.target_os() == 2u8`).
+///
+/// Calls `kernel32.dll` directly through the `@target(os = "windows")` entries on `PtySys` with
+/// zero `unsafe` and zero C glue:
+/// - Overlapped `CreateNamedPipeW` (64 KiB, `FILE_FLAG_OVERLAPPED`) for ConPTY input (with a
+///   synchronous `CreateFileW` slave read end) plus a 256 KiB `CreatePipe` output pipe and a
+///   manual-reset `CreateEventW` for overlapped writes; slave ends are closed immediately after
+///   `CreatePseudoConsole` duplicates them.
+/// - `InitializeProcThreadAttributeList` (2-call pattern, backed by 16-byte-aligned `HeapAlloc`)
+///   + `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE)`.
+/// - `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED` (plus
+///   `CREATE_UNICODE_ENVIRONMENT` for explicit environments), attached to a
+///   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object before `ResumeThread` so fast-spawning
+///   children inherit the job.
+/// - `PeekNamedPipe`-driven `read_some` / `read_within` (never blocks indefinitely in `ReadFile`
+///   while `HPCON` is alive; persists a 50 ms `GetTickCount64` post-exit drain deadline across
+///   repeated short/zero-timeout reads) and up to 64 KiB overlapped `WriteFile` that drains up to
+///   4 MiB of concurrent output into `pending_out` (cancelling via `CancelIoEx` +
+///   `GetOverlappedResult(..., TRUE)` and failing `IoKind.WouldBlock` if the cap is reached while
+///   more output is waiting, or `IoKind.BrokenPipe` if the child exits while pending).
+/// - `ResizePseudoConsole` / non-blocking `WaitForSingleObject(0)` + `GetExitCodeProcess`
+///   (distinguishing recorded `Signal` values `1`/`2`/`3`/`15`/`9`).
+/// - Deadlock-free `close` (including pre-Win11 24H2): drains output during the graceful wait,
+///   terminates the Job Object with a bounded wait before `ClosePseudoConsole`, and always closes
+///   the output pipe immediately before `ClosePseudoConsole`.
+namespace pty
+
+/// Non-null Win32 pointer/handle crossing `PtySys` as LLVM `ptr`, matching `std.rt.WinPtr` and
+/// `C_RT_SIGS` (`TerminateProcess`, `WriteFile`, `ReadFile`, etc.).
+@derive(Copy)
+@repr(transparent)
+priv struct WinPtr {
+    priv addr: u64,
+}
+
+priv fn win_opt_ptr(addr: u64) -> Option<WinPtr> {
+    if addr == 0u64 { .None } else { .Some(WinPtr { addr }) }
+}
+
+priv fn win_ptr_raw(opt: Option<WinPtr>) -> u64 {
+    match opt {
+        .Some(p) => p.addr,
+        .None => 0u64,
+    }
+}
+
+/// Nullable `LPDWORD` out-parameter cell matching `std.rt.WinU32Out`.
+@derive(Copy)
+@repr(C)
+priv struct WinU32Out {
+    value: u32,
+}
+
+priv fn win_u32_out_val(opt: Option<WinU32Out>) -> u32 {
+    match opt {
+        .Some(v) => v.value,
+        .None => 0u32,
+    }
+}
+
+/// Win64 `PROCESS_INFORMATION` (24 bytes), matching `std.rt.WinProcessInformation`.
+@derive(Copy)
+@repr(C)
+priv struct WinProcessInfo {
+    h_process: u64,
+    h_thread: u64,
+    process_id: u32,
+    thread_id: u32,
+}
+
+/// Post-exit ConPTY output drain state persisted across repeated `read_within` calls.
+@derive(std.Eq, std.Show, Copy)
+priv enum WinExitDrain {
+    Running,
+    DrainingUntil(u64),
+    Eof,
+}
+
+/// Owned Win32 handles and last recorded signal for a live ConPTY child (56 bytes, `Copy`).
+@derive(Copy)
+priv struct WinPty {
+    h_pc: u64,
+    h_in_w: u64,
+    h_out_r: u64,
+    h_write_ev: u64,
+    h_proc: u64,
+    h_job: u64,
+    child_pid: u32,
+    last_signal: Option<Signal>,
+}
+
+priv const WIN_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const WIN_INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+priv const WIN_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+priv const WIN_WAIT_OBJECT_0: u32 = 0u32
+priv const WIN_WAIT_TIMEOUT: u32 = 258u32
+priv const WIN_HEAP_ZERO_MEMORY: u32 = 0x0000_0008u32
+priv const WIN_STARTF_USESTDHANDLES: u32 = 0x0000_0100u32
+priv const WIN_CREATE_SUSPENDED: u32 = 0x0000_0004u32
+priv const WIN_CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400u32
+priv const WIN_EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000u32
+priv const WIN_PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: u64 = 0x0002_0016u64
+priv const WIN_JOB_EXTENDED_LIMIT_INFO: u32 = 9u32
+priv const WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000u32
+priv const WIN_CP_UTF8: u32 = 65001u32
+priv const WIN_MAX_CMDLINE_U16: u64 = 32767u64
+priv const WIN_MAX_COORD: u16 = 32767u16
+priv const WIN_SIEX_BYTES: u64 = 112u64
+priv const WIN_JOB_EXT_BYTES: u32 = 144u32
+/// Win64 `OVERLAPPED` is 32 bytes (4 `u64` slots): `Internal` (0), `InternalHigh` (8),
+/// `Offset`/`OffsetHigh` (16), `hEvent` (24).
+priv const WIN_OVERLAPPED_U64S: u64 = 4u64
+priv const WIN_OVERLAPPED_HEVENT_IDX: u64 = 3u64
+priv const WIN_PIPE_ACCESS_OUTBOUND: u32 = 0x0000_0002u32
+priv const WIN_FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000u32
+priv const WIN_FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000u32
+priv const WIN_PIPE_TYPE_BYTE: u32 = 0x0000_0000u32
+priv const WIN_PIPE_WAIT: u32 = 0x0000_0000u32
+priv const WIN_PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008u32
+priv const WIN_GENERIC_READ: u32 = 0x8000_0000u32
+priv const WIN_OPEN_EXISTING: u32 = 3u32
+priv const WIN_IN_PIPE_BUF: u32 = 65536u32
+priv const WIN_OUT_PIPE_BUF: u32 = 262144u32
+priv const WIN_PIPE_CREATE_RETRIES: u64 = 16u64
+priv const WIN_WRITE_CHUNK: u64 = 65536u64
+priv const WIN_WRITE_WAIT_MS: u32 = 2u32
+priv const WIN_READ_CHUNK: u64 = 65536u64
+priv const WIN_PENDING_OUT_CAP: u64 = 4_194_304u64
+priv const WIN_POLL_SLICE_MAX_MS: u64 = 5u64
+priv const WIN_READ_SLEEP_MS: u32 = 2u32
+priv const WIN_EOF_DRAIN_MS: u64 = 50u64
+priv const WIN_EOF_DRAIN_SLICE_MS: u32 = 5u32
+priv const WIN_KILL_WAIT_MS: u32 = 5000u32
+/// Matches `std/sys/win_process.blood` (`WINP_KILL_EXIT_CODE`), mapping to `ExitStatus.Signaled(9)`.
+priv const WIN_KILL_EXIT_CODE: u32 = 0xC000_0009u32
+/// `STATUS_CONTROL_C_EXIT`, used when terminating via `Hangup` / `Terminate`.
+priv const WIN_TERM_EXIT_CODE: u32 = 0xC000_013Au32
+priv const WIN_ERROR_ACCESS_DENIED: u32 = 5u32
+priv const WIN_ERROR_GEN_FAILURE: u32 = 31u32
+priv const WIN_ERROR_HANDLE_EOF: u32 = 38u32
+priv const WIN_ERROR_BROKEN_PIPE: u32 = 109u32
+priv const WIN_ERROR_PIPE_BUSY: u32 = 231u32
+priv const WIN_ERROR_NO_DATA: u32 = 232u32
+priv const WIN_ERROR_PIPE_NOT_CONNECTED: u32 = 233u32
+priv const WIN_ERROR_IO_INCOMPLETE: u32 = 996u32
+priv const WIN_ERROR_IO_PENDING: u32 = 997u32
+priv const WIN_RESUME_FAILED: u32 = 0xFFFF_FFFFu32
+priv const WIN_FACILITY_WIN32: i32 = 7i32
+priv const WIN_CTRL_C_BYTE: u8 = 3u8
+priv const WIN_CTRL_BACKSLASH_BYTE: u8 = 28u8
+
+// ---------------------------------------------------------------------------
+// Pure offline-testable helpers (run on every OS)
+// ---------------------------------------------------------------------------
+
+/// Packs `WinSize` into a Win32 `COORD` (`X = cols` low 16, `Y = rows` high 16), clamping to
+/// `i16::MAX` (`32767`) so `SHORT` fields never turn negative.
+priv fn win_pack_coord(size: WinSize) -> u32 {
+    let cols: u16 = if size.cols > WIN_MAX_COORD { WIN_MAX_COORD } else { size.cols }
+    let rows: u16 = if size.rows > WIN_MAX_COORD { WIN_MAX_COORD } else { size.rows }
+    cols.to_u32() | (rows.to_u32() << 16u32)
+}
+
+/// Maps a 32-bit Win32 exit code (read only after `hProcess` signals) to `ExitStatus`.
+/// Delegates NTSTATUS crash/signal classification to `std.sys.win_exit_code_to_exit` (single
+/// source of truth) while preserving the full `u32` code for normal `Exited` values.
+priv fn win_exit_status(code: u32) -> ExitStatus {
+    match std.sys.win_exit_code_to_exit(code) {
+        std.sys.Exit.Signal { number } => .Signaled(number.to_u32()),
+        std.sys.Exit.Code { .. } => .Exited(code),
+        std.sys.Exit.Unknown => .Unknown,
+    }
+}
+
+/// Extracts the underlying Win32 error code from a failed `HRESULT` when its facility is
+/// `FACILITY_WIN32` (`7`), otherwise returns the raw `HRESULT` bits.
+priv fn win_hresult_code(hr: i32) -> u32 {
+    let facility: i32 = (hr >> 16i32) & 0x1FFFi32
+    if facility == WIN_FACILITY_WIN32 {
+        (hr & 0xFFFFi32).to_u32()
+    } else {
+        hr.to_u32()
+    }
+}
+
+/// Whether `GetLastError()` reports a closed ConPTY output pipe (EOF).
+priv fn win_is_eof_error(gle: u32) -> bool {
+    gle == WIN_ERROR_BROKEN_PIPE
+        || gle == WIN_ERROR_HANDLE_EOF
+        || gle == WIN_ERROR_NO_DATA
+        || gle == WIN_ERROR_PIPE_NOT_CONNECTED
+}
+
+/// Returns a guaranteed non-zero Win32 error code when `CreatePseudoConsole` fails or yields
+/// an invalid handle alongside `S_OK` (falling back to `ERROR_GEN_FAILURE`).
+priv fn win_pseudo_console_err(hr: i32) -> u32 {
+    let code: u32 = if hr < 0i32 { win_hresult_code(hr) } else { WIN_ERROR_GEN_FAILURE }
+    if code != 0u32 { code } else { WIN_ERROR_GEN_FAILURE }
+}
+
+/// Maps `Signal` to its canonical POSIX signal number for Windows `ExitStatus.Signaled`.
+priv fn win_signal_number(sig: Signal) -> u32 {
+    match sig {
+        .Hangup => 1u32,
+        .Interrupt => 2u32,
+        .Quit => 3u32,
+        .Terminate => 15u32,
+        .Kill => 9u32,
+    }
+}
+
+/// Maps a Win32 exit code using the last recorded `Signal` when `code` is
+/// `STATUS_CONTROL_C_EXIT`, so `Hangup`/`Terminate`/`Quit` are not conflated with `SIGINT` (2).
+/// Normal exit codes and `WIN_KILL_EXIT_CODE` (`Signaled(9)`) are preserved unchanged.
+priv fn win_exit_status_with_signal(code: u32, last_signal: Option<Signal>) -> ExitStatus {
+    if code == WIN_TERM_EXIT_CODE {
+        if last_signal is .Some(sig) {
+            return .Signaled(win_signal_number(sig))
+        }
+    }
+    win_exit_status(code)
+}
+
+/// Byte index of the first NTFS Alternate Data Stream colon past a valid Windows prefix, or
+/// `path.len` when none is present.
+priv fn win_ads_end(path: str) -> u64 {
+    let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+    std.text.find_byte_in(path, wp.prefix_end, path.len, 58u8)
+}
+
+/// Whether `path` contains an NTFS Alternate Data Stream colon past a valid Windows prefix.
+priv fn win_has_ads_colon(path: str) -> bool {
+    win_ads_end(path) < path.len
+}
+
+/// True when `path` names a `.bat` or `.cmd` script (case-insensitive, after stripping any NTFS
+/// ADS `:...` suffix and trailing `.` / ` `) — blocks CVE-2024-24576 command injection.
+priv fn win_is_disallowed_batch(path: str) -> bool {
+    let end: u64 = win_ads_end(path)
+    if end < path.len {
+        std.sys.win_is_batch_extension(path[0u64..end])
+    } else {
+        std.sys.win_is_batch_extension(path)
+    }
+}
+
+/// Whether `program` is a bare command name containing no `\`, `/`, or `:`.
+priv fn win_is_bare_name(program: str) -> bool {
+    if program.len == 0u64 { return false }
+    for i: u64 in 0..program.len {
+        let b: u8 = program.byte(i)
+        if b == 92u8 || b == 47u8 || b == 58u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a bare file name already carries a `.ext` after stripping trailing `.` and ` `.
+priv fn win_has_extension(name: str) -> bool {
+    let end: u64 = name.len
+    while end > 0u64 {
+        let b: u8 = name.byte(end - 1u64)
+        if b == 46u8 || b == 32u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    std.text.find_byte_in(name, 0u64, end, 46u8) < end
+}
+
+/// Whether the final path component of `path` carries a `.ext`.
+priv fn win_has_leaf_extension(path: str) -> bool {
+    let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+    let start: u64 = wp.prefix_end
+    for i: u64 in wp.prefix_end..path.len {
+        let b: u8 = path.byte(i)
+        if b == 92u8 || b == 47u8 {
+            start = i + 1u64
+        }
+    }
+    win_has_extension(path[start..path.len])
+}
+
+/// Looks up `key_upper` (ASCII case-insensitive, later entries win) across `base` and `entries`,
+/// skipping hidden Windows per-drive cwd entries starting with `'='`.
+priv fn win_lookup_env_value(base: Vec<str>, entries: [(str, str)], key_upper: str) -> str {
+    let found: str = ""
+    for i: u64 in 0..base.len() {
+        let e: str = base[i]
+        if e.len > 0u64 && e.byte(0u64) == 61u8 {
+            continue
+        }
+        let eq: u64 = std.text.find_byte_in(e, 0u64, e.len, 61u8)
+        if eq < e.len && std.text.eq_ignore_ascii_case(e[0u64..eq], key_upper) {
+            found = e[(eq + 1u64)..e.len].clone()
+        }
+    }
+    for i: u64 in 0..entries.len() {
+        if std.text.eq_ignore_ascii_case(entries[i].0, key_upper) {
+            found = entries[i].1.clone()
+        }
+    }
+    found
+}
+
+/// Merges `base` (`"KEY=VALUE"` lines) with `(key, value)` overrides: hidden Windows per-drive
+/// cwd entries starting with `'='` (e.g. `=C:=C:\foo`) are preserved verbatim without deduplicating
+/// them together, while normal entries are deduplicated (later wins) and sorted case-insensitively.
+priv fn win_merge_env_lines(base: Vec<str>, entries: [(str, str)]) -> Vec<str> {
+    let hidden: Vec<str> = Vec.new<str>()
+    let normal: Vec<str> = Vec.with_capacity<str>(base.len() + entries.len())
+    for i: u64 in 0..base.len() {
+        let e: str = base[i]
+        if e.len > 0u64 && e.byte(0u64) == 61u8 {
+            hidden.push(e.clone())
+        } else {
+            normal.push(e.clone())
+        }
+    }
+    let line: str = ""
+    for i: u64 in 0..entries.len() {
+        line.clear()
+        line.push(entries[i].0)
+        line.push("=")
+        line.push(entries[i].1)
+        normal.push(line.clone())
+    }
+    let sorted: Vec<str> = std.sys.win_sort_env(normal)
+    for i: u64 in 0..sorted.len() {
+        hidden.push(sorted[i].clone())
+    }
+    hidden
+}
+
+/// Encodes `win_merge_env_lines(base, entries)` into a sorted, double-NUL-terminated UTF-16
+/// `CREATE_UNICODE_ENVIRONMENT` block via `std.sys.win_build_env_block` (`[0u16, 0u16]` when empty;
+/// distinct hidden `=X:` keys stay separate while identical keys deduplicate, later wins).
+priv fn win_merge_env_block(base: Vec<str>, entries: [(str, str)]) -> Vec<u16> {
+    std.sys.win_build_env_block(win_merge_env_lines(base, entries))
+}
+
+/// Number of unread bytes currently buffered in `pending[off..]`.
+priv fn win_pending_len(pending: std.bytes.Bytes, off: u64) -> u64 {
+    let total: u64 = pending.len()
+    if off >= total { 0u64 } else { total - off }
+}
+
+/// Compacts `pending` when empty or at least half-consumed (`off >= total - off`).
+priv fn win_pending_compact(mut pending: std.bytes.Bytes, mut off: u64) {
+    let total: u64 = pending.len()
+    if off >= total {
+        if total > 0u64 { pending.clear() }
+        off = 0u64
+    } else if off > 0u64 && off >= total - off {
+        let rem: u64 = total - off
+        pending.copy_within(0u64, off, rem)
+        pending.truncate(rem)
+        off = 0u64
+    }
+}
+
+/// Copies up to `max_bytes` (or all unread bytes when `max_bytes == 0`) from `pending[off..]` into
+/// `into`, compacting `pending` when empty or half-consumed. Leaves an empty `pending` untouched
+/// (zero allocations).
+priv fn win_pending_take(
+    mut pending: std.bytes.Bytes,
+    mut off: u64,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> u64 {
+    let avail: u64 = win_pending_len(pending, off)
+    if avail == 0u64 {
+        if pending.len() > 0u64 { pending.clear() }
+        off = 0u64
+        return 0u64
+    }
+    let take: u64 = if max_bytes == 0u64 || avail <= max_bytes { avail } else { max_bytes }
+    into.push_bytes(pending.view_range(off, off + take))
+    off = off + take
+    win_pending_compact(mut pending, mut off)
+    take
+}
+
+/// Formats the unique named-pipe path for a ConPTY overlapped input pipe.
+priv fn win_in_pipe_name(pid: u32, seq: u64) -> str {
+    "\\\\.\\pipe\\blood-pty-${pid}-${seq}"
+}
+
+/// Whether `CreateNamedPipeW` should retry with a fresh sequence number on `gle`.
+priv fn win_is_pipe_retry_error(gle: u32) -> bool {
+    gle == WIN_ERROR_PIPE_BUSY || gle == WIN_ERROR_ACCESS_DENIED
+}
+
+/// Resets a 4-`u64` Win64 `OVERLAPPED` buffer (32 bytes, `hEvent` at byte offset 24).
+priv fn win_fill_overlapped(mut ov: Vec<u64>, h_event: u64) {
+    ov[0] = 0u64
+    ov[1] = 0u64
+    ov[2] = 0u64
+    ov[WIN_OVERLAPPED_HEVENT_IDX] = h_event
+}
+
+/// Extends an active post-exit drain deadline when late bytes arrive on `h_out_r`.
+priv fn win_exit_drain_on_bytes(state: WinExitDrain, now_ms: u64) -> WinExitDrain {
+    match state {
+        .DrainingUntil(_) => .DrainingUntil(std.u64.saturating_add(now_ms, WIN_EOF_DRAIN_MS)),
+        .Running => .Running,
+        .Eof => .Eof,
+    }
+}
+
+/// Advances the post-exit drain state when `PeekNamedPipe` reports 0 readable bytes.
+priv fn win_exit_drain_on_empty(state: WinExitDrain, proc_exited: bool, now_ms: u64) -> WinExitDrain {
+    match state {
+        .Eof => .Eof,
+        .DrainingUntil(deadline_ms) => {
+            if now_ms >= deadline_ms {
+                .Eof
+            } else {
+                .DrainingUntil(deadline_ms)
+            }
+        },
+        .Running => {
+            if proc_exited {
+                .DrainingUntil(std.u64.saturating_add(now_ms, WIN_EOF_DRAIN_MS))
+            } else {
+                .Running
+            }
+        },
+    }
+}
+
+/// Packs `STARTUPINFOEXW` `u64` slot 7 (bytes 56..63): `dwFillAttribute = 0` in low 32 bits,
+/// `dwFlags = STARTF_USESTDHANDLES` (`0x100`) at byte offset 60 in high 32 bits.
+priv fn win_siex_flags_word() -> u64 {
+    WIN_STARTF_USESTDHANDLES.to_u64() << 32u64
+}
+
+/// Computes the next bounded sleep interval in milliseconds for `win_read_within`.
+priv fn win_poll_sleep_ms(remaining_ns: u64) -> u32 {
+    let whole_ms: u64 = remaining_ns / 1_000_000u64
+    let ceil_ms: u64 = if remaining_ns % 1_000_000u64 > 0u64 { whole_ms + 1u64 } else { whole_ms }
+    let bounded: u64 = if ceil_ms == 0u64 {
+        1u64
+    } else if ceil_ms > WIN_POLL_SLICE_MAX_MS {
+        WIN_POLL_SLICE_MAX_MS
+    } else {
+        ceil_ms
+    }
+    bounded.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Target-guarded Win32 operations (`std.os.target_os() == 2u8`)
+// ---------------------------------------------------------------------------
+
+priv fn win_handle_valid(h: u64) -> bool {
+    h != 0u64 && h != WIN_INVALID_HANDLE
+}
+
+priv fn win_close_handle_quiet(h: u64) needs { PtySys } {
+    if std.os.target_os() == 2u8 && win_handle_valid(h) {
+        let _ = PtySys.win_close_handle(h)
+    }
+}
+
+priv fn win_last_io(program: str) -> std.sys.IoError needs { PtySys } {
+    if std.os.target_os() != 2u8 {
+        return std.sys.io_of(std.os.ENOSYS, program)
+    }
+    std.sys.win_error_to_io(PtySys.win_get_last_error(), program)
+}
+
+priv fn win_read_inherited_env(program: str) -> Vec<str> needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let raw: Option<WinPtr> = PtySys.win_get_environment_strings_w()
+    let base: u64 = win_ptr_raw(raw)
+    if base == 0u64 {
+        fail std.sys.io_of(std.os.ENOMEM, program)
+    }
+    defer { let _ = PtySys.win_free_environment_strings_w(raw) }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let none_buf: Option<[u8]> = .None
+    loop (off: u64 = 0u64) {
+        let cur: Option<WinPtr> = win_opt_ptr(base + off)
+        let n_i32: i32 = PtySys.win_lstrlen_w(cur)
+        if n_i32 <= 0i32 { break () }
+        let need: i32 = PtySys.win_wide_to_utf8(
+            WIN_CP_UTF8, 0u32, cur, n_i32, mut none_buf, 0i32, .None, .None,
+        )
+        if need <= 0i32 {
+            let gle: u32 = PtySys.win_get_last_error()
+            fail std.sys.win_error_to_io(if gle != 0u32 { gle } else { WIN_ERROR_GEN_FAILURE }, program)
+        }
+        buf.clear()
+        buf.resize(need.to_u64(), 0u8)
+        let wrote: i32 = {
+            let tail: Option<[u8]> = .Some(buf.slice_mut(0u64, need.to_u64()))
+            PtySys.win_wide_to_utf8(
+                WIN_CP_UTF8, 0u32, cur, n_i32, mut tail, need, .None, .None,
+            )
+        }
+        if wrote <= 0i32 {
+            let gle: u32 = PtySys.win_get_last_error()
+            fail std.sys.win_error_to_io(if gle != 0u32 { gle } else { WIN_ERROR_GEN_FAILURE }, program)
+        }
+        out.push(std.text.from_utf8_lossy(buf.view_of()[0u64..wrote.to_u64()]))
+        continue(off + (n_i32.to_u64() + 1u64) * 2u64)
+    }
+    out
+}
+
+priv fn win_build_cmd_line(program: str, args: [str], raw_win_args: Option<str>) -> str {
+    let cmd: std.sys.Command = std.sys.command(program)
+    if raw_win_args is .Some(raw) {
+        cmd.raw_win_args = .Some(raw.clone())
+    } else {
+        cmd.args = Vec.with_capacity<str>(args.len())
+        for i: u64 in 0..args.len() {
+            cmd.args.push(args[i].clone())
+        }
+    }
+    std.sys.win_command_line_for(cmd)
+}
+
+priv fn win_build_cmd_utf16(program: str, args: [str], raw_win_args: Option<str>) -> Vec<u16> fails { std.sys.IoError } {
+    if std.text.find_byte_in(program, 0u64, program.len, 34u8) < program.len {
+        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    }
+    let cmd_str: str = win_build_cmd_line(program, args, raw_win_args)
+    let cmd_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(cmd_str)
+    if cmd_u16.len() == 0u64 || cmd_u16.len() > WIN_MAX_CMDLINE_U16 {
+        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    }
+    cmd_u16
+}
+
+priv fn win_is_existing_file(path: str) -> bool needs { PtySys } {
+    if std.os.target_os() != 2u8 || path.len == 0u64 {
+        return false
+    }
+    let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(path)
+    let attrs: u32 = PtySys.win_get_file_attributes_w(wide.view_of())
+    attrs != WIN_INVALID_FILE_ATTRIBUTES && (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) == 0u32
+}
+
+/// Builds the ordered candidate paths for a bare Windows command name across `path_raw`.
+/// Searches only fully-qualified `PATH` entries (never CWD). For extensionless names, emits
+/// `name.exe` before bare `name` in each directory so extensionless npm/shell shims do not shadow
+/// real `.exe` binaries.
+priv fn win_bare_candidates(program: str, path_raw: str) -> Vec<str> {
+    let has_ext: bool = win_has_extension(program)
+    let dirs: Vec<str> = std.sys.win_parse_path_dirs(path_raw)
+    let exe_name: str = if has_ext { "" } else { "${program}.exe" }
+    let out: Vec<str> = Vec.with_capacity<str>(if has_ext { dirs.len() } else { dirs.len() * 2u64 })
+    for i: u64 in 0..dirs.len() {
+        if !has_ext {
+            out.push(std.path.join_in(std.path.PathFlavor.Windows, dirs[i], exe_name))
+        }
+        out.push(std.path.join_in(std.path.PathFlavor.Windows, dirs[i], program))
+    }
+    out
+}
+
+/// Resolves `program` to an explicit path for `CreateProcessW`'s `lpApplicationName`.
+/// Bare names (no `\`, `/`, `:`) search ONLY fully-qualified effective `PATH` directories (never
+/// CWD), trying `.exe` before the bare name when extensionless via `GetFileAttributesW`.
+priv fn win_resolve_program(program: str, path_raw: str) -> str needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if win_is_bare_name(program) {
+        let cands: Vec<str> = win_bare_candidates(program, path_raw)
+        for i: u64 in 0..cands.len() {
+            if win_is_existing_file(cands[i]) {
+                return cands[i].clone()
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, program)
+    }
+    if !win_has_leaf_extension(program) && !win_is_existing_file(program) {
+        let with_exe: str = "${program}.exe"
+        if win_is_existing_file(with_exe) {
+            return with_exe
+        }
+    }
+    program.clone()
+}
+
+/// Creates a unique outbound named pipe pair `(h_in_r, h_in_w)` for ConPTY input.
+/// `h_in_w` (parent write end) is opened with `FILE_FLAG_OVERLAPPED` and
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE`; `h_in_r` (slave read end) is opened synchronously via
+/// `CreateFileW` with `GENERIC_READ`.
+priv fn win_create_overlapped_in_pipe(program: str) -> (u64, u64) needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    let open_mode: u32 = WIN_PIPE_ACCESS_OUTBOUND
+        | WIN_FILE_FLAG_OVERLAPPED
+        | WIN_FILE_FLAG_FIRST_PIPE_INSTANCE
+    let pipe_mode: u32 = WIN_PIPE_TYPE_BYTE | WIN_PIPE_WAIT | WIN_PIPE_REJECT_REMOTE_CLIENTS
+    let pid: u32 = PtySys.win_get_current_process_id()
+    loop (attempt: u64 = 0u64) {
+        let seq: u64 = std.sync.next_unique_id()
+        let name_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(win_in_pipe_name(pid, seq))
+        let server: u64 = PtySys.win_create_named_pipe_w(
+            name_u16.view_of(),
+            open_mode,
+            pipe_mode,
+            1u32,
+            WIN_IN_PIPE_BUF,
+            WIN_IN_PIPE_BUF,
+            0u32,
+            .None,
+        )
+        if !win_handle_valid(server) {
+            let gle: u32 = PtySys.win_get_last_error()
+            let _keep1: u64 = name_u16.len()
+            if win_is_pipe_retry_error(gle) && attempt < WIN_PIPE_CREATE_RETRIES {
+                continue(attempt + 1u64)
+            }
+            fail std.sys.win_error_to_io(gle, program)
+        }
+        let client: u64 = PtySys.win_create_file_w(
+            name_u16.view_of(),
+            WIN_GENERIC_READ,
+            0u32,
+            .None,
+            WIN_OPEN_EXISTING,
+            0u32,
+            0u64,
+        )
+        let _keep2: u64 = name_u16.len()
+        if !win_handle_valid(client) {
+            let gle: u32 = PtySys.win_get_last_error()
+            win_close_handle_quiet(server)
+            fail std.sys.win_error_to_io(gle, program)
+        }
+        break (client, server)
+    }
+}
+
+priv fn win_spawn(program: str, args: [str], opts: SpawnOptions) -> WinPty needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if win_is_disallowed_batch(program) || win_has_ads_colon(program) {
+        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    }
+    let cmd_u16: Vec<u16> = win_build_cmd_utf16(program, args, opts.raw_win_args)?
+    let bare: bool = win_is_bare_name(program)
+    let has_env: bool = false
+    let env_u16: Vec<u16> = Vec.new<u16>()
+    let path_raw: str = ""
+    match opts.env {
+        .Inherit => {
+            if bare {
+                let base: Vec<str> = win_read_inherited_env(program)?
+                path_raw = win_lookup_env_value(base, [], "PATH")
+            }
+        },
+        .Overlay(entries) => {
+            if entries.len() > 0u64 {
+                let base: Vec<str> = win_read_inherited_env(program)?
+                if bare {
+                    path_raw = win_lookup_env_value(base, entries.view_of(), "PATH")
+                }
+                env_u16 = win_merge_env_block(base, entries.view_of())
+                has_env = true
+            } else if bare {
+                let base: Vec<str> = win_read_inherited_env(program)?
+                path_raw = win_lookup_env_value(base, [], "PATH")
+            }
+        },
+        .Clear(entries) => {
+            if bare {
+                path_raw = win_lookup_env_value(Vec.new<str>(), entries.view_of(), "PATH")
+            }
+            env_u16 = win_merge_env_block(Vec.new<str>(), entries.view_of())
+            has_env = true
+        },
+    }
+    let app_path: str = win_resolve_program(program, path_raw)?
+    let app_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(app_path)
+    let has_cwd: bool = opts.cwd.len > 0u64
+    let cwd_u16: Vec<u16> = if has_cwd { std.sys.utf8_to_utf16_nul(opts.cwd) } else { Vec.new<u16>() }
+
+    // 1. Create overlapped input named pipe (parent -> ConPTY), 256 KiB output anonymous pipe
+    // (ConPTY -> parent), and manual-reset write event.
+    let h_in_r: u64 = 0u64
+    let h_in_w: u64 = 0u64
+    let h_out_r: u64 = 0u64
+    let h_out_w: u64 = 0u64
+    let h_write_ev: u64 = 0u64
+    let h_pc: u64 = 0u64
+    let h_heap: u64 = 0u64
+    let attr_addr: u64 = 0u64
+    let attr_live: bool = false
+    let h_job: u64 = 0u64
+    let h_proc: u64 = 0u64
+    let h_thread: u64 = 0u64
+    let proc_suspended: bool = false
+
+    defer {
+        if proc_suspended && win_handle_valid(h_proc) {
+            let _ = PtySys.win_terminate_process(win_opt_ptr(h_proc), WIN_KILL_EXIT_CODE)
+            let _ = PtySys.win_wait_for_single_object(h_proc, WIN_KILL_WAIT_MS)
+        }
+        win_close_handle_quiet(h_thread)
+        win_close_handle_quiet(h_proc)
+        win_close_handle_quiet(h_job)
+        if attr_live && attr_addr != 0u64 {
+            PtySys.win_delete_attr_list(win_opt_ptr(attr_addr))
+        }
+        if attr_addr != 0u64 && h_heap != 0u64 {
+            let _ = PtySys.win_heap_free(h_heap, 0u32, win_opt_ptr(attr_addr))
+        }
+        // Close host pipes before ClosePseudoConsole so teardown never blocks on a full pipe.
+        win_close_handle_quiet(h_in_w)
+        win_close_handle_quiet(h_out_r)
+        win_close_handle_quiet(h_write_ev)
+        if win_handle_valid(h_pc) {
+            PtySys.win_close_pseudo_console(h_pc)
+        }
+        win_close_handle_quiet(h_in_r)
+        win_close_handle_quiet(h_out_w)
+    }
+
+    // Write pipe outputs into unowned locals and transfer only on success.
+    let (tmp_in_r, tmp_in_w): (u64, u64) = win_create_overlapped_in_pipe(program)?
+    h_in_r = tmp_in_r
+    h_in_w = tmp_in_w
+    let tmp_out_r: u64 = 0u64
+    let tmp_out_w: u64 = 0u64
+    if PtySys.win_create_pipe(mut tmp_out_r, mut tmp_out_w, .None, WIN_OUT_PIPE_BUF) == 0i32 {
+        fail win_last_io(program)
+    }
+    h_out_r = tmp_out_r
+    h_out_w = tmp_out_w
+    let tmp_write_ev: u64 = PtySys.win_create_event_w(.None, 1i32, 0i32, .None)
+    if !win_handle_valid(tmp_write_ev) {
+        fail win_last_io(program)
+    }
+    h_write_ev = tmp_write_ev
+    // Belt-and-suspenders: clear HANDLE_FLAG_INHERIT on the host ends.
+    let _ = PtySys.win_set_handle_information(h_in_w, 1u32, 0u32)
+    let _ = PtySys.win_set_handle_information(h_out_r, 1u32, 0u32)
+
+    // 2. Create the pseudo-console and close the slave pipe ends immediately afterward.
+    let tmp_pc: u64 = 0u64
+    let hr: i32 = PtySys.win_create_pseudo_console(win_pack_coord(opts.size), h_in_r, h_out_w, 0u32, mut tmp_pc)
+    win_close_handle_quiet(h_in_r)
+    h_in_r = 0u64
+    win_close_handle_quiet(h_out_w)
+    h_out_w = 0u64
+    if hr < 0i32 || !win_handle_valid(tmp_pc) {
+        fail std.sys.win_error_to_io(win_pseudo_console_err(hr), program)
+    }
+    h_pc = tmp_pc
+
+    // 3. Build PROC_THREAD_ATTRIBUTE_LIST attaching h_pc (2-call sizing pattern).
+    let attr_size: u64 = 0u64
+    PtySys.win_set_last_error(0u32)
+    let _ = PtySys.win_init_attr_list(.None, 1u32, 0u32, mut attr_size)
+    if attr_size == 0u64 {
+        fail win_last_io(program)
+    }
+    h_heap = PtySys.win_get_process_heap()
+    if h_heap == 0u64 {
+        fail win_last_io(program)
+    }
+    attr_addr = win_ptr_raw(PtySys.win_heap_alloc(h_heap, WIN_HEAP_ZERO_MEMORY, attr_size))
+    if attr_addr == 0u64 {
+        fail std.sys.io_of(std.os.ENOMEM, program)
+    }
+    if PtySys.win_init_attr_list(win_opt_ptr(attr_addr), 1u32, 0u32, mut attr_size) == 0i32 {
+        fail win_last_io(program)
+    }
+    attr_live = true
+    // Per MSDN, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE takes the HPCON value itself (not &HPCON).
+    if PtySys.win_update_attr(
+        win_opt_ptr(attr_addr),
+        0u32,
+        WIN_PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+        win_opt_ptr(h_pc),
+        8u64,
+        .None,
+        .None,
+    ) == 0i32 {
+        fail win_last_io(program)
+    }
+
+    // 4. Create a Job Object with KILL_ON_JOB_CLOSE so the whole child tree dies on teardown.
+    h_job = PtySys.win_create_job_object_w(.None, .None)
+    if !win_handle_valid(h_job) {
+        h_job = 0u64
+        fail win_last_io(program)
+    }
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (144 bytes): BasicLimitInformation.LimitFlags at offset 16.
+    let job_info: [u64; 18] = [0u64; 18]
+    job_info[2] = WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE.to_u64()
+    if PtySys.win_set_information_job_object(h_job, WIN_JOB_EXTENDED_LIMIT_INFO, job_info[0u64..18u64], WIN_JOB_EXT_BYTES) == 0i32 {
+        fail win_last_io(program)
+    }
+
+    // 5. Launch child suspended with STARTUPINFOEXW (112 bytes: cb at 0, dwFlags at 60 =
+    // STARTF_USESTDHANDLES with NULL hStdInput/Out/Err at 80/88/96, lpAttributeList at 104).
+    let si: [u64; 14] = [0u64; 14]
+    si[0] = WIN_SIEX_BYTES
+    si[7] = win_siex_flags_word()
+    si[13] = attr_addr
+    let flags: u32 = WIN_EXTENDED_STARTUPINFO_PRESENT | WIN_CREATE_SUSPENDED
+        | (if has_env { WIN_CREATE_UNICODE_ENVIRONMENT } else { 0u32 })
+    let app_opt: Option<[u16]> = .Some(app_u16.view_of())
+    let env_opt: Option<[u16]> = if has_env { .Some(env_u16.view_of()) } else { .None }
+    let cwd_opt: Option<[u16]> = if has_cwd { .Some(cwd_u16.view_of()) } else { .None }
+    let pi: WinProcessInfo = WinProcessInfo { h_process: 0u64, h_thread: 0u64, process_id: 0u32, thread_id: 0u32 }
+    let created: i32 = {
+        let cmd_mut: [u16] = cmd_u16.slice_mut(0u64, cmd_u16.len())
+        PtySys.win_create_process_w(
+            app_opt,
+            mut cmd_mut,
+            .None,
+            .None,
+            0i32,
+            flags,
+            env_opt,
+            cwd_opt,
+            si[0u64..14u64],
+            mut pi,
+        )
+    }
+    let _keep: u64 = app_u16.len() + cmd_u16.len() + env_u16.len() + cwd_u16.len()
+    if created == 0i32 {
+        fail win_last_io(program)
+    }
+    h_proc = pi.h_process
+    h_thread = pi.h_thread
+    proc_suspended = true
+
+    // 6. Attach to the Job Object before resuming so even immediate descendants join the job.
+    if PtySys.win_assign_process_to_job_object(h_job, h_proc) == 0i32 {
+        fail win_last_io(program)
+    }
+    if PtySys.win_resume_thread(h_thread) == WIN_RESUME_FAILED {
+        fail win_last_io(program)
+    }
+    proc_suspended = false
+    win_close_handle_quiet(h_thread)
+    h_thread = 0u64
+
+    // Transfer ownership of the 6 live handles into WinPty (defer frees only attr_list).
+    let out: WinPty = WinPty {
+        h_pc,
+        h_in_w,
+        h_out_r,
+        h_write_ev,
+        h_proc,
+        h_job,
+        child_pid: pi.process_id,
+        last_signal: .None,
+    }
+    h_pc = 0u64
+    h_in_w = 0u64
+    h_out_r = 0u64
+    h_write_ev = 0u64
+    h_proc = 0u64
+    h_job = 0u64
+    out
+}
+
+/// Issues a single `ReadFile` for `count` bytes already reported readable by `PeekNamedPipe`.
+priv fn win_read_pipe_now(
+    h_out_r: u64,
+    program: str,
+    mut into: std.bytes.Bytes,
+    count: u64,
+    mut eof: bool,
+) -> u64 needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    let cap: u64 = if count == 0u64 {
+        return 0u64
+    } else if count > WIN_READ_CHUNK {
+        WIN_READ_CHUNK
+    } else {
+        count
+    }
+    let start: u64 = into.len()
+    into.resize(start + cap, 0u8)
+    let got: Option<WinU32Out> = .Some(WinU32Out { value: 0u32 })
+    let ok: i32 = {
+        let tail: [u8] = into.slice_mut(start, start + cap)
+        PtySys.win_read_file(win_opt_ptr(h_out_r), mut tail, cap.to_u32(), mut got, .None)
+    }
+    if ok == 0i32 {
+        into.truncate(start)
+        let gle: u32 = PtySys.win_get_last_error()
+        if win_is_eof_error(gle) {
+            eof = true
+            return 0u64
+        }
+        fail std.sys.win_error_to_io(gle, program)
+    }
+    let n: u64 = win_u32_out_val(got).to_u64()
+    into.truncate(start + n)
+    if n == 0u64 { eof = true }
+    n
+}
+
+/// Drains immediately available bytes from `h_out_r` into `pending` (capped at 4 MiB of unread
+/// data) without allocating when nothing is available. Returns `true` if `pending` is full at
+/// `WIN_PENDING_OUT_CAP` while more unread bytes remain on `h_out_r`. Stops cleanly on EOF or pipe
+/// error so the caller's `WriteFile` reports any broken-pipe failure without discarding buffered
+/// bytes.
+priv fn win_drain_pending(
+    h_out_r: u64,
+    mut pending: std.bytes.Bytes,
+    mut off: u64,
+    mut exit_drain: WinExitDrain,
+) -> bool needs { PtySys } {
+    if std.os.target_os() != 2u8 || !win_handle_valid(h_out_r) {
+        return false
+    }
+    loop {
+        let unread: u64 = win_pending_len(pending, off)
+        if unread >= WIN_PENDING_OUT_CAP {
+            let avail: u32 = 0u32
+            let ok: i32 = PtySys.win_peek_named_pipe(h_out_r, .None, 0u32, .None, mut avail, .None)
+            break (ok != 0i32 && avail > 0u32)
+        }
+        let avail: u32 = 0u32
+        let ok: i32 = PtySys.win_peek_named_pipe(h_out_r, .None, 0u32, .None, mut avail, .None)
+        if ok == 0i32 || avail == 0u32 {
+            break false
+        }
+        let room: u64 = WIN_PENDING_OUT_CAP - unread
+        let want_raw: u64 = if avail.to_u64() < room { avail.to_u64() } else { room }
+        let want: u64 = if want_raw > WIN_READ_CHUNK { WIN_READ_CHUNK } else { want_raw }
+        if unread == 0u64 && pending.len() > 0u64 {
+            pending.clear()
+            off = 0u64
+        } else if off > 0u64 && pending.len() + want > WIN_PENDING_OUT_CAP {
+            pending.copy_within(0u64, off, unread)
+            pending.truncate(unread)
+            off = 0u64
+        }
+        let start: u64 = pending.len()
+        pending.resize(start + want, 0u8)
+        let got: Option<WinU32Out> = .Some(WinU32Out { value: 0u32 })
+        let rok: i32 = {
+            let tail: [u8] = pending.slice_mut(start, start + want)
+            PtySys.win_read_file(win_opt_ptr(h_out_r), mut tail, want.to_u32(), mut got, .None)
+        }
+        if rok == 0i32 {
+            pending.truncate(start)
+            break false
+        }
+        let n: u64 = win_u32_out_val(got).to_u64()
+        pending.truncate(start + n)
+        if n == 0u64 {
+            break false
+        }
+        if exit_drain is .DrainingUntil(_) {
+            exit_drain = win_exit_drain_on_bytes(exit_drain, PtySys.win_get_tick_count64())
+        }
+    }
+}
+
+/// Drains up to 256 KiB per tick from `h_out_r` into `scratch` and discards it during graceful
+/// close. Returns `false` once the pipe hits EOF or an error.
+priv fn win_drain_discard(h_out_r: u64, mut scratch: std.bytes.Bytes) -> bool needs { PtySys } {
+    if std.os.target_os() != 2u8 || !win_handle_valid(h_out_r) {
+        return false
+    }
+    for _ in 0u64..4u64 {
+        let avail: u32 = 0u32
+        let ok: i32 = PtySys.win_peek_named_pipe(h_out_r, .None, 0u32, .None, mut avail, .None)
+        if ok == 0i32 {
+            return false
+        }
+        if avail == 0u32 {
+            return true
+        }
+        let want: u64 = if avail.to_u64() < WIN_READ_CHUNK { avail.to_u64() } else { WIN_READ_CHUNK }
+        if scratch.len() < want {
+            scratch.resize(want, 0u8)
+        }
+        let got: Option<WinU32Out> = .Some(WinU32Out { value: 0u32 })
+        let rok: i32 = {
+            let tail: [u8] = scratch.slice_mut(0u64, want)
+            PtySys.win_read_file(win_opt_ptr(h_out_r), mut tail, want.to_u32(), mut got, .None)
+        }
+        if rok == 0i32 || win_u32_out_val(got) == 0u32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Non-blocking `PeekNamedPipe` read loop shared by `win_read_some` and `win_read_within`.
+/// Never blocks indefinitely in `ReadFile` while `HPCON` is alive: serves buffered `pending` bytes
+/// first, reads only up to `bytes_avail`, and persists a 50 ms `GetTickCount64` post-exit drain
+/// deadline in `exit_drain` (stored on `Pty`) across repeated short/zero-timeout calls (extending
+/// it whenever late bytes arrive, and reporting EOF once elapsed before raising `IoKind.TimedOut`).
+priv fn win_read_poll(
+    st: WinPty,
+    program: str,
+    mut pending: std.bytes.Bytes,
+    mut pending_off: u64,
+    mut exit_drain: WinExitDrain,
+    mut into: std.bytes.Bytes,
+    deadline: Option<u64>,
+    mut eof: bool,
+) -> u64 needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    let from_buf: u64 = win_pending_take(mut pending, mut pending_off, mut into, std.sys.READ_SPARE)
+    if from_buf > 0u64 {
+        return from_buf
+    }
+    if !win_handle_valid(st.h_out_r) {
+        exit_drain = .Eof
+        eof = true
+        return 0u64
+    }
+    if exit_drain is .Eof {
+        eof = true
+        return 0u64
+    }
+    loop {
+        let avail: u32 = 0u32
+        let ok: i32 = PtySys.win_peek_named_pipe(st.h_out_r, .None, 0u32, .None, mut avail, .None)
+        if ok == 0i32 {
+            let gle: u32 = PtySys.win_get_last_error()
+            if win_is_eof_error(gle) {
+                exit_drain = .Eof
+                eof = true
+                return 0u64
+            }
+            fail std.sys.win_error_to_io(gle, program)
+        }
+        if avail > 0u32 {
+            let want: u64 = if avail.to_u64() < std.sys.READ_SPARE { avail.to_u64() } else { std.sys.READ_SPARE }
+            let n: u64 = win_read_pipe_now(st.h_out_r, program, mut into, want, mut eof)?
+            if eof {
+                exit_drain = .Eof
+            } else if n > 0u64 && exit_drain is .DrainingUntil(_) {
+                exit_drain = win_exit_drain_on_bytes(exit_drain, PtySys.win_get_tick_count64())
+            }
+            return n
+        }
+        let proc_exited: bool = if exit_drain is .Running {
+            win_handle_valid(st.h_proc)
+                && PtySys.win_wait_for_single_object(st.h_proc, 0u32) == WIN_WAIT_OBJECT_0
+        } else {
+            true
+        }
+        let now_ms: u64 = if proc_exited { PtySys.win_get_tick_count64() } else { 0u64 }
+        exit_drain = win_exit_drain_on_empty(exit_drain, proc_exited, now_ms)
+        let sleep_cap_ms: u32 = match exit_drain {
+            .Eof => {
+                eof = true
+                return 0u64
+            },
+            .DrainingUntil(drain_until_ms) => {
+                let rem_ms: u64 = drain_until_ms - now_ms
+                let cap_u64: u64 = WIN_EOF_DRAIN_SLICE_MS.to_u64()
+                if rem_ms < cap_u64 { rem_ms.to_u32() } else { WIN_EOF_DRAIN_SLICE_MS }
+            },
+            .Running => WIN_READ_SLEEP_MS,
+        }
+        let sleep_ms: u32 = match deadline {
+            .None => sleep_cap_ms,
+            .Some(dl) => {
+                let cur: u64 = std.perf.now_ns()
+                if cur >= dl {
+                    fail std.sys.io(std.sys.IoKind.TimedOut, program)
+                }
+                let slice: u32 = win_poll_sleep_ms(dl - cur)
+                if slice < sleep_cap_ms { slice } else { sleep_cap_ms }
+            },
+        }
+        PtySys.win_sleep(sleep_ms)
+    }
+}
+
+priv fn win_read_some(
+    st: WinPty,
+    program: str,
+    mut pending: std.bytes.Bytes,
+    mut pending_off: u64,
+    mut exit_drain: WinExitDrain,
+    mut into: std.bytes.Bytes,
+    mut eof: bool,
+) -> u64 needs { PtySys } fails { std.sys.IoError } {
+    win_read_poll(st, program, mut pending, mut pending_off, mut exit_drain, mut into, .None, mut eof)?
+}
+
+priv fn win_read_within(
+    st: WinPty,
+    program: str,
+    mut pending: std.bytes.Bytes,
+    mut pending_off: u64,
+    mut exit_drain: WinExitDrain,
+    mut into: std.bytes.Bytes,
+    timeout_ns: u64,
+    mut eof: bool,
+) -> u64 needs { PtySys } fails { std.sys.IoError } {
+    let now: u64 = std.perf.now_ns()
+    let deadline: u64 = if std.u64.MAX - now < timeout_ns { std.u64.MAX } else { now + timeout_ns }
+    win_read_poll(st, program, mut pending, mut pending_off, mut exit_drain, mut into, .Some(deadline), mut eof)?
+}
+
+/// Cancels an in-flight overlapped write on `h_in_w` and blocks in `GetOverlappedResult(..., 1)`
+/// until the IRP completes or aborts so the kernel can never touch `ov` or the caller's write
+/// slice after return. Returns `(completed_ok, bytes_transferred)`.
+priv fn win_cancel_and_drain_write(h_in_w: u64, mut ov: Vec<u64>) -> (bool, u32) needs { PtySys } {
+    if std.os.target_os() != 2u8 {
+        return (false, 0u32)
+    }
+    {
+        let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+        let _ = PtySys.win_cancel_io_ex(h_in_w, mut ov_s)
+    }
+    let transferred: u32 = 0u32
+    let ok: i32 = {
+        let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+        PtySys.win_get_overlapped_result(h_in_w, mut ov_s, mut transferred, 1i32)
+    }
+    (ok != 0i32, transferred)
+}
+
+@derive(Copy, Eq, Show)
+priv enum WinCancelOutcome {
+    Wrote(u32),
+    WouldBlock,
+    BrokenPipe,
+}
+
+/// Resolves the result of cancelling an in-flight overlapped write: preserves any bytes completed
+/// before cancellation finished, otherwise reports `BrokenPipe` when the child exited or
+/// `WouldBlock` on backpressure.
+priv fn win_cancel_write_outcome(done: bool, transferred: u32, child_exited: bool) -> WinCancelOutcome {
+    if done && transferred > 0u32 {
+        .Wrote(transferred)
+    } else if child_exited {
+        .BrokenPipe
+    } else {
+        .WouldBlock
+    }
+}
+
+/// Submits one overlapped `WriteFile` chunk (up to 64 KiB) from `bytes` on `st.h_in_w`, draining
+/// unread output from `st.h_out_r` into `pending` while waiting. When `wait_for_space` is false,
+/// cancels after one `WIN_WRITE_WAIT_MS` poll timeout and returns any bytes already transferred
+/// before failing `WouldBlock` (or `BrokenPipe` when the child exited). Never returns while an
+/// overlapped write is still pending (always calls `win_cancel_and_drain_write` first).
+priv fn win_write_chunk(
+    st: WinPty,
+    program: str,
+    bytes: [u8],
+    wait_for_space: bool,
+    mut ov: Vec<u64>,
+    mut pending: std.bytes.Bytes,
+    mut pending_off: u64,
+    mut exit_drain: WinExitDrain,
+) -> u64 needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    let none_written: Option<WinU32Out> = .None
+    let _ = win_drain_pending(st.h_out_r, mut pending, mut pending_off, mut exit_drain)
+    if PtySys.win_reset_event(st.h_write_ev) == 0i32 {
+        fail win_last_io(program)
+    }
+    win_fill_overlapped(mut ov, st.h_write_ev)
+    let chunk: u64 = if bytes.len > WIN_WRITE_CHUNK { WIN_WRITE_CHUNK } else { bytes.len }
+    let ok: i32 = {
+        let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+        PtySys.win_write_file(
+            win_opt_ptr(st.h_in_w),
+            bytes[0u64..chunk],
+            chunk.to_u32(),
+            mut none_written,
+            mut ov_s,
+        )
+    }
+    let wrote_u32: u32 = if ok != 0i32 {
+        let got: u32 = 0u32
+        let gor_ok: i32 = {
+            let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+            PtySys.win_get_overlapped_result(st.h_in_w, mut ov_s, mut got, 0i32)
+        }
+        if gor_ok != 0i32 {
+            got
+        } else {
+            let gerr: u32 = PtySys.win_get_last_error()
+            let _ = win_cancel_and_drain_write(st.h_in_w, mut ov)
+            fail std.sys.win_error_to_io(if gerr != 0u32 { gerr } else { WIN_ERROR_GEN_FAILURE }, program)
+        }
+    } else {
+        let gle: u32 = PtySys.win_get_last_error()
+        if gle != WIN_ERROR_IO_PENDING {
+            fail std.sys.win_error_to_io(gle, program)
+        }
+        loop {
+            let pipe_stalled: bool = win_drain_pending(st.h_out_r, mut pending, mut pending_off, mut exit_drain)
+            let w: u32 = PtySys.win_wait_for_single_object(st.h_write_ev, WIN_WRITE_WAIT_MS)
+            if w == WIN_WAIT_OBJECT_0 {
+                let got: u32 = 0u32
+                let gor_ok: i32 = {
+                    let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+                    PtySys.win_get_overlapped_result(st.h_in_w, mut ov_s, mut got, 0i32)
+                }
+                if gor_ok != 0i32 {
+                    break got
+                }
+                let gerr: u32 = PtySys.win_get_last_error()
+                if gerr == WIN_ERROR_IO_INCOMPLETE {
+                    continue
+                }
+                let _ = win_cancel_and_drain_write(st.h_in_w, mut ov)
+                fail std.sys.win_error_to_io(if gerr != 0u32 { gerr } else { WIN_ERROR_GEN_FAILURE }, program)
+            } else if w == WIN_WAIT_TIMEOUT {
+                let child_exited: bool = win_handle_valid(st.h_proc)
+                    && PtySys.win_wait_for_single_object(st.h_proc, 0u32) == WIN_WAIT_OBJECT_0
+                if pipe_stalled || !wait_for_space || child_exited {
+                    let (done, n): (bool, u32) = win_cancel_and_drain_write(st.h_in_w, mut ov)
+                    match win_cancel_write_outcome(done, n, child_exited) {
+                        .Wrote(count) => break count,
+                        .BrokenPipe => fail std.sys.io(std.sys.IoKind.BrokenPipe, program),
+                        .WouldBlock => fail std.sys.io(std.sys.IoKind.WouldBlock, program),
+                    }
+                }
+            } else {
+                let werr: u32 = PtySys.win_get_last_error()
+                let _ = win_cancel_and_drain_write(st.h_in_w, mut ov)
+                fail std.sys.win_error_to_io(if werr != 0u32 { werr } else { WIN_ERROR_GEN_FAILURE }, program)
+            }
+        }
+    }
+    let _keep: u64 = ov.len() + bytes.len
+    let wrote: u64 = wrote_u32.to_u64()
+    if wrote == 0u64 {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, program)
+    }
+    wrote
+}
+
+/// Writes up to one 64 KiB overlapped chunk of `bytes` on `st.h_in_w`, returning the exact byte
+/// count accepted (`0` when `bytes` is empty) or failing `IoKind.WouldBlock` / `IoKind.BrokenPipe`.
+priv fn win_write_some(
+    st: WinPty,
+    program: str,
+    bytes: [u8],
+    mut pending: std.bytes.Bytes,
+    mut pending_off: u64,
+    mut exit_drain: WinExitDrain,
+) -> u64 needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if !win_handle_valid(st.h_in_w) || !win_handle_valid(st.h_write_ev) {
+        fail std.sys.io_of(std.os.EBADF, program)
+    }
+    if bytes.len == 0u64 { return 0u64 }
+    // Heap-backed 32-byte Win64 OVERLAPPED (16-byte aligned, never resized) so every FFI call
+    // observes the exact same pinned address across the chunk's lifetime.
+    let ov: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    win_write_chunk(st, program, bytes, false, mut ov, mut pending, mut pending_off, mut exit_drain)?
+}
+
+/// Writes `bytes` in up to 64 KiB overlapped chunks on `st.h_in_w`, draining available output
+/// from `st.h_out_r` into the bounded 4 MiB `pending` buffer while waiting so a full output pipe
+/// cannot deadlock `WriteFile`. Never returns while an overlapped write is still pending (always
+/// calls `win_cancel_and_drain_write` first).
+priv fn win_write_all(
+    st: WinPty,
+    program: str,
+    bytes: [u8],
+    mut pending: std.bytes.Bytes,
+    mut pending_off: u64,
+    mut exit_drain: WinExitDrain,
+) needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if !win_handle_valid(st.h_in_w) || !win_handle_valid(st.h_write_ev) {
+        fail std.sys.io_of(std.os.EBADF, program)
+    }
+    let total: u64 = bytes.len
+    if total == 0u64 { return }
+    let ov: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    loop (at: u64 = 0u64) {
+        if at >= total { break () }
+        let wrote: u64 = win_write_chunk(st, program, bytes[at..total], true, mut ov, mut pending, mut pending_off, mut exit_drain)?
+        continue(at + wrote)
+    }
+    let _keep: u64 = ov.len() + bytes.len
+}
+
+priv fn win_resize(st: WinPty, size: WinSize, program: str) needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if !win_handle_valid(st.h_pc) {
+        fail std.sys.io_of(std.os.EBADF, program)
+    }
+    let hr: i32 = PtySys.win_resize_pseudo_console(st.h_pc, win_pack_coord(size))
+    if hr < 0i32 {
+        fail std.sys.win_error_to_io(win_hresult_code(hr), program)
+    }
+}
+
+priv fn win_terminate_tree(st: WinPty, code: u32) -> i32 needs { PtySys } {
+    if std.os.target_os() != 2u8 {
+        return 0i32
+    }
+    if win_handle_valid(st.h_job) {
+        PtySys.win_terminate_job_object(st.h_job, code)
+    } else if win_handle_valid(st.h_proc) {
+        PtySys.win_terminate_process(win_opt_ptr(st.h_proc), code)
+    } else {
+        0i32
+    }
+}
+
+priv fn win_terminate_and_wait(st: WinPty, code: u32) -> u32 needs { PtySys } {
+    if std.os.target_os() != 2u8 {
+        return WIN_WAIT_TIMEOUT
+    }
+    let _ = win_terminate_tree(st, code)
+    if win_handle_valid(st.h_proc) {
+        PtySys.win_wait_for_single_object(st.h_proc, WIN_KILL_WAIT_MS)
+    } else {
+        WIN_WAIT_TIMEOUT
+    }
+}
+
+priv fn win_signal(
+    mut st: WinPty,
+    sig: Signal,
+    program: str,
+    mut pending: std.bytes.Bytes,
+    mut pending_off: u64,
+    mut exit_drain: WinExitDrain,
+) needs { PtySys } fails { std.sys.IoError } {
+    if std.os.target_os() != 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    match sig {
+        .Interrupt => {
+            // `GenerateConsoleCtrlEvent` only targets processes sharing the caller's console;
+            // ConPTY translates ETX (`0x03`) written to its input pipe into `CTRL_C_EVENT`.
+            let ch: [u8; 1] = [WIN_CTRL_C_BYTE]
+            win_write_all(st, program, ch[0u64..1u64], mut pending, mut pending_off, mut exit_drain)?
+        },
+        .Quit => {
+            let ch: [u8; 1] = [WIN_CTRL_BACKSLASH_BYTE]
+            win_write_all(st, program, ch[0u64..1u64], mut pending, mut pending_off, mut exit_drain)?
+        },
+        .Hangup | .Terminate => {
+            if win_terminate_tree(st, WIN_TERM_EXIT_CODE) == 0i32 {
+                fail win_last_io(program)
+            }
+        },
+        .Kill => {
+            if win_terminate_tree(st, WIN_KILL_EXIT_CODE) == 0i32 {
+                fail win_last_io(program)
+            }
+        },
+    }
+    st.last_signal = .Some(sig)
+}
+
+priv fn win_try_wait(st: WinPty) -> Option<ExitStatus> needs { PtySys } {
+    if std.os.target_os() != 2u8 || !win_handle_valid(st.h_proc) {
+        return .None
+    }
+    let w: u32 = PtySys.win_wait_for_single_object(st.h_proc, 0u32)
+    if w == WIN_WAIT_OBJECT_0 {
+        let code: u32 = 0u32
+        if PtySys.win_get_exit_code_process(st.h_proc, mut code) != 0i32 {
+            .Some(win_exit_status_with_signal(code, st.last_signal))
+        } else {
+            .Some(.Unknown)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn win_read_exit_after_wait(st: WinPty, wait_res: u32) -> ExitStatus needs { PtySys } {
+    if std.os.target_os() != 2u8 || wait_res != WIN_WAIT_OBJECT_0 || !win_handle_valid(st.h_proc) {
+        return .Unknown
+    }
+    let code: u32 = 0u32
+    if PtySys.win_get_exit_code_process(st.h_proc, mut code) != 0i32 {
+        win_exit_status_with_signal(code, st.last_signal)
+    } else {
+        .Unknown
+    }
+}
+
+priv fn win_close_pseudo_and_pipes(h_in_w: u64, h_out_r: u64, h_pc: u64) needs { PtySys } {
+    if std.os.target_os() != 2u8 { return }
+    // Always close `h_out_r` immediately before `ClosePseudoConsole` so `conhost` gets
+    // `ERROR_BROKEN_PIPE` instead of blocking on unread output.
+    win_close_handle_quiet(h_in_w)
+    win_close_handle_quiet(h_out_r)
+    if win_handle_valid(h_pc) {
+        PtySys.win_close_pseudo_console(h_pc)
+    }
+}
+
+priv fn win_close(st: WinPty, mode: CloseMode, cached: Option<ExitStatus>) -> ExitStatus needs { PtySys } {
+    if std.os.target_os() != 2u8 {
+        return cached ?? .Unknown
+    }
+    if cached is .Some(status) {
+        // Terminate any surviving job descendants and wait boundedly before ClosePseudoConsole
+        // so teardown cannot hang on pre-Win11 24H2.
+        let _ = win_terminate_and_wait(st, WIN_KILL_EXIT_CODE)
+        win_close_pseudo_and_pipes(st.h_in_w, st.h_out_r, st.h_pc)
+        win_close_handle_quiet(st.h_write_ev)
+        win_close_handle_quiet(st.h_job)
+        win_close_handle_quiet(st.h_proc)
+        return status
+    }
+    let status: ExitStatus = match mode {
+        .Force => {
+            let already: Option<ExitStatus> = win_try_wait(st)
+            if already is .Some(s) {
+                let _ = win_terminate_and_wait(st, WIN_KILL_EXIT_CODE)
+                win_close_pseudo_and_pipes(st.h_in_w, st.h_out_r, st.h_pc)
+                s
+            } else {
+                let w: u32 = win_terminate_and_wait(st, WIN_KILL_EXIT_CODE)
+                let s: ExitStatus = win_read_exit_after_wait(st, w)
+                win_close_pseudo_and_pipes(st.h_in_w, st.h_out_r, st.h_pc)
+                s
+            }
+        },
+        .Graceful => {
+            win_close_handle_quiet(st.h_in_w)
+            let s: ExitStatus = if !win_handle_valid(st.h_proc) {
+                let _ = win_terminate_tree(st, WIN_KILL_EXIT_CODE)
+                .Unknown
+            } else {
+                let now: u64 = std.perf.now_ns()
+                let grace_ns: u64 = if CLOSE_GRACE_MS > 0i32 { CLOSE_GRACE_MS.to_u64() * 1_000_000u64 } else { 0u64 }
+                let deadline: u64 = if std.u64.MAX - now < grace_ns { std.u64.MAX } else { now + grace_ns }
+                let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+                let pipe_open: bool = true
+                let exited: bool = loop {
+                    if pipe_open {
+                        pipe_open = win_drain_discard(st.h_out_r, mut scratch)
+                    }
+                    if PtySys.win_wait_for_single_object(st.h_proc, 0u32) == WIN_WAIT_OBJECT_0 {
+                        break true
+                    }
+                    let cur: u64 = std.perf.now_ns()
+                    if cur >= deadline {
+                        break false
+                    }
+                    PtySys.win_sleep(win_poll_sleep_ms(deadline - cur))
+                }
+                if exited {
+                    let st_exit: ExitStatus = win_read_exit_after_wait(st, WIN_WAIT_OBJECT_0)
+                    // Clear any surviving job descendants (KILL_ON_JOB_CLOSE kills them on
+                    // CloseHandle(h_job) anyway) before ClosePseudoConsole.
+                    if win_handle_valid(st.h_job) {
+                        let _ = PtySys.win_terminate_job_object(st.h_job, WIN_KILL_EXIT_CODE)
+                    }
+                    st_exit
+                } else {
+                    let w2: u32 = win_terminate_and_wait(st, WIN_KILL_EXIT_CODE)
+                    win_read_exit_after_wait(st, w2)
+                }
+            }
+            win_close_pseudo_and_pipes(0u64, st.h_out_r, st.h_pc)
+            s
+        },
+    }
+    win_close_handle_quiet(st.h_write_ev)
+    win_close_handle_quiet(st.h_job)
+    win_close_handle_quiet(st.h_proc)
+    status
+}

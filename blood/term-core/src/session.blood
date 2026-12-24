@@ -1,0 +1,934 @@
+//! Terminal session and tab/workspace manager.
+//!
+//! Coordinates the PTY adapter (`port.term_core.pty`), Blood's first-party
+//! `pkg/vt` (`vt.Terminal`), the graphics scanner/store, OSC 556/7501
+//! scanner, and `Frame` snapshots.
+
+namespace port.term_core.session
+
+/// Default scrollback history capacity (lines).
+pub const DEFAULT_SCROLLBACK: u64 = 10000
+
+/// Grid dimensions in character cells.
+@derive(Eq, Copy)
+pub struct GridSize {
+    pub columns: u64
+    pub rows: u64
+}
+
+pub fn GridSize.new(columns: u64, rows: u64) -> GridSize {
+    GridSize { columns: columns, rows: rows }
+}
+
+/// A live terminal session: PTY process, VT terminal model, graphics, and frame.
+pub struct Session {
+    term: vt.Terminal
+    pty: port.term_core.pty.Pty
+    size: GridSize
+    program_scanner: port.term_core.program_status.ProgramStatusScanner
+    graphics: port.term_core.graphics_store.Store
+    graphics_scanner: port.term_core.graphics.Scanner
+    output_seq: u64
+    line_origin: i64
+    last_history: u64
+    dirty: bool
+    mouse_policy: port.term_core.session_mouse.MousePolicy
+}
+
+pub const SESSION_PUMP_BUDGET_BYTES: u64 = 1024 * 1024
+
+/// Spawn a new session running `config` at `size`.
+pub fn Session.spawn(
+    config: port.term_core.pty.PtyConfig,
+    size: GridSize,
+) -> Session needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
+    let pty_handle = port.term_core.pty.Pty.spawn(config, size.columns, size.rows)?
+    let vt_cfg = vt.Config.new(size.rows, size.columns)
+    let term = vt.Terminal.with_config(vt_cfg)
+    Session {
+        term: term,
+        pty: pty_handle,
+        size: size,
+        program_scanner: port.term_core.program_status.ProgramStatusScanner.new(),
+        graphics: port.term_core.graphics_store.Store.new(),
+        graphics_scanner: port.term_core.graphics.Scanner.new(),
+        output_seq: 0u64,
+        line_origin: 0i64,
+        last_history: 0u64,
+        dirty: true,
+        mouse_policy: port.term_core.session_mouse.MousePolicy.default(),
+    }
+}
+
+priv fn bytes_from_str(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn str_from_bytes(bytes: Vec<u8>) -> str {
+    let out = ""
+    for i in 0..bytes.len() {
+        out.push_byte(bytes[i])
+    }
+    out
+}
+
+priv fn style_to_frame_color(c: vt.Color) -> port.term_core.frame.Color {
+    match c {
+        .Default => .Named(.Foreground),
+        .Indexed(idx) => .Indexed(idx),
+        .Rgb { r, g, b } => .Spec(port.term_core.frame.Rgb.new(r, g, b)),
+    }
+}
+
+priv fn cursor_shape_to_frame(shape: vt.CursorShape) -> port.term_core.frame.CursorShape {
+    match shape {
+        .Block => .Block,
+        .Bar => .Beam,
+        .Underline => .Underline,
+    }
+}
+
+priv fn build_snapshot(s: Session) -> port.term_core.frame.GridSnapshot {
+    let rows = s.term.rows()
+    let cols = s.term.cols()
+    let offset = s.term.viewport_offset()
+    let cursor = s.term.cursor()
+    let modes = s.term.modes()
+    let cells: Vec<port.term_core.frame.GridCell> = []
+    for r in 0..rows {
+        let row_text = s.term.row_text(r)
+        for c in 0..cols {
+            let cell = s.term.cell(r, c)
+            let style = s.term.style_at(r, c)
+            let display_ch = match cell.content() {
+                .Scalar(cp) => if cp == 0 { " " } else { std.text.from_scalar(cp) }
+                .Grapheme(_) => s.term.grapheme_at(r, c)
+                _ => " ",
+            }
+            let width = cell.width()
+            let is_wide = width is .Wide
+            let is_spacer = width is .WideTail
+            let is_leading = width is .WideHead
+            let flags = port.term_core.frame.CellFlags {
+                bold: style.has_attr(vt.ATTR_BOLD),
+                italic: style.has_attr(vt.ATTR_ITALIC),
+                underline: !(style.underline() is .None),
+                inverse: style.has_attr(vt.ATTR_REVERSE) || modes.reverse_video,
+                wide_char: is_wide,
+                wide_char_spacer: is_spacer,
+                leading_wide_char_spacer: is_leading,
+            }
+            cells.push(port.term_core.frame.GridCell {
+                line: r.to_i32(),
+                column: c,
+                text: display_ch,
+                fg: style_to_frame_color(style.fg()),
+                bg: style_to_frame_color(style.bg()),
+                flags: flags,
+            })
+        }
+        let _ = row_text
+    }
+    let sel_opt: Option<port.term_core.frame.GridSelection> = .None
+    if s.term.selection() is .Some(sel) {
+        let (a, b) = sel.ordered()
+        let sb = s.term.scrollback_len()
+        let a_line = a.abs_row.to_i32() - sb.to_i32()
+        let b_line = b.abs_row.to_i32() - sb.to_i32()
+        sel_opt = .Some(port.term_core.frame.GridSelection {
+            start_line: a_line,
+            start_col: a.col,
+            end_line: b_line,
+            end_col: b.col,
+        })
+    }
+    port.term_core.frame.GridSnapshot {
+        rows: rows,
+        columns: cols,
+        display_offset: offset,
+        cursor: port.term_core.frame.GridCursor {
+            line: cursor.row.to_i32(),
+            column: cursor.col,
+            shape: cursor_shape_to_frame(cursor.shape),
+            show: cursor.visible && modes.cursor_visible,
+        },
+        selection: sel_opt,
+        cells: cells,
+    }
+}
+
+/// Build a `Frame` snapshot for the UI.
+pub fn Session.frame(mut s: Session) -> port.term_core.frame.Frame needs { std.sys.Fs } {
+    let history = s.term.scrollback_len()
+    if history > s.last_history {
+        s.line_origin += (history - s.last_history).to_i64()
+    }
+    s.last_history = history
+    let snap = build_snapshot(s)
+    let modes = s.term.modes()
+    let is_alt = modes.screen is .Alternate
+    let rows = s.term.rows()
+    let images = s.graphics.visible(s.line_origin, rows)
+    let frame = port.term_core.frame.build_with(snap, images)
+    let flags = s.program_scanner.overlay()
+    let stats = if flags.any() {
+        port.term_core.overlay.Stats {
+            columns: s.size.columns,
+            rows: s.size.rows,
+            pending_bytes: s.pty.inbox.pending(),
+            dropped_bytes: s.pty.inbox.dropped_bytes(),
+            images: images.len(),
+            scrollback: s.term.scrollback_len(),
+            alternate: is_alt,
+        }
+    } else {
+        port.term_core.overlay.Stats {}
+    }
+    frame.debug = port.term_core.overlay.State {
+        flags: flags,
+        stats: stats,
+    }
+    frame
+}
+
+/// Pump up to `SESSION_PUMP_BUDGET_BYTES` from the PTY into the scanner and VT model.
+pub fn Session.pump(
+    mut s: Session,
+) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let bytes = s.pty.try_read(SESSION_PUMP_BUDGET_BYTES)
+    if bytes.len() == 0 {
+        return false
+    }
+    s.output_seq += 1u64
+
+    let scan = s.graphics_scanner.advance(bytes)
+    let reply: Vec<u8> = []
+    if scan.events.len() > 0 {
+        let modes = s.term.modes()
+        let is_alt = modes.screen is .Alternate
+        let cursor = s.term.cursor()
+        let sb = s.term.scrollback_len()
+        if sb > s.last_history {
+            s.line_origin += (sb - s.last_history).to_i64()
+        }
+        s.last_history = sb
+        let origin = port.term_core.graphics_store.Origin {
+            line: s.line_origin + cursor.row.to_i64(),
+            row: cursor.row,
+            column: cursor.col,
+            alternate: is_alt,
+        }
+        for i in 0..scan.events.len() {
+            match scan.events[i] {
+                .Sixel(image) => {
+                    let moved = s.graphics.add_sixel(image.clone(), origin)
+                    if moved > 0 {
+                        let crlf: Vec<u8> = []
+                        for _ in 0..moved {
+                            crlf.push('\r')
+                            crlf.push('\n')
+                        }
+                        s.term.feed(crlf)
+                    }
+                }
+                .Kitty(payload) => {
+                    let owned_payload = payload.clone()
+                    let command = port.term_core.graphics_kitty.Command.parse(owned_payload)
+                    let effect = s.graphics.apply(command, origin)
+                    if effect.reply is .Some(resp) {
+                        for j in 0..resp.len() {
+                            reply.push(resp[j])
+                        }
+                    }
+                    if effect.rows > 0 {
+                        let crlf: Vec<u8> = []
+                        for _ in 0..effect.rows {
+                            crlf.push('\r')
+                            crlf.push('\n')
+                        }
+                        s.term.feed(crlf)
+                    }
+                }
+            }
+        }
+    }
+
+    if scan.plain.len() > 0 {
+        let queries = s.program_scanner.advance(scan.plain)
+        if queries > 0 {
+            let resp = bytes_from_str(port.term_core.program_status.PROGRAM_STATUS_RESPONSE)
+            for _ in 0..queries {
+                let _ = try { s.pty.write(resp)? } catch { _ => {} }
+            }
+        }
+        s.term.feed(scan.plain)
+    }
+
+    if reply.len() > 0 {
+        let _ = try { s.pty.write(reply)? } catch { _ => {} }
+    }
+
+    let evs: Vec<vt.Event> = []
+    s.term.drain_events(mut evs)
+    for i in 0..evs.len() {
+        if evs[i] is .Reply(bytes_out) {
+            let _ = try { s.pty.write(bytes_out.view_of())? } catch { _ => {} }
+        }
+    }
+
+    s.dirty = true
+    true
+}
+
+/// Paste text into the PTY, respecting bracketed paste mode.
+pub fn Session.paste(
+    mut s: Session,
+    text: str,
+) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if text.len() == 0 {
+        return
+    }
+    let bracketed = s.term.modes().bracketed_paste
+    let bytes = port.term_core.session_paste.paste_bytes(text, bracketed)
+    s.pty.write(bytes)?
+}
+
+/// Paste dropped file paths into the PTY, shell-escaped.
+pub fn Session.paste_dropped_paths(
+    mut s: Session,
+    paths: Vec<str>,
+) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let text = port.term_core.session_drop.paths_as_text(paths)
+    s.paste(text)?
+}
+
+/// Write raw bytes to the PTY.
+pub fn Session.write(
+    mut s: Session,
+    bytes: [u8],
+) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    s.pty.write(bytes)?
+}
+
+/// Resize the PTY and VT terminal.
+pub fn Session.resize(
+    mut s: Session,
+    size: GridSize,
+) needs { pty.PtySys } fails { std.sys.IoError } {
+    s.size = size
+    s.pty.resize(size.columns, size.rows)?
+    s.term.resize(size.rows, size.columns)
+    s.dirty = true
+}
+
+/// Scroll the viewport by `delta_lines` (positive = up into history, negative = down).
+pub fn Session.scroll(mut s: Session, delta_lines: i64) {
+    s.term.scroll(.Delta(delta_lines))
+    s.dirty = true
+}
+
+/// Scroll via mouse wheel at `pos`.
+pub fn Session.wheel(
+    mut s: Session,
+    lines: i64,
+    cell: port.term_core.session_selection.CellPos,
+    shift_held: bool,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    if lines == 0 {
+        return false
+    }
+    if !shift_held && s.mouse_reporting() {
+        let code: u8 = if lines > 0 { 64u8 } else { 65u8 }
+        let report = port.term_core.session_mouse.sgr_mouse_report(code, cell, false)
+        let _ = try { s.pty.write(report)? } catch { _ => {} }
+        return true
+    }
+    s.scroll(lines)
+    true
+}
+
+priv fn Session.mouse_reporting(s: Session) -> bool {
+    port.term_core.session_mouse.buttons_are_reported(s.term.modes())
+}
+
+/// Replace this session's mouse and selection policy.
+pub fn Session.set_mouse_policy(mut s: Session, policy: port.term_core.session_mouse.MousePolicy) {
+    s.mouse_policy = policy
+}
+
+/// Current mouse and selection policy.
+pub fn Session.mouse_policy(s: Session) -> port.term_core.session_mouse.MousePolicy {
+    s.mouse_policy
+}
+
+/// Forward a button press to the program. `true` if it was consumed.
+pub fn Session.mouse_press(
+    mut s: Session,
+    button: port.term_core.session_mouse.MouseButton,
+    cell: port.term_core.session_selection.CellPos,
+    mods: port.term_core.session_mouse.MouseModifiers,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let code = port.term_core.session_mouse.press_code(
+        s.mouse_policy,
+        s.term.modes(),
+        button,
+        mods,
+    )
+    let .Some(code) = code else {
+        return false
+    }
+    let report = port.term_core.session_mouse.sgr_mouse_report(code, cell, false)
+    let _ = try { s.pty.write(report)? } catch { _ => {} }
+    true
+}
+
+/// Forward a button release to the program. `true` if it was consumed.
+pub fn Session.mouse_release(
+    mut s: Session,
+    button: port.term_core.session_mouse.MouseButton,
+    cell: port.term_core.session_selection.CellPos,
+    mods: port.term_core.session_mouse.MouseModifiers,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let code = port.term_core.session_mouse.press_code(
+        s.mouse_policy,
+        s.term.modes(),
+        button,
+        mods,
+    )
+    let .Some(code) = code else {
+        return false
+    }
+    let report = port.term_core.session_mouse.sgr_mouse_report(code, cell, true)
+    let _ = try { s.pty.write(report)? } catch { _ => {} }
+    true
+}
+
+/// Forward mouse motion to the program. `true` if it was consumed.
+pub fn Session.mouse_motion(
+    mut s: Session,
+    cell: port.term_core.session_selection.CellPos,
+    held: Option<port.term_core.session_mouse.MouseButton>,
+    mods: port.term_core.session_mouse.MouseModifiers,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let code = port.term_core.session_mouse.motion_code(
+        s.mouse_policy,
+        s.term.modes(),
+        held,
+        mods,
+    )
+    let .Some(code) = code else {
+        return false
+    }
+    let report = port.term_core.session_mouse.sgr_mouse_report(code, cell, false)
+    let _ = try { s.pty.write(report)? } catch { _ => {} }
+    true
+}
+
+/// Grid dimensions of the session.
+pub fn Session.size(s: Session) -> GridSize {
+    s.size
+}
+
+/// Real cell size in pixels, set by the UI.
+pub fn Session.set_cell_size(mut s: Session, width: u64, height: u64) {
+    if s.graphics.set_cell_size(width, height) {
+        s.dirty = true
+    }
+}
+
+/// Debug layers requested by the program via OSC 556.
+pub fn Session.debug_flags(s: Session) -> port.term_core.overlay.Flags {
+    s.program_scanner.overlay()
+}
+
+/// Events accumulated by the grid since the last call.
+pub fn Session.drain_events(mut s: Session) -> Vec<vt.Event> {
+    let out: Vec<vt.Event> = []
+    s.term.drain_events(mut out)
+    out
+}
+
+/// Anchor a selection at viewport cell `pos`.
+pub fn Session.select_start(mut s: Session, pos: port.term_core.session_selection.CellPos) {
+    let pt = port.term_core.session_selection.cell_to_abs_point(
+        s.term.viewport_offset(),
+        s.size.columns,
+        s.size.rows,
+        s.term.scrollback_len(),
+        pos,
+    )
+    s.term.set_selection(vt.Selection { anchor: pt, focus: pt, kind: .Char })
+    s.dirty = true
+}
+
+/// Extend the selection to viewport cell `pos`.
+pub fn Session.select_update(mut s: Session, pos: port.term_core.session_selection.CellPos) {
+    let focus = port.term_core.session_selection.cell_to_abs_point(
+        s.term.viewport_offset(),
+        s.size.columns,
+        s.size.rows,
+        s.term.scrollback_len(),
+        pos,
+    )
+    let anchor = if s.term.selection() is .Some(existing) { existing.anchor } else { focus }
+    s.term.set_selection(vt.Selection { anchor: anchor, focus: focus, kind: .Char })
+    s.dirty = true
+}
+
+/// Clear the current selection.
+pub fn Session.clear_selection(mut s: Session) {
+    s.term.clear_selection()
+    s.dirty = true
+}
+
+/// Selected text from the VT terminal.
+pub fn Session.selected_text(s: Session) -> str {
+    s.term.selected_text()
+}
+
+/// Arrow key mode expected by the remote program (DECCKM).
+pub fn Session.cursor_key_mode(s: Session) -> port.term_core.input.KeyMode {
+    if s.term.modes().app_cursor {
+        port.term_core.input.KEY_MODE_APPLICATION
+    } else {
+        port.term_core.input.KEY_MODE_NORMAL
+    }
+}
+
+/// Default style for the UI.
+pub fn Session.default_style(s: Session) -> port.term_core.frame.Style {
+    port.term_core.frame.Style.plain()
+}
+
+/// `true` if the child shell has exited.
+pub fn Session.has_exited(mut s: Session) -> bool needs { pty.PtySys } {
+    s.pty.has_exited()
+}
+
+/// Close the session's PTY gracefully and return exit status.
+pub fn Session.close(move s: Session) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    s.pty.close()
+}
+
+/// Force-kill the session's PTY and return exit status.
+pub fn Session.kill_and_close(move s: Session) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    s.pty.kill_and_close()
+}
+
+/// Bytes waiting in the PTY inbox.
+pub fn Session.pending_output_bytes(mut s: Session) -> u64 needs { pty.PtySys, std.os.Libc } {
+    s.pty.pending_bytes()
+}
+
+/// Bytes dropped by the PTY inbox cap.
+pub fn Session.dropped_output_bytes(s: Session) -> u64 {
+    s.pty.dropped_bytes()
+}
+
+/// Program status from OSC 7501.
+pub fn Session.program_status(s: Session) -> Option<port.term_core.program_status.ProgramStatus> {
+    s.program_scanner.status()
+}
+
+/// Title from OSC 0 / OSC 2.
+pub fn Session.osc_title(s: Session) -> str {
+    s.program_scanner.title()
+}
+
+/// Progress from OSC 9;4.
+pub fn Session.osc_progress(s: Session) -> str {
+    s.program_scanner.progress()
+}
+
+/// Tail of the last `max_lines` non-empty viewport lines.
+pub fn Session.screen_tail(mut s: Session, max_lines: u64) -> str needs { std.sys.Fs } {
+    let frame = s.frame()
+    let lines: Vec<str> = []
+    for r in 0..frame.rows.len() {
+        let row_s = ""
+        for k in 0..frame.rows[r].runs.len() {
+            row_s.push(frame.rows[r].runs[k].text)
+        }
+        lines.push(row_s)
+    }
+    port.term_core.program_status.screen_tail_from_lines(lines, max_lines)
+}
+
+/// Output pump sequence counter.
+pub fn Session.output_seq(s: Session) -> u64 {
+    s.output_seq
+}
+
+/// Current working directory of the session's shell.
+pub fn Session.current_working_directory(
+    s: Session,
+) -> Option<str> needs { port.term_core.sysinfo.PosixSysinfo, std.mem.Arena } {
+    s.pty.current_working_directory()
+}
+
+/// Stabilized foreground app in the session.
+pub fn Session.foreground_app(
+    mut s: Session,
+) -> Option<port.term_core.pty.RunningApp> needs { std.sys.Fs, port.term_core.sysinfo.PosixSysinfo } {
+    s.pty.foreground_app()
+}
+
+/// Folder name of the shell's current working directory.
+pub fn Session.current_folder_name(
+    s: Session,
+) -> Option<str> needs { port.term_core.sysinfo.PosixSysinfo, std.mem.Arena } {
+    let .Some(path) = s.current_working_directory() else { return .None }
+    let full = path.clone()
+    let end = if full.len() > 1 && full.byte(full.len() - 1) == '/' {
+        full.len() - 1
+    } else {
+        full.len()
+    }
+    let start = try { full.rfind("/")? + 1 } catch { _ => 0u64 }
+    if start >= end {
+        return .None
+    }
+    .Some(full[start..end].clone())
+}
+
+/// Entry in `SessionManager`.
+pub struct SessionEntry {
+    pub id: u64
+    pub session: Session
+}
+
+/// Manages multiple isolated terminal sessions and focus.
+pub struct SessionManager {
+    default_config: port.term_core.pty.PtyConfig
+    size: GridSize
+    entries: Vec<SessionEntry>
+    active_id: u64
+    next_id: u64
+    mouse_policy: port.term_core.session_mouse.MousePolicy
+}
+
+pub fn SessionManager.new(
+    default_config: port.term_core.pty.PtyConfig,
+    size: GridSize,
+) -> SessionManager needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
+    let first = Session.spawn(default_config.clone(), size)?
+    let entries: Vec<SessionEntry> = [SessionEntry { id: 0, session: first }]
+    SessionManager {
+        default_config: default_config.clone(),
+        size: size,
+        entries: entries,
+        active_id: 0,
+        next_id: 1,
+        mouse_policy: port.term_core.session_mouse.MousePolicy.default(),
+    }
+}
+
+pub fn SessionManager.spawn_session_with(
+    mut m: SessionManager,
+    config: port.term_core.pty.PtyConfig,
+) -> u64 needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
+    let id = m.next_id
+    m.next_id += 1
+    let sess = Session.spawn(config, m.size)?
+    sess.set_mouse_policy(m.mouse_policy)
+    m.entries.push(SessionEntry { id: id, session: sess })
+    m.active_id = id
+    id
+}
+
+pub fn SessionManager.spawn_session_with_env(
+    mut m: SessionManager,
+    extra_env: Vec<(str, str)>,
+) -> u64 needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
+    let cfg = m.default_config.clone()
+    for i in 0..extra_env.len() {
+        cfg.env.push(extra_env[i].clone())
+    }
+    m.spawn_session_with(cfg)?
+}
+
+pub fn SessionManager.spawn_session(
+    mut m: SessionManager,
+) -> u64 needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
+    let cfg = m.default_config.clone()
+    m.spawn_session_with(cfg)?
+}
+
+/// Apply a mouse and selection policy to every session and keep it for new ones.
+pub fn SessionManager.set_mouse_policy(
+    mut m: SessionManager,
+    policy: port.term_core.session_mouse.MousePolicy,
+) {
+    m.mouse_policy = policy
+    for i in 0..m.entries.len() {
+        m.entries[i].session.set_mouse_policy(policy)
+    }
+}
+
+/// Remove sessions whose shell already exited. Returns the removed ids.
+pub fn SessionManager.reap_exited(
+    mut m: SessionManager,
+) -> Vec<u64> needs { pty.PtySys, std.os.Libc } {
+    let removed: Vec<u64> = []
+    let i = m.entries.len()
+    while i > 0 {
+        i -= 1
+        if m.entries[i].session.has_exited() {
+            let entry = try { std.Vec.remove(mut m.entries, i)? } catch { _ => continue }
+            let id = entry.id
+            let _ = entry.session.close()
+            removed.push(id)
+        }
+    }
+    removed.reverse()
+    if m.entries.len() > 0 {
+        let active_found = false
+        for j in 0..m.entries.len() {
+            if m.entries[j].id == m.active_id {
+                active_found = true
+            }
+        }
+        if !active_found {
+            m.active_id = m.entries[0].id
+        }
+    }
+    removed
+}
+
+/// Running foreground programs across all sessions.
+pub fn SessionManager.running_apps(
+    mut m: SessionManager,
+) -> Vec<(u64, port.term_core.pty.RunningApp)> needs { std.sys.Fs, port.term_core.sysinfo.PosixSysinfo } {
+    let out: Vec<(u64, port.term_core.pty.RunningApp)> = []
+    for i in 0..m.entries.len() {
+        if m.entries[i].session.foreground_app() is .Some(app) {
+            out.push((m.entries[i].id, app))
+        }
+    }
+    out
+}
+
+pub fn SessionManager.has_running_app(
+    mut m: SessionManager,
+) -> bool needs { std.sys.Fs, port.term_core.sysinfo.PosixSysinfo } {
+    m.running_apps().len() > 0
+}
+
+pub fn SessionManager.size(m: SessionManager) -> GridSize {
+    m.size
+}
+
+pub fn SessionManager.cursor_key_mode(m: SessionManager) -> port.term_core.input.KeyMode {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.cursor_key_mode()
+        }
+    }
+    port.term_core.input.KEY_MODE_NORMAL
+}
+
+pub fn SessionManager.default_style(m: SessionManager) -> port.term_core.frame.Style {
+    port.term_core.frame.Style.plain()
+}
+
+pub fn SessionManager.active_id(m: SessionManager) -> u64 {
+    m.active_id
+}
+
+pub fn SessionManager.active_index(m: SessionManager) -> u64 {
+    m.active_id
+}
+
+pub fn SessionManager.len(m: SessionManager) -> u64 {
+    m.entries.len()
+}
+
+pub fn SessionManager.is_empty(m: SessionManager) -> bool {
+    m.entries.len() == 0
+}
+
+pub fn SessionManager.select(mut m: SessionManager, id: u64) -> bool {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == id {
+            m.active_id = id
+            return true
+        }
+    }
+    false
+}
+
+pub fn SessionManager.close(mut m: SessionManager, id: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    if m.entries.len() <= 1 {
+        return false
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return false
+    }
+    let removed = try { std.Vec.remove(mut m.entries, idx)? } catch { _ => return false }
+    let _ = removed.session.close()
+    if m.active_id == id && m.entries.len() > 0 {
+        m.active_id = m.entries[0].id
+    }
+    true
+}
+
+/// Close every live session and consume the manager.
+pub fn SessionManager.close_all(move m: SessionManager) needs { pty.PtySys, std.os.Libc } {
+    let entries = m.entries
+    for entry in move entries {
+        let _ = entry.session.close()
+    }
+}
+
+pub fn SessionManager.pump(
+    mut m: SessionManager,
+) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let active_changed = false
+    for i in 0..m.entries.len() {
+        let changed = m.entries[i].session.pump()
+        if m.entries[i].id == m.active_id && changed {
+            active_changed = true
+        }
+    }
+    active_changed
+}
+
+pub fn SessionManager.resize(
+    mut m: SessionManager,
+    size: GridSize,
+) needs { pty.PtySys } fails { std.sys.IoError } {
+    m.size = size
+    for i in 0..m.entries.len() {
+        m.entries[i].session.resize(size)?
+    }
+}
+
+/// Alias returning unit with fails row matching Session.resize.
+pub fn SessionManager.resize_all(
+    mut m: SessionManager,
+    size: GridSize,
+) needs { pty.PtySys } fails { std.sys.IoError } {
+    m.size = size
+    for i in 0..m.entries.len() {
+        m.entries[i].session.resize(size)?
+    }
+}
+
+pub fn SessionManager.frame(
+    mut m: SessionManager,
+) -> port.term_core.frame.Frame needs { std.sys.Fs } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.frame()
+        }
+    }
+    port.term_core.frame.build(port.term_core.frame.GridSnapshot { rows: m.size.rows, columns: m.size.columns })
+}
+
+pub fn SessionManager.write(
+    mut m: SessionManager,
+    bytes: [u8],
+) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.write(bytes)?
+            return
+        }
+    }
+}
+
+/// Paste text into the active session, honoring bracketed paste mode.
+pub fn SessionManager.paste(
+    mut m: SessionManager,
+    text: str,
+) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.paste(text)?
+            return
+        }
+    }
+}
+
+/// Scroll the active session's viewport by `delta_lines` (positive = up into history).
+pub fn SessionManager.scroll(mut m: SessionManager, delta_lines: i64) -> bool {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.scroll(delta_lines)
+            return true
+        }
+    }
+    false
+}
+
+/// Forward a mouse wheel to the active session (wheel report or local scroll).
+pub fn SessionManager.wheel(
+    mut m: SessionManager,
+    lines: i64,
+    cell: port.term_core.session_selection.CellPos,
+    shift_held: bool,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.wheel(lines, cell, shift_held)
+        }
+    }
+    false
+}
+
+/// Anchor a selection in the active session at viewport cell `pos`.
+pub fn SessionManager.select_start(
+    mut m: SessionManager,
+    pos: port.term_core.session_selection.CellPos,
+) {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.select_start(pos)
+            return
+        }
+    }
+}
+
+/// Extend the active session's selection to viewport cell `pos`.
+pub fn SessionManager.select_update(
+    mut m: SessionManager,
+    pos: port.term_core.session_selection.CellPos,
+) {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.select_update(pos)
+            return
+        }
+    }
+}
+
+/// Clear the active session's selection.
+pub fn SessionManager.clear_selection(mut m: SessionManager) {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            m.entries[i].session.clear_selection()
+            return
+        }
+    }
+}
+
+/// Selected text of the active session.
+pub fn SessionManager.selected_text(m: SessionManager) -> str {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.selected_text()
+        }
+    }
+    ""
+}

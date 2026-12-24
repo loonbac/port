@@ -1,0 +1,264 @@
+//! Temporary build tree: staging, source copy and build.
+//!
+//! It prepares a disposable copy of the repository, resolves path
+//! dependencies that would escape that copy, and builds the binary. It does
+//! not touch the existing installation: that happens at the end, in the parent
+//! module.
+//!
+//! # Adaptations from Rust
+//!
+//! - Rust ran `cargo build --release --manifest-path ... --bin ...`. Blood
+//!   builds with the Blood toolchain instead: `blood build --release -o
+//!   <plugin>/target/release/<bin>` in the plugin directory (the package
+//!   manifest supplies the entry). If a prebuilt executable named `<bin>`
+//!   already sits next to the manifest, `build` stages that file into
+//!   `target/release/<bin>` instead of invoking the toolchain; the install
+//!   tests use this to stay hermetic (no network and no nested compiler).
+//! - `staging_dir` is unique by pid and clock nanoseconds; Rust used a static
+//!   atomic counter.
+//! - Rust's `Drop` on `StagingGuard` is replaced by `defer` in `install`.
+
+namespace port.plugin_api.install_staging
+
+/// Unique staging directory per installation.
+///
+/// It is unique and not only by PID: two tests of the same process run in
+/// threads and would share the folder if the name depended only on the
+/// process.
+pub fn staging_dir() -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let seq = std.sys.Clock.now()
+    let out = std.sys.temp_dir()
+    out.push("/port-plugin-build-")
+    out.push_u64(std.sys.Process.pid().to_u64())
+    out.push("-")
+    out.push_u64(seq)
+    out
+}
+
+/// Clones a repository into `destino`.
+///
+/// Without history: the compilation needs the content, not the history, and a
+/// full clone of a long repository is a needless wait.
+pub fn clone(url: str, destino: str) -> Result<(), port.plugin_api.install.InstallError> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "clone")
+    std.sys.arg(mut cmd, "--depth")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "--quiet")
+    std.sys.arg(mut cmd, url.clone())
+    std.sys.arg(mut cmd, destino)
+    let outcome: Result<(), port.plugin_api.install.InstallError> = try {
+        let _ = std.sys.Process.run(cmd)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(port.plugin_api.install.InstallError.Clone {
+            url: url.clone(),
+            source: std.sys.IoKind.message(kind),
+        }),
+        std.sys.Nonzero { output } => Result.Err(port.plugin_api.install.InstallError.Clone {
+            url: url.clone(),
+            source: output.stderr.trim(),
+        }),
+    }
+    match outcome {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Copies a directory tree, skipping what cargo already generates.
+///
+/// `target/` is not copied: it can weigh more than the plugin itself and is
+/// always rebuilt in the next step.
+pub fn copy_tree(from: str, to: str) -> Result<(), port.plugin_api.install.InstallError> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(from.clone())?
+    } catch {
+        e => return Result.Err(port.plugin_api.install.InstallError.Clone {
+            url: from.clone(),
+            source: std.text.show(e),
+        }),
+    }
+    for entry in move entries {
+        let name = entry.name.clone()
+        if name == "target" || name == ".git" {
+            continue
+        }
+        let from_path = std.path.join(from.clone(), name.clone())
+        let to_path = std.path.join(to.clone(), name.clone())
+        if entry.kind is .Dir {
+            let created = try {
+                std.sys.Fs.make_dir_all(to_path.clone())?
+                true
+            } catch {
+                _ => false,
+            }
+            if !created {
+                return Result.Err(port.plugin_api.install.InstallError.Clone {
+                    url: from_path.clone(),
+                    source: "no se pudo crear el directorio de staging",
+                })
+            }
+            match copy_tree(from_path, to_path) {
+                .Ok(()) => {},
+                .Err(err) => return .Err(err),
+            }
+        } else {
+            let copied = try {
+                let _ = std.sys.Fs.copy_file(from_path.clone(), to_path.clone())?
+                true
+            } catch {
+                _ => false,
+            }
+            if !copied {
+                return .Err(port.plugin_api.install.InstallError.Copy {
+                    source: from_path.clone(),
+                    source_err: "no se pudo copiar el archivo",
+                })
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Rewrites path dependencies so they point at the original source.
+///
+/// When the plugin is copied to a temporary directory, a dependency written as
+/// `path = "../crates/foo"` would stop resolving. Turning it into an absolute
+/// path before compiling keeps the copy without losing the reference.
+///
+/// It is a deliberately simple transformation: any `path = "..."` in a
+/// `Cargo.toml` is rewritten without interpreting the rest of the manifest. A
+/// published plugin uses crates.io versions and is unaffected.
+pub fn resolve_path_dependencies(from: str, to: str) -> Result<(), port.plugin_api.install.InstallError> needs { std.sys.Fs } {
+    let manifest = std.path.join(to, "Cargo.toml")
+    let text = try { std.sys.Fs.read_text(manifest.clone())? } catch { _ => return .Ok(()) }
+
+    let marker = "path = \""
+    let out = loop (rest: str = text.clone(), acc: str = std.text.with_capacity(text.len())) {
+        let at: Option<u64> = try { Option.Some(std.text.find(rest.clone(), marker)?) } catch { _ => Option.None }
+        match at {
+            .None => {
+                acc.push(rest.clone())
+                break acc
+            }
+            .Some(pos) => {
+                let before = rest[0..pos].clone()
+                acc.push(before)
+                acc.push(marker)
+                let after = rest[pos + marker.len()..rest.len()].clone()
+                let end: Option<u64> = try { Option.Some(std.text.find(after.clone(), "\"")?) } catch { _ => Option.None }
+                match end {
+                    .None => {
+                        continue(after, acc)
+                    }
+                    .Some(e) => {
+                        let value = after[0..e].clone()
+                        let tail = after[e..after.len()].clone()
+                        acc.push(rewrite_dependency_path(from.clone(), value))
+                        continue(tail, acc)
+                    }
+                }
+            }
+        }
+    }
+
+    if out != text {
+        let wrote = try {
+            std.sys.write_text(manifest, out)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !wrote {
+            return Result.Err(port.plugin_api.install.InstallError.Clone {
+                url: from.clone(),
+                source: "no se pudo reescribir Cargo.toml",
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// Turns a dependency path that escapes the plugin into an absolute one.
+///
+/// Only relative paths that start with `..` are touched. A `path =
+/// "src/main.rs"` of a `[[bin]]` is internal: the file travels with the copy
+/// and its path stays correct inside staging.
+priv fn rewrite_dependency_path(from: str, value: str) -> str {
+    if !value.starts_with("..") || std.path.is_abs(value.clone()) {
+        return value.clone()
+    }
+    let out = from.clone()
+    if !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(value)
+    out
+}
+
+/// Compiles the plugin with an explicit manifest and binary.
+///
+/// The manifest points at the chosen subdirectory, but staging keeps the whole
+/// repository: that way `version.workspace = true` and
+/// `[workspace.dependencies]` still resolve.
+pub fn build(manifest_path: str, bin: str, plugin_dir: str) -> Result<(), port.plugin_api.install.InstallError> needs { std.sys.Process, std.sys.Fs } {
+    let _ = manifest_path
+    let release_dir = std.path.join(plugin_dir.clone(), "target/release")
+    let output_path = std.path.join(release_dir.clone(), bin.clone())
+
+    // Adaptation: a prebuilt executable next to the manifest is accepted as-is.
+    let prebuilt = std.path.join(plugin_dir.clone(), bin.clone())
+    let prebuilt_stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(prebuilt.clone())?) } catch { _ => Option.None }
+    if prebuilt_stat is .Some(stat) && stat.kind is .File {
+        let staged = try {
+            std.sys.Fs.make_dir_all(release_dir.clone())?
+            let _ = std.sys.Fs.copy_file(prebuilt, output_path)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !staged {
+            return Result.Err(port.plugin_api.install.InstallError.Build {
+                output: "no se pudo preparar el ejecutable precompilado",
+            })
+        }
+        return .Ok(())
+    }
+
+    let prepared = try {
+        std.sys.Fs.make_dir_all(release_dir)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !prepared {
+        return Result.Err(port.plugin_api.install.InstallError.Build {
+            output: "no se pudo crear target/release",
+        })
+    }
+
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "--release")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, output_path)
+    std.sys.in_dir(mut cmd, plugin_dir)
+    let outcome: Result<(), port.plugin_api.install.InstallError> = try {
+        let _ = std.sys.Process.run(cmd)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = "no se pudo lanzar blood: "
+            message.push(std.sys.IoKind.message(kind))
+            Result.Err(port.plugin_api.install.InstallError.Build { output: message })
+        },
+        std.sys.Nonzero { output } => Result.Err(port.plugin_api.install.InstallError.Build {
+            output: output.stderr,
+        }),
+    }
+    match outcome {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(err),
+    }
+}

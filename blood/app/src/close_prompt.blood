@@ -1,0 +1,38 @@
+//! Close-confirmation state.
+//!
+//! Pure state ported from `crates/port-app/src/view/close_prompt.rs`.
+//! The GPUI modal rendering (`render_close_prompt`) and window actions
+//! (`accept_close`/`decline_close` that call `Window::refresh/remove_window`)
+//! are deferred to the T6 UI slice (GPUI-dependent).
+
+namespace port.app.close_prompt
+
+/// State of the close-confirmation dialog.
+pub struct ClosePromptState {
+    pub open: bool
+    pub programs: Vec<str>
+    /// Focused button: 0 = "No, keep running", 1 = "Yes, close".
+    /// Defaults to the safe option so a careless Enter does not kill the terminal.
+    pub selected: u64
+}
+
+pub fn ClosePromptState.new() -> port.app.close_prompt.ClosePromptState {
+    port.app.close_prompt.ClosePromptState {
+        open: false,
+        programs: [],
+        selected: 0,
+    }
+}
+
+/// Marks the dialog as accepted (close confirmed). The UI layer performs the
+/// actual window close.
+pub fn ClosePromptState.accept(mut st: port.app.close_prompt.ClosePromptState) {
+    st.open = false
+    st.selected = 0
+}
+
+/// Dismisses the dialog and returns to the terminal.
+pub fn ClosePromptState.decline(mut st: port.app.close_prompt.ClosePromptState) {
+    st.open = false
+    st.selected = 0
+}

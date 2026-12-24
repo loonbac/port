@@ -1,0 +1,278 @@
+//! Contract: hook invocation — appearance, input, layout data and session
+//! requests.
+//!
+//! Ported from `crates/plugin-api/tests/registry_contract/hooks.rs`
+//! (14 tests). `layout_hook_collects_slot_elements` is adapted: the GPUI
+//! `AnyElement` slot collectors are deferred to the T6 UI slice, so the
+//! test pins the numeric layout parts instead (`top_bar_height`,
+//! `left_sidebar_width`, `bottom_bar_height`).
+
+namespace port.plugin_api.registry_hooks_tests
+
+priv fn echo_config(move marker: str) -> port.term_core.pty.PtyConfig {
+    let cfg = port.term_core.pty.PtyConfig {
+        command: "/bin/echo",
+        args: [marker],
+    }
+    cfg
+}
+
+test "a_pending_spawn_request_is_returned_once_and_then_exhausted" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Spawn(
+            port.plugin_api.registry_mocks.MockSpawn { pending: .Some(echo_config("visor")) },
+        ))
+
+        let config = port.plugin_api.registry_hooks.PluginRegistry.take_spawn_session_request(mut registry)
+        let .Some(config) = config else { assert false }
+        assert config.command == "/bin/echo"
+        assert config.args == ["visor"]
+        // La petición se consume una sola vez.
+        assert port.plugin_api.registry_hooks.PluginRegistry.take_spawn_session_request(mut registry) == .None
+    }
+}
+
+test "a_registry_without_spawn_requests_returns_none" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        // A plugin with a space hook but no pending request.
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Spawn(
+            port.plugin_api.registry_mocks.MockSpawn {},
+        ))
+        // Plugins that do not even implement the space hook.
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.9 },
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Shortcut(
+            port.plugin_api.registry_mocks.MockShortcut {},
+        ))
+
+        // Sin petición pendiente no hay nada que crear.
+        assert port.plugin_api.registry_hooks.PluginRegistry.take_spawn_session_request(mut registry) == .None
+    }
+}
+
+test "a_later_plugin_still_wins_when_an_earlier_one_has_no_request" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Spawn(
+            port.plugin_api.registry_mocks.MockSpawn {},
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Spawn(
+            port.plugin_api.registry_mocks.MockSpawn { pending: .Some(echo_config("segundo")) },
+        ))
+
+        let config = port.plugin_api.registry_hooks.PluginRegistry.take_spawn_session_request(mut registry)
+        let .Some(config) = config else { assert false }
+        assert config.args == ["segundo"]
+    }
+}
+
+test "appearance_hook_calculates_effective_opacity_and_tint" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.85 },
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Tint(
+            port.plugin_api.registry_mocks.MockTint {},
+        ))
+
+        assert port.plugin_api.registry.PluginRegistry.len(registry) == 2
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 0.85
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_background(
+            mut registry,
+            port.term_core.frame.Rgb.new(0u8, 0u8, 0u8),
+        ) == port.term_core.frame.Rgb.new(20u8, 30u8, 40u8)
+    }
+}
+
+test "appearance_hook_configures_custom_font" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Font(
+            port.plugin_api.registry_mocks.MockFont { family: "JetBrainsMono Nerd Font Mono", size: 15.0 },
+        ))
+
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut registry, "Fira Code") == "JetBrainsMono Nerd Font Mono"
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut registry, 14.0) == 15.0
+        let fallbacks = port.plugin_api.registry_hooks.PluginRegistry.effective_font_fallbacks(mut registry)
+        assert fallbacks == ["Custom Fallback"]
+    }
+}
+
+test "appearance_hook_takes_minimum_opacity_when_multiple_present" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.90 },
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.75 },
+        ))
+
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 0.75
+    }
+}
+
+test "input_hook_can_consume_or_pass_keys" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Shortcut(
+            port.plugin_api.registry_mocks.MockShortcut {},
+        ))
+
+        // Ctrl+T is consumed.
+        let ctrl_t = port.term_core.input.Key.with_ctrl(port.term_core.input.Key.new("t"))
+        assert port.plugin_api.registry_hooks.PluginRegistry.dispatch_key(mut registry, ctrl_t) == port.plugin_api.hooks.KeyAction.Consume
+
+        // With the plugin disabled, the key goes to the PTY.
+        assert port.plugin_api.registry.PluginRegistry.set_enabled(mut registry, "shortcut", false)
+        let ctrl_t = port.term_core.input.Key.with_ctrl(port.term_core.input.Key.new("t"))
+        assert port.plugin_api.registry_hooks.PluginRegistry.dispatch_key(mut registry, ctrl_t) == port.plugin_api.hooks.KeyAction.Pass
+
+        // Any other key passes.
+        let plain_a = port.term_core.input.Key.new("a")
+        assert port.plugin_api.registry_hooks.PluginRegistry.dispatch_key(mut registry, plain_a) == port.plugin_api.hooks.KeyAction.Pass
+    }
+}
+
+test "layout_hook_collects_slot_elements" {
+    provide { std.sys.Host } {
+        // Adapted: Rust collected AnyElement slots; the numeric parts are
+        // what the data hooks carry until the T6 UI slice.
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Layout(
+            port.plugin_api.registry_mocks.MockLayout {},
+        ))
+
+        assert port.plugin_api.registry_hooks.PluginRegistry.top_bar_height(mut registry) == 100.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.left_sidebar_width(mut registry) == 200.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.bottom_bar_height(mut registry) == 0.0
+    }
+}
+
+test "active_session_id_returns_none_when_no_plugin_provides_space_hook" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.8 },
+        ))
+        // Sin plugin de espacios debe devolver None.
+        assert port.plugin_api.registry_hooks.PluginRegistry.active_session_id(mut registry) == .None
+    }
+}
+
+test "active_session_id_returns_some_when_healthy_space_plugin_answers" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Space(
+            port.plugin_api.registry_mocks.MockSpace { session_id: 42 },
+        ))
+        // Un plugin de espacios sano debe devolver su sesión.
+        assert port.plugin_api.registry_hooks.PluginRegistry.active_session_id(mut registry) == .Some(42)
+    }
+}
+
+test "host_preserves_active_session_when_registry_returns_none" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let session_mgr = port.term_core.session.SessionManager.new(
+            port.term_core.pty.PtyConfig.default(),
+            port.term_core.session.GridSize.new(80, 24),
+        )?
+        defer port.term_core.session.SessionManager.close_all(session_mgr)
+        let s1 = session_mgr.spawn_session()?
+        assert session_mgr.select(s1)
+        assert session_mgr.active_index() == 1
+
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let target = port.plugin_api.registry_hooks.PluginRegistry.active_session_id(mut registry)
+        // Un registro sin plugins debe devolver None.
+        assert target == .None
+
+        // Decisión de host (`view/mod.rs`): cuando `active_session_id()`
+        // devuelve `None`, el host omite `session_mgr.select(...)`,
+        // preservando la sesión activa en pantalla en lugar de saltar a la
+        // sesión 0.
+        if target is .Some(target_session) {
+            let _ = session_mgr.select(target_session)
+        }
+
+        // La sesión activa en pantalla debe mantenerse en 1 y no saltar a la
+        // sesión 0.
+        assert session_mgr.active_index() == 1
+    }
+}
+
+/// A minimal frame for the delivery test, with no real grid.
+priv fn cuadro_de(columnas: u64) -> port.term_core.frame.Frame {
+    port.term_core.frame.Frame {
+        rows: [],
+        columns: columnas,
+        cursor: .None,
+        cursor_run: .None,
+        display_offset: 0,
+        images: [],
+        debug: port.term_core.overlay.State {},
+    }
+}
+
+/// La rejilla se entrega a quien la pidió, y los pedidos no se repiten.
+test "la_rejilla_llega_a_quien_la_pidio" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Session(
+            port.plugin_api.registry_mocks.MockSession { watched: [7] },
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Session(
+            port.plugin_api.registry_mocks.MockSession { watched: [7] },
+        ))
+
+        // Dos plugins que piden la misma sesión no la repiten.
+        assert port.plugin_api.registry_hooks.PluginRegistry.watched_sessions(mut registry) == [7]
+
+        port.plugin_api.registry_hooks.PluginRegistry.update_session_frame(mut registry, 7, cuadro_de(120))
+
+        // The receipts are read back through the plugins' session_env echo:
+        // (7, 120) arrived at BOTH watchers (Rust checked the first one's
+        // shared vec; here the registry aggregates both plugins' receipts).
+        assert port.plugin_api.registry_hooks.PluginRegistry.session_env(mut registry) == [("7", "120"), ("7", "120")]
+    }
+}
+
+/// Una sesión que nadie pidió no se le entrega a nadie.
+test "una_sesion_no_pedida_no_se_entrega" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Session(
+            port.plugin_api.registry_mocks.MockSession { watched: [7] },
+        ))
+
+        port.plugin_api.registry_hooks.PluginRegistry.update_session_frame(mut registry, 99, cuadro_de(80))
+
+        // Recibió una rejilla que no pidió: nothing arrived.
+        assert port.plugin_api.registry_hooks.PluginRegistry.session_env(mut registry) == []
+    }
+}
+
+/// La entrada y la redimensión se drenan una sola vez.
+test "la_entrada_se_drena_una_vez" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Session(
+            port.plugin_api.registry_mocks.MockSession {
+                watched: [],
+                entrada: [(7, [108u8, 115u8, 10u8])],
+                redimension: [(7, port.term_core.session.GridSize.new(100, 30))],
+            },
+        ))
+
+        assert port.plugin_api.registry_hooks.PluginRegistry.take_session_input(mut registry) == [(7, [108u8, 115u8, 10u8])]
+        // La entrada se entregó dos veces.
+        assert port.plugin_api.registry_hooks.PluginRegistry.take_session_input(mut registry).is_empty()
+        assert port.plugin_api.registry_hooks.PluginRegistry.take_session_resize(mut registry) == [(7, port.term_core.session.GridSize.new(100, 30))]
+        // La redimensión se entregó dos veces.
+        assert port.plugin_api.registry_hooks.PluginRegistry.take_session_resize(mut registry).is_empty()
+    }
+}

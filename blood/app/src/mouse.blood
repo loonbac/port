@@ -1,0 +1,89 @@
+//! Mouse and selection helpers: pure logic ported from
+//! `crates/port-app/src/view/mouse.rs`.
+//!
+//! The GPUI event wiring (`cell_at_pointer`, `finish_drag`, button/modifier
+//! translation from gpui types) is deferred to the T6 UI slice because it
+//! depends on GPUI event types that have no Blood equivalent in this port.
+
+namespace port.app.mouse
+
+/// Selection kind chosen by click count.
+@derive(Eq, Copy)
+pub enum SelectionPick {
+    Simple
+    Word
+    Line
+}
+
+/// How many lines a wheel delta moves.
+///
+/// `lines_y` is the vertical delta already in lines (gpui `Lines`), or a
+/// pixel delta converted by the caller. Horizontal component is ignored by
+/// the caller. A non-zero delta never becomes zero.
+pub fn wheel_lines_from_lines(lines_y: f32) -> i64 {
+    let rounded = lines_y.round()
+    if rounded != 0.0 {
+        return rounded.to_i64()
+    }
+    if lines_y > 0.0 {
+        return 1
+    }
+    if lines_y < 0.0 {
+        return -1
+    }
+    0
+}
+
+/// Pixel delta converted to lines using the line height.
+pub fn wheel_lines_from_pixels(pixels_y: f32, line_height: f32) -> i64 {
+    if line_height <= 0.0 {
+        return 0
+    }
+    wheel_lines_from_lines(pixels_y / line_height)
+}
+
+/// Maps click count to selection kind, respecting the session mouse policy.
+pub fn selection_kind_for_click_count(
+    click_count: u64,
+    policy: port.term_core.session_mouse.MousePolicy,
+) -> port.app.mouse.SelectionPick {
+    if click_count == 2 && policy.word_on_double_click {
+        return SelectionPick.Word
+    }
+    if click_count == 3 && policy.line_on_triple_click {
+        return SelectionPick.Line
+    }
+    SelectionPick.Simple
+}
+
+/// True if releasing a drag should copy the selection.
+pub fn should_copy_on_select(policy: port.term_core.session_mouse.MousePolicy, has_selection: bool) -> bool {
+    policy.copy_on_select && has_selection
+}
+
+/// Cell (1-based) under the pointer, for SGR mouse reporting.
+///
+/// The pointer is in window coordinates and `origin` is the grid area
+/// corner with padding already subtracted. Outside the grid it clamps to the
+/// first cell, as the report requires.
+pub fn cell_under_pointer(
+    pointer_x: f32,
+    pointer_y: f32,
+    origin_x: f32,
+    origin_y: f32,
+    cell_width: f32,
+    cell_height: f32,
+) -> port.term_core.session_selection.CellPos {
+    let column = std.f32.floor((pointer_x - origin_x) / cell_width).to_i32() + 1
+    let row = std.f32.floor((pointer_y - origin_y) / cell_height).to_i32() + 1
+    port.term_core.session_selection.CellPos.new(column, row)
+}
+
+/// True if the gesture should become a local PORT selection.
+///
+/// The program wins when it requested mouse reports and the core forwarded
+/// the press; local selection only starts from a left button the program did
+/// not consume. `button` is "left"|"middle"|"right"|"navigate".
+pub fn starts_local_selection(button: str, consumed_by_program: bool) -> bool {
+    button == "left" && !consumed_by_program
+}

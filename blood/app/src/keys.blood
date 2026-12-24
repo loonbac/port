@@ -1,0 +1,247 @@
+//! Translation of keystrokes into the core's vocabulary.
+//!
+//! It is an adapter: the UI layer names keys in its own vocabulary and the
+//! core names keys the way a terminal understands them. Keeping the
+//! translation here avoids spreading UI names across the view and leaves the
+//! core UI-free. Ported from `crates/port-app/src/keys.rs`.
+//!
+//! # Gap vs the Rust reference
+//!
+//! The Rust `to_core_key` takes a GPUI `Keystroke`/`Modifiers`. The pure
+//! mapping (name normalization, modifier folding, layout-character choice)
+//! is ported here over a local `Keystroke` struct with the same fields;
+//! building it from real GPUI key events is deferred to the T6 UI slice,
+//! together with the rest of the GPUI glue.
+
+namespace port.app.keys
+
+/// Editing action PORT resolves before sending bytes to the PTY.
+@derive(Eq, Copy)
+pub enum EditAction {
+    /// Copy the active selection to the clipboard.
+    Copy
+    /// Paste the clipboard into the active program.
+    Paste
+}
+
+/// The UI-shaped key event the pure mapping consumes.
+///
+/// Mirrors the GPUI `Keystroke` fields the port uses: the platform key name,
+/// the character the layout produced (if any) and the modifier state.
+pub struct Keystroke {
+    pub key: str
+    pub key_char: Option<str> = .None
+    pub control: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+}
+
+priv struct ShortcutMods {
+    ctrl: bool = false
+    alt: bool = false
+    shift: bool = false
+}
+
+/// ASCII-case-insensitive equality for key names.
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 'A' && x <= 'Z' { x + 32u8 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32u8 } else { y }
+        if lx != ly { return false }
+        i += 1
+    }
+    true
+}
+
+/// Recognizes `Ctrl+Shift+C` and `Ctrl+Shift+V` as PORT's copy and paste.
+///
+/// Requires `Ctrl` and `Shift` at once and no `Alt`, so bare `Ctrl+C` and
+/// `Ctrl+V` still reach the program intact: the former is the interrupt
+/// signal and the latter the shell's literal paste. Returns `.None` for any
+/// other key or modifier combination.
+pub fn edit_action(key: port.term_core.input.Key) -> Option<port.app.keys.EditAction> {
+    if !key.ctrl || !key.shift || key.alt {
+        return .None
+    }
+    if eq_ignore_ascii_case(key.key, "c") {
+        return .Some(EditAction.Copy)
+    }
+    if eq_ignore_ascii_case(key.key, "v") {
+        return .Some(EditAction.Paste)
+    }
+    .None
+}
+
+/// Checks whether a key press matches a shortcut string (e.g. "ctrl+shift+l").
+pub fn matches_shortcut(key: port.term_core.input.Key, pattern: str) -> bool {
+    let parts = std.text.split(pattern, "+")
+    if parts.is_empty() {
+        return false
+    }
+    let mods = ShortcutMods { ctrl: false, alt: false, shift: false }
+    let target = ""
+    let n = parts.len()
+    let i: u64 = 0
+    while i < n {
+        let part = parts.get(i) ?? ""
+        let lowered = ascii_lower(std.text.trim(part))
+        if i == n - 1 {
+            target = lowered
+        } else {
+            if lowered == "ctrl" || lowered == "control" {
+                mods.ctrl = true
+            } else if lowered == "alt" {
+                mods.alt = true
+            } else if lowered == "shift" {
+                mods.shift = true
+            } else {
+                return false
+            }
+        }
+        i += 1
+    }
+
+    if key.ctrl != mods.ctrl || key.alt != mods.alt || key.shift != mods.shift {
+        return false
+    }
+
+    let k_lower = ascii_lower(key.key)
+    let target_lower = ascii_lower(target)
+    if k_lower == target_lower {
+        return true
+    }
+    if key.text is .Some(text) {
+        if ascii_lower(text) == target_lower {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    try {
+        std.text.from_utf8_slice(out)?
+    } catch {
+        _ => s,
+    }
+}
+
+/// Converts a key press into the key the core understands.
+///
+/// Returns `.None` only when there is nothing to encode (for example,
+/// pressing a modifier key with no character). The arrow-key mode is decided
+/// by the program on the other side, not by the key, so it is not decided
+/// here.
+pub fn to_core_key(keystroke: port.app.keys.Keystroke) -> Option<port.term_core.input.Key> {
+    let name = core_name(keystroke.key)
+    if name.is_empty() {
+        return .None
+    }
+    let key = port.term_core.input.Key.new(name)
+    if keystroke.control {
+        key = key.with_ctrl()
+    }
+    if keystroke.alt {
+        key = key.with_alt()
+    }
+    if keystroke.shift {
+        key = key.with_shift()
+    }
+    // The character the layout put on the key, if any. With Ctrl it is not
+    // needed: the core already builds the control code from the name.
+    if !keystroke.control {
+        let single = std.text.char_count(keystroke.key) == 1
+        if keystroke.key_char is .Some(t) {
+            if !t.is_empty() {
+                key = key.with_text(t)
+            } else if single {
+                key = key.with_text(keystroke.key)
+            }
+        } else if single {
+            key = key.with_text(keystroke.key)
+        }
+    }
+    .Some(key)
+}
+
+/// The key's name in the core's vocabulary.
+priv fn core_name(key: str) -> str {
+    if key == "enter" || key == "return" {
+        return "Enter"
+    }
+    if key == "backspace" {
+        return "Backspace"
+    }
+    if key == "tab" {
+        return "Tab"
+    }
+    if key == "escape" || key == "esc" {
+        return "Escape"
+    }
+    if key == "space" {
+        return " "
+    }
+    if key == "up" || key == "down" || key == "left" || key == "right" || key == "home"
+        || key == "end" || key == "delete" || key == "insert" || key == "pageup" || key == "pagedown" {
+        return capitalize(key.clone())
+    }
+    if is_function_key(key) {
+        return capitalize(key.clone())
+    }
+    // Letters, digits and signs already come as the layout sees them.
+    key.clone()
+}
+
+priv fn is_function_key(key: str) -> bool {
+    let number = try {
+        std.text.strip_prefix(key, "f")?
+    } catch {
+        _ => return false,
+    }
+    if number.is_empty() {
+        return false
+    }
+    let value = parse_u8(number)
+    let .Some(v) = value else { return false }
+    v >= 1 && v <= 12
+}
+
+/// `u8::from_str` shape: digits only (no sign), no value past 255.
+priv fn parse_u8(s: str) -> Option<u8> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 255 { return .None }
+    }
+    .Some(std.u64.to_u8(acc))
+}
+
+priv fn capitalize(key: str) -> str {
+    let out = std.text.with_capacity(key.len)
+    let first = true
+    for c in std.text.chars(key) {
+        if first {
+            std.text.push_char(mut out, std.text.upper_char(c))
+            first = false
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}

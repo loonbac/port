@@ -1,0 +1,345 @@
+//! Host of external plugins: installation and on-disk state.
+//!
+//! This is what an installed plugin is outside its process: the manifest
+//! describing it, its executable, its data directory and the operations
+//! listing, saving and removing them. The live process — start-up, the
+//! stdio protocol and shutdown — lives in `host_process.blood`.
+
+namespace port.plugin_api.host
+
+/// Root data directory of the installed plugins.
+pub fn plugins_dir() -> str needs { std.sys.Env } {
+    let direct: Option<str> = try {
+        .Some(std.os.env("PORT_PLUGIN_DIR")?)
+    } catch {
+        _ => .None,
+    }
+    match direct {
+        .Some(dir) => return dir,
+        .None => {},
+    }
+    let xdg: Option<str> = try {
+        .Some(std.os.env("XDG_DATA_HOME")?)
+    } catch {
+        _ => .None,
+    }
+    let base = match xdg {
+        .Some(home) => {
+            if home.trim().is_empty() {
+                fallback_base()
+            } else {
+                home
+            }
+        }
+        .None => fallback_base(),
+    }
+    let out = base
+    out.push("/port/plugins")
+    out
+}
+
+/// `HOME/.local/share`, or `.` when HOME is unset (Rust's fallback).
+priv fn fallback_base() -> str needs { std.sys.Env } {
+    let home: Option<str> = try {
+        .Some(std.os.env("HOME")?)
+    } catch {
+        _ => .None,
+    }
+    let base = match home {
+        .Some(h) => h,
+        .None => ".".clone(),
+    }
+    let out = base
+    out.push("/.local/share")
+    out
+}
+
+/// Failures an external plugin can produce.
+///
+/// All are recoverable on purpose: whoever receives them decides whether the
+/// plugin is shut down or ignored, and in neither case does the terminal go
+/// down.
+pub enum PluginError {
+    Spawn { executable: str, source: str }
+    NoStdin { id: str }
+    NoStdout { id: str }
+    Thread { id: str, source: str }
+    Closed { id: str }
+    Timeout { id: str }
+    Poisoned { id: str }
+    Protocol { message: str }
+}
+
+/// Readable line of an error, like Rust's `Display`.
+pub fn PluginError.message(e: PluginError) -> str {
+    match e {
+        .Spawn { executable, source } => {
+            let out = "no se pudo lanzar "
+            out.push(executable)
+            out.push(": ")
+            out.push(source)
+            out
+        }
+        .NoStdin { id } => {
+            let out = "el plugin "
+            out.push(id)
+            out.push(" no expone stdin")
+            out
+        }
+        .NoStdout { id } => {
+            let out = "el plugin "
+            out.push(id)
+            out.push(" no expone stdout")
+            out
+        }
+        .Thread { id, source } => {
+            let out = "no se pudo crear el hilo de "
+            out.push(id)
+            out.push(": ")
+            out.push(source)
+            out
+        }
+        .Closed { id } => {
+            let out = "el plugin "
+            out.push(id)
+            out.push(" cerró la conexión")
+            out
+        }
+        .Timeout { id } => {
+            let out = "el plugin "
+            out.push(id)
+            out.push(" no respondió a tiempo")
+            out
+        }
+        .Poisoned { id } => {
+            let out = "estado del plugin "
+            out.push(id)
+            out.push(" corrupto")
+            out
+        }
+        .Protocol { message } => {
+            let out = "error de protocolo: "
+            out.push(message)
+            out
+        }
+    }
+}
+
+/// Installed manifests that the persisted configuration lets start.
+///
+/// A freshly installed plugin with no block counts as enabled; only
+/// `enabled = false` excludes it. PORT's start-up loop uses this to not
+/// raise the plugins the user switched off.
+pub fn enabled_manifests(move manifests: Vec<port.plugin_sdk.protocol.PluginManifest>, configs: Map<str, port.plugin_api.config.PluginConfig>) -> Vec<port.plugin_sdk.protocol.PluginManifest> {
+    let out: Vec<port.plugin_sdk.protocol.PluginManifest> = []
+    let out = loop (src: Vec<port.plugin_sdk.protocol.PluginManifest> = manifests, acc: Vec<port.plugin_sdk.protocol.PluginManifest> = out) {
+        if src.is_empty() {
+            break acc
+        }
+        let m = try { std.Vec.remove(mut src, 0)? } catch { _ => break acc }
+        if port.plugin_api.config.ConfigFile.is_enabled(configs, m.id.clone()) {
+            acc.push(m)
+        }
+        continue(src, acc)
+    }
+    out
+}
+
+/// Reads the installed manifests without starting anything.
+///
+/// It exists so `port plugin list` and the interface manager stay fast:
+/// enumerating cannot cost a process launch.
+pub fn installed() -> Vec<port.plugin_sdk.protocol.PluginManifest> needs { std.sys.Env, std.sys.Fs } {
+    installed_in(plugins_dir())
+}
+
+/// Like `installed`, but over a concrete directory.
+///
+/// It exists so tests can use their own directory without touching
+/// `PORT_PLUGIN_DIR`, which is global and is trampled between tests.
+pub fn installed_in(dir: str) -> Vec<port.plugin_sdk.protocol.PluginManifest> needs { std.sys.Fs } {
+    let manifests: Vec<port.plugin_sdk.protocol.PluginManifest> = []
+    let entries = try { std.fs_ops.walk_dir(dir)? } catch { _ => return manifests }
+    for entry in move entries {
+        if entry.is_dir {
+            continue
+        }
+        if entry.depth != 1 {
+            continue
+        }
+        // Only the `<id>.json` manifests of this directory's children.
+        if !std.text.contains(entry.path.clone(), ".json") {
+            continue
+        }
+        let text = try { std.sys.Fs.read_text(entry.path.clone())? } catch { _ => continue }
+        match port.plugin_sdk.protocol.decode_manifest(text) {
+            .Some(m) => manifests.push(m),
+            .None => {},
+        }
+    }
+    std.Vec.sort_by(mut manifests, { a, b => std.Ord.cmp(a.id.clone(), b.id.clone()) })
+    manifests
+}
+
+/// Saves a manifest next to the plugin's executable.
+pub fn write_manifest(manifest: port.plugin_sdk.protocol.PluginManifest) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    write_manifest_in(plugins_dir(), manifest)?
+}
+
+/// Like `write_manifest`, over a concrete directory.
+pub fn write_manifest_in(dir: str, manifest: port.plugin_sdk.protocol.PluginManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_dir(dir)?
+    let path = dir.clone()
+    path.push("/")
+    path.push(manifest.id.clone())
+    path.push(".json")
+    let text = port.plugin_sdk.protocol.encode_manifest(manifest)
+    let out = text
+    out.push("\n")
+    std.sys.write_text(path, out)?
+}
+
+/// Removes the executable and the manifest of a plugin.
+pub fn uninstall(id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    uninstall_from(plugins_dir(), id)
+}
+
+/// Like `uninstall`, over a concrete directory.
+pub fn uninstall_from(dir: str, id: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let manifests = installed_in(dir)
+    let found: Option<port.plugin_sdk.protocol.PluginManifest> = loop (i: u64 = 0, acc: Option<port.plugin_sdk.protocol.PluginManifest> = .None) {
+        if i >= manifests.len() {
+            break .None
+        }
+        if manifests[i].id == id {
+            break .Some(manifests[i].clone())
+        }
+        continue(i + 1, acc)
+    }
+    let .Some(manifest) = found else {
+        return false
+    }
+    let _ = try { std.os.unlink(manifest.executable.clone())? } catch { _ => {} }
+    let json_path = dir.clone()
+    json_path.push("/")
+    json_path.push(id.clone())
+    json_path.push(".json")
+    let _ = try { std.os.unlink(json_path)? } catch { _ => {} }
+    true
+}
+
+/// How long the core has been waiting for a plugin, to warn in the
+/// interface. Rust took an `Instant`; here both ends are clock nanoseconds.
+pub fn age(then_ns: u64, now_ns: u64) -> u64 {
+    if now_ns <= then_ns {
+        return 0
+    }
+    now_ns - then_ns
+}
+
+/// Path of an executable inside the plugins directory.
+pub fn executable_path(id: str) -> str needs { std.sys.Env } {
+    let out = plugins_dir()
+    out.push("/")
+    out.push(id)
+    out
+}
+
+/// Leaves the plugins directory ready for writing.
+pub fn ensure_plugins_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = plugins_dir()
+    ensure_dir(dir.clone())?
+    dir
+}
+
+/// Installed executable with that name, if it exists.
+pub fn find_executable(id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = executable_path(id)
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match st {
+        .Some(meta) => {
+            if meta.kind is .File {
+                return .Some(path)
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+/// Writes `text` to `path` with executable mode 0755.
+///
+/// The Rust tests set `Permissions::from_mode(0o755)` on the probe scripts
+/// and spawn them directly; `std.sys.write_text` cannot set the mode, so
+/// this goes through `std.sys.AtomicFile.create` with the mode.
+pub fn write_executable(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let f = try { std.sys.AtomicFile.create(path, 493)? } catch { _ => return false }
+    let wrote = try {
+        let _ = f.write_all(text)?
+        true
+    } catch {
+        _ => {
+            f.abort()
+            return false
+        }
+    }
+    let _ = wrote
+    let done = try { f.commit()? } catch { _ => return false }
+    let _ = done
+    true
+}
+
+/// Creates `dir` and every missing parent, like Rust's `create_dir_all`.
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let already: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dir.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match already {
+        .Some(meta) => {
+            if meta.kind is .Dir {
+                return
+            }
+        }
+        .None => {},
+    }
+    // Create each segment in order; segments that already exist are skipped.
+    let segments = std.text.splitn(dir, "/", 4096)
+    let init: str = match std.text.starts_with(dir.clone(), "/") {
+        true => "/",
+        false => "",
+    }
+    let walked = loop (i: u64 = 0, acc: str = init) {
+        if i >= segments.len() {
+            break acc
+        }
+        let seg = segments[i]
+        if seg.is_empty() {
+            continue(i + 1, acc)
+        }
+        let next = acc.clone()
+        next.push("/")
+        next.push(seg)
+        let seg_stat: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(next.clone())?)
+        } catch {
+            _ => .None,
+        }
+        match seg_stat {
+            .Some(meta) => {
+                if !(meta.kind is .Dir) {
+                    std.sys.Fs.create_dir(next.clone())?
+                }
+            }
+            .None => std.sys.Fs.create_dir(next.clone())?,
+        }
+        continue(i + 1, next)
+    }
+    let _ = walked
+    return
+}

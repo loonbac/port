@@ -1,0 +1,510 @@
+/// Interactive demo pages for `ui.motion_lab` (OpenCode patterns and core primitives).
+namespace ui.motion_lab
+
+priv fn page_title(p: Page) -> str {
+    match p {
+        .Carry => "Timeline Carry"
+        .Disclosure => "Disclosure"
+        .Sticky => "Sticky Headers"
+        .Segmented => "Segmented Pill"
+        .Presence => "Presence"
+        .Flow => "Flow vs Paint"
+        .Stream => "Rate & Stream"
+    }
+}
+
+priv fn page_subtitle(p: Page) -> str {
+    match p {
+        .Carry => "Scroll to see bubbles blur beneath the floating glass composer. New rows rise from below."
+        .Disclosure => "Collapsible rows pairing REFLOW height springs with solid surfaces and smooth text fades."
+        .Sticky => "Real fractional scrolling under a frosted sticky header with soft shadow and push-out."
+        .Segmented => "Asymmetric LEAD and TRAIL springs stretch the selection pill toward its target."
+        .Presence => "Compare Scale + Fade, Pop Layout, and Slide exit transitions with mid-flight reversal."
+        .Flow => "Compare layout-pushing Flow against GPU-only Paint overlays and snap_over guards."
+        .Stream => "Monotonic Rate sweeps reveal streaming text at constant speed with a feathered edge."
+    }
+}
+
+priv fn draw_page(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui.View<Msg>) {
+    match s.page {
+        .Carry => draw_carry(s, now, pal, sec_st, mut v)
+        .Disclosure => draw_disclosure(s, now, pal, sec_st, mut v)
+        .Sticky => draw_sticky(s, now, pal, sec_st, mut v)
+        .Segmented => draw_segmented(s, now, pal, sec_st, mut v)
+        .Presence => draw_presence(s, now, pal, sec_st, mut v)
+        .Flow => draw_flow(s, now, pal, sec_st, mut v)
+        .Stream => draw_stream(s, now, pal, sec_st, mut v)
+    }
+}
+
+priv fn draw_carry(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let cp = s.carry.sample(now)
+    let st_shell = stage_shell(mut v, 0.0)
+    let rim = ui.GlassRim { width: 0.75, glow_spread: 8.0, glow: 0.07, sheen: 0.85, corner: 0.3, wash: 0.04 }
+    let u_txt = txt_st(mut v, c_ink(), 12.5, ui.FACE_REGULAR)
+    let a_txt = txt_st(mut v, c_sec(), 12.0, ui.FACE_REGULAR)
+    let a_sub = txt_st(mut v, c_muted(), 11.0, ui.FACE_REGULAR)
+    let ro_st = txt_st(mut v, c_muted(), 11.0, ui.FACE_TABULAR_MONO)
+    let arrow = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 11.0, tint: .Color { color: c_ink() }, overlay: true }
+    let g_st = group_shell(mut v)
+    let ov_pass = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("stg", ui.Box { style: st_shell, w: .Fill, h: .Fixed(256.0) }) { v =>
+        v.shared("chat-vp")
+        v.col("content", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 14.0, right: 14.0, top: 16.0, bottom: 70.0 } }), w: .Fill, h: .Hug, gap: 8.0 }) { v =>
+            v.shared("chat-content")
+            for i in 0..s.chat.len() {
+                let m = s.chat[i]; let label = s.chat_body[i]
+                let mh: f32 = if m.tall { 56.0 } else { 36.0 }
+                let a = ui.clamp01(m.alpha.sample(now).x)
+                v.row("m${m.num}", ui.Box { w: .Fill, h: .Fixed(mh), justify: if m.user { .End } else { .Start }, align: .Center }) { v =>
+                    v.shared("cm-${m.num}")
+                    if m.user {
+                        v.row("b", ui.Box { style: v.style(ui.Style { bg: .Some(c_accent()), radius: 16.0, opacity: a, pad: ui.Insets.xy(13.0, 0.0) }), w: .Hug, h: .Fixed(32.0), align: .Center }) { v => v.text("t", label, u_txt) }
+                    } else {
+                        v.col("b", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x232325u32, 1.0)), border: .Some(c_line()), border_w: 0.5, radius: 12.0, opacity: a, pad: ui.Insets.xy(12.0, 0.0) }), w: .Hug, max_w: 440.0, h: .Fixed(mh), justify: .Center, gap: 2.0 }) { v =>
+                            v.text("t", label, a_txt)
+                            if m.tall { v.text("s", "Older rows glide up by +64 pt on one REFLOW spring.", a_sub) }
+                        }
+                    }
+                }
+            }
+        }
+        v.col("ov", ui.Box { style: ov_pass, w: .Fill, h: .Fill, gap: 0.0 }) { v =>
+            v.shared("chat-ov")
+            v.rect("tf", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false, gradient: .Some(ui.Gradient { from: c_stage(), to: ui.Color.from_rgb(0x161616u32, 0.0), vertical: true }) }), w: .Fill, h: .Fixed(22.0) })
+            v.spacer("sp", .Fill, .Fill)
+            v.stack("bot", ui.Box { style: ov_pass, w: .Fill, h: .Fixed(58.0) }) { v =>
+                v.rect("bf", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false, gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x161616u32, 0.0), to: ui.Color.from_rgb(0x161616u32, 0.62), vertical: true }) }), w: .Fill, h: .Fill })
+                v.col("cw", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 12.0 } }), w: .Fill, h: .Fill, justify: .End }) { v =>
+                    v.row("cb", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false, frost: 0.92, bg: .Some(ui.Color.from_rgb(0x202024u32, 0.42)), glass: .Pill, glass_rim: .Some(rim), border: .Some(c_line_hi()), border_w: 0.5, radius: 19.0, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.40, pad: ui.Insets { left: 14.0, right: 6.0, top: 5.0, bottom: 5.0 } }), w: .Fill, h: .Fixed(38.0), align: .Center, justify: .SpaceBetween }) { v =>
+                        let fld_st = v.style(ui.Style {
+                            overlay: true
+                            bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
+                            pad: ui.Insets.zero()
+                            color: .Some(if s.draft.len() > 0 { c_ink() } else { ui.Color.from_rgb(0xa1a1a6u32, 0.85) })
+                            font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                            caret_ink: .Some(c_accent_hi())
+                        })
+                        v.field("composer", "Type a message and press Enter…", s.draft, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: fld_st }, |move text| .SetDraft(move text))
+                        v.shared("composer-field")
+                        v.on_key(.Enter, ui.Mods {}, .CarrySend(true))
+                        let sb_st = v.style(ui.Style {
+                            overlay: true
+                            bg: .Some(c_accent()), hover_bg: .Some(c_accent_hi()), pressed_bg: .Some(c_accent_lo())
+                            radius: 13.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
+                        })
+                        v.stack("sb", ui.Box { style: ov_pass, w: .Fixed(26.0), h: .Fixed(26.0) }) { v =>
+                            v.button_box("action", "Send message", .Fill, .Fill, sb_st, .CarrySend(true))
+                            v.row("vis", ui.Box { style: ov_pass, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { v =>
+                                v.decorative()
+                                v.icon("ic", "arrow.up", ui.Size { w: 12.0, h: 12.0 }, arrow)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.text("ro", "carry: ${fmt1(cp.x)} pt  ·  v: ${fmt1(cp.v)} pt/s  ·  scroll: ${fmt1(s.chat_scroll)} pt  ·  active: ${s.carry.is_active(now)}", ro_st)
+    v.text("h1", "Controls", sec_st)
+    v.col("grp", ui.Box { style: g_st, w: .Fill, h: .Hug }) { v =>
+        setting_row(mut v, "r1", "Append messages", "Try Burst 3 at 0.25× to watch velocity-preserving retargeting.") { v =>
+            mac_btn(mut v, "snd", "Send", true, .CarrySend(true))
+            mac_btn(mut v, "rep", "Add Reply", false, .CarrySend(false))
+            mac_btn(mut v, "bst", "Burst 3", false, .CarryBurst)
+            mac_btn(mut v, "rst", "Reset", false, .CarryReset)
+        }
+        hairline_h(mut v, "d1")
+        setting_row(mut v, "r2", "Carry spring", "Offset starts at +row_h and decays to 0 instead of snapping.") { v =>
+            mac_switch(mut v, "sw", "Carry spring", s.carry_on, .ToggleCarry)
+        }
+        hairline_h(mut v, "d2")
+        setting_row(mut v, "r3", "Assistant reply height", "Compare compact single-line and taller two-line appends.") { v =>
+            seg_bar2(mut v, "sg", "Compact", "Tall", if s.carry_tall { 1 } else { 0 }, true, 64.0, .SetCarryTall(false), .SetCarryTall(true))
+        }
+    }
+    v.text("h2", "Code", sec_st)
+    draw_code_card(mut v, [
+        "let c = Curve.resolve(.Spring(REFLOW.enter), pref, .Geometry, .None)",
+        "carry.shift(row_h, c, now, 0.01)",
+        "// composer floats with frost: 0.92 + glass: .Pill on overlay pass",
+        "alpha.retarget(1.0, Curve.resolve(.Spring(SWIFT.enter), pref, .Fade, .None), now)",
+    ], pal)
+}
+
+priv fn draw_disc_item(mut v: ui.View<Msg>, ix: u64, d: DiscRow, now: u64, sym: str, sym_rgb: u32, title: str, meta: str, l1: str, l2: str) {
+    let vis_h = ui.nonneg_f32(d.h.sample(now).x)
+    let txt_a = ui.clamp01(d.alpha.sample(now).x)
+    let t_st = txt_st(mut v, c_ink(), 12.5, ui.FACE_MEDIUM)
+    let m_st = txt_st(mut v, c_muted(), 11.0, ui.FACE_REGULAR)
+    let b_txt = txt_st(mut v, c_sec(), 11.0, ui.FACE_MONO)
+    let chev = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 10.0, tint: .Color { color: c_muted() } }
+    let ic = ui.IconSpec { kind: .Symbol, weight: 1u8, pt_size: 12.5, tint: .Color { color: ui.Color.from_rgb(sym_rgb, 1.0) } }
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(c_hover()), pressed_bg: .Some(c_hover())
+        pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
+    })
+    let hdr_pad = v.style(ui.Style { pad: ui.Insets.xy(14.0, 9.5) })
+    v.stack("dh${ix}", ui.Box { w: .Fill, h: .Hug }) { v =>
+        v.button_box("action", title, .Fill, .Fill, hdr_st, .DiscToggle(ix))
+        v.describe(if d.open { ui.EXPANDED } else { 0u8 }, meta)
+        v.row("vis", ui.Box { style: hdr_pad, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { v =>
+            v.decorative()
+            v.row("l", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { v =>
+                v.icon("cv", if d.open { "chevron.down" } else { "chevron.right" }, ui.Size { w: 11.0, h: 11.0 }, chev)
+                v.icon("ic", sym, ui.Size { w: 14.0, h: 14.0 }, ic)
+                v.text("t", title, t_st)
+            }
+            v.text("m", meta, m_st)
+        }
+    }
+    if vis_h >= 0.05 {
+        // Keep drawer surface 100% solid so collapse never washes brighter against the card; fade only inner text.
+        v.col("db${ix}", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f1f21u32, 1.0)), clip_children: true }), w: .Fill, h: .Fixed(vis_h) }) { v =>
+            v.col("in", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 36.0, right: 14.0, top: 10.0, bottom: 10.0 }, opacity: txt_a }), w: .Fill, h: .Fixed(d.body_h), gap: 5.0 }) { v =>
+                v.text("l1", l1, b_txt); v.text("l2", l2, b_txt)
+            }
+        }
+    }
+}
+
+priv fn draw_disclosure(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let g_st = group_shell(mut v)
+    let cur_ix: u64 = match s.disc_curve { .Reflow => 0, .Swift => 1, .Snap => 2 }
+    let cname = match s.disc_curve { .Reflow => "Pair.from_token(REFLOW)", .Swift => "Pair.from_token(SWIFT)", .Snap => "Pair.both(.Snap)" }
+    v.col("list", ui.Box { style: g_st, w: .Fill, h: .Hug }) { v =>
+        draw_disc_item(mut v, 0, s.disc[0], now, "doc.text", 0x64d2ffu32, "Read pkg/ui/track.blood", "lines 1–80 · 2.8 KB", "pub enum Curve { Inherit, Snap, Spring(Spring), Rate(f32), Clamp { min, max } }", "pub struct Track { priv state: TrackState = .Rest(0.0) }")
+        hairline_h(mut v, "dd0")
+        draw_disc_item(mut v, 1, s.disc[1], now, "checkmark.circle.fill", 0x30d158u32, "Run track_tests", "10 passed · 0 failed", "ok listed=0 picked=10 executed=10 passed=10 failed=0", "0 heap allocations across 64 mid-flight retargets")
+        hairline_h(mut v, "dd1")
+        draw_disc_item(mut v, 2, s.disc[2], now, "magnifyingglass", 0xbf5af2u32, "Search Motion.resolve", "4 callers in pkg/ui", "pkg/ui/track.blood:260   pub fn Motion.resolve(...)", "pkg/ui/track_tests.blood:111   assert m_snap.resolve(...)")
+    }
+    v.text("h1", "Controls", sec_st)
+    v.col("grp", ui.Box { style: g_st, w: .Fill, h: .Hug }) { v =>
+        setting_row(mut v, "r1", "All rows", "Click any row above or toggle all at once.") { v =>
+            mac_btn(mut v, "ea", "Expand All", false, .DiscAll(true))
+            mac_btn(mut v, "ca", "Collapse All", false, .DiscAll(false))
+        }
+        hairline_h(mut v, "d1")
+        setting_row(mut v, "r2", "Height curve", "Surface stays solid and glyphs travel subpixel-smooth while moving.") { v =>
+            seg_bar3(mut v, "sg", "Reflow", "Swift", "Snap", cur_ix, true, 56.0, .SetDiscCurve(.Reflow), .SetDiscCurve(.Swift), .SetDiscCurve(.Snap))
+        }
+    }
+    v.text("h2", "Code", sec_st)
+    draw_code_card(mut v, [
+        "let m = Motion { presence: ${cname} }",
+        "let ch = m.resolve(pref, .Geometry, phase, dst_h - cur_h, .None)",
+        "let ca = Curve.resolve(${if s.disc_curve is .Snap { ".Snap" } else { ".Spring(SWIFT.exit)" }}, pref, .Fade, .None)",
+        "row.h.retarget(dst_h, ch, now, 0.01) // solid drawer clip",
+        "row.alpha.retarget(if open { 1.0 } else { 0.0 }, ca, now)",
+    ], pal)
+}
+
+priv fn draw_sticky_sec(mut v: ui.View<Msg>, prefix: str, title: str, rows: u64) {
+    let r0 = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x19191bu32, 1.0)), pad: ui.Insets.xy(14.0, 0.0) })
+    let r1 = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1d1d20u32, 1.0)), pad: ui.Insets.xy(14.0, 0.0) })
+    let ht = txt_st(mut v, c_ink(), 12.0, ui.FACE_SEMIBOLD)
+    let rt = txt_st(mut v, c_muted(), 11.5, ui.FACE_REGULAR)
+    v.row("${prefix}h", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x262629u32, 1.0)), pad: ui.Insets.xy(14.0, 0.0) }), w: .Fill, h: .Fixed(28.0), align: .Center }) { v => v.text("t", title, ht) }
+    for i in 0..rows {
+        let st = if i % 2 == 0 { r0 } else { r1 }
+        v.row("${prefix}r${i}", ui.Box { style: st, w: .Fill, h: .Fixed(28.0), align: .Center }) { v => v.text("t", "${title} · Item ${i + 1}", rt) }
+    }
+}
+
+priv fn draw_sticky_slider(mut v: ui.View<Msg>, sc: f32, ratio: f32) {
+    let p7 = v.style(ui.Style { pad: ui.Insets { top: 7.0 } })
+    v.stack("sld", ui.Box { w: .Fixed(240.0), h: .Fixed(20.0) }) { v =>
+        v.col("tw", ui.Box { style: p7 }) { v =>
+            v.rect("tr", ui.Box { style: v.style(ui.Style { bg: .Some(c_track()), radius: 3.0 }), h: .Fixed(6.0) })
+        }
+        v.col("fw", ui.Box { style: p7 }) { v =>
+            v.rect("fl", ui.Box { style: v.style(ui.Style { bg: .Some(c_accent()), radius: 3.0 }), w: .Fixed(ratio * 240.0), h: .Fixed(6.0) })
+        }
+        v.col("kw", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: ratio * (240.0 - 16.0), top: 2.0 } }) }) { v =>
+            v.rect("kn", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), radius: 8.0 }), w: .Fixed(16.0), h: .Fixed(16.0) })
+        }
+        v.button_box("hit", "Sticky scroll", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) }), .SnapSticky(sc + 24.0))
+        v.describe_u64(0u8, (ratio * 100.0 + 0.5).to_u64())
+        v.on_drag { ev =>
+            if ev.kind is .Cancel || !(ev.rect.w > 16.0) { return .None }
+            .Some(.SnapSticky(STICKY_MIN + ui.clamp01((ev.x - ev.rect.x - 8.0) / (ev.rect.w - 16.0)) * (STICKY_MAX - STICKY_MIN)))
+        }
+    }
+}
+
+priv fn draw_sticky(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let vp_h: f32 = 196.0; let sc = s.sticky_track.sample(now).x
+    let pa = ui.motion.sticky_clamp(ui.motion.StickyOptions { top_y: 32.0 - sc, bottom_y: 172.0 - sc, header_height: 28.0, fade_distance: 12.0 })
+    let pb = ui.motion.sticky_clamp(ui.motion.StickyOptions { top_y: 172.0 - sc, bottom_y: 312.0 - sc, header_height: 28.0, fade_distance: 12.0 })
+    let pc = ui.motion.sticky_clamp(ui.motion.StickyOptions { top_y: 312.0 - sc, bottom_y: 452.0 - sc, header_height: 28.0, fade_distance: 12.0 })
+    let has_pin = pa.active || pb.active || pc.active
+    let pin_title = if pa.active { "Section A" } else if pb.active { "Section B" } else { "Section C" }
+    let pin_fade: f32 = if pa.active { pa.shadow_alpha } else if pb.active { pb.shadow_alpha } else { pc.shadow_alpha }
+    let st_shell = stage_shell(mut v, 0.0); let g_st = group_shell(mut v)
+    let dim_st = txt_st(mut v, c_dim(), 11.5, ui.FACE_REGULAR)
+    let ro_st = txt_st(mut v, c_muted(), 11.0, ui.FACE_TABULAR_MONO)
+    let ratio = ui.clamp01((sc - STICKY_MIN) / (STICKY_MAX - STICKY_MIN))
+    v.stack("vp", ui.Box { style: st_shell, w: .Fill, h: .Fixed(vp_h) }) { v =>
+        v.shared("sticky-vp")
+        v.col("sc", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { v =>
+            v.shared("sticky-content")
+            v.row("in", ui.Box { style: v.style(ui.Style { bg: .Some(c_stage()), pad: ui.Insets.xy(14.0, 0.0) }), w: .Fill, h: .Fixed(32.0), align: .Center }) { v =>
+                v.text("t", "Scroll with trackpad or jump to an offset below", dim_st)
+            }
+            draw_sticky_sec(mut v, "sa", "Section A", 4)
+            draw_sticky_sec(mut v, "sb", "Section B", 4)
+            draw_sticky_sec(mut v, "sc", "Section C", 4)
+        }
+        if has_pin {
+            v.col("pin", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Fill, h: .Hug, gap: 0.0 }) { v =>
+                v.shared("sticky-pin")
+                v.row("r", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false, frost: 0.85, bg: .Some(ui.Color.from_rgb(0x26262au32, 0.78)), pad: ui.Insets.xy(14.0, 0.0) }), w: .Fill, h: .Fixed(28.0), align: .Center, justify: .SpaceBetween }) { v =>
+                    v.text("t", pin_title, v.style(ui.Style { overlay: true, color: .Some(c_ink()), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })); v.text("p", "PINNED", v.style(ui.Style { overlay: true, color: .Some(c_accent_hi()), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), opacity: pin_fade }))
+                }
+                v.rect("ln", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.08 * pin_fade)) }), w: .Fill, h: .Fixed(0.5) })
+                v.rect("sh", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false, gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x000000u32, 0.36 * pin_fade), to: ui.Color.from_rgb(0x000000u32, 0.0), vertical: true }) }), w: .Fill, h: .Fixed(10.0) })
+            }
+        }
+    }
+    v.text("ro", "scroll: ${fmt1(sc)} pt  ·  A pinned: ${pa.active} (dy ${fmt1(pa.offset_y)}, fade ${fmt1(pa.shadow_alpha)})  ·  B pinned: ${pb.active}", ro_st)
+    v.text("h1", "Controls", sec_st)
+    v.col("grp", ui.Box { style: g_st, w: .Fill, h: .Hug }) { v =>
+        setting_row(mut v, "r1", "Scroll position", "Drag or scroll 1:1 with trackpad.") { v =>
+            draw_sticky_slider(mut v, sc, ratio)
+        }
+        hairline_h(mut v, "d1")
+        setting_row(mut v, "r2", "Spring to offset", "Smoothly glide across pin and push-out handoffs.") { v =>
+            mac_btn(mut v, "j0", "Top", false, .SpringSticky(0.0))
+            mac_btn(mut v, "j1", "Pin A", false, .SpringSticky(64.0))
+            mac_btn(mut v, "j2", "Push A", false, .SpringSticky(156.0))
+            mac_btn(mut v, "j3", "Pin B", false, .SpringSticky(204.0))
+        }
+    }
+    v.text("h2", "Code", sec_st)
+    draw_code_card(mut v, [
+        "let sc = sticky_track.sample(now).x // wheel snaps; buttons spring",
+        "let pose = sticky_clamp(StickyOptions {",
+        "    top_y: top - sc, bottom_y: bottom - sc,",
+        "    header_height: 28.0, fade_distance: 12.0,",
+        "})",
+        "// list shifts by -sc; frosted header shifts by pose.offset_y",
+    ], pal)
+}
+
+priv fn draw_segmented(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let lx = s.seg_l.sample(now).x; let rx = s.seg_r.sample(now).x
+    let left = std.num.min<f32>(lx, rx); let pill_w = ui.nonneg_f32((rx - lx).abs())
+    let st_shell = stage_shell(mut v, 24.0); let g_st = group_shell(mut v)
+    let lbl_on = txt_st(mut v, c_ink(), 13.0, ui.FACE_MEDIUM); let lbl_off = txt_st(mut v, c_muted(), 13.0, ui.FACE_MEDIUM)
+    let ro_st = txt_st(mut v, c_muted(), 11.0, ui.FACE_TABULAR_MONO)
+    let hint_st = txt_st(mut v, c_dim(), 11.5, ui.FACE_REGULAR)
+    let names = ["All", "Active", "Queued", "Done"]
+    let m_ix: u64 = match s.seg_mode { .LeadTrail => 0, .Uniform => 1, .Snap => 2 }
+    v.col("stg", ui.Box { style: st_shell, w: .Fill, h: .Fixed(152.0), align: .Center, justify: .Center, gap: 14.0 }) { v =>
+        v.stack("ctrl", ui.Box { style: v.style(ui.Style { bg: .Some(c_track()), border: .Some(c_line_hi()), border_w: 0.5, radius: 11.0, pad: ui.Insets.all(3.0) }), w: .Fixed(SEG_W * 4.0 + 6.0), h: .Fixed(40.0) }) { v =>
+            v.row("pw", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: left } }), w: .Fill, h: .Fill }) { v =>
+                if pill_w >= 0.5 { v.rect("p", ui.Box { style: v.style(ui.Style { bg: .Some(c_accent()), radius: 8.0 }), w: .Fixed(pill_w), h: .Fill }) }
+            }
+            v.row("lbls", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { v =>
+                for i in 0..4u64 {
+                    seg_cell(mut v, "t${i}", names[i], SEG_W, s.seg_ix == i, lbl_on, lbl_off, .SetSeg(i))
+                }
+            }
+        }
+        v.text("hint", "Click All ↔ Done at 0.25× to see the elastic stretch", hint_st)
+    }
+    v.text("ro", "left: ${fmt1(left)} pt  ·  right: ${fmt1(left + pill_w)} pt  ·  width: ${fmt1(pill_w)} pt (rest 96.0)", ro_st)
+    v.text("h1", "Controls", sec_st)
+    v.col("grp", ui.Box { style: g_st, w: .Fill, h: .Hug }) { v =>
+        setting_row(mut v, "r1", "Edge spring mode", "Lead / Trail drives the leading edge with LEAD and trailing edge with TRAIL.") { v =>
+            seg_bar3(mut v, "sg", "Lead / Trail", "Uniform", "Snap", m_ix, true, 74.0, .SetSegMode(.LeadTrail), .SetSegMode(.Uniform), .SetSegMode(.Snap))
+        }
+    }
+    v.text("h2", "Code", sec_st)
+    draw_code_card(mut v, [
+        "let (cl, cr) = if moving_right {",
+        "    (.Spring(TRAIL.enter), .Spring(LEAD.enter)) // 0.22s tail, 0.15s head",
+        "} else {",
+        "    (.Spring(LEAD.enter), .Spring(TRAIL.enter))",
+        "}",
+        "seg_l.retarget(dst_l, Curve.resolve(cl, pref, .Geometry, .None), now, 0.01)",
+    ], pal)
+}
+
+priv fn draw_presence(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let st_shell = stage_shell(mut v, 20.0); let g_st = group_shell(mut v)
+    let p_lbl = v.style(ui.Style { color: .Some(c_ink()), font: ui.Font.sized(12.0, ui.FACE_MEDIUM), text_align: .Some(.Center) })
+    let ro_st = txt_st(mut v, c_muted(), 11.0, ui.FACE_TABULAR_MONO)
+    let st_ix: u64 = match s.pill_style { .ScaleFade => 0, .PopLayout => 1, .Slide => 2 }
+    let cv_ix: u64 = match s.pill_curve { .Swift => 0, .Pop => 1, .Snap => 2 }
+    let cpair = match s.pill_curve { .Swift => "Pair.from_token(SWIFT)", .Pop => "Pair.from_token(POP)", .Snap => "Pair.both(.Snap)" }
+    let exiting_n: u64 = 0
+    for p in s.pills { if p.exiting { exiting_n += 1 } }
+    v.row("stg", ui.Box { style: st_shell, w: .Fill, h: .Fixed(132.0), gap: 0.0, align: .Center, justify: .Center }) { v =>
+        v.shared("pres-vp")
+        for i in 0..s.pills.len() {
+            let p = s.pills[i]
+            let a = ui.clamp01(p.alpha.sample(now).x)
+            let slot_w = ui.nonneg_f32(p.slot.sample(now).x)
+            let sc = ui.clamp01(p.scale.sample(now).x)
+            if slot_w < 0.2 || a < 0.005 { continue }
+            let frac = ui.clamp01(slot_w / 76.0)
+            let gap_pad: f32 = 4.0 * frac
+            let (pw, ph): (f32, f32) = match s.pill_style {
+                .ScaleFade => (std.num.min<f32>(slot_w, 72.0 * sc), std.num.max<f32>(18.0, 30.0 * sc))
+                .PopLayout => (std.num.min<f32>(slot_w, 72.0 * sc), std.num.max<f32>(18.0, 30.0 * sc))
+                .Slide => (std.num.min<f32>(slot_w, 72.0), 30.0)
+            }
+            v.row("p${p.num}", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(gap_pad, 0.0) }), w: .Fixed(slot_w + gap_pad * 2.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { v =>
+                v.shared("pp-${p.num}")
+                if pw >= 1.0 {
+                    v.row("pill", ui.Box { style: v.style(ui.Style { bg: .Some(c_accent()), radius: ph * 0.5, opacity: a, clip_children: true }), w: .Fixed(pw), h: .Fixed(ph), align: .Center, justify: .Center }) { v =>
+                        v.text_box("lb", "Chip ${p.num}", .Fixed(72.0), .Hug, p_lbl)
+                    }
+                }
+            }
+        }
+    }
+    v.text("ro", "mounted: ${s.pills.len()}  ·  exiting: ${exiting_n}", ro_st)
+    v.text("h1", "Controls", sec_st)
+    v.col("grp", ui.Box { style: g_st, w: .Fill, h: .Hug }) { v =>
+        setting_row(mut v, "r1", "Chips", "Reverse catches an exiting chip mid-flight and pulls it back in.") { v =>
+            mac_btn(mut v, "add", "Add", true, .PillAdd)
+            mac_btn(mut v, "rem", "Remove", false, .PillRemove)
+            mac_btn(mut v, "rev", "Reverse", false, .PillReverse)
+        }
+        hairline_h(mut v, "d1")
+        setting_row(mut v, "r2", "Transition style", "Scale + Fade matches SwiftUI; Pop Layout drops out while neighbors close.") { v =>
+            seg_bar3(mut v, "st", "Scale + Fade", "Pop Layout", "Slide", st_ix, true, 78.0, .SetPillStyle(.ScaleFade), .SetPillStyle(.PopLayout), .SetPillStyle(.Slide))
+        }
+        hairline_h(mut v, "d2")
+        setting_row(mut v, "r3", "Presence curve", "Pop adds subtle overshoot; Reduced cross-fades in place.") { v =>
+            seg_bar3(mut v, "sg", "Swift", "Pop", "Snap", cv_ix, true, 56.0, .SetPillCurve(.Swift), .SetPillCurve(.Pop), .SetPillCurve(.Snap))
+        }
+    }
+    v.text("h2", "Code", sec_st)
+    draw_code_card(mut v, [
+        "let m = Motion { presence: ${cpair} }",
+        "pill.alpha.retarget(if entering { 1.0 } else { 0.0 }, ca, now)",
+        "pill.scale.retarget(if entering { 1.0 } else { 0.78 }, cg, now)",
+        "pill.slot.retarget(if entering { 76.0 } else { 0.0 }, cg, now, 0.01)",
+    ], pal)
+}
+
+priv fn draw_flow(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let pose = s.block_h.sample(now); let vis_h = std.num.min<f32>(ui.nonneg_f32(pose.x), MAX_VIS_H); let is_flow = s.space is .Flow
+    let st_shell = stage_shell(mut v, 14.0); let g_st = group_shell(mut v)
+    let rad = std.num.min<f32>(8.0, vis_h * 0.5)
+    let lbl_a = ui.clamp01((vis_h - 8.0) / 24.0)
+    let gap_h: f32 = if is_flow { 6.0 * ui.clamp01(vis_h / 24.0) } else { 6.0 }
+    let blk = v.style(ui.Style { bg: .Some(c_accent()), radius: rad, clip_children: true })
+    let blk_in = v.style(ui.Style { pad: ui.Insets.xy(12.0, 10.0), opacity: lbl_a })
+    let h_st = txt_st(mut v, c_ink(), 12.5, ui.FACE_MEDIUM); let s_st = txt_st(mut v, c_muted(), 11.5, ui.FACE_REGULAR)
+    let ro_st = txt_st(mut v, c_muted(), 11.0, ui.FACE_TABULAR_MONO)
+    let show_tall = s.tall || pose.x > MAX_VIS_H + 0.5
+    let tall_frac = ui.clamp01(pose.x / 1200.0)
+    v.stack("stg", ui.Box { style: st_shell, w: .Fill, h: .Fixed(158.0) }) { v =>
+        v.col("fl", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { v =>
+            if is_flow {
+                if vis_h >= 0.05 {
+                    v.col("slot", ui.Box { style: blk, w: .Fill, h: .Fixed(vis_h) }) { v =>
+                        v.col("in", ui.Box { style: blk_in, w: .Fill, h: .Fixed(MAX_VIS_H), gap: 8.0 }) { v =>
+                            v.text("sz", if show_tall { "Flow block · ${fmt1(pose.x)} / 1200 pt (preview capped at 96)" } else { "Flow block · ${fmt1(pose.x)} pt" }, h_st)
+                            if show_tall {
+                                v.row("mb", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1d4ed8u32, 0.8)), radius: 3.0 }), w: .Fixed(220.0), h: .Fixed(6.0) }) { v => v.rect("mf", ui.Box { style: v.style(ui.Style { bg: .Some(c_ink()), radius: 3.0 }), w: .Fixed(tall_frac * 220.0), h: .Fill }) }
+                            }
+                        }
+                    }
+                }
+            } else {
+                v.col("slot", ui.Box { style: v.style(ui.Style { border: .Some(c_line_hi()), border_w: 0.5, radius: 8.0, pad: ui.Insets.xy(12.0, 10.0) }), w: .Fill, h: .Fixed(MAX_VIS_H), justify: .End }) { v =>
+                    if vis_h < 60.0 { v.text("gh", "Reserved 96 pt layout slot", s_st) }
+                }
+            }
+            if gap_h >= 0.05 { v.spacer("gp", .Fill, .Fixed(gap_h)) }
+            v.row("sib", ui.Box { style: v.style(ui.Style { bg: .Some(c_group()), border: .Some(c_line()), border_w: 0.5, radius: 7.0, pad: ui.Insets.xy(12.0, 0.0) }), w: .Fill, h: .Fixed(26.0), align: .Center }) { v =>
+                v.text("st", if is_flow { "Sibling row — pushed by Flow layout" } else { "Sibling row — stationary in Paint" }, s_st)
+            }
+        }
+        if !is_flow && vis_h >= 0.05 {
+            v.col("pt", ui.Box { style: blk, w: .Fill, h: .Fixed(vis_h) }) { v =>
+                v.col("in", ui.Box { style: blk_in, w: .Fill, h: .Fixed(MAX_VIS_H) }) { v => v.text("psz", "Paint overlay · ${fmt1(pose.x)} pt", h_st) }
+            }
+        }
+    }
+    v.text("ro", "h: ${fmt1(pose.x)} -> ${fmt1(s.block_h.target())} pt  ·  v: ${fmt1(pose.v)} pt/s", ro_st)
+    v.text("h1", "Controls", sec_st)
+    v.col("grp", ui.Box { style: g_st, w: .Fill, h: .Hug }) { v =>
+        setting_row(mut v, "r1", "Block state", "Toggle height with separate REFLOW enter and exit springs.") { v =>
+            mac_btn(mut v, "tg", if s.block_open { "Collapse" } else { "Expand" }, true, .ToggleBlock)
+            seg_bar2(mut v, "sg", "Flow", "Paint", if is_flow { 0 } else { 1 }, true, 54.0, .SetSpace(.Flow), .SetSpace(.Paint))
+        }
+        hairline_h(mut v, "d1")
+        setting_row(mut v, "r2", "Tall target (1200 pt)", "Pair with snap_over > 1000 to skip huge jumps automatically.") { v =>
+            mac_switch(mut v, "tl", "Tall target (1200 pt)", s.tall, .ToggleTall)
+        }
+        hairline_h(mut v, "d2")
+        setting_row(mut v, "r3", "snap_over > 1000 pt", "Snaps geometry transitions whose |delta| exceeds 1000 pt.") { v =>
+            mac_switch(mut v, "so", "snap_over > 1000 pt", s.snap_over > 0.0, .ToggleSnapOver)
+        }
+    }
+    v.text("h2", "Code", sec_st)
+    draw_code_card(mut v, [
+        "let m = Motion { presence: Pair.from_token(REFLOW), space, snap_over: 1000.0 }",
+        "let c = m.resolve(pref, .Geometry, phase, target - cur, .None)",
+        "let gap_h = 6.0 * clamp01(vis_h / 24.0) // zero end-of-collapse jump",
+        "block_h.retarget(target, c, now, 0.01)",
+    ], pal)
+}
+
+priv fn draw_stream(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let rev_x = ui.clamp01(s.reveal.sample(now).x / REVEAL_W) * REVEAL_W
+    let ref_x = ui.clamp01(s.reveal_ref.sample(now).x / REVEAL_W) * REVEAL_W
+    let st_shell = stage_shell(mut v, 20.0); let g_st = group_shell(mut v)
+    let box_bg = 0x202023u32
+    let tr = v.style(ui.Style { bg: .Some(c_track()), radius: 3.5 })
+    let rt = txt_st(mut v, c_ink(), 13.0, ui.FACE_REGULAR); let dt = txt_st(mut v, c_muted(), 11.0, ui.FACE_REGULAR)
+    let sp_ix: u64 = match s.stream_rate { 180 => 0, 480 => 2, _ => 1 }
+    let active = s.reveal.is_active(now) && rev_x > 2.0 && rev_x < REVEAL_W - 1.0
+    let mask_left = ui.nonneg_f32(rev_x - 20.0)
+    v.col("stg", ui.Box { style: st_shell, w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { v =>
+        v.stack("rb", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(box_bg, 1.0)), border: .Some(c_line_hi()), border_w: 0.5, radius: 8.0, clip_children: true }), w: .Fixed(REVEAL_W), h: .Fixed(38.0) }) { v =>
+            v.row("cl", ui.Box { style: v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(12.0, 0.0) }), w: .Fixed(rev_x), h: .Fill, align: .Center }) { v =>
+                v.text_box("tx", "Streaming tokens reveal at a steady, predictable pace.", .Fixed(REVEAL_W - 24.0), .Hug, rt)
+            }
+            if active {
+                v.row("mw", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: mask_left } }), w: .Fill, h: .Fill, align: .Center, gap: 0.0 }) { v =>
+                    v.rect("fe", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false, gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(box_bg, 0.0), to: ui.Color.from_rgb(box_bg, 1.0), vertical: false }) }), w: .Fixed(20.0), h: .Fill })
+                    v.rect("cur", ui.Box { style: v.style(ui.Style { overlay: true, bg: .Some(c_accent()), radius: 1.0 }), w: .Fixed(2.0), h: .Fixed(18.0) })
+                }
+            }
+        }
+        v.col("bars", ui.Box { w: .Fixed(REVEAL_W), h: .Hug, gap: 6.0 }) { v =>
+            v.text("l1", "Rate(${s.stream_rate}) — constant speed · ${fmt1(rev_x)} / 420 pt", dt)
+            v.row("b1", ui.Box { style: tr, w: .Fixed(REVEAL_W), h: .Fixed(7.0) }) { v =>
+                if rev_x >= 0.5 { v.rect("f", ui.Box { style: v.style(ui.Style { bg: .Some(c_accent()), radius: 3.5 }), w: .Fixed(rev_x), h: .Fill }) }
+            }
+            v.text("l2", "Spring(REFLOW) — spring ease-out · ${fmt1(ref_x)} / 420 pt", dt)
+            v.row("b2", ui.Box { style: tr, w: .Fixed(REVEAL_W), h: .Fixed(6.0) }) { v =>
+                if ref_x >= 0.5 { v.rect("f", ui.Box { style: v.style(ui.Style { bg: .Some(c_muted()), radius: 3.5 }), w: .Fixed(ref_x), h: .Fill }) }
+            }
+        }
+    }
+    v.text("h1", "Controls", sec_st)
+    v.col("grp", ui.Box { style: g_st, w: .Fill, h: .Hug }) { v =>
+        setting_row(mut v, "r1", "Simulate stream", "Feed chunks continuously to compare constant rate vs spring deceleration.") { v =>
+            mac_btn(mut v, "sc", "Stream Chunk", true, .StreamChunk)
+            mac_btn(mut v, "sr", "Reset", false, .StreamReset)
+        }
+        hairline_h(mut v, "d1")
+        setting_row(mut v, "r2", "Sweep speed", "Units per second applied to the monotonic reveal track.") { v =>
+            seg_bar3(mut v, "sg", "180", "280", "480", sp_ix, true, 48.0, .SetStreamRate(180), .SetStreamRate(280), .SetStreamRate(480))
+        }
+    }
+    v.text("h2", "Code", sec_st)
+    draw_code_card(mut v, [
+        "let c = Curve.resolve(.Rate(${s.stream_rate}.0), pref, .Reveal, .None)",
+        "reveal.retarget(target, c, now, 0.01) // f64-backed, never overshoots",
+    ], pal)
+}

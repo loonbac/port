@@ -1,0 +1,701 @@
+/// Pure multi-tab workspace persistence and LRU idle detach manager (`namespace ui.terminal`).
+/// Zero I/O and zero `unsafe`: tracks live `PaneState` tabs and serialized `DetachedTab` snapshots,
+/// forwards `tick` calls for idle scrollback compression and active-tab timers, detaches
+/// least-recently-focused background tabs beyond `max_warm_background` once idle past
+/// `detach_after_ns`, and debounces dirty-tab persistence notifications.
+namespace ui.terminal
+
+/// Pane display and input configuration preserved across detach/reattach snapshots.
+@derive(Eq, Show)
+pub struct PaneProfile {
+    pub platform: HostPlatform,
+    pub metrics: CellMetrics,
+    pub font_size_pt: f32,
+    pub mono_face: u8,
+    pub bold_face: u8,
+    pub italic_face: u8,
+    pub bold_italic_face: u8 = ui.FACE_MONO,
+    pub option_as_alt: vt.OptionAsAlt,
+    pub min_contrast: f32,
+    pub color_emoji_icons: bool,
+    pub scrollback_lines: u64 = se_DEFAULT_SCROLLBACK_LINES,
+    pub bg_alpha: f32 = 1.0,
+    pub dim_alpha: f32 = 0.0,
+    pub cursor_blink_enabled: bool = true,
+    pub copy_on_select: bool = false,
+}
+
+/// Default `PaneProfile` matching `PaneState.with_platform` for `HostPlatform.current()`,
+/// with `color_emoji_icons` disabled until a host with `CAP_ICONS` enables it.
+pub fn PaneProfile.default() -> PaneProfile {
+    let platform: HostPlatform = HostPlatform.current()
+    PaneProfile {
+        platform,
+        metrics: CellMetrics.default_mono(),
+        font_size_pt: se_DEFAULT_FONT_SIZE_PT,
+        mono_face: ui.FACE_MONO,
+        bold_face: ui.FACE_MONO,
+        italic_face: ui.FACE_MONO,
+        bold_italic_face: ui.FACE_MONO,
+        option_as_alt: default_option_as_alt(platform),
+        min_contrast: 1.0,
+        color_emoji_icons: false,
+        scrollback_lines: se_DEFAULT_SCROLLBACK_LINES,
+        bg_alpha: 1.0,
+        dim_alpha: 0.0,
+        cursor_blink_enabled: true,
+        copy_on_select: false,
+    }
+}
+
+/// Outbound `PaneAction` emitted by a live tab during `WorkspaceManager.tick`, tagged with its tab ID.
+pub struct TabAction {
+    pub tab_id: str,
+    pub action: PaneAction,
+}
+
+/// Serialized snapshot of a detached terminal tab (zero live VT grid allocation).
+/// Detached local-PTY tabs cannot receive streaming bytes while detached; detachment and
+/// `export_snapshot` are intended for persisted or resumable sessions such as OpenCode
+/// `/api/pty` streams tracked by `cursor`.
+@derive(Eq, Show)
+pub struct DetachedTab {
+    pub vt_snapshot: str,
+    pub mode_restore_vt: str = "",
+    pub size: vt.GridSize,
+    pub title: str,
+    pub cwd: str,
+    pub cursor: Option<u64>,
+    pub detached_at_ns: u64,
+    pub theme_kind: ThemeKind,
+    pub profile: PaneProfile,
+    pub theme: Option<Theme> = .None,
+}
+
+/// Lifecycle state of one managed workspace tab.
+pub enum WorkspaceTabState {
+    Live(PaneState),
+    Detached(DetachedTab),
+}
+
+/// Policy controlling warm background tab residency, idle detachment, and snapshot persistence.
+@derive(Copy, Eq, Show)
+pub struct WorkspaceConfig {
+    pub max_warm_background: u64 = 4u64,
+    pub detach_after_ns: u64 = 90_000_000_000u64,
+    pub max_persist_rows: u64 = 2000u64,
+    pub persist_debounce_ns: u64 = 1_000_000_000u64,
+}
+
+/// Summary returned by one `WorkspaceManager.tick` call (deltas for this tick, plus current
+/// count of dirty tabs ready for `collect_persist_ready`).
+@derive(Copy, Eq, Show)
+pub struct WorkspaceTickReport {
+    pub detached_count: u64,
+    pub compressed_pages: u64,
+    pub persist_ready_count: u64,
+}
+
+priv struct WsEntry {
+    id: str,
+    state: WorkspaceTabState,
+    last_focused_ns: u64,
+    focus_seq: u64,
+    dirty_since_ns: Option<u64>,
+    cursor: Option<u64>,
+}
+
+/// Manages a collection of terminal tabs across live and detached states.
+pub struct WorkspaceManager {
+    priv entries: Vec<WsEntry>,
+    priv active_id: Option<str>,
+    priv config: WorkspaceConfig,
+    priv next_seq: u64,
+    priv pending_media_releases: Vec<MediaGpuOp>,
+}
+
+priv fn ws_empty_detached() -> DetachedTab {
+    DetachedTab {
+        vt_snapshot: "",
+        mode_restore_vt: "",
+        size: vt.GridSize.new(1u64, 1u64),
+        title: "",
+        cwd: "",
+        cursor: .None,
+        detached_at_ns: 0u64,
+        theme_kind: ThemeKind.Dark,
+        profile: PaneProfile.default(),
+        theme: .None,
+    }
+}
+
+priv fn ws_clone_detached(tab: DetachedTab, cursor_override: Option<u64>) -> DetachedTab {
+    DetachedTab {
+        vt_snapshot: tab.vt_snapshot.clone(),
+        mode_restore_vt: tab.mode_restore_vt.clone(),
+        size: tab.size,
+        title: tab.title.clone(),
+        cwd: tab.cwd.clone(),
+        cursor: cursor_override,
+        detached_at_ns: tab.detached_at_ns,
+        theme_kind: tab.theme_kind,
+        profile: tab.profile.clone(),
+        theme: match tab.theme {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn ws_capture_profile(pane: PaneState) -> PaneProfile {
+    PaneProfile {
+        platform: pane.platform,
+        metrics: pane.metrics,
+        font_size_pt: pane.font_size_pt,
+        mono_face: pane.mono_face,
+        bold_face: pane.bold_face,
+        italic_face: pane.italic_face,
+        bold_italic_face: pane.bold_italic_face,
+        option_as_alt: pane.option_as_alt,
+        min_contrast: pane.min_contrast,
+        color_emoji_icons: pane.color_emoji_icons,
+        scrollback_lines: pane.scrollback_lines,
+        bg_alpha: pane.bg_alpha,
+        dim_alpha: pane.dim_alpha,
+        cursor_blink_enabled: pane.cursor_blink_enabled,
+        copy_on_select: pane.copy_on_select,
+    }
+}
+
+/// Encodes non-default terminal input/protocol modes and active Kitty keyboard flags so
+/// reattaching a detached tab restores mode state without losing mode bits.
+priv fn ws_push_osc_rgb(mut out: str, cmd: str, c: Srgb) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    b.push_byte(0x1Bu8)
+    b.push_byte(']')
+    b.push_str(cmd)
+    b.push_str(";#")
+    se_push_hex_nibble(mut b, (c.r >> 4u8) & 0x0Fu8)
+    se_push_hex_nibble(mut b, c.r & 0x0Fu8)
+    se_push_hex_nibble(mut b, (c.g >> 4u8) & 0x0Fu8)
+    se_push_hex_nibble(mut b, c.g & 0x0Fu8)
+    se_push_hex_nibble(mut b, (c.b >> 4u8) & 0x0Fu8)
+    se_push_hex_nibble(mut b, c.b & 0x0Fu8)
+    b.push_byte(0x1Bu8)
+    b.push_byte('\\')
+    out.push(b.to_str() ?? "")
+}
+
+priv fn ws_encode_mode_restore(t: vt.Terminal, sel_bg: Option<Srgb>, sel_fg: Option<Srgb>) -> str {
+    let m: vt.Modes = t.modes()
+    let out: str = std.text.with_capacity(64u64)
+    if m.app_cursor { out.push("\x1b[?1h") }
+    if m.app_keypad { out.push("\x1b=") }
+    if m.insert_mode { out.push("\x1b[4h") }
+    if m.newline_mode { out.push("\x1b[20h") }
+    if m.focus_events { out.push("\x1b[?1004h") }
+    if m.bracketed_paste { out.push("\x1b[?2004h") }
+    if !m.alt_scroll { out.push("\x1b[?1007l") }
+    if !m.grapheme_cluster { out.push("\x1b[?2027l") }
+    if m.color_scheme_reports { out.push("\x1b[?2031h") }
+    if m.in_band_resize { out.push("\x1b[?2048h") }
+    if m.win32_input { out.push("\x1b[?9001h") }
+    if m.reverse_video { out.push("\x1b[?5h") }
+    if m.has_mouse_tracking_bit(9u64) { out.push("\x1b[?9h") }
+    if m.has_mouse_tracking_bit(1000u64) { out.push("\x1b[?1000h") }
+    if m.has_mouse_tracking_bit(1002u64) { out.push("\x1b[?1002h") }
+    if m.has_mouse_tracking_bit(1003u64) { out.push("\x1b[?1003h") }
+    if m.has_mouse_encoding_bit(1005u64) { out.push("\x1b[?1005h") }
+    if m.has_mouse_encoding_bit(1006u64) { out.push("\x1b[?1006h") }
+    if m.has_mouse_encoding_bit(1015u64) { out.push("\x1b[?1015h") }
+    if m.has_mouse_encoding_bit(1016u64) { out.push("\x1b[?1016h") }
+    match m.modify_other_keys {
+        .Off => {}
+        .Other => out.push("\x1b[>4;1m"),
+        .All => out.push("\x1b[>4;2m"),
+    }
+    let kf: u8 = t.kitty_flags().bits()
+    if kf != 0u8 {
+        out.push("\x1b[=")
+        std.text.push_u64(mut out, kf.to_u64())
+        out.push(";1u")
+    }
+    if sel_bg is .Some(bg) {
+        ws_push_osc_rgb(mut out, "17", bg)
+    }
+    if sel_fg is .Some(fg) {
+        ws_push_osc_rgb(mut out, "19", fg)
+    }
+    out
+}
+
+priv fn ws_snapshot_pane(pane: PaneState, cursor: Option<u64>, max_rows: u64, now_ns: u64) -> DetachedTab {
+    let kind: ThemeKind = pane.theme_kind()
+    let theme: Option<Theme> = if pane.theme != Theme.for_kind(kind) { .Some(pane.theme.clone()) } else { .None }
+    DetachedTab {
+        vt_snapshot: vt.format_terminal_vt(pane.term, max_rows),
+        mode_restore_vt: ws_encode_mode_restore(pane.term, pane.live_selection_bg_override, pane.live_selection_fg_override),
+        size: pane.term.size(),
+        title: pane.term.title(),
+        cwd: pane.term.cwd(),
+        cursor,
+        detached_at_ns: now_ns,
+        theme_kind: kind,
+        profile: ws_capture_profile(pane),
+        theme,
+    }
+}
+
+priv fn ws_reattach_tab(tab: DetachedTab, now_ns: u64) -> PaneState {
+    let pane: PaneState = PaneState.with_scrollback(tab.size.rows, tab.size.cols, tab.theme_kind, tab.profile.scrollback_lines, tab.profile.platform)
+    pane.set_metrics(tab.profile.metrics, tab.profile.font_size_pt)
+    pane.mono_face = tab.profile.mono_face
+    pane.bold_face = tab.profile.bold_face
+    pane.italic_face = tab.profile.italic_face
+    pane.bold_italic_face = tab.profile.bold_italic_face
+    pane.option_as_alt = tab.profile.option_as_alt
+    pane.min_contrast = tab.profile.min_contrast
+    pane.color_emoji_icons = tab.profile.color_emoji_icons
+    pane.bg_alpha = tab.profile.bg_alpha
+    pane.dim_alpha = tab.profile.dim_alpha
+    pane.cursor_blink_enabled = tab.profile.cursor_blink_enabled
+    pane.copy_on_select = tab.profile.copy_on_select
+    if tab.theme is .Some(custom) {
+        pane.set_custom_theme(move custom.clone(), tab.theme_kind)
+    }
+    let scratch: Vec<PaneAction> = Vec.new<PaneAction>()
+    if tab.vt_snapshot.len() > 0u64 {
+        pane.feed(tab.vt_snapshot, now_ns, mut scratch)
+    }
+    if tab.mode_restore_vt.len() > 0u64 {
+        scratch.clear()
+        pane.feed(tab.mode_restore_vt, now_ns, mut scratch)
+    }
+    // Discard synthetic replay replies (e.g. CSI 48 emitted by `?2048h`) drained into `scratch`.
+    pane.restore_metadata(tab.title, tab.cwd)
+    pane.last_activity_ns = now_ns
+    pane
+}
+
+priv fn ws_pane_is_detachable(pane: PaneState) -> bool {
+    !(pane.term.modes().screen is vt.ActiveScreen.Alternate)
+        && (pane.term.parser.state is vt.ParserState.Ground)
+        && pane.term.parser.utf8_need == 0u8
+        && pane.term.primary.kitty.len <= 1u8
+        && pane.term.kitty_image_count() == 0u64
+        && !pane.term.kitty_has_pending()
+        && pane.term.glyph_count() == 0u64
+        && pane.media_cache.len() == 0u64
+}
+
+priv fn ws_entry_is_detachable(entry: WsEntry) -> bool {
+    match entry.state {
+        .Live(pane) => ws_pane_is_detachable(pane),
+        .Detached(_) => false,
+    }
+}
+
+priv fn ws_elapsed_reached(now_ns: u64, since_ns: u64, threshold_ns: u64) -> bool {
+    now_ns >= since_ns && (now_ns - since_ns) >= threshold_ns
+}
+
+priv fn ws_is_active(m: WorkspaceManager, id: str) -> bool {
+    match m.active_id {
+        .Some(cur) => cur == id,
+        .None => false,
+    }
+}
+
+priv fn ws_entry_is_live(entry: WsEntry) -> bool {
+    entry.state is WorkspaceTabState.Live(_)
+}
+
+/// Creates a `WorkspaceManager` with default `WorkspaceConfig`.
+pub fn WorkspaceManager.new() -> WorkspaceManager {
+    WorkspaceManager.with_config(WorkspaceConfig {})
+}
+
+/// Creates a `WorkspaceManager` with an explicit `config`.
+pub fn WorkspaceManager.with_config(config: WorkspaceConfig) -> WorkspaceManager {
+    WorkspaceManager {
+        entries: Vec.new<WsEntry>(),
+        active_id: .None,
+        config,
+        next_seq: 1u64,
+        pending_media_releases: Vec.new<MediaGpuOp>(),
+    }
+}
+
+/// Appends any queued GPU texture `Release` ops from closed or detached panes into `out`.
+/// Hosts sharing a `ui.Window` across tabs should execute these via `execute_media_ops`.
+pub fn WorkspaceManager.drain_media_releases(mut m: WorkspaceManager, mut out: Vec<MediaGpuOp>) {
+    if m.pending_media_releases.len() == 0u64 {
+        return
+    }
+    let drained: Vec<MediaGpuOp> = std.mem.replace(mut m.pending_media_releases, Vec.new<MediaGpuOp>())
+    for op in move drained {
+        out.push(move op)
+    }
+}
+
+/// Returns the active `WorkspaceConfig`.
+pub fn WorkspaceManager.config(m: WorkspaceManager) -> WorkspaceConfig {
+    m.config
+}
+
+/// Returns the index of `id` in insertion order, or `.None` if absent.
+pub fn WorkspaceManager.index_of(m: WorkspaceManager, id: str) -> Option<u64> {
+    let n: u64 = m.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if m.entries[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Registers a new live tab under `id`. Returns `false` (dropping `pane`) if `id` already exists.
+/// Becomes the active tab automatically when no tab is currently active.
+pub fn WorkspaceManager.open(mut m: WorkspaceManager, id: str, move pane: PaneState, now_ns: u64) -> bool {
+    if m.index_of(id) is .Some(_) {
+        return false
+    }
+    let seq: u64 = m.next_seq
+    m.next_seq = m.next_seq.wrapping_add(1u64)
+    m.entries.push(WsEntry {
+        id: id.clone(),
+        state: WorkspaceTabState.Live(move pane),
+        last_focused_ns: now_ns,
+        focus_seq: seq,
+        dirty_since_ns: .None,
+        cursor: .None,
+    })
+    if m.active_id is .None {
+        m.active_id = .Some(id.clone())
+    }
+    true
+}
+
+/// Registers a previously persisted `DetachedTab` under `id` without allocating a live `PaneState`
+/// until `focus` is called. Returns `false` if `id` already exists.
+pub fn WorkspaceManager.restore_detached(mut m: WorkspaceManager, id: str, move tab: DetachedTab) -> bool {
+    if m.index_of(id) is .Some(_) {
+        return false
+    }
+    let seq: u64 = m.next_seq
+    m.next_seq = m.next_seq.wrapping_add(1u64)
+    let detached_at: u64 = tab.detached_at_ns
+    let cursor: Option<u64> = tab.cursor
+    m.entries.push(WsEntry {
+        id: id.clone(),
+        state: WorkspaceTabState.Detached(move tab),
+        last_focused_ns: detached_at,
+        focus_seq: seq,
+        dirty_since_ns: .None,
+        cursor,
+    })
+    true
+}
+
+/// Focuses tab `id`, transparently reattaching it into a live `PaneState` (replaying its VT
+/// snapshot and restoring size, theme, title, and cwd) when currently detached. Returns `false`
+/// if `id` is unknown.
+pub fn WorkspaceManager.focus(mut m: WorkspaceManager, id: str, now_ns: u64) -> bool {
+    let .Some(idx) = m.index_of(id) else { return false }
+    if m.active_id is .Some(prev_id) {
+        if prev_id != id {
+            if m.index_of(prev_id) is .Some(prev_idx) {
+                let prev_seq: u64 = m.next_seq
+                m.next_seq = m.next_seq.wrapping_add(1u64)
+                m.entries[prev_idx].last_focused_ns = now_ns
+                m.entries[prev_idx].focus_seq = prev_seq
+            }
+        }
+    }
+    let seq: u64 = m.next_seq
+    m.next_seq = m.next_seq.wrapping_add(1u64)
+    m.entries[idx].last_focused_ns = now_ns
+    m.entries[idx].focus_seq = seq
+    if !ws_entry_is_live(m.entries[idx]) {
+        let prev: WorkspaceTabState = std.mem.replace(
+            mut m.entries[idx].state,
+            WorkspaceTabState.Detached(ws_empty_detached()),
+        )
+        let next: WorkspaceTabState = match move prev {
+            .Detached(tab) => WorkspaceTabState.Live(ws_reattach_tab(tab, now_ns)),
+            .Live(pane) => WorkspaceTabState.Live(move pane),
+        }
+        m.entries[idx].state = move next
+    }
+    m.active_id = .Some(id.clone())
+    true
+}
+
+/// Removes tab `id`, preserving the order of remaining tabs. Clears `active_id` if the active tab
+/// was closed (without implicitly reattaching another detached tab). Returns `false` if absent.
+pub fn WorkspaceManager.close(mut m: WorkspaceManager, id: str) -> bool {
+    let .Some(idx) = m.index_of(id) else {
+        return false
+    }
+    let prev: WorkspaceTabState = std.mem.replace(
+        mut m.entries[idx].state,
+        WorkspaceTabState.Detached(ws_empty_detached()),
+    )
+    if move prev is .Live(pane) {
+        pane.plan_release_media(mut m.pending_media_releases)
+    }
+    let _ = m.entries.try_remove(idx)
+    if ws_is_active(m, id) {
+        m.active_id = .None
+    }
+    true
+}
+
+/// Marks tab `id` dirty for debounced persistence, coalescing from the first mark since the last
+/// `collect_persist_ready` call.
+pub fn WorkspaceManager.mark_dirty_for_persist(mut m: WorkspaceManager, id: str, now_ns: u64) {
+    let .Some(idx) = m.index_of(id) else { return }
+    if m.entries[idx].dirty_since_ns is .None {
+        m.entries[idx].dirty_since_ns = .Some(now_ns)
+    }
+}
+
+/// Exports a persistable `DetachedTab` snapshot for `id` (formatting via `vt.format_terminal_vt`
+/// capped to `config.max_persist_rows` plus non-default terminal modes and `PaneProfile` when
+/// live, or cloning when detached). Intended for persisted/resumable sessions (such as OpenCode
+/// `/api/pty` with `cursor`); detached local-PTY tabs cannot receive streaming bytes.
+pub fn WorkspaceManager.export_snapshot(m: WorkspaceManager, id: str, now_ns: u64) -> Option<DetachedTab> {
+    let .Some(idx) = m.index_of(id) else { return .None }
+    let cursor: Option<u64> = m.entries[idx].cursor
+    match m.entries[idx].state {
+        .Live(pane) => .Some(ws_snapshot_pane(pane, cursor, m.config.max_persist_rows, now_ns)),
+        .Detached(tab) => .Some(ws_clone_detached(tab, cursor)),
+    }
+}
+
+/// Appends every tab ID whose `dirty_since_ns` is at least `config.persist_debounce_ns` old into
+/// `out_ids` and clears its dirty flag.
+pub fn WorkspaceManager.collect_persist_ready(mut m: WorkspaceManager, now_ns: u64, mut out_ids: Vec<str>) {
+    let n: u64 = m.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if m.entries[i].dirty_since_ns is .Some(since) {
+            if ws_elapsed_reached(now_ns, since, m.config.persist_debounce_ns) {
+                out_ids.push(m.entries[i].id.clone())
+                m.entries[i].dirty_since_ns = .None
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Ticks all live tabs (forwarding every active and background tab's outbound actions into
+/// `out_actions` tagged with its `tab_id`, plus idle scrollback compression), detaches
+/// least-recently-focused detachable background tabs beyond `config.max_warm_background` once
+/// idle for `config.detach_after_ns` (never detaching the active tab or any tab on the alternate
+/// screen, which would discard primary scrollback), and reports the tick counts.
+pub fn WorkspaceManager.tick(
+    mut m: WorkspaceManager,
+    now_ns: u64,
+    mut out_actions: Vec<TabAction>,
+) -> WorkspaceTickReport {
+    let compressed_pages: u64 = 0u64
+    let detached_count: u64 = 0u64
+    let detachable_bg: u64 = 0u64
+    let n: u64 = m.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if ws_entry_is_live(m.entries[i]) {
+            let active: bool = ws_is_active(m, m.entries[i].id)
+            let tab_actions: Vec<PaneAction> = Vec.new<PaneAction>()
+            let prev: WorkspaceTabState = std.mem.replace(
+                mut m.entries[i].state,
+                WorkspaceTabState.Detached(ws_empty_detached()),
+            )
+            let next: WorkspaceTabState = match move prev {
+                .Live(pane) => {
+                    pane.tick(now_ns, mut tab_actions)
+                    compressed_pages += pane.last_tick_compressed_pages()
+                    WorkspaceTabState.Live(move pane)
+                }
+                other => move other,
+            }
+            m.entries[i].state = move next
+            if !active && ws_entry_is_detachable(m.entries[i]) {
+                detachable_bg += 1u64
+            }
+            if tab_actions.len() > 0u64 {
+                for act in move tab_actions {
+                    out_actions.push(TabAction {
+                        tab_id: m.entries[i].id.clone(),
+                        action: move act,
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    while detachable_bg > m.config.max_warm_background {
+        let victim: Option<u64> = .None
+        let victim_ns: u64 = 0u64
+        let victim_seq: u64 = 0u64
+        let j: u64 = 0u64
+        while j < n {
+            if ws_entry_is_detachable(m.entries[j]) && !ws_is_active(m, m.entries[j].id) {
+                let lf: u64 = m.entries[j].last_focused_ns
+                if ws_elapsed_reached(now_ns, lf, m.config.detach_after_ns) {
+                    let seq: u64 = m.entries[j].focus_seq
+                    let take: bool = match victim {
+                        .None => true,
+                        .Some(_) => lf < victim_ns || (lf == victim_ns && seq < victim_seq),
+                    }
+                    if take {
+                        victim = .Some(j)
+                        victim_ns = lf
+                        victim_seq = seq
+                    }
+                }
+            }
+            j += 1u64
+        }
+        let .Some(v_idx) = victim else { break }
+        let cursor: Option<u64> = m.entries[v_idx].cursor
+        let prev: WorkspaceTabState = std.mem.replace(
+            mut m.entries[v_idx].state,
+            WorkspaceTabState.Detached(ws_empty_detached()),
+        )
+        let next: WorkspaceTabState = match move prev {
+            .Live(pane) => {
+                pane.plan_release_media(mut m.pending_media_releases)
+                WorkspaceTabState.Detached(ws_snapshot_pane(pane, cursor, m.config.max_persist_rows, now_ns))
+            }
+            other => move other,
+        }
+        m.entries[v_idx].state = move next
+        detached_count += 1u64
+        detachable_bg -= 1u64
+    }
+
+    if detached_count > 0u64 {
+        let _ = std.mem.trim_heap()
+    }
+
+    let persist_ready_count: u64 = 0u64
+    let k: u64 = 0u64
+    while k < n {
+        if m.entries[k].dirty_since_ns is .Some(since) {
+            if ws_elapsed_reached(now_ns, since, m.config.persist_debounce_ns) {
+                persist_ready_count += 1u64
+            }
+        }
+        k += 1u64
+    }
+
+    WorkspaceTickReport {
+        detached_count,
+        compressed_pages,
+        persist_ready_count,
+    }
+}
+
+/// Stores or clears the remote `/api/pty` resume cursor associated with tab `id`.
+pub fn WorkspaceManager.set_cursor(mut m: WorkspaceManager, id: str, cursor: Option<u64>) {
+    let .Some(idx) = m.index_of(id) else { return }
+    m.entries[idx].cursor = cursor
+}
+
+/// Returns the stored remote `/api/pty` resume cursor for tab `id`, if any.
+pub fn WorkspaceManager.cursor(m: WorkspaceManager, id: str) -> Option<u64> {
+    let .Some(idx) = m.index_of(id) else { return .None }
+    m.entries[idx].cursor
+}
+
+/// Total number of managed tabs (live plus detached).
+pub fn WorkspaceManager.tab_count(m: WorkspaceManager) -> u64 {
+    m.entries.len()
+}
+
+/// Number of currently live tabs holding an allocated `PaneState`.
+pub fn WorkspaceManager.live_count(m: WorkspaceManager) -> u64 {
+    let count: u64 = 0u64
+    let n: u64 = m.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if ws_entry_is_live(m.entries[i]) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Number of currently detached tabs stored as VT snapshots.
+pub fn WorkspaceManager.detached_count(m: WorkspaceManager) -> u64 {
+    let count: u64 = 0u64
+    let n: u64 = m.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !ws_entry_is_live(m.entries[i]) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// ID of the currently active tab, if any.
+pub fn WorkspaceManager.active_id(m: WorkspaceManager) -> Option<str> {
+    match m.active_id {
+        .Some(id) => .Some(id.clone()),
+        .None => .None,
+    }
+}
+
+/// True when tab `id` exists and is currently live.
+pub fn WorkspaceManager.is_live(m: WorkspaceManager, id: str) -> bool {
+    match m.index_of(id) {
+        .Some(idx) => ws_entry_is_live(m.entries[idx]),
+        .None => false,
+    }
+}
+
+/// Runs `f` with a read-only view of tab `id`'s `PaneState` when live.
+pub fn WorkspaceManager.with_pane<R>(m: WorkspaceManager, id: str, f: |PaneState| -> R from {}) -> Option<R> {
+    let .Some(idx) = m.index_of(id) else { return .None }
+    match m.entries[idx].state {
+        .Live(pane) => .Some(f(pane)),
+        .Detached(_) => .None,
+    }
+}
+
+/// Runs `f` with mutable access to tab `id`'s `PaneState` when live.
+pub fn WorkspaceManager.with_pane_mut<R>(mut m: WorkspaceManager, id: str, f: |mut PaneState| -> R from {}) -> Option<R> {
+    let .Some(idx) = m.index_of(id) else { return .None }
+    if !ws_entry_is_live(m.entries[idx]) {
+        return .None
+    }
+    let prev: WorkspaceTabState = std.mem.replace(
+        mut m.entries[idx].state,
+        WorkspaceTabState.Detached(ws_empty_detached()),
+    )
+    match move prev {
+        .Live(pane) => {
+            let out: R = f(mut pane)
+            m.entries[idx].state = WorkspaceTabState.Live(move pane)
+            .Some(move out)
+        }
+        other => {
+            m.entries[idx].state = move other
+            .None
+        }
+    }
+}
+
+/// Runs `f` with mutable access to the active tab's `PaneState` when one is active and live.
+pub fn WorkspaceManager.with_active_pane_mut<R>(mut m: WorkspaceManager, f: |mut PaneState| -> R from {}) -> Option<R> {
+    let .Some(id) = m.active_id() else { return .None }
+    m.with_pane_mut(id, f)
+}

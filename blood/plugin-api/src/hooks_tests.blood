@@ -1,0 +1,11 @@
+//! Test ported from `crates/plugin-api/src/hooks.rs` (`mod tests`, 1 test).
+
+namespace port.plugin_api.hooks_tests
+
+test "agent_state_needs_attention_only_when_blocked" {
+    assert port.plugin_api.hooks.AgentState.default() == port.plugin_api.hooks.AgentState.Unknown
+    assert !port.plugin_api.hooks.AgentState.needs_attention(port.plugin_api.hooks.AgentState.Unknown)
+    assert !port.plugin_api.hooks.AgentState.needs_attention(port.plugin_api.hooks.AgentState.Idle)
+    assert !port.plugin_api.hooks.AgentState.needs_attention(port.plugin_api.hooks.AgentState.Working)
+    assert port.plugin_api.hooks.AgentState.needs_attention(port.plugin_api.hooks.AgentState.Blocked)
+}

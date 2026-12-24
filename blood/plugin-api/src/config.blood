@@ -1,0 +1,412 @@
+//! The PORT configuration file, based on codeblocks.
+//!
+//! The PORT config file is a clean, readable text format where each plugin
+//! owns a block delimited by ```<plugin-id> ... ```. It stays easy to edit by
+//! hand, without heavy dependencies, with syntax any editor highlights.
+
+namespace port.plugin_api.config
+
+/// Key-value values attached to a plugin's configuration.
+pub struct PluginConfig {
+    pub values: Map<str, str>
+}
+
+pub fn PluginConfig.new() -> PluginConfig {
+    PluginConfig { values: Map.new() }
+}
+
+/// Sets a key to a string value, replacing any previous one.
+pub fn PluginConfig.set(mut c: PluginConfig, move key: str, move value: str) {
+    c.values.insert(key, value)
+}
+
+/// Sets a key to a boolean (`true`/`false`), like Rust's `ToString` did.
+pub fn PluginConfig.set_bool(mut c: PluginConfig, move key: str, value: bool) {
+    c.values.insert(key, bool_to_str(value))
+}
+
+/// Sets a key to a number, formatted like Rust's `f32::to_string`.
+pub fn PluginConfig.set_f32(mut c: PluginConfig, move key: str, value: f32) {
+    c.values.insert(key, std.text.show(value))
+}
+
+/// Gets a value as a string if it exists.
+pub fn PluginConfig.get(c: PluginConfig, key: str) -> Option<str> {
+    c.values.lookup_str(key)
+}
+
+/// Gets a floating-point value.
+pub fn PluginConfig.get_f32(c: PluginConfig, key: str) -> Option<f32> {
+    let raw = c.values.lookup_str(key)
+    let .Some(raw) = raw else { return .None }
+    let v: f64 = try { std.num.parse_f64(raw.trim())? } catch { _ => { return .None } }
+    .Some(v.to_f32())
+}
+
+/// Gets an unsigned integer value.
+pub fn PluginConfig.get_u32(c: PluginConfig, key: str) -> Option<u32> {
+    let raw = c.values.lookup_str(key)
+    let .Some(raw) = raw else { return .None }
+    let v: u64 = try { std.num.parse_u64(raw.trim())? } catch { _ => { return .None } }
+    if v > 4294967295u64 {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+/// Gets a boolean (`true/false`, `1/0`, `yes/no`).
+pub fn PluginConfig.get_bool(c: PluginConfig, key: str) -> Option<bool> {
+    let raw = c.values.lookup_str(key)
+    let .Some(raw) = raw else { return .None }
+    let lowered = ascii_lower(raw.trim())
+    if lowered == "true" || lowered == "yes" || lowered == "1" || lowered == "on" {
+        return .Some(true)
+    }
+    if lowered == "false" || lowered == "no" || lowered == "0" || lowered == "off" {
+        return .Some(false)
+    }
+    .None
+}
+
+/// `true` when no properties are configured.
+pub fn PluginConfig.is_empty(c: PluginConfig) -> bool {
+    c.values.len() == 0
+}
+
+priv fn bool_to_str(b: bool) -> str {
+    if b {
+        return "true"
+    }
+    "false"
+}
+
+/// Lowercases ASCII letters and passes every other byte through (Rust used
+/// Unicode `to_lowercase`; non-ASCII lowercasing cannot produce an ASCII
+/// keyword, so the keyword match below is equivalent). `str.push_byte`
+/// refuses non-ASCII bytes, so the result is assembled as UTF-8 bytes.
+priv fn ascii_lower(s: str) -> str {
+    let v: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            v.push(b + 32u8)
+        } else {
+            v.push(b)
+        }
+    }
+    let t: str = try { std.text.from_utf8(v)? } catch { _ => s.clone() }
+    t
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Strips every leading backtick and trims, like Rust's
+/// `trim_start_matches('`').trim()`.
+priv fn fence_tag(trimmed: str) -> str {
+    let first = loop (i: u64 = 0) {
+        if i >= trimmed.len() {
+            break i
+        }
+        if trimmed.byte(i) != '`' {
+            break i
+        }
+        continue(i + 1)
+    }
+    let a = loop (i: u64 = first) {
+        if i >= trimmed.len() {
+            break i
+        }
+        if !is_ws(trimmed.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+    let b = loop (i: u64 = trimmed.len()) {
+        if i <= a {
+            break i
+        }
+        if !is_ws(trimmed.byte(i - 1)) {
+            break i
+        }
+        continue(i - 1)
+    }
+    let v: Vec<u8> = []
+    for i in a..b {
+        v.push(trimmed.byte(i))
+    }
+    let t: str = try { std.text.from_utf8(v)? } catch { _ => "" }
+    t
+}
+
+/// Manager of the PORT configuration file with codeblock support.
+pub struct ConfigFile {}
+
+/// Default config file location: `$XDG_CONFIG_HOME/port/config.md`
+/// or `~/.config/port/config.md`. Also honors the `PORT_CONFIG` variable.
+pub fn ConfigFile.default_path() -> str needs { std.sys.Env } {
+    let custom = std.sys.Env.var("PORT_CONFIG")
+    if custom.is_some() {
+        let custom = custom ?? ""
+        if custom.trim().len() > 0 {
+            return custom
+        }
+    }
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    let base = match xdg {
+        .Some(p) if p.trim().len() > 0 => p,
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? "."
+            std.path.join(home, ".config")
+        },
+    }
+    std.path.join(std.path.join(base, "port"), "config.md")
+}
+
+/// Parses the content of a text file with codeblocks.
+///
+/// Each block shaped like:
+///
+/// ```text
+/// ```<plugin-id>
+/// key = value
+/// ```
+/// ```
+///
+/// is attached to that plugin's configuration. Any text outside blocks is
+/// safely ignored.
+pub fn ConfigFile.parse(content: str) -> Map<str, PluginConfig> {
+    let result: Map<str, PluginConfig> = Map.new()
+    // The open block: its plugin id and the config accumulated so far. Any
+    // fence line flushes the previous block, like Rust's `take()` did.
+    let open = false
+    let plugin_id = ""
+    let current_cfg = PluginConfig.new()
+    for line in content.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") {
+            let tag = fence_tag(trimmed)
+            if open {
+                result.insert(plugin_id.clone(), current_cfg)
+                current_cfg = PluginConfig.new()
+                open = false
+            }
+            if tag.len() > 0 {
+                plugin_id = tag
+                open = true
+            }
+            continue
+        }
+        if !open {
+            continue
+        }
+        if trimmed.len() == 0 || trimmed.starts_with("#") || trimmed.starts_with("//") {
+            // Blank lines and comments are skipped inside a block.
+            continue
+        }
+        let eq = try { trimmed.find("=")? } catch { _ => continue }
+        let k = trimmed[0..eq].trim()
+        let v = trimmed[eq + 1..trimmed.len()].trim()
+        if k.len() > 0 {
+            current_cfg.set(k, v)
+        }
+    }
+    if open {
+        result.insert(plugin_id.clone(), current_cfg)
+    }
+    result
+}
+
+/// Builds a brand-new file with the given header and config sections.
+pub fn ConfigFile.render_new(configs: Map<str, PluginConfig>) -> str {
+    let out = ""
+    out.push("# Configuración de PORT\n\n")
+    out.push("<!-- Cada sección delimitada por un codeblock pertenece a un plugin -->\n\n")
+    let mut_ids = configs.keys()
+    mut_ids.sort()
+    for plugin_id in mut_ids {
+        out.push("```")
+        out.push(plugin_id)
+        out.push("\n")
+        let cfg = configs.lookup_str(plugin_id) ?? PluginConfig.new()
+        for pair in sorted_pairs(cfg) {
+            out.push(pair.0)
+            out.push(" = ")
+            out.push(pair.1)
+            out.push("\n")
+        }
+        out.push("```\n\n")
+    }
+    out
+}
+
+/// The block's key-value pairs in sorted key order (BTreeMap parity).
+pub fn sorted_pairs(cfg: PluginConfig) -> Vec<(str, str)> {
+    let keys: Vec<str> = cfg.values.keys()
+    keys.sort()
+    let pairs: Vec<(str, str)> = []
+    for k in move keys {
+        pairs.push((k, cfg.values.lookup_str(k) ?? ""))
+    }
+    pairs
+}
+
+/// Updates an existing block in the file content, or appends a new one at the
+/// end, keeping comments and other blocks intact.
+pub fn ConfigFile.update_or_append(content: str, plugin_id: str, config: PluginConfig) -> str {
+    let lines: Vec<str> = content.lines()
+    let closed = loop (i: u64 = 0, out: str = "", found: bool = false, inside: bool = false) {
+        if i >= lines.len() {
+            break (out, found)
+        }
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") {
+            let tag = fence_tag(trimmed)
+            if tag == plugin_id {
+                // Start of the target block: replace it with the new values.
+                out.push("```")
+                out.push(plugin_id)
+                out.push("\n")
+                for pair in sorted_pairs(config) {
+                    out.push(pair.0)
+                    out.push(" = ")
+                    out.push(pair.1)
+                    out.push("\n")
+                }
+                continue(i + 1, out, true, true)
+            }
+            if inside && tag.len() == 0 {
+                // Closing fence of the replaced block.
+                out.push("```\n")
+                continue(i + 1, out, found, false)
+            }
+        }
+        if !inside {
+            out.push(line)
+            out.push("\n")
+        }
+        continue(i + 1, out, found, inside)
+    }
+    let (out, found) = closed
+    if !found {
+        if out.len() > 0 && !out.ends_with("\n\n") {
+            out.push("\n")
+        }
+        out.push("```")
+        out.push(plugin_id)
+        out.push("\n")
+        for pair in sorted_pairs(config) {
+            out.push(pair.0)
+            out.push(" = ")
+            out.push(pair.1)
+            out.push("\n")
+        }
+        out.push("```\n")
+    }
+    out
+}
+
+/// Loads the file at the given path, or creates it with the provided default
+/// configuration. If the file already exists but misses recently registered
+/// plugin blocks, their default sections are appended automatically while the
+/// rest of the file is preserved.
+pub fn ConfigFile.load_or_create(path: str, defaults: Map<str, PluginConfig>) -> Map<str, PluginConfig> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists {
+        let content = std.sys.Fs.read_text(path)?
+        let configs = ConfigFile.parse(content)
+        let sorted: Vec<str> = defaults.keys()
+        sorted.sort()
+        let result = loop (idx: u64 = 0, updated: str = content, missing: bool = false) {
+            if idx >= sorted.len() {
+                break (updated, missing)
+            }
+            // Defaults are visited in sorted order, like the Rust BTreeMap did.
+            let plugin_id = sorted[idx]
+            if configs.contains_str(plugin_id) {
+                continue(idx + 1, updated, missing)
+            }
+            let default_cfg = defaults.lookup_str(plugin_id) ?? PluginConfig.new()
+            let next = ConfigFile.update_or_append(updated, plugin_id, default_cfg)
+            configs.insert(plugin_id.clone(), default_cfg)
+            continue(idx + 1, next, true)
+        }
+        let (updated, missing) = result
+        if missing {
+            std.sys.write_text(path, updated)?
+        }
+        configs
+    } else {
+        let parent = try { std.path.parent(path)? } catch { _ => "" }
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        let rendered = ConfigFile.render_new(defaults)
+        std.sys.write_text(path, rendered)?
+        defaults
+    }
+}
+
+/// Saves or updates a specific plugin's configuration in the file.
+pub fn ConfigFile.save_plugin(path: str, plugin_id: str, config: PluginConfig) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists {
+        let content = std.sys.Fs.read_text(path)?
+        let updated = ConfigFile.update_or_append(content, plugin_id, config)
+        std.sys.write_text(path, updated)?
+        return
+    }
+    let parent = try { std.path.parent(path)? } catch { _ => "" }
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let updated = ConfigFile.update_or_append("", plugin_id, config)
+    std.sys.write_text(path, updated)?
+}
+
+/// `true` unless the configuration explicitly disables the plugin.
+///
+/// An installed, never-configured plugin has no block: it counts as enabled,
+/// which is the long-standing behavior. Only `enabled = false` turns it off.
+pub fn ConfigFile.is_enabled(configs: Map<str, PluginConfig>, plugin_id: str) -> bool {
+    let cfg = configs.lookup_str(plugin_id)
+    let .Some(cfg) = cfg else { return true }
+    cfg.get_bool("enabled") ?? true
+}
+
+/// Persists `enabled` in the plugin's block, keeping the rest of the keys.
+///
+/// Writing a brand-new single-key block would drop `opacity`, `family` and the
+/// plugin's other settings, so the block is read, edited and saved back.
+pub fn ConfigFile.set_enabled(path: str, plugin_id: str, enabled: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    let content = if exists {
+        std.sys.Fs.read_text(path)?
+    } else {
+        ""
+    }
+    let parsed = ConfigFile.parse(content)
+    let block = parsed.remove(plugin_id) ?? PluginConfig.new()
+    block.set_bool("enabled", enabled)
+    ConfigFile.save_plugin(path, plugin_id, block)?
+}
+
+/// Removes a key from the plugin's block, keeping the rest.
+///
+/// Used on uninstall: a dangling `enabled` would re-enable the plugin if it
+/// came back, but the other settings (opacity, family...) must survive. When
+/// the file, the block or the key is missing, nothing happens.
+pub fn ConfigFile.unset(path: str, plugin_id: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists {
+        return
+    }
+    let content = std.sys.Fs.read_text(path)?
+    let configs = ConfigFile.parse(content)
+    let block = configs.remove(plugin_id)
+    let .Some(block) = block else { return }
+    let _ = block.values.remove(key)
+    ConfigFile.save_plugin(path, plugin_id, block)?
+}

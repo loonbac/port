@@ -1,0 +1,30 @@
+//! Paste encoding toward the program running in the PTY.
+//!
+//! Converts pasted text into the bytes sent to the PTY, respecting bracketed
+//! paste mode (`\x1b[?2004h`). `paste_bytes` is pure so it can be tested
+//! without a PTY.
+
+namespace port.term_core.session_paste
+
+/// Build the bytes sent to the PTY when pasting.
+///
+/// With `bracketed = true`, wraps the text in `\x1b[200~` and `\x1b[201~`.
+pub fn paste_bytes(text: str, bracketed: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if bracketed {
+        let open = "\x1b[200~"
+        for i in 0..open.len() {
+            out.push(open.byte(i))
+        }
+    }
+    for i in 0..text.len() {
+        out.push(text.byte(i))
+    }
+    if bracketed {
+        let close = "\x1b[201~"
+        for i in 0..close.len() {
+            out.push(close.byte(i))
+        }
+    }
+    out
+}

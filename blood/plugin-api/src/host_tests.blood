@@ -1,0 +1,77 @@
+//! Tests ported from `crates/plugin-api/src/host/mod.rs` (`mod tests`,
+//! 3 tests).
+
+namespace port.plugin_api.host_tests
+
+test "plugins_dir_is_not_empty" {
+    provide { std.sys.Host } {
+        assert !port.plugin_api.host.plugins_dir().is_empty()
+    }
+}
+
+/// Cada prueba usa su propio directorio. Tocar `PORT_PLUGIN_DIR` no vale:
+/// es global y las pruebas corren en paralelo.
+test "installing_and_uninstalling_is_symmetric" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("port-plugins-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ok: bool = try {
+            let base = dir.join("plugins")?
+            std.sys.Fs.create_dir(base.clone())?
+            assert port.plugin_api.host.installed_in(base.clone()).is_empty()
+
+            let m = port.plugin_sdk.protocol.PluginManifest {
+                id: "demo",
+                name: "Demo",
+                version: "0.1.0",
+                executable: std.text.join([base.clone(), "demo"], "/"),
+                source: "https://example.invalid/demo",
+                capabilities: [port.plugin_sdk.protocol.Capability.Appearance],
+            }
+            port.plugin_api.host.write_manifest_in(base.clone(), m)?
+            let found = port.plugin_api.host.installed_in(base.clone())
+            // Debería encontrar el manifiesto.
+            assert found.len() == 1
+            assert found[0].id == "demo"
+
+            assert port.plugin_api.host.uninstall_from(base.clone(), "demo")
+            assert port.plugin_api.host.installed_in(base.clone()).is_empty()
+            assert !port.plugin_api.host.uninstall_from(base.clone(), "demo")
+            true
+        } catch {
+            _ => false
+        }
+        assert ok
+    }
+}
+
+test "un_manifiesto_sin_origen_se_lee_con_origen_vacio" {
+    provide { std.sys.Host } {
+        // Instalación anterior a que se guardara el origen: el campo no
+        // está. Debe leerse igual (origen vacío) en lugar de descartarse en
+        // silencio, que ocultaría el plugin del listado y de la interfaz.
+        let dir = std.r#test.TempDir.with_prefix("port-legacy-source-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ok: bool = try {
+            let base = dir.join("plugins")?
+            std.sys.Fs.create_dir(base.clone())?
+            let json_path = base.clone()
+            json_path.push("/legacy.json")
+            std.sys.write_text(
+                json_path,
+                "{\n  \"id\": \"legacy\",\n  \"name\": \"Legacy\",\n  \"version\": \"0.1.0\",\n  \"executable\": \"/no/existe/legacy\",\n  \"capabilities\": []\n}\n",
+            )?
+
+            let found = port.plugin_api.host.installed_in(base.clone())
+            // Un manifiesto antiguo no debe descartarse en silencio.
+            assert found.len() == 1
+            assert found[0].id == "legacy"
+            // Sin origen registrado queda vacío.
+            assert found[0].source == ""
+            true
+        } catch {
+            _ => false
+        }
+        assert ok
+    }
+}

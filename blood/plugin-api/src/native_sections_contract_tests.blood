@@ -1,0 +1,215 @@
+//! Contract of the native sections of the configuration file.
+//!
+//! Ported from `crates/plugin-api/tests/native_sections_contract.rs` (13
+//! tests). PORT ships source and mouse policy out of the box, without
+//! plugins. What is verified here is that the file keeps commanding, that a
+//! plugin can still replace the native value, and that the distributed file
+//! cannot drift from the kernel defaults.
+//!
+//! Slice scope: the `PluginRegistry` (and the hook traits its tests
+//! implement) belong to a later slice, so:
+//! - `sin_plugins_manda_la_seccion_nativa`, `un_plugin_gana_sobre_la_seccion_nativa`
+//!   and `la_plantilla_trae_las_dos_secciones` are deferred to the registry
+//!   slice: they drive `PluginRegistry` directly (`set_native_*`, `register`,
+//!   `default_configs`).
+//! - `una_seccion_apagada_se_ignora`, `los_fallbacks_de_la_seccion_nativa_se_aplican`
+//!   and `una_seccion_apagada_no_aporta_fallbacks` are ported at the native
+//!   layer: the registry's `apply_native_sections` applies a section exactly
+//!   through `font_from_config` / `mouse_policy_from_config` (including the
+//!   `enabled` gate), so the section behavior is pinned here; the
+//!   `effective_*` chain is re-homed with the registry.
+
+namespace port.plugin_api.native_sections_contract_tests
+
+priv fn config_with(pairs: Vec<(str, str)>) -> port.plugin_api.config.PluginConfig {
+    let cfg = port.plugin_api.config.PluginConfig.new()
+    for pair in pairs {
+        cfg.set(pair.0.clone(), pair.1.clone())
+    }
+    cfg
+}
+
+priv fn parse(text: str) -> Map<str, port.plugin_api.config.PluginConfig> {
+    port.plugin_api.config.ConfigFile.parse(text)
+}
+
+test "la_seccion_de_raton_se_lee_del_archivo" {
+    provide { std.sys.Host } {
+        let text = "```selection\nforward_clicks = false\ncopy_on_select = false\nhighlight_color = #102030\nhighlight_opacity = 1.5\nenabled = true\n```\n"
+        let configs = parse(text)
+        let section = configs.lookup_str(port.plugin_api.native.SELECTION_SECTION) ?? port.plugin_api.config.PluginConfig.new()
+        let policy = port.plugin_api.native.mouse_policy_from_config(section)
+        assert !policy.forward_clicks
+        assert !policy.copy_on_select
+        assert policy.highlight.r == 0x10u8
+        assert policy.highlight.g == 0x20u8
+        assert policy.highlight.b == 0x30u8
+        // The opacity is clamped to 0..=1.
+        assert policy.highlight_opacity == 1.0
+    }
+}
+
+test "un_valor_ilegible_conserva_el_default" {
+    provide { std.sys.Host } {
+        let cfg = config_with([
+            ("forward_clicks", "quizá"),
+            ("highlight_color", "azul"),
+            ("highlight_opacity", "mucho"),
+            ("copy_on_select", "false"),
+        ])
+        let policy = port.plugin_api.native.mouse_policy_from_config(cfg)
+        let default = port.term_core.session_mouse.MousePolicy.default()
+        assert policy.forward_clicks == default.forward_clicks
+        assert policy.highlight == default.highlight
+        assert policy.highlight_opacity == default.highlight_opacity
+        // The readable key does apply.
+        assert !policy.copy_on_select
+    }
+}
+
+test "una_seccion_apagada_se_ignora" {
+    provide { std.sys.Host } {
+        let text = "```selection\ncopy_on_select = false\nenabled = false\n```\n\n```font\nfamily = Otra\nenabled = false\n```\n"
+        let configs = parse(text)
+        assert configs.contains_str(port.plugin_api.native.SELECTION_SECTION)
+        assert configs.contains_str(port.plugin_api.native.FONT_SECTION)
+        // The registry's apply_native_sections applies a disabled section as
+        // nothing: the policy stays the default and the caller keeps deciding
+        // the font.
+        let selection = configs.lookup_str(port.plugin_api.native.SELECTION_SECTION) ?? port.plugin_api.config.PluginConfig.new()
+        assert port.plugin_api.native.mouse_policy_from_config(selection) == port.term_core.session_mouse.MousePolicy.default()
+        let font_section = configs.lookup_str(port.plugin_api.native.FONT_SECTION) ?? port.plugin_api.config.PluginConfig.new()
+        assert port.plugin_api.native.font_from_config(font_section) == port.plugin_api.native.Font.default()
+    }
+}
+
+test "la_seccion_de_fuente_se_lee_del_archivo" {
+    provide { std.sys.Host } {
+        let cfg = config_with([("family", "JetBrains Mono"), ("size", "15.5")])
+        let font = port.plugin_api.native.font_from_config(cfg)
+        assert font.family == .Some("JetBrains Mono")
+        assert font.size == .Some(15.5)
+
+        let broken = port.plugin_api.native.font_from_config(config_with([
+            ("family", "  "),
+            ("size", "-3"),
+        ]))
+        assert broken.family == .None
+        assert broken.size == .None
+    }
+}
+
+test "las_siete_claves_booleanas_y_los_dos_recortes" {
+    provide { std.sys.Host } {
+        let claves = [
+            "forward_clicks",
+            "forward_drag",
+            "forward_motion",
+            "shift_selects",
+            "copy_on_select",
+            "word_on_double_click",
+            "line_on_triple_click",
+        ]
+        for clave in claves {
+            let key = clave.clone()
+            let policy = port.plugin_api.native.mouse_policy_from_config(config_with([
+                (key, "false"),
+            ]))
+            let default = port.term_core.session_mouse.MousePolicy.default()
+            // The key flips its own field and touches no other.
+            let applied = if clave == "forward_clicks" {
+                !policy.forward_clicks && policy.forward_drag == default.forward_drag
+            } else if clave == "forward_drag" {
+                !policy.forward_drag && policy.forward_motion == default.forward_motion
+            } else if clave == "forward_motion" {
+                !policy.forward_motion && policy.shift_selects == default.shift_selects
+            } else if clave == "shift_selects" {
+                !policy.shift_selects && policy.copy_on_select == default.copy_on_select
+            } else if clave == "copy_on_select" {
+                !policy.copy_on_select && policy.word_on_double_click == default.word_on_double_click
+            } else if clave == "word_on_double_click" {
+                !policy.word_on_double_click && policy.line_on_triple_click == default.line_on_triple_click
+            } else {
+                !policy.line_on_triple_click && policy.forward_clicks == default.forward_clicks
+            }
+            assert applied
+        }
+        let below = port.plugin_api.native.mouse_policy_from_config(config_with([
+            ("highlight_opacity", "-1"),
+        ]))
+        assert below.highlight_opacity == 0.0
+        let above = port.plugin_api.native.mouse_policy_from_config(config_with([
+            ("highlight_opacity", "2"),
+        ]))
+        assert above.highlight_opacity == 1.0
+    }
+}
+
+test "un_color_multibyte_conserva_el_default" {
+    provide { std.sys.Host } {
+        // Two three-byte characters: six bytes in total, with the cuts at 2
+        // and 4 falling inside a character.
+        let policy = port.plugin_api.native.mouse_policy_from_config(config_with([
+            ("highlight_color", "€€"),
+        ]))
+        assert policy.highlight == port.term_core.session_mouse.MousePolicy.default().highlight
+        assert port.plugin_api.native.parse_hex_color("€€") == .None
+    }
+}
+
+test "los_fallbacks_de_la_seccion_nativa_se_aplican" {
+    provide { std.sys.Host } {
+        let text = "```font\nfamily = Mi Mono\nfallbacks = Simbolos Mono, DejaVu Sans Mono\nenabled = true\n```\n"
+        let configs = parse(text)
+        assert configs.contains_str(port.plugin_api.native.FONT_SECTION)
+        let section = configs.lookup_str(port.plugin_api.native.FONT_SECTION) ?? port.plugin_api.config.PluginConfig.new()
+        let font = port.plugin_api.native.font_from_config(section)
+        let fallbacks = font.fallbacks ?? []
+        assert fallbacks.len() == 2
+        assert fallbacks[0] == "Simbolos Mono"
+        assert fallbacks[1] == "DejaVu Sans Mono"
+    }
+}
+
+test "el_color_admite_espacios_alrededor" {
+    provide { std.sys.Host } {
+        let with_hash = port.plugin_api.native.parse_hex_color("  #58a6ff  ")
+        let without_hash = port.plugin_api.native.parse_hex_color(" 58a6ff ")
+        assert with_hash == .Some(port.term_core.frame.Rgb.new(0x58u8, 0xa6u8, 0xffu8))
+        assert without_hash == with_hash
+    }
+}
+
+test "un_booleano_en_mayusculas_se_aplica" {
+    provide { std.sys.Host } {
+        let default = port.term_core.session_mouse.MousePolicy.default()
+
+        let text = "```selection\ncopy_on_select = False\nenabled = TRUE\n```\n"
+        let configs = parse(text)
+        let section = configs.lookup_str(port.plugin_api.native.SELECTION_SECTION) ?? port.plugin_api.config.PluginConfig.new()
+        let policy = port.plugin_api.native.mouse_policy_from_config(section)
+        // An uppercase False turns off, and enabled = TRUE lets the section
+        // apply.
+        assert policy.copy_on_select == !default.copy_on_select
+
+        let text = "```selection\ncopy_on_select = False\nenabled = FALSE\n```\n"
+        let configs = parse(text)
+        let section = configs.lookup_str(port.plugin_api.native.SELECTION_SECTION) ?? port.plugin_api.config.PluginConfig.new()
+        let policy = port.plugin_api.native.mouse_policy_from_config(section)
+        // An uppercase enabled = FALSE turns the whole section off.
+        assert policy.copy_on_select == default.copy_on_select
+    }
+}
+
+test "una_seccion_apagada_no_aporta_fallbacks" {
+    provide { std.sys.Host } {
+        let text = "```font\nfamily = Otra\nfallbacks = Solo Esta\nenabled = false\n```\n"
+        let configs = parse(text)
+        assert configs.contains_str(port.plugin_api.native.FONT_SECTION)
+        let section = configs.lookup_str(port.plugin_api.native.FONT_SECTION) ?? port.plugin_api.config.PluginConfig.new()
+        let font = port.plugin_api.native.font_from_config(section)
+        // A disabled section leaves the factory fallbacks, not its own.
+        assert font.fallbacks == .None
+        assert font.family == .None
+    }
+}

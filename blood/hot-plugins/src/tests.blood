@@ -1,0 +1,52 @@
+//! Unit tests that run under `blood test` (no dylib loading needed): the
+//! `std.hot` state box contract, the loader's pure enable/disable/unload
+//! gate, and the compatibility service layers composed in `provide`.
+
+namespace port.hot_plugins.tests
+
+/// The state box handle round-trips a `PluginState` through `std.hot`.
+test "hot box keeps plugin state across handles" {
+    let st = port.hot_plugins.PluginState { calls: 1u64, total: 7u64 }
+    let box = std.hot.box_new<port.hot_plugins.PluginState>(move st)
+    defer std.hot.box_drop<port.hot_plugins.PluginState>(box)
+    let code = std.hot.try_with_box<port.hot_plugins.PluginState, u64>(box, |s: port.hot_plugins.PluginState| -> u64 { s.calls * 100u64 + s.total }) ?? 0u64
+    assert code == 107u64
+}
+
+/// Disable gates dispatch off, enable needs a loaded image, unload clears it.
+test "loader enable and disable gate the plugin" {
+    let unloaded = port.hot_plugins.loader.LoadedPlugin { handle: 0u64, hook: 0u64, state: 0u64, enabled: true, path: "plugin.dylib" }
+    unloaded.disable()
+    assert !unloaded.enabled
+    unloaded.enable()
+    assert !unloaded.enabled
+    let active = port.hot_plugins.loader.LoadedPlugin { handle: 1u64, hook: 1u64, state: 0u64, enabled: true, path: "plugin.dylib" }
+    active.disable()
+    assert !active.enabled
+    active.enable()
+    assert active.enabled
+    provide { std.Unsafe } {
+        provide { port.hot_plugins.loader.Dl } {
+            let idle = port.hot_plugins.loader.LoadedPlugin { handle: 0u64, hook: 0u64, state: 0u64, enabled: true, path: "plugin.dylib" }
+            idle.unload()
+            assert idle.handle == 0u64 && idle.hook == 0u64 && !idle.enabled
+        }
+    }
+}
+
+/// Base layer answers generation-1 behavior.
+test "base layer provides the plugin service" {
+    provide { port.hot_plugins.compat.PluginHook.Base } {
+        assert port.hot_plugins.compat.demo() == (1u64, 10203u64, "base")
+    }
+}
+
+/// Compatibility layer overrides only `transform` and forwards the rest.
+test "compatibility layer overrides transform and forwards version and label" {
+    provide { port.hot_plugins.compat.PluginHook.Base, port.hot_plugins.compat.PluginHook.Compat } {
+        assert port.hot_plugins.compat.PluginHook.version() == 1u64
+        assert port.hot_plugins.compat.PluginHook.transform(2u64, 3u64) == 11203u64
+        assert port.hot_plugins.compat.PluginHook.label() == "base"
+        assert port.hot_plugins.compat.demo() == (1u64, 11203u64, "base")
+    }
+}

@@ -1,0 +1,24 @@
+//! PORT application logic (non-UI) in Blood: agent detection and tracking,
+//! key mapping, cell metrics, plugin CLI, and the TOML agent-detection
+//! manifests. The GPUI view/app/menu modules stay in Rust for now (T6 UI
+//! slice); Rust is the reference in `crates/port-app`.
+//!
+//! T6 (this slice): adds pure menu/mouse/close-prompt state ports and a
+//! `port.app.main` CLI entry. A pkg/ui window entry was attempted but
+//! blocked: ui.terminal depends on `pty`, which conflicts with the vendored
+//! workspace `pty` member (L7); adding ui/ui.app also broke native test
+//! linking for this package. See L16.
+
+Package {
+    name: "port_app"
+    entry: "port.app.main.main"
+    ffi: Ffi { symbols: ["blood_pty_*"] }
+    deps: [
+        Dep { name: "port_term_core", caps: [.Env], allow_ffi: true },
+        Dep { name: "port_plugin_api", caps: [.Env], allow_ffi: true },
+        Dep { name: "pty", allow_ffi: true },
+        Dep { name: "port_hot_plugins", allow_ffi: true },
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "regex", source: .Blood },
+    ]
+}

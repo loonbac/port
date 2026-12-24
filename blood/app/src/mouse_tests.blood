@@ -1,0 +1,114 @@
+namespace port.app.mouse_tests
+
+priv fn default_policy() -> port.term_core.session_mouse.MousePolicy {
+    port.term_core.session_mouse.MousePolicy.default()
+}
+
+test "pixels convert to lines with line height" {
+    let line_height: f32 = 19.0
+    assert port.app.mouse.wheel_lines_from_pixels(3.0 * line_height, line_height) == 3
+    assert port.app.mouse.wheel_lines_from_pixels(1.6 * line_height, line_height) == 2
+}
+
+test "lines are already lines and are not rescaled" {
+    assert port.app.mouse.wheel_lines_from_lines(3.0) == 3
+    assert port.app.mouse.wheel_lines_from_lines(6.0) == 6
+}
+
+test "null input does not move" {
+    assert port.app.mouse.wheel_lines_from_lines(0.0) == 0
+    assert port.app.mouse.wheel_lines_from_pixels(0.0, 19.0) == 0
+}
+
+test "wheel up is positive and down negative" {
+    let line_height: f32 = 19.0
+    assert port.app.mouse.wheel_lines_from_pixels(line_height, line_height) == 1
+    assert port.app.mouse.wheel_lines_from_pixels(0.0 - line_height, line_height) == -1
+    assert port.app.mouse.wheel_lines_from_lines(3.0) == 3
+    assert port.app.mouse.wheel_lines_from_lines(-3.0) == -3
+}
+
+test "a tiny pixel delta moves at least one line" {
+    let line_height: f32 = 19.0
+    assert port.app.mouse.wheel_lines_from_pixels(2.0, line_height) == 1
+    assert port.app.mouse.wheel_lines_from_pixels(-2.0, line_height) == -1
+}
+
+test "horizontal component is ignored by caller" {
+    // wheel helpers take only y; this pins the y-only contract.
+    assert port.app.mouse.wheel_lines_from_lines(0.0) == 0
+}
+
+test "each click count picks its selection kind" {
+    let policy = default_policy()
+    assert port.app.mouse.selection_kind_for_click_count(1, policy) is .Simple
+    assert port.app.mouse.selection_kind_for_click_count(2, policy) is .Word
+    assert port.app.mouse.selection_kind_for_click_count(3, policy) is .Line
+}
+
+test "double click without word becomes simple" {
+    let policy = default_policy()
+    policy.word_on_double_click = false
+    assert port.app.mouse.selection_kind_for_click_count(2, policy) is .Simple
+    assert port.app.mouse.selection_kind_for_click_count(3, policy) is .Line
+}
+
+test "triple click without line becomes simple" {
+    let policy = default_policy()
+    policy.line_on_triple_click = false
+    assert port.app.mouse.selection_kind_for_click_count(3, policy) is .Simple
+    assert port.app.mouse.selection_kind_for_click_count(2, policy) is .Word
+}
+
+test "more than three clicks behave as simple" {
+    let policy = default_policy()
+    assert port.app.mouse.selection_kind_for_click_count(4, policy) is .Simple
+    assert port.app.mouse.selection_kind_for_click_count(0, policy) is .Simple
+}
+
+test "copy on release respects copy_on_select" {
+    let off = default_policy()
+    off.copy_on_select = false
+    assert !port.app.mouse.should_copy_on_select(off, true)
+    assert port.app.mouse.should_copy_on_select(default_policy(), true)
+    assert !port.app.mouse.should_copy_on_select(default_policy(), false)
+}
+
+test "default highlight keeps color and opacity" {
+    let policy = default_policy()
+    assert policy.highlight.r == 0x58
+    assert policy.highlight.g == 0xa6
+    assert policy.highlight.b == 0xff
+    assert policy.highlight_opacity == 0.35
+}
+
+test "pointer translates to 1-based cells" {
+    let origin_x: f32 = 20.0
+    let origin_y: f32 = 10.0
+    let ancho: f32 = 8.0
+    let alto: f32 = 19.0
+    let a = port.app.mouse.cell_under_pointer(origin_x, origin_y, origin_x, origin_y, ancho, alto)
+    assert a.column == 1
+    assert a.row == 1
+    let pointer_x = origin_x + ancho * 4.0 + 3.0
+    let pointer_y = origin_y + alto * 2.0 + 1.0
+    let b = port.app.mouse.cell_under_pointer(pointer_x, pointer_y, origin_x, origin_y, ancho, alto)
+    assert b.column == 5
+    assert b.row == 3
+}
+
+test "pointer outside grid clamps to first cell" {
+    let a = port.app.mouse.cell_under_pointer(0.0, 0.0, 20.0, 10.0, 8.0, 19.0)
+    assert a.column == 1
+    assert a.row == 1
+    let b = port.app.mouse.cell_under_pointer(24.0, 5.0, 20.0, 10.0, 8.0, 19.0)
+    assert b.column == 1
+    assert b.row == 1
+}
+
+test "local selection only starts from left not consumed" {
+    assert port.app.mouse.starts_local_selection("left", false)
+    assert !port.app.mouse.starts_local_selection("left", true)
+    assert !port.app.mouse.starts_local_selection("middle", false)
+    assert !port.app.mouse.starts_local_selection("right", false)
+}

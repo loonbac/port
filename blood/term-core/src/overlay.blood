@@ -1,0 +1,133 @@
+//! Debug overlay layers enabled by a program via OSC 556.
+//!
+//! The terminal never guesses: without a sequence no layer is active, and the
+//! program decides what it wants to see. The vocabulary matches Velocitty
+//! (`grid`, `hud`, `on`/`all`, `off`) so the same debug script works in both
+//! terminals.
+
+namespace port.term_core.overlay
+
+/// Enabled debug overlay layers.
+@derive(Eq, Copy)
+pub struct Flags {
+    /// Box with frame counters in the top corner.
+    pub hud: bool = false
+    /// Thin lines on every cell border.
+    pub grid: bool = false
+}
+
+/// No layers: the normal state.
+pub const FLAGS_NONE: Flags = Flags { hud: false, grid: false }
+
+/// All layers enabled.
+pub const FLAGS_ALL: Flags = Flags { hud: true, grid: true }
+
+/// `true` if any layer is active, so callers can skip walking the frame.
+pub fn Flags.any(f: Flags) -> bool {
+    f.hud || f.grid
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn to_ascii_lowercase(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+    }
+    out
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let start = 0u64
+    while start < s.len() {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let end = s.len()
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let out = ""
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    out
+}
+
+priv fn is_sep(b: u8) -> bool {
+    b == ',' || b == ';' || b == ' ' || b == '\t'
+}
+
+/// Parse an OSC 556 payload.
+///
+/// Empty, `on`, `all`, or `1` enable everything; `off` or `0` disable
+/// everything; anything else is a list of layers separated by commas,
+/// semicolons, or spaces. An unknown layer enables nothing.
+pub fn Flags.parse(payload: str) -> Flags {
+    let trimmed = trim_ascii(payload)
+    if trimmed.len() == 0 {
+        return FLAGS_ALL
+    }
+    let lower = to_ascii_lowercase(trimmed)
+    match lower {
+        "on" | "all" | "1" => return FLAGS_ALL,
+        "off" | "0" => return FLAGS_NONE,
+        _ => {}
+    }
+    let flags = FLAGS_NONE
+    let i = 0u64
+    let n = lower.len()
+    while i < n {
+        while i < n && is_sep(lower.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_sep(lower.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok = ""
+            for j in start..i {
+                tok.push_byte(lower.byte(j))
+            }
+            match tok {
+                "hud" => flags.hud = true,
+                "grid" => flags.grid = true,
+                "on" | "all" => return FLAGS_ALL,
+                "off" => return FLAGS_NONE,
+                _ => {}
+            }
+        }
+    }
+    flags
+}
+
+/// Measured frame counters displayed by the HUD.
+@derive(Eq, Copy)
+pub struct Stats {
+    pub columns: u64 = 0
+    pub rows: u64 = 0
+    pub pending_bytes: u64 = 0
+    pub dropped_bytes: u64 = 0
+    pub images: u64 = 0
+    pub scrollback: u64 = 0
+    pub alternate: bool = false
+}
+
+/// Debug state carried by a complete frame.
+@derive(Eq, Copy)
+pub struct State {
+    pub flags: Flags = FLAGS_NONE
+    pub stats: Stats = Stats {}
+}

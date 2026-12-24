@@ -1,0 +1,2028 @@
+/// Retained declarative renderer turning a `PaneState` into a `ui.View<Msg>` (`namespace ui.terminal`).
+/// Uses `View.paint_rect` for backgrounds, selections, search highlights, cursor bars, hover
+/// underlines, and rectilinear cell art, `View.paint_text` for row text runs (no per-run retained
+/// `Decl` node, `Style`, or a11y element), and creates a chunked `View.canvas` only on rows that
+/// contain non-rect vector primitives (`Line`, `Quad`, `Tri`).
+namespace ui.terminal
+
+priv const rn_CANVAS_KEY_BASE: u64 = 100_000u64
+priv const rn_CURSOR_KEY_BASE: u64 = 200_000u64
+priv const rn_IME_KEY_BASE: u64 = 300_000u64
+priv const rn_MIN_THUMB_H: f32 = 24.0
+priv const rn_BAR_WIDTH: f32 = 2.0
+priv const rn_UNDERLINE_THICKNESS: f32 = 2.0
+priv const rn_HOLLOW_BORDER_W: f32 = 1.5
+priv const rn_SAFE_CELL_W: f32 = 8.4
+priv const rn_SAFE_CELL_H: f32 = 18.0
+priv const rn_SAFE_FONT_PT: f32 = 13.0
+priv const rn_MAX_GLYPH_FALLBACK_SPANS: u64 = 256u64
+priv const rn_MAX_INLINE_FALLBACK_GLYPHS: u64 = 16u64
+priv const rn_MAX_INLINE_FALLBACK_POINTS: u64 = 512u64
+
+@derive(Copy)
+priv struct RnVecPrim {
+    prim: ArtPrim,
+    color: Srgb,
+    x_off: f32,
+}
+
+/// Row child nodes (`v.icon_styled` emoji and cached `v.image_styled` custom glyphs) queued
+/// during the `View.paint_text` loop and emitted immediately afterward, since `View.paint_text`
+/// (and fallback `View.paint_rect` alpha spans) must precede all child nodes of the row stack.
+priv enum RnDeferredChild {
+    Emoji { x: f32, span_w: f32, cluster: str, is_dim: bool },
+    CustomGlyph { x: f32, box_w_pt: f32, img_id: ui.ImageId },
+}
+
+priv fn rn_safe_pos(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 0.0 { v } else { fallback }
+}
+
+priv fn rn_safe_nonneg(v: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 0.0 { v } else { 0.0 }
+}
+
+priv fn rn_safe_ascent(ch: f32, raw_ascent: f32) -> f32 {
+    if std.f32.is_finite(raw_ascent) && raw_ascent > 0.0 { raw_ascent } else { ch * 0.78 }
+}
+
+priv fn rn_safe_scale(raw_scale: f32) -> f32 {
+    if std.f32.is_finite(raw_scale) && raw_scale > 0.0 { raw_scale } else { 1.0 }
+}
+
+priv fn rn_cluster_width(
+    text: str,
+    at: u64,
+    next: u64,
+    row_idx: u64,
+    cur_col: u64,
+    method: ui.tokens.WidthMethod,
+    wide_pua: [u64],
+) -> u64 {
+    if wide_pua.len() > 0u64 && se_has_unmerged_ri(wide_pua, row_idx, cur_col) {
+        return 2u64
+    }
+    let w: u64 = ui.tokens.cluster_width_with(text, at, next, method)
+    if w == 0u64 { 1u64 } else { w }
+}
+
+priv fn rn_stroke_px(cell_h: f32) -> f32 {
+    ca_light_t(cell_h)
+}
+
+/// Normalized vertical center of underlines inside a row box of height `ch`.
+/// Matches `pkg/ui`'s vertically centered single-line baseline `(ch + ascent - descent) * 0.5`
+/// and drops below it by at least 2 pt (2 stroke widths) so underlines clear letter bottoms.
+priv fn rn_underline_ratio(ch: f32, raw_ascent: f32, raw_descent: f32) -> f32 {
+    let ascent: f32 = if std.f32.is_finite(raw_ascent) && raw_ascent > 0.0 {
+        raw_ascent
+    } else {
+        ch * 0.78
+    }
+    let descent: f32 = if std.f32.is_finite(raw_descent) && raw_descent >= 0.0 {
+        raw_descent
+    } else {
+        ch * 0.22
+    }
+    let stroke_t: f32 = rn_stroke_px(ch)
+    let text_baseline: f32 = (ch + ascent - descent) * 0.5
+    let drop: f32 = if stroke_t * 2.0 > 2.0 { stroke_t * 2.0 } else { 2.0 }
+    let raw: f32 = (text_baseline + drop) / ch
+    if raw < 0.5 { 0.5 } else if raw > 0.95 { 0.95 } else { raw }
+}
+
+@derive(Copy)
+priv struct RnCellInfo {
+    /// Word class matching `pkg/vt/select.blood`'s `sl_word_class`:
+    /// 0 = whitespace, 1 = word, 2 = punctuation, 3 = empty/unwritten.
+    cls: u8,
+    /// 0 = narrow/empty, 1 = wide primary (left half), 2 = wide tail (right half).
+    kind: u8,
+}
+
+priv fn rn_rgb_to_srgb(rgb: vt.Rgb) -> Srgb {
+    Srgb { r: rgb.r, g: rgb.g, b: rgb.b }
+}
+
+priv fn rn_resolve_color(palette: vt.Palette, color: vt.Color, fallback: Srgb) -> Srgb {
+    match color {
+        .Default => fallback,
+        .Indexed(idx) => rn_rgb_to_srgb(palette.get(.Palette(idx))),
+        .Rgb { r, g, b } => Srgb { r, g, b },
+    }
+}
+
+priv fn rn_resolve_run_colors(
+    palette: vt.Palette,
+    min_contrast: f32,
+    style: vt.Style,
+    base_fg: Srgb,
+    base_bg: Srgb,
+) -> (Srgb, Srgb) {
+    let fg0: Srgb = rn_resolve_color(palette, style.fg(), base_fg)
+    let bg0: Srgb = rn_resolve_color(palette, style.bg(), base_bg)
+    let is_rev: bool = style.has_attr(vt.ATTR_REVERSE)
+    let fg1: Srgb = if is_rev { bg0 } else { fg0 }
+    let bg1: Srgb = if is_rev { fg0 } else { bg0 }
+    let fg2: Srgb = if style.has_attr(vt.ATTR_DIM) { srgb_dim_toward(fg1, bg1) } else { fg1 }
+    let fg3: Srgb = if min_contrast > 1.0 {
+        ensure_min_contrast(fg2, bg1, min_contrast)
+    } else {
+        fg2
+    }
+    (fg3, bg1)
+}
+
+priv fn rn_underline_style(u: vt.Underline) -> UnderlineStyle {
+    match u {
+        .None => UnderlineStyle.None,
+        .Single => UnderlineStyle.Single,
+        .Double => UnderlineStyle.Double,
+        .Curly => UnderlineStyle.Curly,
+        .Dotted => UnderlineStyle.Dotted,
+        .Dashed => UnderlineStyle.Dashed,
+    }
+}
+
+fn rn_viewport_abs_row(snap: vt.Snapshot, row: u64) -> u64 {
+    let sb: u64 = snap.scroll.scrollback_len
+    let off: u64 = snap.scroll.viewport_offset
+    let top: u64 = if off >= sb { 0u64 } else { sb - off }
+    top + row
+}
+
+priv fn rn_scalar_word_class(cp: u32) -> u8 {
+    if cp == 0u32 { return 3u8 }
+    if cp <= 32u32 { return 0u8 }
+    let is_word: bool = (cp >= 48u32 && cp <= 57u32)
+        || (cp >= 65u32 && cp <= 90u32)
+        || (cp >= 97u32 && cp <= 122u32)
+        || cp == 95u32
+        || cp >= 128u32
+    if is_word { 1u8 } else { 2u8 }
+}
+
+priv fn rn_build_row_cells(
+    row: vt.RowSnapshot,
+    row_idx: u64,
+    cols: u64,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+) -> Vec<RnCellInfo> {
+    let cells: Vec<RnCellInfo> = Vec.filled<RnCellInfo>(cols, RnCellInfo { cls: 3u8, kind: 0u8 })
+    for run in row.runs {
+        if run.end_col <= run.start_col {
+            continue
+        }
+        let r_end: u64 = if run.end_col > cols { cols } else { run.end_col }
+        let n: u64 = run.text.len()
+        let cur_col: u64 = run.start_col
+        if !run.pinned {
+            let at: u64 = 0u64
+            while at < n && cur_col < r_end {
+                cells[cur_col] = RnCellInfo { cls: rn_scalar_word_class(run.text.byte(at).to_u32()), kind: 0u8 }
+                cur_col += 1u64
+                at += 1u64
+            }
+        } else {
+            let at: u64 = 0u64
+            while at < n && cur_col < r_end {
+                let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+                let (cp, _) = se_decode_scalar(run.text, at, next)
+                let cls: u8 = rn_scalar_word_class(cp)
+                let span_w: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+                let c_end: u64 = if cur_col + span_w > r_end { r_end } else { cur_col + span_w }
+                if c_end >= cur_col + 2u64 {
+                    cells[cur_col] = RnCellInfo { cls, kind: 1u8 }
+                    let tc: u64 = cur_col + 1u64
+                    while tc < c_end {
+                        cells[tc] = RnCellInfo { cls, kind: 2u8 }
+                        tc += 1u64
+                    }
+                    cur_col = c_end
+                } else {
+                    cells[cur_col] = RnCellInfo { cls, kind: 0u8 }
+                    cur_col += 1u64
+                }
+                at = next
+            }
+        }
+    }
+    cells
+}
+
+/// Queries the wide-cell kind (`0` narrow/empty, `1` primary, `2` tail) at up to two columns
+/// directly from `row.runs` without allocating a full-row `Vec<RnCellInfo>`.
+priv fn rn_row_cell_kinds(
+    row: vt.RowSnapshot,
+    row_idx: u64,
+    cols: u64,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    need_a: bool,
+    col_a: u64,
+    need_b: bool,
+    col_b: u64,
+) -> (u8, u8) {
+    let kind_a: u8 = 0u8
+    let kind_b: u8 = 0u8
+    for run in row.runs {
+        if run.end_col <= run.start_col {
+            continue
+        }
+        let r_end: u64 = if run.end_col > cols { cols } else { run.end_col }
+        let covers_a: bool = need_a && col_a >= run.start_col && col_a < r_end
+        let covers_b: bool = need_b && col_b >= run.start_col && col_b < r_end
+        if !covers_a && !covers_b {
+            continue
+        }
+        let n: u64 = run.text.len()
+        if !run.pinned {
+            let max_cells: u64 = r_end - run.start_col
+            let written: u64 = if n < max_cells { n } else { max_cells }
+            let written_end: u64 = run.start_col + written
+            if covers_a && col_a < written_end {
+                kind_a = 0u8
+            }
+            if covers_b && col_b < written_end {
+                kind_b = 0u8
+            }
+        } else {
+            let stop_col: u64 = if covers_a && covers_b {
+                if col_a >= col_b { col_a } else { col_b }
+            } else if covers_a {
+                col_a
+            } else {
+                col_b
+            }
+            let at: u64 = 0u64
+            let cur_col: u64 = run.start_col
+            while at < n && cur_col < r_end && cur_col <= stop_col {
+                let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+                let span_w: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+                let c_end: u64 = if cur_col + span_w > r_end { r_end } else { cur_col + span_w }
+                let is_wide: bool = c_end >= cur_col + 2u64
+                if covers_a && col_a >= cur_col && col_a < c_end {
+                    kind_a = if is_wide { if col_a == cur_col { 1u8 } else { 2u8 } } else { 0u8 }
+                }
+                if covers_b && col_b >= cur_col && col_b < c_end {
+                    kind_b = if is_wide { if col_b == cur_col { 1u8 } else { 2u8 } } else { 0u8 }
+                }
+                cur_col = c_end
+                at = next
+            }
+        }
+    }
+    (kind_a, kind_b)
+}
+
+priv fn rn_align_wide_row(
+    row: vt.RowSnapshot,
+    row_idx: u64,
+    cols: u64,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    c0_in: u64,
+    c1_in: u64,
+) -> (u64, u64) {
+    let need_a: bool = c0_in > 0u64 && c0_in < cols
+    let need_b: bool = c1_in > 0u64 && c1_in < cols
+    if !need_a && !need_b {
+        return (c0_in, c1_in)
+    }
+    let col_b: u64 = if c1_in > 0u64 { c1_in - 1u64 } else { 0u64 }
+    let (kind_a, kind_b) = rn_row_cell_kinds(row, row_idx, cols, method, unmerged_ri, wide_pua, need_a, c0_in, need_b, col_b)
+    let c0: u64 = if need_a && kind_a == 2u8 { c0_in - 1u64 } else { c0_in }
+    let c1: u64 = if need_b && c1_in > c0 && kind_b == 1u8 { c1_in + 1u64 } else { c1_in }
+    (c0, c1)
+}
+
+priv fn rn_align_wide_span(cells: [RnCellInfo], cols: u64, c0_in: u64, c1_in: u64) -> (u64, u64) {
+    let c0: u64 = c0_in
+    let c1: u64 = c1_in
+    if c0 < cols && cells[c0].kind == 2u8 && c0 > 0u64 {
+        c0 -= 1u64
+    }
+    if c1 > c0 && c1 < cols && cells[c1 - 1u64].kind == 1u8 {
+        c1 += 1u64
+    }
+    (c0, c1)
+}
+
+priv fn rn_expand_word_cells(cells: [RnCellInfo], col: u64, cols: u64) -> (u64, u64) {
+    if cols == 0u64 {
+        return (0u64, 0u64)
+    }
+    let clamped: u64 = if col >= cols { cols - 1u64 } else { col }
+    let want: u8 = cells[clamped].cls
+    let lo: u64 = clamped
+    while lo > 0u64 && cells[lo - 1u64].cls == want {
+        lo -= 1u64
+    }
+    let hi: u64 = clamped + 1u64
+    while hi < cols && cells[hi].cls == want {
+        hi += 1u64
+    }
+    (lo, hi)
+}
+
+fn rn_line_sel_bounds(snap: vt.Snapshot, top_continued: bool, start_abs: u64, end_abs: u64) -> (u64, u64) {
+    let rows: u64 = snap.rows.len()
+    if rows == 0u64 {
+        return (start_abs, end_abs)
+    }
+    let top_abs: u64 = rn_viewport_abs_row(snap, 0u64)
+    let bot_abs: u64 = top_abs + rows
+    let sr: u64 = start_abs
+    let er: u64 = end_abs
+    if sr > top_abs && sr < bot_abs {
+        while sr > top_abs && snap.rows[sr - 1u64 - top_abs].wrapped {
+            sr -= 1u64
+        }
+    }
+    if er >= top_abs && er < bot_abs {
+        while er + 1u64 < bot_abs && snap.rows[er - top_abs].wrapped {
+            er += 1u64
+        }
+    } else if top_continued && er + 1u64 == top_abs {
+        er = top_abs
+        while er + 1u64 < bot_abs && snap.rows[er - top_abs].wrapped {
+            er += 1u64
+        }
+    }
+    (sr, er)
+}
+
+fn rn_selection_span(
+    state: PaneState,
+    sel: vt.Selection,
+    row: u64,
+    abs_row: u64,
+    cols: u64,
+    line_sr: u64,
+    line_er: u64,
+) -> Option<(u64, u64)> {
+    if cols == 0u64 || row >= state.snap.rows.len() {
+        return .None
+    }
+    let (start, end) = sel.ordered()
+    if sel.kind is vt.SelectionKind.Line {
+        if abs_row >= line_sr && abs_row <= line_er {
+            return .Some((0u64, cols))
+        }
+        return .None
+    }
+    if abs_row < start.abs_row || abs_row > end.abs_row {
+        return .None
+    }
+    match sel.kind {
+        .Line => .Some((0u64, cols)),
+        .Block => {
+            let lo: u64 = if sel.anchor.col <= sel.focus.col { sel.anchor.col } else { sel.focus.col }
+            let hi_inc: u64 = if sel.anchor.col <= sel.focus.col { sel.focus.col } else { sel.anchor.col }
+            let hi_raw: u64 = if hi_inc >= cols { cols } else { hi_inc + 1u64 }
+            let (c0, c1) = rn_align_wide_row(
+                state.snap.rows[row],
+                row,
+                cols,
+                state.snap_width_method,
+                state.snap_unmerged_ri.view_of(),
+                state.snap_wide_pua.view_of(),
+                lo,
+                hi_raw,
+            )
+            if c0 < c1 { .Some((c0, c1)) } else { .None }
+        }
+        .Char => {
+            let c0_raw: u64 = if abs_row == start.abs_row {
+                if start.col >= cols { cols } else { start.col }
+            } else {
+                0u64
+            }
+            let c1_raw: u64 = if abs_row == end.abs_row {
+                if end.col >= cols { cols } else { end.col + 1u64 }
+            } else {
+                cols
+            }
+            let (c0, c1) = rn_align_wide_row(
+                state.snap.rows[row],
+                row,
+                cols,
+                state.snap_width_method,
+                state.snap_unmerged_ri.view_of(),
+                state.snap_wide_pua.view_of(),
+                c0_raw,
+                c1_raw,
+            )
+            if c0 < c1 { .Some((c0, c1)) } else { .None }
+        }
+        .Word => {
+            if abs_row > start.abs_row && abs_row < end.abs_row {
+                return .Some((0u64, cols))
+            }
+            let cells: Vec<RnCellInfo> = rn_build_row_cells(
+                state.snap.rows[row],
+                row,
+                cols,
+                state.snap_width_method,
+                state.snap_unmerged_ri.view_of(),
+                state.snap_wide_pua.view_of(),
+            )
+            let cv: [RnCellInfo] = cells.view_of()
+            let c0_raw: u64 = if abs_row == start.abs_row {
+                let (lo, _) = rn_expand_word_cells(cv, start.col, cols)
+                lo
+            } else {
+                0u64
+            }
+            let c1_raw: u64 = if abs_row == end.abs_row {
+                let (_, hi) = rn_expand_word_cells(cv, end.col, cols)
+                hi
+            } else {
+                cols
+            }
+            let clamped_c1: u64 = if c1_raw > cols { cols } else { c1_raw }
+            let (c0, c1) = rn_align_wide_span(cv, cols, c0_raw, clamped_c1)
+            if c0 < c1 { .Some((c0, c1)) } else { .None }
+        }
+    }
+}
+
+priv fn rn_match_ends_before(m: vt.SearchMatch, abs_row: u64, cols: u64) -> bool {
+    if cols == 0u64 || m.end_col <= m.start_col { return true }
+    if m.abs_row >= abs_row { return false }
+    let row_off: u64 = abs_row - m.abs_row
+    if row_off >= m.end_col { return true }
+    row_off * cols >= m.end_col
+}
+
+fn rn_match_row_span(m: vt.SearchMatch, abs_row: u64, cols: u64) -> Option<(u64, u64)> {
+    if cols == 0u64 || m.end_col <= m.start_col || m.abs_row > abs_row {
+        return .None
+    }
+    let row_off: u64 = abs_row - m.abs_row
+    if row_off >= m.end_col {
+        return .None
+    }
+    let row_start: u64 = row_off * cols
+    if row_start >= m.end_col {
+        return .None
+    }
+    let row_end: u64 = row_start + cols
+    let lo: u64 = if m.start_col > row_start { m.start_col } else { row_start }
+    let hi: u64 = if m.end_col < row_end { m.end_col } else { row_end }
+    if lo < hi { .Some((lo - row_start, hi - row_start)) } else { .None }
+}
+
+priv fn rn_all_spaces(text: str) -> bool {
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) != 32u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rn_push_art_prim<Msg>(
+    mut v: ui.View<Msg>,
+    prim: ArtPrim,
+    color: Srgb,
+    x_off: f32,
+    mut vec_prims: Vec<RnVecPrim>,
+) {
+    match prim {
+        .Rect { x, y, w, h, alpha } => {
+            let a: f32 = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(x_off + x, y, w, h),
+                fill: srgb_to_ui(color, a),
+            })
+        }
+        .Line { .. } | .Quad { .. } | .Tri { .. } => {
+            vec_prims.push(RnVecPrim { prim, color, x_off })
+        }
+    }
+}
+
+priv fn rn_emit_text_at<Msg>(
+    mut v: ui.View<Msg>,
+    x: f32,
+    alloc_w: f32,
+    text_h: f32,
+    slide_y: f32,
+    text: str,
+    font: ui.Font,
+    fg: Srgb,
+) {
+    if text.len() == 0u64 || rn_all_spaces(text) {
+        return
+    }
+    let _ = v.paint_text(text, ui.PaintText {
+        at: ui.Rect.new(x, 0.0, alloc_w, text_h),
+        color: srgb_to_ui(fg, 1.0),
+        font,
+        shift_y: slide_y,
+    })
+}
+
+priv fn rn_effective_cell_ink(
+    col: u64,
+    step: u64,
+    fg: Srgb,
+    block_cursor_col: Option<u64>,
+    cursor_text: Srgb,
+    sel_span: Option<(u64, u64)>,
+    sel_fg_override: Option<Srgb>,
+) -> Srgb {
+    if block_cursor_col is .Some(cc) && cc >= col && cc < col + step {
+        return cursor_text
+    }
+    if sel_fg_override is .Some(sfg) {
+        if sel_span is .Some((sc0, sc1)) && col < sc1 && col + step > sc0 {
+            return sfg
+        }
+    }
+    fg
+}
+
+/// UCD 16.0.0 Emoji_Presentation=Yes inclusive (lo, hi) pairs (80 ranges, 1212 scalars), matching pkg/regex/ucd/unicode16_props.blood.
+priv const rn_EMOJI_PRES_RANGES: [u32; 160] = [
+    0x231Au32, 0x231Bu32, 0x23E9u32, 0x23ECu32, 0x23F0u32, 0x23F0u32, 0x23F3u32, 0x23F3u32,
+    0x25FDu32, 0x25FEu32, 0x2614u32, 0x2615u32, 0x2648u32, 0x2653u32, 0x267Fu32, 0x267Fu32,
+    0x2693u32, 0x2693u32, 0x26A1u32, 0x26A1u32, 0x26AAu32, 0x26ABu32, 0x26BDu32, 0x26BEu32,
+    0x26C4u32, 0x26C5u32, 0x26CEu32, 0x26CEu32, 0x26D4u32, 0x26D4u32, 0x26EAu32, 0x26EAu32,
+    0x26F2u32, 0x26F3u32, 0x26F5u32, 0x26F5u32, 0x26FAu32, 0x26FAu32, 0x26FDu32, 0x26FDu32,
+    0x2705u32, 0x2705u32, 0x270Au32, 0x270Bu32, 0x2728u32, 0x2728u32, 0x274Cu32, 0x274Cu32,
+    0x274Eu32, 0x274Eu32, 0x2753u32, 0x2755u32, 0x2757u32, 0x2757u32, 0x2795u32, 0x2797u32,
+    0x27B0u32, 0x27B0u32, 0x27BFu32, 0x27BFu32, 0x2B1Bu32, 0x2B1Cu32, 0x2B50u32, 0x2B50u32,
+    0x2B55u32, 0x2B55u32, 0x1F004u32, 0x1F004u32, 0x1F0CFu32, 0x1F0CFu32, 0x1F18Eu32, 0x1F18Eu32,
+    0x1F191u32, 0x1F19Au32, 0x1F1E6u32, 0x1F1FFu32, 0x1F201u32, 0x1F201u32, 0x1F21Au32, 0x1F21Au32,
+    0x1F22Fu32, 0x1F22Fu32, 0x1F232u32, 0x1F236u32, 0x1F238u32, 0x1F23Au32, 0x1F250u32, 0x1F251u32,
+    0x1F300u32, 0x1F320u32, 0x1F32Du32, 0x1F335u32, 0x1F337u32, 0x1F37Cu32, 0x1F37Eu32, 0x1F393u32,
+    0x1F3A0u32, 0x1F3CAu32, 0x1F3CFu32, 0x1F3D3u32, 0x1F3E0u32, 0x1F3F0u32, 0x1F3F4u32, 0x1F3F4u32,
+    0x1F3F8u32, 0x1F43Eu32, 0x1F440u32, 0x1F440u32, 0x1F442u32, 0x1F4FCu32, 0x1F4FFu32, 0x1F53Du32,
+    0x1F54Bu32, 0x1F54Eu32, 0x1F550u32, 0x1F567u32, 0x1F57Au32, 0x1F57Au32, 0x1F595u32, 0x1F596u32,
+    0x1F5A4u32, 0x1F5A4u32, 0x1F5FBu32, 0x1F64Fu32, 0x1F680u32, 0x1F6C5u32, 0x1F6CCu32, 0x1F6CCu32,
+    0x1F6D0u32, 0x1F6D2u32, 0x1F6D5u32, 0x1F6D7u32, 0x1F6DCu32, 0x1F6DFu32, 0x1F6EBu32, 0x1F6ECu32,
+    0x1F6F4u32, 0x1F6FCu32, 0x1F7E0u32, 0x1F7EBu32, 0x1F7F0u32, 0x1F7F0u32, 0x1F90Cu32, 0x1F93Au32,
+    0x1F93Cu32, 0x1F945u32, 0x1F947u32, 0x1F9FFu32, 0x1FA70u32, 0x1FA7Cu32, 0x1FA80u32, 0x1FA89u32,
+    0x1FA8Fu32, 0x1FAC6u32, 0x1FACEu32, 0x1FADCu32, 0x1FADFu32, 0x1FAE9u32, 0x1FAF0u32, 0x1FAF8u32,
+]
+
+/// UCD 16.0.0 Emoji=Yes \ Emoji_Presentation=Yes inclusive (lo, hi) pairs (119 ranges, 219 scalars), matching pkg/regex/ucd/unicode16_props.blood.
+priv const rn_EMOJI_TEXT_RANGES: [u32; 238] = [
+    0x23u32, 0x23u32, 0x2Au32, 0x2Au32, 0x30u32, 0x39u32, 0xA9u32, 0xA9u32,
+    0xAEu32, 0xAEu32, 0x203Cu32, 0x203Cu32, 0x2049u32, 0x2049u32, 0x2122u32, 0x2122u32,
+    0x2139u32, 0x2139u32, 0x2194u32, 0x2199u32, 0x21A9u32, 0x21AAu32, 0x2328u32, 0x2328u32,
+    0x23CFu32, 0x23CFu32, 0x23EDu32, 0x23EFu32, 0x23F1u32, 0x23F2u32, 0x23F8u32, 0x23FAu32,
+    0x24C2u32, 0x24C2u32, 0x25AAu32, 0x25ABu32, 0x25B6u32, 0x25B6u32, 0x25C0u32, 0x25C0u32,
+    0x25FBu32, 0x25FCu32, 0x2600u32, 0x2604u32, 0x260Eu32, 0x260Eu32, 0x2611u32, 0x2611u32,
+    0x2618u32, 0x2618u32, 0x261Du32, 0x261Du32, 0x2620u32, 0x2620u32, 0x2622u32, 0x2623u32,
+    0x2626u32, 0x2626u32, 0x262Au32, 0x262Au32, 0x262Eu32, 0x262Fu32, 0x2638u32, 0x263Au32,
+    0x2640u32, 0x2640u32, 0x2642u32, 0x2642u32, 0x265Fu32, 0x2660u32, 0x2663u32, 0x2663u32,
+    0x2665u32, 0x2666u32, 0x2668u32, 0x2668u32, 0x267Bu32, 0x267Bu32, 0x267Eu32, 0x267Eu32,
+    0x2692u32, 0x2692u32, 0x2694u32, 0x2697u32, 0x2699u32, 0x2699u32, 0x269Bu32, 0x269Cu32,
+    0x26A0u32, 0x26A0u32, 0x26A7u32, 0x26A7u32, 0x26B0u32, 0x26B1u32, 0x26C8u32, 0x26C8u32,
+    0x26CFu32, 0x26CFu32, 0x26D1u32, 0x26D1u32, 0x26D3u32, 0x26D3u32, 0x26E9u32, 0x26E9u32,
+    0x26F0u32, 0x26F1u32, 0x26F4u32, 0x26F4u32, 0x26F7u32, 0x26F9u32, 0x2702u32, 0x2702u32,
+    0x2708u32, 0x2709u32, 0x270Cu32, 0x270Du32, 0x270Fu32, 0x270Fu32, 0x2712u32, 0x2712u32,
+    0x2714u32, 0x2714u32, 0x2716u32, 0x2716u32, 0x271Du32, 0x271Du32, 0x2721u32, 0x2721u32,
+    0x2733u32, 0x2734u32, 0x2744u32, 0x2744u32, 0x2747u32, 0x2747u32, 0x2763u32, 0x2764u32,
+    0x27A1u32, 0x27A1u32, 0x2934u32, 0x2935u32, 0x2B05u32, 0x2B07u32, 0x3030u32, 0x3030u32,
+    0x303Du32, 0x303Du32, 0x3297u32, 0x3297u32, 0x3299u32, 0x3299u32, 0x1F170u32, 0x1F171u32,
+    0x1F17Eu32, 0x1F17Fu32, 0x1F202u32, 0x1F202u32, 0x1F237u32, 0x1F237u32, 0x1F321u32, 0x1F321u32,
+    0x1F324u32, 0x1F32Cu32, 0x1F336u32, 0x1F336u32, 0x1F37Du32, 0x1F37Du32, 0x1F396u32, 0x1F397u32,
+    0x1F399u32, 0x1F39Bu32, 0x1F39Eu32, 0x1F39Fu32, 0x1F3CBu32, 0x1F3CEu32, 0x1F3D4u32, 0x1F3DFu32,
+    0x1F3F3u32, 0x1F3F3u32, 0x1F3F5u32, 0x1F3F5u32, 0x1F3F7u32, 0x1F3F7u32, 0x1F43Fu32, 0x1F43Fu32,
+    0x1F441u32, 0x1F441u32, 0x1F4FDu32, 0x1F4FDu32, 0x1F549u32, 0x1F54Au32, 0x1F56Fu32, 0x1F570u32,
+    0x1F573u32, 0x1F579u32, 0x1F587u32, 0x1F587u32, 0x1F58Au32, 0x1F58Du32, 0x1F590u32, 0x1F590u32,
+    0x1F5A5u32, 0x1F5A5u32, 0x1F5A8u32, 0x1F5A8u32, 0x1F5B1u32, 0x1F5B2u32, 0x1F5BCu32, 0x1F5BCu32,
+    0x1F5C2u32, 0x1F5C4u32, 0x1F5D1u32, 0x1F5D3u32, 0x1F5DCu32, 0x1F5DEu32, 0x1F5E1u32, 0x1F5E1u32,
+    0x1F5E3u32, 0x1F5E3u32, 0x1F5E8u32, 0x1F5E8u32, 0x1F5EFu32, 0x1F5EFu32, 0x1F5F3u32, 0x1F5F3u32,
+    0x1F5FAu32, 0x1F5FAu32, 0x1F6CBu32, 0x1F6CBu32, 0x1F6CDu32, 0x1F6CFu32, 0x1F6E0u32, 0x1F6E5u32,
+    0x1F6E9u32, 0x1F6E9u32, 0x1F6F0u32, 0x1F6F0u32, 0x1F6F3u32, 0x1F6F3u32,
+]
+
+priv fn rn_in_range_pairs(cp: u32, pairs: [u32]) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = pairs.len() / 2u64
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let idx: u64 = mid * 2u64
+        if cp < pairs[idx] {
+            hi = mid
+        } else if cp > pairs[idx + 1u64] {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rn_is_emoji_presentation(cp: u32) -> bool {
+    if cp < 0x231Au32 || cp > 0x1FAF8u32 {
+        return false
+    }
+    rn_in_range_pairs(cp, rn_EMOJI_PRES_RANGES[..])
+}
+
+priv fn rn_is_emoji_scalar(cp: u32) -> bool {
+    if rn_is_emoji_presentation(cp) {
+        return true
+    }
+    if cp < 0x23u32 || cp > 0x1F6F3u32 {
+        return false
+    }
+    rn_in_range_pairs(cp, rn_EMOJI_TEXT_RANGES[..])
+}
+
+priv fn rn_is_keycap_base(cp: u32) -> bool {
+    cp == 0x23u32 || cp == 0x2Au32 || (cp >= 0x30u32 && cp <= 0x39u32)
+}
+
+priv fn rn_is_color_emoji(cluster: str) -> bool {
+    let n: u64 = cluster.len()
+    if n == 0u64 {
+        return false
+    }
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    let first: u32 = 0u32
+    let second: u32 = 0u32
+    let has_vs16: bool = false
+    let has_zwj: bool = false
+    let has_keycap: bool = false
+    while at < n {
+        let (cp, step) = se_decode_scalar(cluster, at, n)
+        if step == 0u64 {
+            break
+        }
+        if cp == 0xFE0Eu32 {
+            return false
+        }
+        if cp == 0xFE0Fu32 {
+            has_vs16 = true
+        } else if cp == 0x200Du32 {
+            has_zwj = true
+        } else if cp == 0x20E3u32 {
+            has_keycap = true
+        }
+        if count == 0u64 {
+            first = cp
+        } else if count == 1u64 {
+            second = cp
+        }
+        count += 1u64
+        at += step
+    }
+    if count == 0u64 {
+        return false
+    }
+    if rn_is_keycap_base(first) {
+        return has_vs16 && has_keycap
+    }
+    if se_is_regional_indicator(first) {
+        return count >= 2u64 && se_is_regional_indicator(second)
+    }
+    if has_vs16 || has_zwj {
+        return rn_is_emoji_scalar(first)
+    }
+    rn_is_emoji_presentation(first)
+}
+
+priv fn rn_emit_emoji_at<Msg>(
+    mut v: ui.View<Msg>,
+    mut child_ix: u64,
+    x: f32,
+    span_w: f32,
+    ch: f32,
+    cluster: str,
+    is_dim: bool,
+) {
+    // ui_metal rasterizes UI_ICON_EMOJI into a square atlas tile and stretches it to the node
+    // rect, so size the icon to the largest square inside its cell span and center it.
+    let side: f32 = if span_w < ch { span_w } else { ch }
+    if cluster.len() == 0u64 || !(side > 0.0) {
+        return
+    }
+    let left: f32 = x + (span_w - side) * 0.5
+    let top: f32 = (ch - side) * 0.5
+    let idx: u64 = child_ix
+    child_ix += 1u64
+    let pad_st: ui.StyleId = v.style(ui.Style {
+        pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 },
+    })
+    v.col_ix(idx, ui.Box {
+        style: pad_st,
+        w: .Fill,
+        h: .Fixed { pt: ch },
+    }) { mut v =>
+        let alpha: f32 = if is_dim { 0.62 } else { 1.0 }
+        let spec: ui.IconSpec = ui.IconSpec {
+            kind: ui.IconKind.Emoji,
+            weight: 0u8,
+            pt_size: 0.0,
+            tint: ui.IconTint.Native { alpha },
+        }
+        v.icon_styled("e", cluster, ui.Size { w: side, h: side }, spec, ui.StyleId.none())
+    }
+}
+
+priv fn rn_emit_custom_glyph_image<Msg>(
+    mut v: ui.View<Msg>,
+    mut child_ix: u64,
+    x: f32,
+    box_w_pt: f32,
+    ch: f32,
+    img_id: ui.ImageId,
+) {
+    let idx: u64 = child_ix
+    child_ix += 1u64
+    let pad_st: ui.StyleId = v.style(ui.Style {
+        pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 },
+    })
+    v.col_ix(idx, ui.Box {
+        style: pad_st,
+        w: .Fill,
+        h: .Fixed { pt: ch },
+    }) { mut v =>
+        v.image_styled("cg", ui.Size { w: box_w_pt, h: ch }, img_id, ui.StyleId.none())
+    }
+}
+
+priv fn rn_emit_deferred_children<Msg>(mut v: ui.View<Msg>, ch: f32, move deferred: Vec<RnDeferredChild>) {
+    if deferred.len() == 0u64 {
+        return
+    }
+    let child_ix: u64 = 0u64
+    for item in move deferred {
+        match move item {
+            .Emoji { x, span_w, cluster, is_dim } => {
+                rn_emit_emoji_at(mut v, mut child_ix, x, span_w, ch, cluster, is_dim)
+            }
+            .CustomGlyph { x, box_w_pt, img_id } => {
+                rn_emit_custom_glyph_image(mut v, mut child_ix, x, box_w_pt, ch, img_id)
+            }
+        }
+    }
+}
+
+priv fn rn_emit_ascii_run<Msg>(
+    mut v: ui.View<Msg>,
+    run: vt.CellRun,
+    vis_cols: u64,
+    step_cw: f32,
+    text_h: f32,
+    slide_y: f32,
+    per_cell: bool,
+    font: ui.Font,
+    fg: Srgb,
+    block_cursor_col: Option<u64>,
+    cursor_text: Srgb,
+    sel_span: Option<(u64, u64)>,
+    sel_fg_override: Option<Srgb>,
+) {
+    let n: u64 = run.text.len()
+    if n == 0u64 || run.start_col >= vis_cols {
+        return
+    }
+    let max_len: u64 = vis_cols - run.start_col
+    let limit: u64 = if n > max_len { max_len } else { n }
+    if per_cell {
+        let i: u64 = 0u64
+        while i < limit {
+            if run.text.byte(i) != ' ' {
+                let col: u64 = run.start_col + i
+                let ink: Srgb = rn_effective_cell_ink(col, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override)
+                let ch_txt: str = run.text[i..(i + 1u64)].clone()
+                rn_emit_text_at(mut v, col.to_f32() * step_cw, step_cw * 2.0, text_h, slide_y, ch_txt, font, ink)
+            }
+            i += 1u64
+        }
+        return
+    }
+    let cursor_hits: bool = match block_cursor_col {
+        .Some(cc) => cc >= run.start_col && cc < run.start_col + limit,
+        .None => false,
+    }
+    let sel_hits: bool = match sel_fg_override {
+        .Some(_) => match sel_span {
+            .Some((sc0, sc1)) => run.start_col < sc1 && run.start_col + limit > sc0,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !cursor_hits && !sel_hits {
+        if limit == n {
+            let span_cols: u64 = if run.end_col > run.start_col { run.end_col - run.start_col } else { n }
+            let draw_cols: u64 = if span_cols > max_len { max_len } else { span_cols }
+            rn_emit_text_at(mut v, run.start_col.to_f32() * step_cw, draw_cols.to_f32() * step_cw + step_cw * 2.0, text_h, slide_y, run.text, font, fg)
+        } else {
+            let clipped: str = run.text[0u64..limit].clone()
+            rn_emit_text_at(mut v, run.start_col.to_f32() * step_cw, limit.to_f32() * step_cw + step_cw * 2.0, text_h, slide_y, clipped, font, fg)
+        }
+        return
+    }
+    // Emit contiguous segments sharing the same resolved foreground ink (at most 5 slices).
+    let seg_start: u64 = 0u64
+    while seg_start < limit {
+        let seg_ink: Srgb = rn_effective_cell_ink(run.start_col + seg_start, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override)
+        let seg_end: u64 = seg_start + 1u64
+        while seg_end < limit {
+            let next_ink: Srgb = rn_effective_cell_ink(run.start_col + seg_end, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override)
+            if !(next_ink == seg_ink) {
+                break
+            }
+            seg_end += 1u64
+        }
+        let seg_len: u64 = seg_end - seg_start
+        let seg_txt: str = run.text[seg_start..seg_end].clone()
+        rn_emit_text_at(
+            mut v,
+            (run.start_col + seg_start).to_f32() * step_cw,
+            seg_len.to_f32() * step_cw + step_cw * 2.0,
+            text_h,
+            slide_y,
+            seg_txt,
+            font,
+            seg_ink,
+        )
+        seg_start = seg_end
+    }
+}
+
+priv fn rn_collect_pinned_cell_art<Msg>(
+    mut v: ui.View<Msg>,
+    run: vt.CellRun,
+    row_idx: u64,
+    vis_cols: u64,
+    step_cw: f32,
+    ch: f32,
+    fg: Srgb,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    media: MediaSnapshot,
+    mut vec_prims: Vec<RnVecPrim>,
+) {
+    let n: u64 = run.text.len()
+    let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
+    let has_glyphs: bool = media.glyph_entries.len() > 0u64
+    let at: u64 = 0u64
+    let cur_col: u64 = run.start_col
+    while at < n && cur_col < r_end {
+        let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+        let (cp, cp_len) = se_decode_scalar(run.text, at, next)
+        let single_cp: bool = cp_len > 0u64 && at + cp_len == next
+        if has_glyphs && rn_is_custom_glyph_base(cp, cp_len, single_cp) && (media.find_glyph(cp) is .Some(_)) {
+            cur_col += rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+        } else if single_cp && is_cell_art(cp) {
+            let list: ArtList = cell_art_prims(cp, step_cw, ch)
+            let pi: u64 = 0u64
+            while pi < list.len() {
+                if list.get(pi) is .Some(prim) {
+                    rn_push_art_prim(mut v, prim, fg, cur_col.to_f32() * step_cw, mut vec_prims)
+                }
+                pi += 1u64
+            }
+            cur_col += 1u64
+        } else {
+            cur_col += rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+        }
+        at = next
+    }
+}
+
+@inline(always)
+priv fn rn_is_custom_glyph_base(cp: u32, cp_len: u64, single_cp: bool) -> bool {
+    cp_len > 0u64 && vt.glyph_is_pua(cp) && (single_cp || cp != KITTY_PLACEHOLDER_CP)
+}
+
+priv fn rn_emit_alpha_spans<Msg>(mut v: ui.View<Msg>, x: f32, ink: Srgb, spans: [GlyphAlphaSpan]) {
+    let si: u64 = 0u64
+    while si < spans.len() {
+        let sp: GlyphAlphaSpan = spans[si]
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(x + sp.x_pt, sp.y_pt, sp.w_pt, sp.h_pt),
+            fill: srgb_to_ui(ink, sp.alpha),
+        })
+        si += 1u64
+    }
+}
+
+priv fn rn_emit_custom_glyph<Msg>(
+    mut v: ui.View<Msg>,
+    mut deferred: Vec<RnDeferredChild>,
+    mut fallback_budget: u64,
+    state: PaneState,
+    entry_idx: u64,
+    cp: u32,
+    x: f32,
+    box_w_pt: f32,
+    ch: f32,
+    ascent_pt: f32,
+    scale_factor: f32,
+    line_size: vt.LineSize,
+    ink: Srgb,
+) {
+    let (w_px, h_px): (u32, u32) = glyph_raster_dims(box_w_pt, ch, scale_factor)
+    if w_px == 0u32 || h_px == 0u32 {
+        return
+    }
+    let key: MediaTexKey = glyph_tex_key(cp, ink, w_px, h_px, ascent_pt, line_size, state.media.glyph_entries[entry_idx].gen)
+    if state.media_cache.lookup(key) is .Some(img_id) {
+        deferred.push(RnDeferredChild.CustomGlyph { x, box_w_pt, img_id })
+        return
+    }
+    if state.media_cache.find_fallback_glyph(key) is .Some(fi) {
+        rn_emit_alpha_spans(mut v, x, ink, state.media_cache.fallback_spans_at(fi))
+        return
+    }
+    if state.media_cache.is_glyph_raster_failed(key) {
+        return
+    }
+    // Bounded pre-sync fallback so complex outlines or dense un-synced frames cannot stall draw.
+    if fallback_budget == 0u64 || state.media.glyph_entries[entry_idx].outline.points.len() > rn_MAX_INLINE_FALLBACK_POINTS {
+        return
+    }
+    fallback_budget -= 1u64
+    if rasterize_custom_glyph(
+        state.media.glyph_entries[entry_idx],
+        ink,
+        box_w_pt,
+        ch,
+        ascent_pt,
+        scale_factor,
+        line_size,
+    ) is .Some(rg) {
+        let spans: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(rg, box_w_pt, ch, rn_MAX_GLYPH_FALLBACK_SPANS)
+        rn_emit_alpha_spans(mut v, x, ink, spans.view_of())
+    }
+}
+
+priv fn rn_emit_pinned_run<Msg>(
+    mut v: ui.View<Msg>,
+    mut deferred: Vec<RnDeferredChild>,
+    mut fallback_budget: u64,
+    state: PaneState,
+    run: vt.CellRun,
+    row_idx: u64,
+    vis_cols: u64,
+    step_cw: f32,
+    ch: f32,
+    text_h: f32,
+    slide_y: f32,
+    ascent_pt: f32,
+    scale_factor: f32,
+    line_size: vt.LineSize,
+    font: ui.Font,
+    fg: Srgb,
+    is_dim: bool,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    block_cursor_col: Option<u64>,
+    cursor_text: Srgb,
+    sel_span: Option<(u64, u64)>,
+) {
+    let n: u64 = run.text.len()
+    let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
+    let has_virtual: bool = state.media.virtual_runs.len() > 0u64
+    let has_glyphs: bool = state.media.glyph_entries.len() > 0u64
+    let at: u64 = 0u64
+    let cur_col: u64 = run.start_col
+    while at < n && cur_col < r_end {
+        let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+        let (cp, cp_len) = se_decode_scalar(run.text, at, next)
+        let single_cp: bool = cp_len > 0u64 && at + cp_len == next
+        if has_virtual && cp == KITTY_PLACEHOLDER_CP && state.media.has_virtual_placeholder(row_idx, cur_col) {
+            cur_col += 1u64
+        } else if has_glyphs && rn_is_custom_glyph_base(cp, cp_len, single_cp) && (state.media.find_glyph(cp) is .Some(ei)) {
+            let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+            let x: f32 = cur_col.to_f32() * step_cw
+            let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, cursor_text, sel_span, state.selection_fg_override)
+            rn_emit_custom_glyph(mut v, mut deferred, mut fallback_budget, state, ei, cp, x, step.to_f32() * step_cw, ch, ascent_pt, scale_factor, line_size, ink)
+            cur_col += step
+        } else if single_cp && is_cell_art(cp) {
+            cur_col += 1u64
+        } else {
+            let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+            let glyph: str = run.text[at..next].clone()
+            let x: f32 = cur_col.to_f32() * step_cw
+            if state.color_emoji_icons && rn_is_color_emoji(glyph) {
+                deferred.push(RnDeferredChild.Emoji { x, span_w: step.to_f32() * step_cw, cluster: move glyph, is_dim })
+            } else {
+                let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, cursor_text, sel_span, state.selection_fg_override)
+                rn_emit_text_at(mut v, x, step.to_f32() * step_cw + step_cw * 4.0, text_h, slide_y, glyph, font, ink)
+            }
+            cur_col += step
+        }
+        at = next
+    }
+}
+
+priv fn rn_is_tri(p: ArtPrim) -> bool {
+    p is ArtPrim.Tri { .. }
+}
+
+priv fn rn_paint_vec_chunk(prims: [RnVecPrim], from: u64, to: u64, mut ctx: ui.canvas.Ctx) {
+    let i: u64 = from
+    while i < to {
+        let item: RnVecPrim = prims[i]
+        let ink: ui.Color = srgb_to_ui(item.color, 1.0)
+        let ox: f32 = item.x_off
+        match item.prim {
+            .Line { x0, y0, x1, y1, thickness } => {
+                let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: thickness, ink }
+                ctx.line(ui.canvas.Pt.new(ox + x0, y0), ui.canvas.Pt.new(ox + x1, y1), st)
+            }
+            .Quad { x0, y0, cx, cy, x1, y1, thickness } => {
+                let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: thickness, ink, caps: ui.CAP_ROUND }
+                ctx.quad_bezier(
+                    ui.canvas.Pt.new(ox + x0, y0),
+                    ui.canvas.Pt.new(ox + cx, cy),
+                    ui.canvas.Pt.new(ox + x1, y1),
+                    st,
+                )
+            }
+            .Tri { x0, y0, x1, y1, x2, y2, flags } => {
+                ctx.tri_solid(
+                    ui.canvas.Pt.new(ox + x0, y0),
+                    ui.canvas.Pt.new(ox + x1, y1),
+                    ui.canvas.Pt.new(ox + x2, y2),
+                    ink,
+                    flags,
+                )
+            }
+            .Rect { .. } => {}
+        }
+        i += 1u64
+    }
+}
+
+priv fn rn_emit_vec_canvases<Msg>(mut v: ui.View<Msg>, row_w: f32, ch: f32, vec_prims: Vec<RnVecPrim>) {
+    let total: u64 = vec_prims.len()
+    if total == 0u64 {
+        return
+    }
+    let slice: [RnVecPrim] = vec_prims.view_of()
+    let from: u64 = 0u64
+    let batch: u64 = 0u64
+    while from < total {
+        let strokes: u64 = 0u64
+        let tris: u64 = 0u64
+        let to: u64 = from
+        while to < total {
+            if rn_is_tri(slice[to].prim) {
+                if tris >= ui.canvas.CTX_TRIS && to > from { break }
+                tris += 1u64
+            } else {
+                if strokes >= ui.canvas.CTX_STROKES && to > from { break }
+                strokes += 1u64
+            }
+            to += 1u64
+        }
+        let chunk_from: u64 = from
+        let chunk_to: u64 = to
+        v.col_ix(rn_CANVAS_KEY_BASE + batch, ui.Box {
+            w: .Fixed { pt: row_w },
+            h: .Fixed { pt: ch },
+        }) { mut v =>
+            v.canvas("art", ui.Size { w: row_w, h: ch }, |mut ctx, _| {
+                rn_paint_vec_chunk(slice, chunk_from, chunk_to, mut ctx)
+            })
+        }
+        from = to
+        batch += 1u64
+    }
+}
+
+priv fn rn_font_for_style(state: PaneState, style: vt.Style, size_pt: f32) -> ui.Font {
+    let bold: bool = style.has_attr(vt.ATTR_BOLD)
+    let italic: bool = style.has_attr(vt.ATTR_ITALIC)
+    let face: u8 = if bold && italic && state.bold_italic_face != ui.FACE_MONO {
+        state.bold_italic_face
+    } else if bold {
+        state.bold_face
+    } else if italic {
+        state.italic_face
+    } else {
+        state.mono_face
+    }
+    ui.Font {
+        scale: 1.0,
+        face,
+        size_pt,
+        align: ui.TextAlign.Left,
+        explicit_face: true,
+    }
+}
+
+priv fn rn_format_find_counter(fb: FindBar) -> str {
+    let out: str = std.text.with_capacity(24u64)
+    let total: u64 = fb.matches.len()
+    if total == 0u64 {
+        out.push("0/0")
+    } else {
+        std.text.push_u64(mut out, fb.active + 1u64)
+        out.push("/")
+        std.text.push_u64(mut out, total)
+    }
+    if fb.case_sensitive {
+        out.push("  [Aa]")
+    } else {
+        out.push("  [aa]")
+    }
+    out
+}
+
+priv fn rn_format_paste_detail(prompt: SafePastePrompt) -> str {
+    let out: str = std.text.with_capacity(96u64)
+    out.push("This paste contains ")
+    std.text.push_u64(mut out, prompt.line_count)
+    if prompt.line_count == 1u64 {
+        out.push(" line")
+    } else {
+        out.push(" lines")
+    }
+    if prompt.has_control {
+        out.push(", control bytes")
+    }
+    if prompt.has_bracket_end {
+        out.push(", and a bracketed-paste end sequence")
+    }
+    out.push(".")
+    out
+}
+
+pub fn a11y_find_desc(fb: FindBar) -> str {
+    let out: str = std.text.with_capacity(64u64 + fb.query.len())
+    out.push("Find in terminal")
+    if fb.query.len() == 0u64 {
+        out.push(", empty")
+        return out
+    }
+    out.push(": ")
+    out.push(fb.query)
+    let total: u64 = fb.matches.len()
+    if total == 0u64 {
+        out.push(", no matches")
+    } else {
+        out.push(", ")
+        std.text.push_u64(mut out, fb.active + 1u64)
+        out.push(" of ")
+        std.text.push_u64(mut out, total)
+    }
+    out
+}
+
+pub fn a11y_paste_desc(prompt: SafePastePrompt) -> str {
+    std.text.concat("Confirm paste: ", rn_format_paste_detail(prompt))
+}
+
+priv fn rn_a11y_root_desc(state: PaneState) -> str {
+    let title: str = state.published_title()
+    let out: str = std.text.with_capacity(96u64 + title.len())
+    if title.len() > 0u64 {
+        out.push("Terminal: ")
+        out.push(title)
+    } else {
+        out.push("Terminal")
+    }
+    out.push(", ")
+    std.text.push_u64(mut out, state.snap.size.rows)
+    out.push("x")
+    std.text.push_u64(mut out, state.snap.size.cols)
+    match state.snap.cursor {
+        .Visible { row, col, .. } => {
+            out.push(", row ")
+            std.text.push_u64(mut out, row + 1u64)
+            out.push(", col ")
+            std.text.push_u64(mut out, col + 1u64)
+            if row < state.snap.rows.len() {
+                let rs: vt.RowSnapshot = state.snap.rows[row]
+                if rs.runs.len() > 0u64 {
+                    let snippet: str = std.text.with_capacity(80u64)
+                    let budget: u64 = 80u64
+                    for run in rs.runs {
+                        if budget == 0u64 { break }
+                        if run.style.has_attr(vt.ATTR_HIDDEN) { continue }
+                        let n: u64 = run.text.len()
+                        let take: u64 = if n <= budget {
+                            n
+                        } else {
+                            std.text.floor_char_boundary(run.text, budget)
+                        }
+                        if take > 0u64 {
+                            snippet.push(run.text[0u64..take])
+                            budget -= take
+                        }
+                    }
+                    let trimmed_len: u64 = snippet.len()
+                    while trimmed_len > 0u64 && snippet.byte(trimmed_len - 1u64) == 32u8 {
+                        trimmed_len -= 1u64
+                    }
+                    if trimmed_len > 0u64 {
+                        out.push(": ")
+                        out.push(snippet[0u64..trimmed_len])
+                    }
+                }
+            }
+        }
+        .ScrolledAway => {
+            out.push(", scrolled back")
+        }
+        .Hidden => {}
+    }
+    out
+}
+
+priv fn rn_emit_row<Msg>(
+    mut v: ui.View<Msg>,
+    state: PaneState,
+    row_idx: u64,
+    cols: u64,
+    cw: f32,
+    ch: f32,
+    baseline_ratio: f32,
+    font_size_pt: f32,
+    base_fg: Srgb,
+    base_bg: Srgb,
+    eff_cursor: Srgb,
+    eff_cursor_text: Srgb,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    line_sr: u64,
+    line_er: u64,
+    mut match_cursor: u64,
+    mut fallback_budget: u64,
+) {
+    let row_w: f32 = cols.to_f32() * cw
+    let abs_row: u64 = rn_viewport_abs_row(state.snap, row_idx)
+    let row: vt.RowSnapshot = state.snap.rows[row_idx]
+    let line_size: vt.LineSize = row.line_size
+    let is_dw: bool = !(line_size is vt.LineSize.Single)
+    let is_dh: bool = (line_size is vt.LineSize.DoubleHeightTop) || (line_size is vt.LineSize.DoubleHeightBottom)
+    let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
+    let vis_cols: u64 = vt.line_size_effective_cols(cols, line_size)
+    let row_font_pt: f32 = if is_dh { font_size_pt * 2.0 } else { font_size_pt }
+    let text_h: f32 = if is_dh { ch * 2.0 } else { ch }
+    let slide_y: f32 = if line_size is vt.LineSize.DoubleHeightBottom { 0.0 - ch } else { 0.0 }
+    let ascent_pt: f32 = rn_safe_ascent(ch, state.metrics.ascent)
+    let scale_factor: f32 = rn_safe_scale(state.metrics.scale_factor)
+    let stroke_t: f32 = rn_stroke_px(ch)
+
+    let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
+    v.col_ix(row_idx, ui.Box {
+        style: clip_st,
+        w: .Fixed { pt: row_w },
+        h: .Fixed { pt: ch },
+    }) { mut v =>
+        v.stack("r", ui.Box {
+            style: clip_st,
+            w: .Fixed { pt: row_w },
+            h: .Fixed { pt: ch },
+        }) { mut v =>
+
+            // 1. Background RLE spans.
+            for span in row.bg_spans {
+                if span.end_col > span.start_col && span.start_col < vis_cols {
+                    let s_end: u64 = if span.end_col > vis_cols { vis_cols } else { span.end_col }
+                    let bg: Srgb = rn_resolve_color(state.snap_palette, span.color, base_bg)
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(span.start_col.to_f32() * step_cw, 0.0, (s_end - span.start_col).to_f32() * step_cw, ch),
+                        fill: srgb_to_ui(bg, 1.0),
+                    })
+                }
+            }
+
+            // `vt.Snapshot` omits reversed cells whose foreground is `Color.Default`; paint them using `base_fg`.
+            for run in row.runs {
+                if run.end_col > run.start_col && run.start_col < vis_cols && run.style.has_attr(vt.ATTR_REVERSE) && (run.style.fg() is vt.Color.Default) {
+                    let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(run.start_col.to_f32() * step_cw, 0.0, (r_end - run.start_col).to_f32() * step_cw, ch),
+                        fill: srgb_to_ui(base_fg, 1.0),
+                    })
+                }
+            }
+
+            // 2. Selection highlight (cell-accurate from `state.snap` with wide-glyph alignment).
+            let sel_span: Option<(u64, u64)> = .None
+            if state.selection is .Some(sel) {
+                if rn_selection_span(state, sel, row_idx, abs_row, cols, line_sr, line_er) is .Some((c0, c1)) {
+                    sel_span = .Some((c0, c1))
+                    if c0 < vis_cols {
+                        let sc1: u64 = if c1 > vis_cols { vis_cols } else { c1 }
+                        let sel_bg: Srgb = state.selection_bg_override ?? state.snap_theme.selection_bg
+                        let sel_alpha: f32 = if (state.selection_bg_override is .Some(_)) && (state.selection_fg_override is .Some(_)) {
+                            1.0
+                        } else {
+                            state.snap_theme.selection_alpha
+                        }
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(c0.to_f32() * step_cw, 0.0, (sc1 - c0).to_f32() * step_cw, ch),
+                            fill: srgb_to_ui(sel_bg, sel_alpha),
+                        })
+                    }
+                }
+            }
+
+            // 3. Search match highlights (advancing cursor over sorted matches, including wrapped continuations).
+            if state.overlay is Overlay.Find(fb) {
+                let total_m: u64 = fb.matches.len()
+                while match_cursor < total_m && rn_match_ends_before(fb.matches[match_cursor], abs_row, cols) {
+                    match_cursor += 1u64
+                }
+                let mi: u64 = match_cursor
+                while mi < total_m {
+                    let m: vt.SearchMatch = fb.matches[mi]
+                    if m.abs_row > abs_row {
+                        break
+                    }
+                    if rn_match_row_span(m, abs_row, cols) is .Some((c0, c1)) && c0 < vis_cols {
+                        let mc1: u64 = if c1 > vis_cols { vis_cols } else { c1 }
+                        let fill_rgb: Srgb = if mi == fb.active { state.snap_theme.active_match_bg } else { state.snap_theme.match_bg }
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(c0.to_f32() * step_cw, 0.0, (mc1 - c0).to_f32() * step_cw, ch),
+                            fill: srgb_to_ui(fill_rgb, 0.72),
+                        })
+                    }
+                    mi += 1u64
+                }
+            }
+
+            // 4. Focused block cursor background (behind text so the cell glyph renders inverted).
+            let block_cursor_col: Option<u64> = .None
+            if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink } {
+                let visible_now: bool = rn_cursor_visible_now(state, blink)
+                if cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
+                    block_cursor_col = .Some(cc)
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(cc.to_f32() * step_cw, 0.0, step_cw, ch),
+                        fill: srgb_to_ui(eff_cursor, 1.0),
+                    })
+                }
+            }
+
+            // 5. Rectilinear cell art, underlines, strikethrough, overline, hover underline; queue curves/tris.
+            let vec_prims: Vec<RnVecPrim> = Vec.new<RnVecPrim>()
+            let ul_buf: Vec<ArtPrim> = Vec.new<ArtPrim>()
+            for run in row.runs {
+                if run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
+                    continue
+                }
+                let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
+                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+                let span_cols: u64 = r_end - run.start_col
+                let run_x: f32 = run.start_col.to_f32() * step_cw
+                let run_w: f32 = span_cols.to_f32() * step_cw
+
+                if run.pinned {
+                    rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, mut vec_prims)
+                }
+                let skip_deco: bool = run.pinned && state.media.virtual_runs.len() > 0u64 && rn_run_is_all_placeholder(state.media, row_idx, run.start_col, r_end)
+                if !skip_deco {
+                    let u_style: UnderlineStyle = rn_underline_style(run.style.underline())
+                    if u_style != UnderlineStyle.None {
+                        let ul_color: Srgb = rn_resolve_color(state.snap_palette, run.style.underline_color(), fg)
+                        ul_buf.clear()
+                        underline_prims(u_style, span_cols, step_cw, ch, baseline_ratio, mut ul_buf)
+                        for p in ul_buf {
+                            rn_push_art_prim(mut v, p, ul_color, run_x, mut vec_prims)
+                        }
+                    }
+                    if run.style.has_attr(vt.ATTR_STRIKE) {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(run_x, ch * 0.52, run_w, stroke_t),
+                            fill: srgb_to_ui(fg, 1.0),
+                        })
+                    }
+                    if run.style.has_attr(vt.ATTR_OVERLINE) {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(run_x, 0.0, run_w, stroke_t),
+                            fill: srgb_to_ui(fg, 1.0),
+                        })
+                    }
+                }
+            }
+            if state.hover is .Some(hl) {
+                if hl.row == row_idx && hl.end_col > hl.start_col && hl.start_col < vis_cols {
+                    let h_end: u64 = if hl.end_col > vis_cols { vis_cols } else { hl.end_col }
+                    ul_buf.clear()
+                    underline_prims(UnderlineStyle.Single, h_end - hl.start_col, step_cw, ch, baseline_ratio, mut ul_buf)
+                    for p in ul_buf {
+                        rn_push_art_prim(mut v, p, state.snap_theme.link_color, hl.start_col.to_f32() * step_cw, mut vec_prims)
+                    }
+                }
+            }
+
+            // 6. Text runs via `View.paint_text` (unpinned contiguous ASCII + pinned per-cell glyphs);
+            //    emoji and cached custom-glyph child nodes wait until after the loop.
+            let deferred: Vec<RnDeferredChild> = Vec.new<RnDeferredChild>()
+            for run in row.runs {
+                if run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
+                    continue
+                }
+                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+                let font: ui.Font = rn_font_for_style(state, run.style, row_font_pt)
+                if run.pinned {
+                    rn_emit_pinned_run(
+                        mut v,
+                        mut deferred,
+                        mut fallback_budget,
+                        state,
+                        run,
+                        row_idx,
+                        vis_cols,
+                        step_cw,
+                        ch,
+                        text_h,
+                        slide_y,
+                        ascent_pt,
+                        scale_factor,
+                        line_size,
+                        font,
+                        fg,
+                        run.style.has_attr(vt.ATTR_DIM),
+                        method,
+                        unmerged_ri,
+                        wide_pua,
+                        block_cursor_col,
+                        eff_cursor_text,
+                        sel_span,
+                    )
+                } else {
+                    rn_emit_ascii_run(
+                        mut v,
+                        run,
+                        vis_cols,
+                        step_cw,
+                        text_h,
+                        slide_y,
+                        is_dw,
+                        font,
+                        fg,
+                        block_cursor_col,
+                        eff_cursor_text,
+                        sel_span,
+                        state.selection_fg_override,
+                    )
+                }
+            }
+
+            rn_emit_deferred_children(mut v, ch, move deferred)
+
+            // 7. Per-row vector canvas batches (only when curves/diagonals/triangles exist).
+            rn_emit_vec_canvases(mut v, row_w, ch, vec_prims)
+
+            // 8. Foreground cursor (unfocused hollow block, underline, or bar).
+            if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink } {
+                let visible_now: bool = rn_cursor_visible_now(state, blink)
+                if cr == row_idx && cc < vis_cols && visible_now {
+                    let cx: f32 = cc.to_f32() * step_cw
+                    if !state.focused {
+                        v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(cx, 0.0, step_cw, ch),
+                                fill: ui.Color.clear(),
+                                border_w: rn_HOLLOW_BORDER_W,
+                                border_color: srgb_to_ui(eff_cursor, 0.85),
+                            })
+                        }
+                    } else if shape is vt.CursorShape.Underline {
+                        v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(cx, if ch > rn_UNDERLINE_THICKNESS { ch - rn_UNDERLINE_THICKNESS } else { 0.0 }, step_cw, rn_UNDERLINE_THICKNESS),
+                                fill: srgb_to_ui(eff_cursor, 1.0),
+                            })
+                        }
+                    } else if shape is vt.CursorShape.Bar {
+                        v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(cx, 0.0, rn_BAR_WIDTH, ch),
+                                fill: srgb_to_ui(eff_cursor, 1.0),
+                            })
+                        }
+                    }
+                }
+            }
+
+            // 9. IME preedit overlay at cursor column using Unicode display width and a caret bar.
+            //    Suppressed whenever password-input mode is active.
+            if !state.is_password_input() && (state.ime is ImeState.Preedit { text, cursor }) {
+                if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, .. } && cr == row_idx {
+                    let cx: f32 = cc.to_f32() * step_cw
+                    let disp_cols: u64 = ui.tokens.str_width_with(text, method)
+                    let pre_cols: u64 = if disp_cols == 0u64 { 1u64 } else { disp_cols }
+                    let pre_w: f32 = pre_cols.to_f32() * step_cw
+                    let clamped_cur: u64 = if cursor > text.len() { text.len() } else { cursor }
+                    let caret_cols: u64 = ui.tokens.str_width_range_with(text, 0u64, clamped_cur, method, 0u64)
+                    let caret_x: f32 = cx + caret_cols.to_f32() * step_cw
+                    let ime_box_st: ui.StyleId = v.style(ui.Style {
+                        pad: ui.Insets { left: cx, top: 0.0, right: 0.0, bottom: 0.0 },
+                    })
+                    v.col_ix(rn_IME_KEY_BASE, ui.Box {
+                        style: ime_box_st,
+                        w: .Fill,
+                        h: .Fixed { pt: ch },
+                    }) { mut v =>
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(cx, 0.0, pre_w, ch),
+                            fill: srgb_to_ui(state.snap_theme.selection_bg, 0.92),
+                        })
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(cx, if ch > 2.0 { ch - 2.0 } else { 0.0 }, pre_w, 2.0),
+                            fill: srgb_to_ui(eff_cursor, 1.0),
+                        })
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(caret_x, 0.0, rn_BAR_WIDTH, ch),
+                            fill: srgb_to_ui(eff_cursor, 1.0),
+                        })
+                        let font: ui.Font = ui.Font { scale: 1.0, face: state.mono_face, size_pt: font_size_pt, explicit_face: true }
+                        let ime_text_st: ui.StyleId = v.style(ui.Style {
+                            color: .Some(srgb_to_ui(base_fg, 1.0)),
+                            font,
+                        })
+                        v.text_box("ime", text, .Fixed { pt: pre_w + cw * 2.0 }, .Fixed { pt: ch }, ime_text_st)
+                    }
+                }
+            }
+
+        }
+    }
+}
+
+priv fn rn_run_is_all_placeholder(media: MediaSnapshot, row_idx: u64, start_col: u64, end_col: u64) -> bool {
+    let c: u64 = start_col
+    while c < end_col {
+        if !media.has_virtual_placeholder(row_idx, c) {
+            return false
+        }
+        c += 1u64
+    }
+    true
+}
+
+
+
+/// Resolves `(base_fg, base_bg, eff_cursor, eff_cursor_text)` and `(line_sr, line_er)` shared
+/// between `view_pane` and `rn_collect_want_glyphs` so glyph texture keys always match.
+priv fn rn_pane_palette_and_lines(state: PaneState) -> (Srgb, Srgb, Srgb, Srgb, u64, u64) {
+    let eff_fg: Srgb = rn_rgb_to_srgb(state.snap_palette.get(.Foreground))
+    let eff_bg: Srgb = rn_rgb_to_srgb(state.snap_palette.get(.Background))
+    let eff_cursor: Srgb = rn_rgb_to_srgb(state.snap_palette.get(.Cursor))
+    let eff_cursor_text: Srgb = match state.snap_palette.bg_override {
+        .Some(rgb) => rn_rgb_to_srgb(rgb),
+        .None => state.snap_theme.cursor_text,
+    }
+    let global_reverse: bool = state.snap_reverse_video
+    let base_fg: Srgb = if global_reverse { eff_bg } else { eff_fg }
+    let base_bg: Srgb = if global_reverse { eff_fg } else { eff_bg }
+    let (line_sr, line_er) = match state.sel_line_range {
+        .Some(rng) => rng,
+        .None => match state.selection {
+            .Some(sel) => {
+                if sel.kind is vt.SelectionKind.Line {
+                    let (sa, ea) = sel.ordered()
+                    rn_line_sel_bounds(state.snap, state.snap_top_continued, sa.abs_row, ea.abs_row)
+                } else {
+                    (0u64, 0u64)
+                }
+            }
+            .None => (0u64, 0u64),
+        },
+    }
+    (base_fg, base_bg, eff_cursor, eff_cursor_text, line_sr, line_er)
+}
+
+/// Collects the deduplicated custom-glyph texture descriptors needed to render `state.snap`.
+/// Zero work and zero allocations when no custom glyphs are registered.
+fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
+    if state.media.glyph_entries.len() == 0u64 {
+        return
+    }
+    let cw: f32 = rn_safe_pos(state.metrics.cell_w, rn_SAFE_CELL_W)
+    let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
+    let ascent_pt: f32 = rn_safe_ascent(ch, state.metrics.ascent)
+    let scale_factor: f32 = rn_safe_scale(state.metrics.scale_factor)
+    let (base_fg, base_bg, _, eff_cursor_text, line_sr, line_er) = rn_pane_palette_and_lines(state)
+    let method: ui.tokens.WidthMethod = state.snap_width_method
+    let unmerged_ri: [u64] = state.snap_unmerged_ri.view_of()
+    let wide_pua: [u64] = state.snap_wide_pua.view_of()
+    let has_virtual: bool = state.media.virtual_runs.len() > 0u64
+    let rows: u64 = state.snap.rows.len()
+    let cols: u64 = state.snap.size.cols
+    let row_idx: u64 = 0u64
+    while row_idx < rows {
+        let row: vt.RowSnapshot = state.snap.rows[row_idx]
+        let line_size: vt.LineSize = row.line_size
+        let is_dw: bool = !(line_size is vt.LineSize.Single)
+        let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
+        let vis_cols: u64 = vt.line_size_effective_cols(cols, line_size)
+        let abs_row: u64 = rn_viewport_abs_row(state.snap, row_idx)
+        let sel_span: Option<(u64, u64)> = match state.selection_fg_override {
+            .Some(_) => match state.selection {
+                .Some(sel) => rn_selection_span(state, sel, row_idx, abs_row, cols, line_sr, line_er),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let block_cursor_col: Option<u64> = match state.snap.cursor {
+            .Visible { row: cr, col: cc, shape, blink } => {
+                let visible_now: bool = rn_cursor_visible_now(state, blink)
+                if cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
+                    .Some(cc)
+                } else {
+                    .None
+                }
+            }
+            .Hidden | .ScrolledAway => .None,
+        }
+        for run in row.runs {
+            if !run.pinned || run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
+                continue
+            }
+            let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
+            let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+            let n: u64 = run.text.len()
+            let at: u64 = 0u64
+            let cur_col: u64 = run.start_col
+            while at < n && cur_col < r_end {
+                let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+                let (cp, cp_len) = se_decode_scalar(run.text, at, next)
+                let single_cp: bool = cp_len > 0u64 && at + cp_len == next
+                if has_virtual && cp == KITTY_PLACEHOLDER_CP && state.media.has_virtual_placeholder(row_idx, cur_col) {
+                    cur_col += 1u64
+                } else {
+                    let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+                    if rn_is_custom_glyph_base(cp, cp_len, single_cp) && (state.media.find_glyph(cp) is .Some(ei)) {
+                        let box_w_pt: f32 = step.to_f32() * step_cw
+                        let (w_px, h_px): (u32, u32) = glyph_raster_dims(box_w_pt, ch, scale_factor)
+                        if w_px > 0u32 && h_px > 0u32 {
+                            let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override)
+                            // Keep the collected list independent of `failed_decode` so `plan_media_sync`'s
+                            // glyph-list fingerprint stays stable while skipping cached failures internally.
+                            let key: MediaTexKey = glyph_tex_key(cp, ink, w_px, h_px, ascent_pt, line_size, state.media.glyph_entries[ei].gen)
+                            out.push(WantGlyphTex {
+                                cp,
+                                fg: ink,
+                                box_w_pt,
+                                box_h_pt: ch,
+                                ascent_pt,
+                                scale_factor,
+                                line_size,
+                                tex_key: key,
+                            })
+                        }
+                    }
+                    cur_col += step
+                }
+                at = next
+            }
+        }
+        row_idx += 1u64
+    }
+    km_dedup_want_glyphs(mut out)
+}
+
+priv fn rn_emit_kitty_layer<Msg>(
+    mut v: ui.View<Msg>,
+    state: PaneState,
+    layer_key: str,
+    want_fg: bool,
+    overlay: bool,
+    pad_x: f32,
+    pad_y: f32,
+    grid_w: f32,
+    grid_h: f32,
+) {
+    let n: u64 = state.media.draws.len()
+    if n == 0u64 || !(grid_w > 0.0) || !(grid_h > 0.0) {
+        return
+    }
+    let any: bool = false
+    let scan: u64 = 0u64
+    while scan < n {
+        if (state.media.draws[scan].z_index >= 0i32) == want_fg
+            && (state.media_cache.lookup(state.media.draws[scan].tex_key) is .Some(_))
+            && std.f32.is_finite(state.media.draws[scan].w_pt)
+            && std.f32.is_finite(state.media.draws[scan].h_pt)
+            && state.media.draws[scan].w_pt > 0.0
+            && state.media.draws[scan].h_pt > 0.0
+        {
+            any = true
+            break
+        }
+        scan += 1u64
+    }
+    if !any {
+        return
+    }
+    let pad_st: ui.StyleId = v.style(ui.Style {
+        pad: ui.Insets.xy(pad_x, pad_y),
+        clip_children: true,
+    })
+    v.col(layer_key, ui.Box {
+        style: pad_st,
+        w: .Fill,
+        h: .Fill,
+    }) { mut v =>
+        v.decorative()
+        let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
+        v.stack("clip", ui.Box {
+            style: clip_st,
+            w: .Fixed { pt: grid_w },
+            h: .Fixed { pt: grid_h },
+        }) { mut v =>
+            v.decorative()
+            let img_st: ui.StyleId = if overlay {
+                v.style(ui.Style { overlay: true, blocks_input: false })
+            } else {
+                ui.StyleId.none()
+            }
+            let i: u64 = 0u64
+            while i < n {
+                if (state.media.draws[i].z_index >= 0i32) == want_fg {
+                    if state.media_cache.lookup(state.media.draws[i].tex_key) is .Some(img_id) {
+                        let w_pt: f32 = state.media.draws[i].w_pt
+                        let h_pt: f32 = state.media.draws[i].h_pt
+                        if std.f32.is_finite(w_pt) && std.f32.is_finite(h_pt) && w_pt > 0.0 && h_pt > 0.0 {
+                            let ix: f32 = rn_safe_nonneg(state.media.draws[i].x_pt)
+                            let iy: f32 = rn_safe_nonneg(state.media.draws[i].y_pt)
+                            let pos_st: ui.StyleId = v.style(ui.Style {
+                                pad: ui.Insets { left: ix, top: iy, right: 0.0, bottom: 0.0 },
+                            })
+                            v.col_ix(i, ui.Box {
+                                style: pos_st,
+                                w: .Fill,
+                                h: .Fill,
+                            }) { mut v =>
+                                v.image_styled("im", ui.Size { w: w_pt, h: h_pt }, img_id, img_st)
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+priv fn rn_cursor_visible_now(state: PaneState, blink: bool) -> bool {
+    !blink || !state.cursor_blink_enabled || state.cursor_blink_on || !state.focused
+}
+
+priv fn rn_clamp_alpha(v: f32, hi: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        fallback
+    } else if v < 0.0 {
+        0.0
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Renders `state` strictly from its published snapshot (`state.snap` and `state.snap_palette`)
+/// into the open `ui.View<Msg>`.
+pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
+    let cw: f32 = rn_safe_pos(state.metrics.cell_w, rn_SAFE_CELL_W)
+    let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
+    let pad_x: f32 = rn_safe_nonneg(state.metrics.pad_x)
+    let pad_y: f32 = rn_safe_nonneg(state.metrics.pad_y)
+    let font_size_pt: f32 = rn_safe_pos(state.font_size_pt, rn_SAFE_FONT_PT)
+    let baseline_ratio: f32 = rn_underline_ratio(ch, state.metrics.ascent, state.metrics.descent)
+    let (base_fg, base_bg, eff_cursor, eff_cursor_text, line_sr, line_er) = rn_pane_palette_and_lines(state)
+    let method: ui.tokens.WidthMethod = state.snap_width_method
+    let unmerged_ri: [u64] = state.snap_unmerged_ri.view_of()
+    let wide_pua: [u64] = state.snap_wide_pua.view_of()
+    let fallback_budget: u64 = rn_MAX_INLINE_FALLBACK_GLYPHS
+    let rows: u64 = state.snap.rows.len()
+    let cols: u64 = state.snap.size.cols
+
+    let top_abs: u64 = rn_viewport_abs_row(state.snap, 0u64)
+    let match_cursor: u64 = match state.overlay {
+        .Find(fb) => {
+            if cols > 0u64 && rows > 0u64 && fb.matches.len() > 0u64 {
+                let max_span_rows: u64 = (fb.query.len() * 2u64) / cols + 1u64
+                let min_start: u64 = if top_abs > max_span_rows { top_abs - max_span_rows } else { 0u64 }
+                std.slice.partition_point(fb.matches.view_of(), |m: vt.SearchMatch| -> bool { m.abs_row < min_start })
+            } else {
+                0u64
+            }
+        }
+        _ => 0u64,
+    }
+
+    let bg_alpha: f32 = rn_clamp_alpha(state.bg_alpha, 1.0, 1.0)
+    let dim_alpha: f32 = rn_clamp_alpha(state.dim_alpha, 0.85, 0.0)
+    let root_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(srgb_to_ui(base_bg, bg_alpha)),
+        clip_children: true,
+    })
+    v.stack("term_root", ui.Box.fill().with_style(root_st)) { mut v =>
+        v.describe(0u8, rn_a11y_root_desc(state))
+
+        let grid_w: f32 = cols.to_f32() * cw
+        let grid_h: f32 = rows.to_f32() * ch
+        let has_kitty_draws: bool = state.media.draws.len() > 0u64
+        if has_kitty_draws {
+            rn_emit_kitty_layer(mut v, state, "term_kitty_bg", false, false, pad_x, pad_y, grid_w, grid_h)
+        }
+
+        // Terminal grid.
+        let grid_st: ui.StyleId = v.style(ui.Style {
+            pad: ui.Insets.xy(pad_x, pad_y),
+            clip_children: true,
+        })
+        v.col("term_grid", ui.Box {
+            style: grid_st,
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+        }) { mut v =>
+            let r: u64 = 0u64
+            while r < rows {
+                rn_emit_row(
+                    mut v,
+                    state,
+                    r,
+                    cols,
+                    cw,
+                    ch,
+                    baseline_ratio,
+                    font_size_pt,
+                    base_fg,
+                    base_bg,
+                    eff_cursor,
+                    eff_cursor_text,
+                    method,
+                    unmerged_ri,
+                    wide_pua,
+                    line_sr,
+                    line_er,
+                    mut match_cursor,
+                    mut fallback_budget,
+                )
+                r += 1u64
+            }
+        }
+
+        if has_kitty_draws {
+            // Demote foreground Kitty images out of the overlay pass while Find, SafePaste, or the
+            // unfocused-pane dim veil is active so they stay beneath those layers.
+            let allow_fg_overlay: bool = (state.overlay is Overlay.None) && dim_alpha == 0.0
+            rn_emit_kitty_layer(mut v, state, "term_kitty_fg", true, allow_fg_overlay, pad_x, pad_y, grid_w, grid_h)
+        }
+
+        // Scrollbar thumb when scrollback is non-empty.
+        let sb: u64 = state.snap.scroll.scrollback_len
+        let vp_rows: u64 = state.snap.scroll.viewport_rows
+        if sb > 0u64 && vp_rows > 0u64 {
+            let total: f64 = (sb + vp_rows).to_f64()
+            let track_h: f32 = vp_rows.to_f32() * ch
+            if total > 0.0 && track_h > 0.0 {
+                let frac: f32 = (vp_rows.to_f64() / total).to_f32()
+                let raw_thumb: f32 = track_h * frac
+                let thumb_h: f32 = if raw_thumb < rn_MIN_THUMB_H {
+                    if track_h < rn_MIN_THUMB_H { track_h } else { rn_MIN_THUMB_H }
+                } else {
+                    raw_thumb
+                }
+                let clamped_off: u64 = if state.snap.scroll.viewport_offset > sb { sb } else { state.snap.scroll.viewport_offset }
+                let pos_frac: f32 = ((sb - clamped_off).to_f64() / sb.to_f64()).to_f32()
+                let travel: f32 = if track_h > thumb_h { track_h - thumb_h } else { 0.0 }
+                v.col("term_scrollbar", ui.Box.fill()) { mut v =>
+                    v.decorative()
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(-4.0, pad_y + pos_frac * travel, 6.0, thumb_h),
+                        fill: srgb_to_ui(state.snap_theme.fg, 0.28),
+                        radius: 3.0,
+                        pin_x: ui.Pin.End,
+                        pin_y: ui.Pin.Start,
+                    })
+                }
+            }
+        }
+
+        // Unfocused-split dim veil (rendered over grid/images/scrollbar, beneath overlays).
+        if dim_alpha > 0.0 {
+            let dim_st: ui.StyleId = v.style(ui.Style {
+                bg: .Some(srgb_to_ui(base_bg, dim_alpha)),
+            })
+            v.col("term_dim", ui.Box.fill().with_style(dim_st)) { mut v =>
+                v.decorative()
+            }
+        }
+
+        // Overlays.
+        match state.overlay {
+            .None => {}
+            .Find(fb) => {
+                let wrap_st: ui.StyleId = v.style(ui.Style {
+                    pad: ui.Insets { left: 12.0, top: 10.0, right: 14.0, bottom: 0.0 },
+                })
+                v.col("term_find_wrap", ui.Box {
+                    style: wrap_st,
+                    w: .Fill,
+                    h: .Hug,
+                    align: ui.Align.End,
+                }) { mut v =>
+                    let pill_st: ui.StyleId = v.style(ui.Style {
+                        pad: ui.Insets.xy(12.0, 7.0),
+                        bg: .Some(srgb_to_ui(state.snap_theme.bg, 0.94)),
+                        border: .Some(srgb_to_ui(state.snap_theme.fg, 0.22)),
+                        radius: 8.0,
+                        border_w: 1.0,
+                        overlay: true,
+                        blocks_input: false,
+                    })
+                    v.row("term_find_pill", ui.Box {
+                        style: pill_st,
+                        w: .Hug,
+                        h: .Hug,
+                        gap: 10.0,
+                        align: ui.Align.Center,
+                    }) { mut v =>
+                        v.describe(0u8, a11y_find_desc(fb))
+                        let label_font: ui.Font = ui.Font { scale: 1.0, face: state.mono_face, size_pt: 12.0, explicit_face: true }
+                        let query_display: str = if fb.query.len() == 0u64 {
+                            "Find..."
+                        } else {
+                            std.text.concat("Find: ", fb.query)
+                        }
+                        let query_st: ui.StyleId = v.style(ui.Style {
+                            color: .Some(srgb_to_ui(state.snap_theme.fg, if fb.query.len() == 0u64 { 0.55 } else { 1.0 })),
+                            font: label_font,
+                        })
+                        v.text("q", query_display, query_st)
+                        let cnt_st: ui.StyleId = v.style(ui.Style {
+                            color: .Some(srgb_to_ui(state.snap_theme.fg, 0.72)),
+                            font: label_font,
+                        })
+                        v.text("cnt", rn_format_find_counter(fb), cnt_st)
+                    }
+                }
+            }
+            .SafePaste(prompt) => {
+                let backdrop_st: ui.StyleId = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)),
+                    overlay: true,
+                })
+                v.col("term_paste_backdrop", ui.Box {
+                    style: backdrop_st,
+                    w: .Fill,
+                    h: .Fill,
+                    align: ui.Align.Center,
+                    justify: ui.Justify.Center,
+                }) { mut v =>
+                    let card_st: ui.StyleId = v.style(ui.Style {
+                        pad: ui.Insets.all(18.0),
+                        bg: .Some(srgb_to_ui(state.snap_theme.bg, 0.98)),
+                        border: .Some(srgb_to_ui(state.snap_theme.fg, 0.25)),
+                        radius: 12.0,
+                        border_w: 1.0,
+                        overlay: true,
+                    })
+                    v.col("term_paste_card", ui.Box {
+                        style: card_st,
+                        w: .Fixed { pt: 400.0 },
+                        h: .Hug,
+                        gap: 8.0,
+                    }) { mut v =>
+                        v.describe_dialog()
+                        v.describe(0u8, a11y_paste_desc(prompt))
+                        let title_font: ui.Font = ui.Font { scale: 1.0, face: state.bold_face, size_pt: 14.0, explicit_face: true }
+                        let body_font: ui.Font = ui.Font { scale: 1.0, face: state.mono_face, size_pt: 12.0, explicit_face: true }
+                        let title_st: ui.StyleId = v.style(ui.Style {
+                            color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+                            font: title_font,
+                        })
+                        v.text("title", "Confirm paste?", title_st)
+                        let detail_st: ui.StyleId = v.style(ui.Style {
+                            color: .Some(srgb_to_ui(state.snap_theme.fg, 0.85)),
+                            font: body_font,
+                        })
+                        v.text("detail", rn_format_paste_detail(prompt), detail_st)
+                        let hint_st: ui.StyleId = v.style(ui.Style {
+                            color: .Some(srgb_to_ui(state.snap_theme.fg, 0.65)),
+                            font: body_font,
+                        })
+                        v.text("hint", "Press Enter to paste, Esc to cancel.", hint_st)
+                    }
+                }
+            }
+        }
+
+    }
+}

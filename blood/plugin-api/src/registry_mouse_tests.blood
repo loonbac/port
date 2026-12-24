@@ -1,0 +1,88 @@
+//! Contract: mouse and selection policy — the most prioritized plugin's, or
+//! PORT's.
+//!
+//! Ported from `crates/plugin-api/tests/registry_contract/mouse.rs`
+//! (5 tests).
+
+namespace port.plugin_api.registry_mouse_tests
+
+/// Sin ningún plugin que implemente el hook de ratón, rige la política de
+/// PORT.
+test "sin_plugin_de_raton_la_politica_es_la_de_port" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.9 },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut registry) == port.term_core.session_mouse.MousePolicy.default()
+    }
+}
+
+/// Un plugin que implementa el hook es el dueño de la política vigente.
+test "un_plugin_de_raton_aporta_su_politica" {
+    provide { std.sys.Host } {
+        let policy = port.term_core.session_mouse.MousePolicy.default()
+        policy.forward_clicks = false
+        policy.highlight = port.term_core.frame.Rgb.new(1u8, 2u8, 3u8)
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Mouse(
+            port.plugin_api.registry_mocks.MockMouse { policy: policy },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut registry) == policy
+    }
+}
+
+/// Un plugin de ratón deshabilitado no aporta: vuelve la política de PORT.
+test "un_plugin_de_raton_deshabilitado_no_aporta" {
+    provide { std.sys.Host } {
+        let policy = port.term_core.session_mouse.MousePolicy.default()
+        policy.forward_clicks = false
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Mouse(
+            port.plugin_api.registry_mocks.MockMouse { policy: policy },
+        ))
+        assert port.plugin_api.registry.PluginRegistry.set_enabled(mut registry, "mouse", false)
+        assert port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut registry) == port.term_core.session_mouse.MousePolicy.default()
+    }
+}
+
+/// Con varios plugins, gana el primero registrado que implemente el hook, de
+/// forma determinista: es la misma precedencia «gana el primero» de la
+/// fuente.
+test "con_dos_plugins_de_raton_gana_el_primero" {
+    provide { std.sys.Host } {
+        let primera = port.term_core.session_mouse.MousePolicy.default()
+        primera.forward_drag = false
+        let segunda = port.term_core.session_mouse.MousePolicy.default()
+        segunda.forward_motion = false
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Mouse(
+            port.plugin_api.registry_mocks.MockMouse { policy: primera },
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Mouse(
+            port.plugin_api.registry_mocks.MockMouse { policy: segunda },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut registry) == primera
+    }
+}
+
+/// Un plugin de ratón deshabilitado cede ante el siguiente que sí aporte;
+/// solo si ninguno de los que implementan el hook aporta vuelve la política
+/// de PORT.
+test "un_plugin_de_raton_deshabilitado_cede_ante_el_siguiente" {
+    provide { std.sys.Host } {
+        let primera = port.term_core.session_mouse.MousePolicy.default()
+        primera.forward_drag = false
+        let segunda = port.term_core.session_mouse.MousePolicy.default()
+        segunda.forward_motion = false
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Mouse(
+            port.plugin_api.registry_mocks.MockMouse { policy: primera },
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Mouse(
+            port.plugin_api.registry_mocks.MockMouse { policy: segunda },
+        ))
+        assert port.plugin_api.registry.PluginRegistry.set_enabled(mut registry, "mouse", false)
+        assert port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut registry) == segunda
+    }
+}

@@ -1,0 +1,110 @@
+namespace port.plugin_sdk.protocol_tests
+
+test "binding_matches_ignores_key_case" {
+    let combo = port.plugin_sdk.protocol.Binding {
+        key: "T",
+        ctrl: true,
+        alt: false,
+        shift: true,
+        action: "new_tab",
+    }
+    assert combo.matches("t", true, false, true)
+    assert !combo.matches("t", true, false, false)
+    assert !combo.matches("k", true, false, true)
+}
+
+test "hello_round_trips_as_json_lines" {
+    let req = port.plugin_sdk.protocol.HostRequest.Hello {
+        api: port.plugin_sdk.protocol.PROTOCOL_VERSION,
+    }
+    let line = port.plugin_sdk.protocol.encode_host_request(req)
+    assert line == "{\"t\":\"hello\",\"api\":1}"
+    let .Some(back) = port.plugin_sdk.protocol.decode_host_request(line) else {
+        assert false
+        return
+    }
+    match back {
+        .Hello { api } => assert api == port.plugin_sdk.protocol.PROTOCOL_VERSION,
+        _ => assert false,
+    }
+}
+
+test "ready_declares_capabilities_and_bindings" {
+    let binding = port.plugin_sdk.protocol.Binding {
+        key: "t",
+        ctrl: true,
+        alt: false,
+        shift: true,
+        action: "new_tab",
+    }
+    let reply = port.plugin_sdk.protocol.PluginReply.Ready {
+        name: "statusline",
+        version: "0.1.0",
+        capabilities: [
+            port.plugin_sdk.protocol.Capability.Appearance,
+            port.plugin_sdk.protocol.Capability.Input,
+        ],
+        bindings: [binding],
+        appearance: port.plugin_sdk.protocol.Appearance { opacity: .Some(0.9) },
+    }
+    let line = port.plugin_sdk.protocol.encode_plugin_reply(reply)
+    let .Some(back) = port.plugin_sdk.protocol.decode_plugin_reply(line) else {
+        assert false
+        return
+    }
+    match back {
+        .Ready { name, version, capabilities, bindings, appearance } => {
+            assert name == "statusline"
+            assert version == "0.1.0"
+            assert capabilities.len() == 2
+            assert capabilities[0] == .Appearance
+            assert capabilities[1] == .Input
+            assert bindings.len() == 1
+            assert bindings[0].key == "t"
+            assert bindings[0].ctrl
+            assert !bindings[0].alt
+            assert bindings[0].shift
+            assert bindings[0].action == "new_tab"
+            assert appearance.opacity == .Some(0.9)
+        }
+        _ => assert false,
+    }
+}
+
+test "appearance_defaults_to_no_contribution" {
+    let a = port.plugin_sdk.protocol.Appearance {}
+    assert a.opacity == .None
+    assert a.font_family == .None
+    assert a.font_size == .None
+    assert a.background == .None
+    let decoded: port.plugin_sdk.protocol.Appearance =
+        std.json.decode<port.plugin_sdk.protocol.Appearance>("{}")?
+    assert decoded.opacity == .None
+    assert decoded.font_family == .None
+    let some: port.plugin_sdk.protocol.Appearance =
+        std.json.decode<port.plugin_sdk.protocol.Appearance>("{\"opacity\":0.9}")?
+    assert some.opacity == .Some(0.9)
+}
+
+test "manifest_survives_a_round_trip" {
+    let m = port.plugin_sdk.protocol.PluginManifest {
+        id: "statusline",
+        name: "Statusline",
+        version: "0.1.0",
+        executable: "/home/u/.local/lib/port/plugins/statusline",
+        source: "https://github.com/u/statusline",
+        capabilities: [port.plugin_sdk.protocol.Capability.Appearance],
+    }
+    let text = port.plugin_sdk.protocol.encode_manifest(m)
+    let .Some(back) = port.plugin_sdk.protocol.decode_manifest(text) else {
+        assert false
+        return
+    }
+    assert back.id == m.id
+    assert back.name == m.name
+    assert back.version == m.version
+    assert back.executable == m.executable
+    assert back.source == m.source
+    assert back.capabilities.len() == 1
+    assert back.capabilities[0] == .Appearance
+}

@@ -1,0 +1,482 @@
+//! Hot dylib plugin tier for the PORT window (T9): discovery, state-ABI
+//! sidecar verification, hook dispatch and hot reload.
+//!
+//! S2 tiering: hot images are code patches loaded into the running window.
+//! This module is the window-side wiring of the `port.hot_plugins` prototype
+//! (L13); the loader (`port.hot_plugins.loader.LoadedPlugin` over
+//! dlopen/dlsym/dlclose) and the demo generations stay there.
+//!
+//! - Discovery: `*.dylib` / `*.so` files in the hot-plugins directory
+//!   (default `~/.local/share/port/hot-plugins/`, overridden by
+//!   `PORT_HOT_PLUGINS_DIR` — the same env-override pattern
+//!   `port.plugin_api.host.plugins_dir` uses for `PORT_PLUGIN_DIR`; the
+//!   override lives here because this is the wiring layer for the hot tier).
+//!   A missing or unreadable directory is not an error: hot plugins are
+//!   optional.
+//! - Gating: a per-plugin config block in `~/.config/port/config.md`
+//!   (`enabled = false` switches a plugin off) resolved with
+//!   `ConfigFile.is_enabled`, the same rule the external registry applies;
+//!   the plugin id is the image file name without its extension. The
+//!   directory is re-scanned on every config reload tick, so flipping
+//!   `enabled` in the file (or dropping in a new image) applies in real time.
+//! - Sidecar: the `blood build ... --emit dylib --state-type` sidecar
+//!   `<image>.state-abi.json` (`{"schema":"blood.hot_state_abi.v3",
+//!   "hash":"<64 hex>"}`). The schema is always enforced. The hash is
+//!   enforced when the host's own sidecar is found next to the executable
+//!   (`/proc/self/exe` + `.state-abi.json`): Blood 0.0.19 cannot embed the
+//!   host hash in the binary, so without that sidecar the hash check
+//!   degrades to best-effort (schema-only) and the `std.hot` box tag (which
+//!   binds the structural state ABI) stays the runtime guard.
+//! - Hook protocol: the prototype entry `@export("plugin_hook")`
+//!   `(state: u64, op: u64, arg: u64) -> u64` with op 0 = install (create the
+//!   `std.hot` state box, answer is the handle) and op 1 = tick. The window
+//!   adds op 2 = key (`arg` = the packed key, `term_view.packed_from_core_key`
+//!   encoding): the answer packs a decision code in bits 63..32 (0 = pass,
+//!   1 = consume, 2 = replace) and a payload in bits 31..0 (the replacement
+//!   packed key). Images built for the demo answer every op with their small
+//!   transform code, which decodes to decision `pass`, so the v1/v2
+//!   generations keep working unchanged (run-demo.sh output is untouched).
+//! - Reload: each image's mtime is watched on every tick (the
+//!   `reload_if_modified` lstat pattern); a changed image is `dlclose`d and
+//!   re-`dlopen`ed while the `std.hot` state box handle stays valid (the
+//!   `--export-rt` host shares the slot table with every generation), so
+//!   state transfers through the box without host action.
+//! - The window binary itself must be built with `--export-rt --state-type
+//!   port.hot_plugins.PluginState` so images share its runtime and state
+//!   layout (see `ui/scripts/build-host.sh`; the flake's port-blood build
+//!   needs the same flags for hot plugins to load there).
+//!
+//! # Known limits (documented for the next slice)
+//!
+//! - State boxes minted by a plugin image (op 0) are not dropped on unload:
+//!   their type is private to the plugin, so the host cannot `box_drop`
+//!   them; the slot table recycles slots on release and the process-wide
+//!   4 MiB table makes the leak bounded (the prototype has the same
+//!   tradeoff).
+//! - Service-layer composition is compile-time (`provide`): the window
+//!   exposes the demo `PluginHook` chain as the proof (see
+//!   `compat_probe`); a hot image wrapping another plugin's service uses the
+//!   same `layer S.Patch: S needs { S } { .. }` pattern inside its own code.
+
+namespace port.ui.hot_plugins
+
+/// Schema string every hot image sidecar must carry.
+pub const HOT_STATE_ABI_SCHEMA: str = "blood.hot_state_abi.v3"
+
+/// Hook ops: 0 = install (create the state box), 1 = tick, 2 = key.
+pub const HOOK_OP_INSTALL: u64 = 0u64
+pub const HOOK_OP_TICK: u64 = 1u64
+pub const HOOK_OP_KEY: u64 = 2u64
+
+/// Decision codes a key hook packs in bits 63..32 of its answer.
+pub const HOOK_DECISION_PASS: u32 = 0u32
+pub const HOOK_DECISION_CONSUME: u32 = 1u32
+pub const HOOK_DECISION_REPLACE: u32 = 2u32
+
+/// One parsed `<image>.state-abi.json` sidecar.
+@derive(std.Json)
+pub struct HotStateAbi {
+    pub schema: str
+    pub hash: str
+}
+
+/// One discovered (not yet loaded) hot image: its full path and the plugin
+/// id its config block answers to.
+pub struct Candidate {
+    pub path: str
+    pub id: str
+}
+
+/// One loaded hot image in the window: the loader entry plus the image
+/// mtime it was loaded from (the reload watch key).
+pub struct HotEntry {
+    pub plugin: port.hot_plugins.loader.LoadedPlugin
+    pub mtime_ns: u64
+}
+
+/// Parses one sidecar file's text. `.None` when it is not valid JSON of the
+/// sidecar shape (a missing or corrupt sidecar refuses the image).
+pub fn parse_sidecar(text: str) -> Option<HotStateAbi> {
+    try {
+        .Some(std.json.decode<HotStateAbi>(text)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// The verification decision for one image: the schema must always match
+/// and, when the host's own sidecar hash is known, the image hash must
+/// equal it. Without the host sidecar the hash check is best-effort.
+pub fn sidecar_acceptable(sc: Option<HotStateAbi>, host_hash: Option<str>) -> bool {
+    let .Some(sc) = sc else { return false }
+    if sc.schema == HOT_STATE_ABI_SCHEMA {
+        match host_hash {
+            .Some(h) => sc.hash == h,
+            .None => true,
+        }
+    } else {
+        false
+    }
+}
+
+/// The id a hot plugin image answers to in the config file: its file name
+/// without the `.dylib` / `.so` extension.
+pub fn image_id_for(path: str) -> str {
+    let leaf = try {
+        std.path.file_name_in(std.path.host_flavor(), path)?
+    } catch {
+        _ => path,
+    }
+    if std.text.ends_with(leaf, ".dylib") {
+        return try { std.text.strip_suffix(leaf, ".dylib")? } catch { _ => leaf }
+    }
+    if std.text.ends_with(leaf, ".so") {
+        return try { std.text.strip_suffix(leaf, ".so")? } catch { _ => leaf }
+    }
+    leaf
+}
+
+/// Whether a file name names a loadable hot image (`*.dylib` / `*.so`).
+pub fn wants_image(name: str) -> bool {
+    if std.text.ends_with(name, ".dylib") {
+        return true
+    }
+    std.text.ends_with(name, ".so")
+}
+
+/// Root directory of the hot dylib images: `PORT_HOT_PLUGINS_DIR` when set,
+/// else `$XDG_DATA_HOME/port/hot-plugins` (or `$HOME/.local/share/...`),
+/// mirroring `port.plugin_api.host.plugins_dir`.
+pub fn hot_plugins_dir() -> str needs { std.sys.Env } {
+    let direct: Option<str> = try {
+        .Some(std.os.env("PORT_HOT_PLUGINS_DIR")?)
+    } catch {
+        _ => .None,
+    }
+    match direct {
+        .Some(dir) => return dir,
+        .None => {},
+    }
+    let xdg: Option<str> = try {
+        .Some(std.os.env("XDG_DATA_HOME")?)
+    } catch {
+        _ => .None,
+    }
+    let base = match xdg {
+        .Some(home) => {
+            if home.trim().is_empty() {
+                fallback_base()
+            } else {
+                home
+            }
+        }
+        .None => fallback_base(),
+    }
+    let out = base
+    out.push("/port/hot-plugins")
+    out
+}
+
+/// `$HOME/.local/share`, or `.` when HOME is unset (Rust's fallback).
+priv fn fallback_base() -> str needs { std.sys.Env } {
+    let home: Option<str> = try {
+        .Some(std.os.env("HOME")?)
+    } catch {
+        _ => .None,
+    }
+    let base = match home {
+        .Some(h) => h,
+        .None => ".".clone(),
+    }
+    let out = base
+    out.push("/.local/share")
+    out
+}
+
+/// `lstat` mtime of `path` in nanoseconds; 0 when it cannot be stated.
+pub fn mtime_of(path: str) -> u64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return 0u64 }
+    st.modified.ns.to_u64()
+}
+
+/// Scans the hot-plugins directory for loadable images (not recursive
+/// filtering: `walk_dir` walks the tree, images and their sidecars are
+/// files at any depth). A missing or unreadable directory yields no
+/// candidates.
+pub fn scan_images(dir: str) -> Vec<Candidate> needs { std.sys.Fs } {
+    let out: Vec<Candidate> = []
+    let entries: Vec<std.fs_ops.WalkEntry> = try {
+        std.fs_ops.walk_dir(dir)?
+    } catch {
+        _ => return out,
+    }
+    for e in entries {
+        if e.is_dir {
+            continue
+        }
+        let leaf = leaf_of(e.path.clone())
+        let .Some(leaf) = leaf else { continue }
+        if !wants_image(leaf) {
+            continue
+        }
+        out.push(Candidate { path: e.path.clone(), id: image_id_for(e.path.clone()) })
+    }
+    out
+}
+
+priv fn leaf_of(path: str) -> Option<str> {
+    try {
+        .Some(std.path.file_name_in(std.path.host_flavor(), path)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Keeps the candidates the config file enables (a missing block counts as
+/// enabled; `enabled = false` switches the plugin off — the same rule the
+/// external registry applies through `ConfigFile.is_enabled`).
+pub fn gated(candidates: [Candidate], configs: Map<str, port.plugin_api.config.PluginConfig>) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let i = 0u64
+    while i < candidates.len() {
+        let c = candidates[i]
+        if port.plugin_api.config.ConfigFile.is_enabled(configs, c.id.clone()) {
+            out.push(Candidate { path: c.path.clone(), id: c.id.clone() })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Whether one candidate's path is already in the list.
+priv fn contains_path(candidates: [Candidate], path: str) -> bool {
+    let i = 0u64
+    while i < candidates.len() {
+        if candidates[i].path == path {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Whether one loaded entry's image path is already in the list.
+priv fn contains_entry_path(entries: [HotEntry], path: str) -> bool {
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].plugin.path == path {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Reads and verifies one image's sidecar against the host hash.
+pub fn sidecar_file_ok(path: str, host_hash: Option<str>) -> bool needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return false }
+    sidecar_acceptable(parse_sidecar(text), host_hash)
+}
+
+/// Loads and starts one verified image. `.None` (with a stderr log) when the
+/// sidecar is missing/rejected or the image fails to load.
+pub fn load_candidate(c: Candidate, host_hash: Option<str>) -> Option<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+    let sidecar = c.path.clone()
+    sidecar.push(".state-abi.json")
+    if !sidecar_file_ok(sidecar, host_hash) {
+        let line = "hot plugin no cargado (state-abi): "
+        line.push(c.id.clone())
+        std.sys.Stdio.eprintln(line)
+        return .None
+    }
+    match port.hot_plugins.loader.LoadedPlugin.load(c.path.clone()) {
+        .Some(p) => {
+            let _ = p.start()
+            let mtime = mtime_of(c.path.clone())
+            .Some(HotEntry { plugin: p, mtime_ns: mtime })
+        }
+        .None => {
+            let line = "hot plugin no cargado (dlopen): "
+            line.push(c.id.clone())
+            std.sys.Stdio.eprintln(line)
+            .None
+        },
+    }
+}
+
+/// Discovery at startup: every enabled, sidecar-verified image in `dir`,
+/// loaded and started.
+pub fn load_all(move dir: str, configs: Map<str, port.plugin_api.config.PluginConfig>, host_hash: Option<str>) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+    sync_all([], dir, configs, host_hash)
+}
+
+/// Reconciles the loaded set with the directory and the config blocks: keeps
+/// the entries whose image is still discovered and enabled, unloads the
+/// rest, and loads the images that appeared (the real-time enable/disable
+/// path: flip `enabled` in the config block and the next config reload tick
+/// applies it).
+pub fn sync_all(move entries: Vec<HotEntry>, dir: str, configs: Map<str, port.plugin_api.config.PluginConfig>, host_hash: Option<str>) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+    let candidates = gated(scan_images(dir), configs)
+    let kept: Vec<HotEntry> = []
+    for e in move entries {
+        let path = e.plugin.path.clone()
+        if contains_path(candidates[0..candidates.len()], path) {
+            kept.push(e)
+        } else {
+            e.plugin.unload()
+        }
+    }
+    for c in move candidates {
+        if contains_entry_path(kept[0..kept.len()], c.path.clone()) {
+            continue
+        }
+        let loaded_entry = load_candidate(c, host_hash)
+        match loaded_entry {
+            .Some(entry) => kept.push(entry),
+            .None => {},
+        }
+    }
+    kept
+}
+
+/// Tick half: reload any image whose file changed on disk (unload + reload
+/// with the `std.hot` state handle surviving the swap), then give every
+/// loaded image its tick hook (op 1, before the PTY pump) so it can mutate
+/// its state. Returns the refreshed entry list.
+pub fn tick_all(move entries: Vec<HotEntry>) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<HotEntry> = []
+    for e in move entries {
+        let ticked = tick_entry(e)
+        out.push(ticked)
+    }
+    out
+}
+
+priv fn tick_entry(move e: HotEntry) -> HotEntry needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+    let path = e.plugin.path.clone()
+    let current = mtime_of(path)
+    if current == e.mtime_ns {
+        e.plugin.call_hook(HOOK_OP_TICK, 0u64)
+        return e
+    }
+    if e.plugin.reload(path) {
+        let line = "hot plugin recargado: "
+        line.push(e.plugin.path.clone())
+        std.sys.Stdio.eprintln(line)
+    }
+    // A failed reload keeps the old generation running and re-pins the mtime
+    // so the next tick does not spin on a broken image; the next write to
+    // the file changes the mtime again and retries.
+    e.mtime_ns = current
+    e.plugin.call_hook(HOOK_OP_TICK, 0u64)
+    e
+}
+
+/// Runs every loaded image's key hook (op 2) over the packed key: the first
+/// `consume` veto, and a `replace` feeds the next hook the replacement key
+/// (patches compose left to right, walk order). `.None` when a hot plugin
+/// consumed the key; `.Some` is the packed key that continues to the
+/// registry and the PTY.
+pub fn dispatch_key(entries: [HotEntry], packed: u32) -> Option<u32> needs { port.hot_plugins.loader.Dl } {
+    let current = packed
+    let i = 0u64
+    while i < entries.len() {
+        let ret = entries[i].plugin.call_hook(HOOK_OP_KEY, current.to_u64())
+        match apply_key_decision(ret, current) {
+            .None => return .None,
+            .Some(next) => current = next,
+        }
+        i += 1u64
+    }
+    .Some(current)
+}
+
+/// The decision code carried in bits 63..32 of a key hook's answer.
+pub fn hook_decision(ret: u64) -> u32 {
+    ((ret >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// The payload carried in bits 31..0 of a key hook's answer (the
+/// replacement packed key for a `replace` decision).
+pub fn hook_payload(ret: u64) -> u32 {
+    (ret & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Applies one key hook answer to the packed key being routed: `.None`
+/// consumes it (a hot plugin vetoed the key), `.Some` continues with the
+/// original or the replacement key. Unknown decision codes and a `replace`
+/// with an invalid (zero) payload pass the key through unchanged, so a
+/// plugin can never drop a key by accident and the demo generations (small
+/// transform codes) keep passing keys through.
+pub fn apply_key_decision(ret: u64, packed: u32) -> Option<u32> {
+    let code = hook_decision(ret)
+    if code == HOOK_DECISION_CONSUME {
+        return .None
+    }
+    if code == HOOK_DECISION_REPLACE {
+        let payload = hook_payload(ret)
+        if payload == 0u32 {
+            return .Some(packed)
+        }
+        return .Some(payload)
+    }
+    .Some(packed)
+}
+
+/// Readlink of `/proc/self/exe` (Linux); `.None` elsewhere or on failure.
+pub fn self_exe_path() -> Option<str> needs { port.term_core.sysinfo.PosixSysinfo, std.mem.Arena } {
+    let cpath = try {
+        std.ffi.CStr.from_str("/proc/self/exe")?
+    } catch {
+        _ => return .None,
+    }
+    let buf: Vec<u8> = []
+    for _ in 0..4096 {
+        buf.push(0u8)
+    }
+    let n = port.term_core.sysinfo.PosixSysinfo.readlink(cpath, mut buf)
+    if n <= 0 {
+        return .None
+    }
+    let out = ""
+    let len = n.to_u64()
+    for i in 0..len {
+        out.push_byte(buf[i])
+    }
+    .Some(out)
+}
+
+/// The host's own state-ABI hash: read from the sidecar next to the
+/// executable (`/proc/self/exe` + `.state-abi.json`, the file `blood build`
+/// writes next to every `--state-type` output). `.None` when the platform
+/// cannot resolve the executable or the sidecar is absent — the hash check
+/// then degrades to schema-only (documented best-effort).
+pub fn self_state_abi_hash() -> Option<str> needs { port.term_core.sysinfo.PosixSysinfo, std.mem.Arena, std.sys.Fs } {
+    let .Some(exe) = self_exe_path() else { return .None }
+    let sidecar = exe
+    sidecar.push(".state-abi.json")
+    let text = try { std.sys.Fs.read_text(sidecar)? } catch { _ => return .None }
+    let .Some(sc) = parse_sidecar(text) else { return .None }
+    .Some(sc.hash)
+}
+
+/// Calls the demo plugin service once under whatever compatibility layers
+/// the caller composed: the base implementation answers
+/// `10000 + calls * 100 + arg` and the `Compat` patch overrides `transform`
+/// (+1000) while forwarding `version`/`label`. The window runs this at
+/// startup inside its `provide` chain as the composition proof; a hot image
+/// wraps another plugin's service with the same
+/// `layer S.Patch: S needs { S } { .. }` pattern.
+pub fn compat_probe() -> u64 needs { port.hot_plugins.compat.PluginHook } {
+    let demo = port.hot_plugins.compat.demo()
+    demo.1
+}
+
+/// Unloads every hot image (window close). State boxes minted by the images
+/// are not dropped here (their type is private to the plugin); the slot
+/// table recycles them, the same tradeoff the prototype makes.
+pub fn unload_all(move entries: Vec<HotEntry>) needs { port.hot_plugins.loader.Dl } {
+    for e in move entries {
+        e.plugin.unload()
+    }
+}

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Empaqueta el binario de PORT con el gestor nativo de una distribución.
 #
-# Se espera que el binario ya esté construido: `target/portable/bin/port` (el
-# que produce scripts/build-portable.sh dentro de un contenedor, contra un glibc
-# antiguo) o `result/bin/port` si se construyó con Nix. El script solo lo
-# envuelve: no recompila, para que la release y el empaquetado no diverjan.
+# Se espera que el binario ya esté construido: `dist/port-blood` (el que
+# produce scripts/build-blood.sh, o la ruta indicada en `PORT_BIN`) o
+# `result/bin/port` si se construyó con Nix. El script solo lo envuelve: no
+# recompila, para que la release y el empaquetado no diverjan.
 set -euo pipefail
 
 PKG="${1:-}"
+PORT_BIN="${PORT_BIN:-dist/port-blood}"
 # shellcheck source=scripts/version.sh
 source "$(dirname "${BASH_SOURCE[0]}")/version.sh"
 VERSION="$PORT_VERSION"
@@ -17,14 +18,12 @@ PKG_NAME="port"
 
 die() { echo "error: $*" >&2; exit 1; }
 
-# El binario puede venir de tres sitios. El de `target/portable/` va PRIMERO a
-# proposito: es el que compila build-portable.sh dentro de un contenedor contra
-# un glibc antiguo, y es el unico correcto para un paquete nativo que debe
-# arrancar en Ubuntu 22.04 o Fedora 36. `result/` es el de Nix y lleva el
-# interprete del store; solo vale si no hay nada mejor, y las ramas deb/rpm lo
-# rechazan con reject_nix_binary.
+# El binario puede venir de `PORT_BIN` (por defecto `dist/port-blood`, el que
+# produce scripts/build-blood.sh) o de `result/bin/port` si se construyó con
+# Nix. `result/` lleva el interprete del store; las ramas deb/rpm lo rechazan
+# con reject_nix_binary.
 BINARY=""
-for candidate in "target/portable/bin/$BIN" "result/bin/$BIN" "target/release/$BIN"; do
+for candidate in "$PORT_BIN" "result/bin/$BIN"; do
   if [ -x "$candidate" ]; then
     BINARY="$candidate"
     break
@@ -38,7 +37,7 @@ if [ -z "$BINARY" ]; then
 fi
 
 [ -n "$PKG" ] || die "uso: $0 <deb|spec|rpm|arch|appimage>"
-[ -n "$BINARY" ] || die "no encuentro el binario en target/portable/bin, result/bin ni target/release; construye antes de empaquetar"
+[ -n "$BINARY" ] || die "no encuentro el binario en $PORT_BIN ni result/bin; construye antes de empaquetar"
 
 # Un binario compilado con Nix lleva grabado el interprete del store
 # (/nix/store/.../ld-linux-x86-64.so.2) y solo arranca dentro de Nix. Publicado
@@ -51,12 +50,12 @@ reject_nix_binary() {
     | sed -n 's/.*interpreter: \(.*\)\]/\1/p')"
   case "$interp" in
     /nix/store/*)
-      die "el binario viene de Nix (interprete del store: $interp): no sirve para paquetes nativos; compila con scripts/build-portable.sh"
+      die "el binario viene de Nix (interprete del store: $interp): no sirve para paquetes nativos; compila con scripts/build-blood.sh"
       ;;
   esac
 }
 
-# Deteccion de motor de contenedores, igual que scripts/build-portable.sh.
+# Deteccion de motor de contenedores.
 have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 have_podman() { command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; }
 

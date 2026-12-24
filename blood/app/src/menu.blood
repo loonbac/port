@@ -1,0 +1,388 @@
+//! Plugin manager menu: state, state machine and input dispatch.
+//!
+//! Pure logic ported from `crates/port-app/src/menu/mod.rs` (the GPUI
+//! rendering lives in `menu/render.rs` and is deferred to the T6 UI slice).
+//! This module is the single source of truth for the menu state; the UI
+//! layer renders it and executes the returned `MenuAction`.
+
+namespace port.app.menu
+
+/// Shortcut that toggles the menu visibility.
+///
+/// Lives in the core, not in a plugin: the menu is a PORT feature, not an
+/// extension.
+pub const MENU_SHORTCUT: str = "ctrl+shift+l"
+
+/// Header title of the menu.
+pub const MENU_TITLE: str = "Gestor de Plugins (PORT)"
+
+/// Menu modes.
+@derive(Eq)
+pub enum MenuMode {
+    /// List view: toggle plugins and select fixed actions.
+    Browsing
+    /// Text input for the git repository URL to install.
+    Adding { input: str }
+    /// Install/build running in background.
+    Installing { url: str }
+    /// Shows the install result, waiting for a key to return.
+    Result { message: str, success: bool }
+}
+
+/// Action the menu asks the caller to perform after a key press.
+@derive(Eq)
+pub enum MenuAction {
+    /// No external action required.
+    None
+    /// The menu must close.
+    Close
+    /// Toggle the compiled plugin at the given index.
+    ToggleCompiled { index: u64 }
+    /// Toggle the external plugin at the given index.
+    ToggleExternal { index: u64 }
+    /// Uninstall the external plugin at the given index.
+    UninstallExternal { index: u64 }
+    /// Start a background install for the URL.
+    StartInstall { url: str }
+    /// The menu changed internally and needs a redraw.
+    Refresh
+}
+
+/// Metadata of an external plugin managed by the menu.
+@derive(Eq)
+pub struct ExternalPluginInfo {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub enabled: bool
+    pub running: bool
+}
+
+/// Global state of the plugin manager menu.
+pub struct MenuState {
+    /// Whether the modal menu window is open.
+    pub open: bool
+    /// Currently focused item index.
+    pub selected_index: u64
+    /// Active mode/screen inside the menu.
+    pub mode: port.app.menu.MenuMode
+    /// External plugins installed or loaded in the session.
+    pub external_plugins: Vec<port.app.menu.ExternalPluginInfo>
+    /// Index (relative to `external_plugins`) whose uninstall is armed.
+    ///
+    /// The first `x` only arms; the second confirms. The index is stored so
+    /// it is checked on execute: if focus moved to another row, confirmation
+    /// does not apply.
+    pub pending_uninstall: Option<u64>
+}
+
+pub fn MenuState.new() -> port.app.menu.MenuState {
+    port.app.menu.MenuState {
+        open: false,
+        selected_index: 0,
+        mode: MenuMode.Browsing,
+        external_plugins: [],
+        pending_uninstall: .None,
+    }
+}
+
+pub fn MenuState.open_menu(mut s: port.app.menu.MenuState) {
+    s.open = true
+    s.selected_index = 0
+    s.mode = MenuMode.Browsing
+    s.pending_uninstall = .None
+}
+
+pub fn MenuState.close_menu(mut s: port.app.menu.MenuState) {
+    s.open = false
+    s.pending_uninstall = .None
+}
+
+/// Total interactive items in Browsing: compiled + external + fixed "+ Install".
+pub fn MenuState.total_items_count(s: port.app.menu.MenuState, compiled_count: u64) -> u64 {
+    compiled_count + s.external_plugins.len() + 1
+}
+
+pub fn MenuState.navigate_up(mut s: port.app.menu.MenuState) {
+    if s.selected_index > 0 {
+        s.selected_index = s.selected_index - 1
+    }
+}
+
+pub fn MenuState.navigate_down(mut s: port.app.menu.MenuState, total_items: u64) {
+    if total_items > 0 {
+        let next = s.selected_index + 1
+        if next >= total_items {
+            s.selected_index = total_items - 1
+        } else {
+            s.selected_index = next
+        }
+    }
+}
+
+pub fn MenuState.clamp_selection(mut s: port.app.menu.MenuState, total_items: u64) {
+    if total_items == 0 {
+        s.selected_index = 0
+    } else if s.selected_index >= total_items {
+        s.selected_index = total_items - 1
+    }
+}
+
+pub fn MenuState.start_adding(mut s: port.app.menu.MenuState) {
+    s.mode = MenuMode.Adding { input: "" }
+}
+
+pub fn MenuState.input_append(mut s: port.app.menu.MenuState, text: str) {
+    if s.mode is .Adding { input: input } {
+        let next = std.text.with_capacity(input.len() + text.len() + 1)
+        std.text.push(mut next, input)
+        std.text.push(mut next, text)
+        s.mode = MenuMode.Adding { input: next }
+    }
+}
+
+pub fn MenuState.input_paste(mut s: port.app.menu.MenuState, text: str) {
+    // A copied URL often ends with a newline; pasting it as-is would insert an
+    // invisible character that breaks installation.
+    let cleaned = trim_trailing_newlines(text.clone())
+    if cleaned.is_empty() {
+        return
+    }
+    s.input_append(cleaned)
+}
+
+pub fn MenuState.input_append_char(mut s: port.app.menu.MenuState, c: u8) {
+    if s.mode is .Adding { input: input } {
+        let next = std.text.with_capacity(input.len() + 2)
+        std.text.push(mut next, input)
+        // ASCII char append via byte.
+        let bytes: Vec<u8> = [c]
+        let ch = try { std.text.from_utf8_slice(bytes)? } catch { _ => "" }
+        std.text.push(mut next, ch)
+        s.mode = MenuMode.Adding { input: next }
+    }
+}
+
+pub fn MenuState.input_backspace(mut s: port.app.menu.MenuState) {
+    if s.mode is .Adding { input: input } {
+        if input.is_empty() {
+            return
+        }
+        // Remove last byte (ASCII input path; URLs are ASCII).
+        let n = input.len()
+        let out = slice_ascii(input.clone(), 0, n - 1)
+        s.mode = MenuMode.Adding { input: out }
+    }
+}
+
+pub fn MenuState.submit_add(mut s: port.app.menu.MenuState) -> Option<str> {
+    if s.mode is .Adding { input: input } {
+        let trimmed = std.text.trim(input)
+        if !trimmed.is_empty() {
+            let url = trimmed.clone()
+            s.mode = MenuMode.Installing { url: url.clone() }
+            return .Some(url)
+        }
+    }
+    .None
+}
+
+pub fn MenuState.finish_install(mut s: port.app.menu.MenuState, success: bool, message: str) {
+    s.mode = MenuMode.Result { success: success, message: message.clone() }
+}
+
+pub fn MenuState.dismiss_result(mut s: port.app.menu.MenuState) {
+    s.mode = MenuMode.Browsing
+}
+
+pub fn MenuState.handle_escape(mut s: port.app.menu.MenuState) {
+    // Disarming an uninstall consumes the first Escape in the list: cancelling
+    // it must not close the whole menu.
+    if s.mode is .Browsing {
+        if s.pending_uninstall is .Some(_) {
+            s.pending_uninstall = .None
+            return
+        }
+    }
+    if s.mode is .Browsing {
+        s.open = false
+        return
+    }
+    if s.mode is .Adding { .. } {
+        s.mode = MenuMode.Browsing
+        return
+    }
+    if s.mode is .Installing { .. } {
+        // Esc while installing closes the menu UI but the task keeps running.
+        s.open = false
+        return
+    }
+    if s.mode is .Result { .. } {
+        s.mode = MenuMode.Browsing
+        return
+    }
+}
+
+pub fn MenuState.add_or_update_external(mut s: port.app.menu.MenuState, info: port.app.menu.ExternalPluginInfo) {
+    let i: u64 = 0
+    while i < s.external_plugins.len() {
+        let existing = s.external_plugins.get(i) ?? ExternalPluginInfo { id: "", name: "", version: "", enabled: false, running: false }
+        if existing.id == info.id {
+            // Replace in place.
+            let out: Vec<port.app.menu.ExternalPluginInfo> = []
+            let j: u64 = 0
+            while j < s.external_plugins.len() {
+                if j == i {
+                    out.push(ExternalPluginInfo { id: info.id.clone(), name: info.name.clone(), version: info.version.clone(), enabled: info.enabled, running: info.running })
+                } else {
+                    let v = s.external_plugins.get(j) ?? ExternalPluginInfo { id: "", name: "", version: "", enabled: false, running: false }
+                    out.push(v)
+                }
+                j += 1
+            }
+            s.external_plugins = out
+            return
+        }
+        i += 1
+    }
+    s.external_plugins.push(ExternalPluginInfo { id: info.id.clone(), name: info.name.clone(), version: info.version.clone(), enabled: info.enabled, running: info.running })
+}
+
+/// Processes a key press and returns the action to execute.
+pub fn MenuState.handle_key(mut s: port.app.menu.MenuState, key: port.term_core.input.Key, total_items: u64, compiled_count: u64) -> port.app.menu.MenuAction {
+    if s.mode is .Browsing {
+        if key.key == "Escape" {
+            let armed = s.pending_uninstall is .Some(_)
+            s.handle_escape()
+            if armed {
+                return MenuAction.Refresh
+            }
+            return MenuAction.Close
+        }
+        if (key.key == "Up" || key.key == "k") && !key.ctrl && !key.alt {
+            s.pending_uninstall = .None
+            s.navigate_up()
+            return MenuAction.Refresh
+        }
+        if (key.key == "Down" || key.key == "j") && !key.ctrl && !key.alt {
+            s.pending_uninstall = .None
+            s.navigate_down(total_items)
+            return MenuAction.Refresh
+        }
+        if key.key == "Enter" || key.key == "Return" || key.key == " " {
+            s.pending_uninstall = .None
+            let idx = s.selected_index
+            if idx < compiled_count {
+                return MenuAction.ToggleCompiled { index: idx }
+            }
+            let ext_end = compiled_count + s.external_plugins.len()
+            if idx < ext_end {
+                let ext_idx = idx - compiled_count
+                return MenuAction.ToggleExternal { index: ext_idx }
+            }
+            s.start_adding()
+            return MenuAction.Refresh
+        }
+        if (key.key == "x" || key.key == "X") && !key.ctrl && !key.alt {
+            let idx = s.selected_index
+            let ext_end = compiled_count + s.external_plugins.len()
+            if idx >= compiled_count && idx < ext_end {
+                let ext_idx = idx - compiled_count
+                if s.pending_uninstall is .Some(armed_idx) {
+                    if armed_idx == ext_idx {
+                        s.pending_uninstall = .None
+                        return MenuAction.UninstallExternal { index: ext_idx }
+                    }
+                }
+                s.pending_uninstall = .Some(ext_idx)
+                return MenuAction.Refresh
+            }
+            return MenuAction.None
+        }
+        if (key.key == "a" || key.key == "A" || key.key == "+") && !key.ctrl && !key.alt {
+            s.pending_uninstall = .None
+            s.start_adding()
+            return MenuAction.Refresh
+        }
+        return MenuAction.None
+    }
+    if s.mode is .Adding { .. } {
+        if key.key == "Escape" {
+            s.handle_escape()
+            return MenuAction.Refresh
+        }
+        if key.key == "Backspace" {
+            s.input_backspace()
+            return MenuAction.Refresh
+        }
+        if key.key == "Enter" || key.key == "Return" {
+            let url = s.submit_add()
+            if url is .Some(u) {
+                return MenuAction.StartInstall { url: u }
+            }
+            return MenuAction.Refresh
+        }
+        if !key.ctrl && !key.alt {
+            if key.text is .Some(text) {
+                s.input_append(text)
+                return MenuAction.Refresh
+            }
+            if std.text.char_count(key.key) == 1 {
+                s.input_append(key.key)
+                return MenuAction.Refresh
+            }
+        }
+        return MenuAction.None
+    }
+    if s.mode is .Installing { .. } {
+        if key.key == "Escape" {
+            s.handle_escape()
+            return MenuAction.Close
+        }
+        if (key.key == "Up" || key.key == "k") && !key.ctrl && !key.alt {
+            s.navigate_up()
+            return MenuAction.Refresh
+        }
+        if (key.key == "Down" || key.key == "j") && !key.ctrl && !key.alt {
+            s.navigate_down(total_items)
+            return MenuAction.Refresh
+        }
+        return MenuAction.None
+    }
+    if s.mode is .Result { .. } {
+        s.dismiss_result()
+        return MenuAction.Refresh
+    }
+    MenuAction.None
+}
+
+priv fn trim_trailing_newlines(move text: str) -> str {
+    let n = text.len()
+    let end = n
+    while end > 0 {
+        let b = text.byte(end - 1)
+        if b == '\n' || b == '\r' {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    if end == n {
+        return text
+    }
+    slice_ascii(text.clone(), 0, end)
+}
+
+
+priv fn slice_ascii(text: str, start: u64, end: u64) -> str {
+    let out = std.text.with_capacity(end - start)
+    let i = start
+    while i < end && i < text.len() {
+        let b = text.byte(i)
+        let bytes: Vec<u8> = [b]
+        let ch = try { std.text.from_utf8_slice(bytes)? } catch { _ => "" }
+        std.text.push(mut out, ch)
+        i += 1
+    }
+    out
+}

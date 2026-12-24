@@ -1,0 +1,14 @@
+//! State carried by a hot plugin image across reload generations.
+//!
+//! The layout is the `--state-type` contract shared by the host (`--export-rt`)
+//! and every `--emit dylib` generation: Blood writes the structural state ABI
+//! hash to `<out>.state-abi.json` (`blood.hot_state_abi.v3`) and the host can
+//! refuse an image whose hash differs before calling its entry point.
+
+namespace port.hot_plugins
+
+/// Owned state stored in a `std.hot` box handle and updated by plugin hooks.
+@repr(C) pub struct PluginState {
+    pub calls: u64
+    pub total: u64
+}

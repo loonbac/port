@@ -1,0 +1,915 @@
+/// Native macOS-styled Motion Lab showcase (`ui.motion_lab`) exercising `ui.motion.{Clock, Curve,
+/// Pair, Scope, Space, Motion, Track, StickyOptions, sticky_clamp}` across real app patterns and core primitives.
+namespace ui.motion_lab
+
+pub const W: u64 = 980
+pub const H: u64 = 640
+priv const SIDEBAR_W: f32 = 220.0
+priv const TOOLBAR_H: f32 = 52.0
+priv const FRAME_NS: u64 = 16_666_667
+priv const MAX_VIS_H: f32 = 96.0
+priv const REVEAL_W: f32 = 420.0
+priv const STICKY_MIN: f32 = 0.0
+priv const STICKY_MAX: f32 = 256.0
+priv const SEG_W: f32 = 96.0
+priv const CODE_CELL: f32 = 6.9
+priv const CODE_LH: f32 = 16.5
+
+@derive(Eq, Show, Copy)
+pub enum Page { Carry, Disclosure, Sticky, Segmented, Presence, Flow, Stream }
+
+@derive(Eq, Show, Copy)
+pub enum PillCurve { Swift, Pop, Snap }
+
+@derive(Eq, Show, Copy)
+pub enum PillStyle { ScaleFade, PopLayout, Slide }
+
+@derive(Eq, Show, Copy)
+pub enum DiscCurve { Reflow, Swift, Snap }
+
+@derive(Eq, Show, Copy)
+pub enum SegMode { LeadTrail, Uniform, Snap }
+
+@derive(Eq, Show)
+pub enum Msg {
+    SelectPage(Page)
+    SetDraft(str)
+    TogglePause, Scale(u32), StepFrame, Pref(ui.MotionPref), Quit
+    CarrySend(bool), CarryBurst, CarryReset, ToggleCarry, SetCarryTall(bool)
+    DiscToggle(u64), DiscAll(bool), SetDiscCurve(DiscCurve)
+    SnapSticky(f32), SpringSticky(f32)
+    SetSeg(u64), SetSegMode(SegMode)
+    PillAdd, PillRemove, PillReverse, SetPillCurve(PillCurve), SetPillStyle(PillStyle)
+    ToggleBlock, SetSpace(ui.motion.Space), ToggleTall, ToggleSnapOver
+    StreamChunk, StreamReset, SetStreamRate(u32)
+}
+
+@derive(Copy)
+priv struct ChatItem { num: u64, user: bool, tall: bool, alpha: ui.motion.Track, lift: ui.motion.Track }
+
+@derive(Copy)
+priv struct DiscRow { open: bool, body_h: f32, h: ui.motion.Track, alpha: ui.motion.Track }
+
+@derive(Copy)
+priv struct Pill { id: ui.Id, num: u64, exiting: bool, alpha: ui.motion.Track, slot: ui.motion.Track, scale: ui.motion.Track, drop: ui.motion.Track }
+
+priv struct Lab {
+    page: Page = .Carry
+    clock: ui.motion.Clock, pref: ui.MotionPref = .Full, scope: ui.motion.Scope
+    chat: Vec<ChatItem>, chat_body: Vec<str>, next_chat: u64 = 6
+    draft: str = "", chat_scroll: f32 = 0.0, carry_on: bool = true, carry_tall: bool = false
+    carry: ui.motion.Track
+    disc: Vec<DiscRow>, disc_curve: DiscCurve = .Reflow
+    sticky_track: ui.motion.Track
+    seg_ix: u64 = 0, seg_mode: SegMode = .LeadTrail, seg_l: ui.motion.Track, seg_r: ui.motion.Track
+    pills: Vec<Pill>, next_pill: u64 = 4, pill_curve: PillCurve = .Swift, pill_style: PillStyle = .ScaleFade
+    block_open: bool = true, space: ui.motion.Space = .Flow, tall: bool = false
+    snap_over: f32 = 1000.0, block_h: ui.motion.Track
+    stream_rate: u32 = 280, stream_target: f32 = 180.0
+    reveal: ui.motion.Track, reveal_ref: ui.motion.Track
+}
+
+@derive(Copy)
+priv struct CodePal {
+    kw: ui.StyleId, ty: ui.StyleId, call: ui.StyleId, lit: ui.StyleId
+    text: ui.StyleId, cmt: ui.StyleId, punct: ui.StyleId, ident: ui.StyleId
+}
+
+priv fn c_canvas() -> ui.Color { ui.Color.from_rgb(0x1e1e1eu32, 1.0) }
+priv fn c_stage() -> ui.Color { ui.Color.from_rgb(0x161616u32, 1.0) }
+priv fn c_group() -> ui.Color { ui.Color.from_rgb(0x272727u32, 1.0) }
+priv fn c_code() -> ui.Color { ui.Color.from_rgb(0x151517u32, 1.0) }
+priv fn c_line() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.075) }
+priv fn c_line_hi() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.14) }
+priv fn c_btn() -> ui.Color { ui.Color.from_rgb(0x363638u32, 1.0) }
+priv fn c_btn_hi() -> ui.Color { ui.Color.from_rgb(0x434346u32, 1.0) }
+priv fn c_btn_lo() -> ui.Color { ui.Color.from_rgb(0x2c2c2eu32, 1.0) }
+priv fn c_track() -> ui.Color { ui.Color.from_rgb(0x2c2c2eu32, 1.0) }
+priv fn c_hover() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.06) }
+priv fn c_accent() -> ui.Color { ui.Color.from_rgb(0x2f7cf6u32, 1.0) }
+priv fn c_accent_hi() -> ui.Color { ui.Color.from_rgb(0x458bf8u32, 1.0) }
+priv fn c_accent_lo() -> ui.Color { ui.Color.from_rgb(0x2367d4u32, 1.0) }
+priv fn c_ink() -> ui.Color { ui.Color.from_rgb(0xf2f2f7u32, 1.0) }
+priv fn c_sec() -> ui.Color { ui.Color.from_rgb(0xd1d1d6u32, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.from_rgb(0x8e8e93u32, 1.0) }
+priv fn c_dim() -> ui.Color { ui.Color.from_rgb(0x636366u32, 1.0) }
+
+priv fn fmt1(v: f32) -> str {
+    let neg = v < 0.0
+    let t = ((if neg { -v } else { v }) * 10.0 + 0.5).to_u64()
+    if neg { "-${t / 10}.${t % 10}" } else { "${t / 10}.${t % 10}" }
+}
+
+priv fn clamp_sticky(y: f32) -> f32 {
+    if y < STICKY_MIN { STICKY_MIN } else if y > STICKY_MAX { STICKY_MAX } else { y }
+}
+
+priv fn seed_chat() -> (Vec<ChatItem>, Vec<str>) {
+    let items: Vec<ChatItem> = []; let texts: Vec<str> = []
+    let one = ui.motion.Track.rest(1.0); let zero = ui.motion.Track.rest(0.0)
+    items.push(ChatItem { num: 1, user: true, tall: false, alpha: one, lift: zero })
+    texts.push("How does Timeline Carry work?")
+    items.push(ChatItem { num: 2, user: false, tall: true, alpha: one, lift: zero })
+    texts.push("One carry spring absorbs every append.")
+    items.push(ChatItem { num: 3, user: true, tall: false, alpha: one, lift: zero })
+    texts.push("Scroll up to test the glass blur")
+    items.push(ChatItem { num: 4, user: false, tall: false, alpha: one, lift: zero })
+    texts.push("Messages pass right under the frosted pill.")
+    items.push(ChatItem { num: 5, user: true, tall: false, alpha: one, lift: zero })
+    texts.push("Type below or hit Burst 3")
+    (move items, move texts)
+}
+
+priv fn make_pill(id: ui.Id, num: u64, alpha: ui.motion.Track, slot: ui.motion.Track, scale: ui.motion.Track, drop: ui.motion.Track) -> Pill {
+    Pill { id, num, exiting: false, alpha, slot, scale, drop }
+}
+
+priv fn make_lab() -> Lab {
+    let scope = ui.motion.Scope.new("motion_lab.pills")
+    let pills: Vec<Pill> = []
+    let one = ui.motion.Track.rest(1.0); let zero = ui.motion.Track.rest(0.0)
+    for i in 1..=3u64 {
+        pills.push(make_pill(scope.key("p${i}"), i, one, ui.motion.Track.rest(76.0), one, zero))
+    }
+    let disc: Vec<DiscRow> = []
+    disc.push(DiscRow { open: true, body_h: 58.0, h: ui.motion.Track.rest(58.0), alpha: one })
+    disc.push(DiscRow { open: false, body_h: 58.0, h: zero, alpha: zero })
+    disc.push(DiscRow { open: false, body_h: 58.0, h: zero, alpha: zero })
+    let rev = ui.motion.Track.rest(0.0); rev.retarget(180.0, .Rate(280.0), 0, 0.01)
+    let rref = ui.motion.Track.rest(0.0); rref.retarget(180.0, .Spring(ui.motion.REFLOW.enter), 0, 0.01)
+    let (chat, chat_body) = seed_chat()
+    Lab {
+        clock: ui.motion.Clock.new(0), scope, chat: move chat, chat_body: move chat_body, carry: zero
+        chat_scroll: 26.0
+        disc: move disc, sticky_track: zero
+        seg_l: zero, seg_r: ui.motion.Track.rest(SEG_W)
+        pills: move pills, block_h: ui.motion.Track.rest(MAX_VIS_H), reveal: rev, reveal_ref: rref
+    }
+}
+
+priv fn Lab.any_active(s: Lab, now: u64) -> bool {
+    if s.carry.is_active(now) || s.sticky_track.is_active(now) || s.seg_l.is_active(now) || s.seg_r.is_active(now)
+        || s.block_h.is_active(now) || s.reveal.is_active(now) || s.reveal_ref.is_active(now) { return true }
+    for m in s.chat { if m.alpha.is_active(now) || m.lift.is_active(now) { return true } }
+    for d in s.disc { if d.h.is_active(now) || d.alpha.is_active(now) { return true } }
+    for p in s.pills { if p.alpha.is_active(now) || p.slot.is_active(now) || p.scale.is_active(now) || p.drop.is_active(now) { return true } }
+    false
+}
+
+priv fn Lab.needs_tick(s: Lab) -> bool { !s.clock.is_frozen() && s.any_active(s.clock.now_ns()) }
+
+priv fn Lab.prune(mut s: Lab, now: u64) {
+    let keep: Vec<Pill> = []
+    for p in s.pills {
+        if !p.exiting || p.alpha.is_active(now) || p.slot.is_active(now) || p.scale.is_active(now) || p.drop.is_active(now) { keep.push(p) }
+    }
+    s.pills = move keep
+}
+
+priv fn Lab.chat_content_h(s: Lab) -> f32 {
+    let h: f32 = 16.0 + 70.0
+    for i in 0..s.chat.len() {
+        h = h + (if s.chat[i].tall { 56.0 } else { 36.0 })
+        if i + 1 < s.chat.len() { h = h + 8.0 }
+    }
+    h
+}
+
+priv fn Lab.chat_max_scroll(s: Lab) -> f32 { ui.nonneg_f32(s.chat_content_h() - 256.0) }
+priv fn lab_chat_content_h(s: Lab) -> f32 { s.chat_content_h() }
+priv fn lab_chat_max_scroll(s: Lab) -> f32 { s.chat_max_scroll() }
+
+priv fn Lab.push_chat(mut s: Lab, user: bool, body: str, now: u64) {
+    let tall = !user && s.carry_tall
+    let row_h: f32 = (if tall { 56.0 } else { 36.0 }) + 8.0
+    // Visually transparent at 8/10-bit yet > 0 so a11y exposes new rows before the first fade tick.
+    let a = ui.motion.Track.rest(if s.carry_on { 0.0001 } else { 1.0 })
+    let l = ui.motion.Track.rest(if s.carry_on { 18.0 } else { 0.0 })
+    s.chat_scroll = 0.0
+    if s.carry_on {
+        let cc = ui.motion.Curve.resolve(.Spring(ui.motion.REFLOW.enter), s.pref, .Geometry, .None)
+        s.carry.shift(row_h, cc, now, 0.01)
+        a.retarget(1.0, ui.motion.Curve.resolve(.Spring(ui.motion.SWIFT.enter), s.pref, .Fade, .None), now)
+        l.retarget(0.0, ui.motion.Curve.resolve(.Spring(ui.motion.SWIFT.enter), s.pref, .Geometry, .None), now, 0.01)
+    } else {
+        s.carry.snap(0.0)
+    }
+    let n = s.next_chat; s.next_chat = n + 1
+    let label = if body.len() > 0 { body.clone() } else if user { "Message #${n} sent" } else { "Assistant reply #${n} settled." }
+    s.chat.push(ChatItem { num: n, user, tall, alpha: a, lift: l })
+    s.chat_body.push(label)
+    if s.chat.len() > 24 {
+        let trim: Vec<ChatItem> = []; let ttxt: Vec<str> = []
+        for i in (s.chat.len() - 24)..s.chat.len() { trim.push(s.chat[i]); ttxt.push(s.chat_body[i].clone()) }
+        s.chat = move trim; s.chat_body = move ttxt
+    }
+}
+
+priv fn Lab.set_disc(mut s: Lab, ix: u64, open: bool, now: u64) {
+    if ix >= s.disc.len() || s.disc[ix].open == open { return }
+    s.disc[ix].open = open
+    let pair = match s.disc_curve {
+        .Reflow => ui.motion.Pair.from_token(ui.motion.REFLOW)
+        .Swift => ui.motion.Pair.from_token(ui.motion.SWIFT)
+        .Snap => ui.motion.Pair.both(.Snap)
+    }
+    let m = ui.motion.Motion { presence: pair }
+    let dst_h: f32 = if open { s.disc[ix].body_h } else { 0.0 }
+    let phase: ui.motion.Phase = if open { .Enter } else { .Exit }
+    let ch = m.resolve(s.pref, .Geometry, phase, dst_h - s.disc[ix].h.sample(now).x, .None)
+    let ca_raw: ui.motion.Curve = if s.disc_curve is .Snap { .Snap } else if open { .Spring(ui.motion.REFLOW.enter) } else { .Spring(ui.motion.SWIFT.exit) }
+    s.disc[ix].h.retarget(dst_h, ch, now, 0.01)
+    s.disc[ix].alpha.retarget(if open { 1.0 } else { 0.0 }, ui.motion.Curve.resolve(ca_raw, s.pref, .Fade, .None), now)
+}
+
+priv fn Lab.select_seg(mut s: Lab, ix: u64, now: u64) {
+    if ix >= 4 || ix == s.seg_ix { return }
+    let right = ix > s.seg_ix
+    s.seg_ix = ix
+    let dl = ix.to_f32() * SEG_W; let dr = dl + SEG_W
+    let (cl_r, cr_r): (ui.motion.Curve, ui.motion.Curve) = match s.seg_mode {
+        .LeadTrail => if right { (.Spring(ui.motion.TRAIL.enter), .Spring(ui.motion.LEAD.enter)) } else { (.Spring(ui.motion.LEAD.enter), .Spring(ui.motion.TRAIL.enter)) }
+        .Uniform => (.Spring(ui.motion.SNAP.enter), .Spring(ui.motion.SNAP.enter))
+        .Snap => (.Snap, .Snap)
+    }
+    s.seg_l.retarget(dl, ui.motion.Curve.resolve(cl_r, s.pref, .Geometry, .None), now, 0.01)
+    s.seg_r.retarget(dr, ui.motion.Curve.resolve(cr_r, s.pref, .Geometry, .None), now, 0.01)
+}
+
+priv fn pill_pair(kind: PillCurve) -> ui.motion.Pair {
+    match kind { .Swift => ui.motion.Pair.from_token(ui.motion.SWIFT), .Pop => ui.motion.Pair.from_token(ui.motion.POP), .Snap => ui.motion.Pair.both(.Snap) }
+}
+
+priv fn Lab.drive_pill(s: Lab, mut p: Pill, entering: bool, now: u64) {
+    let m = ui.motion.Motion { presence: pill_pair(s.pill_curve) }
+    let phase: ui.motion.Phase = if entering { .Enter } else { .Exit }
+    let ca = m.resolve(s.pref, .Fade, phase, 1.0, .None)
+    let cg = m.resolve(s.pref, .Geometry, phase, 76.0, .None)
+    let dst_a: f32 = if entering { 1.0 } else { 0.0 }
+    let dst_slot: f32 = if entering { 76.0 } else if s.pref is .Reduced { 76.0 } else { 0.0 }
+    let dst_sc: f32 = match s.pill_style {
+        .ScaleFade => if entering { 1.0 } else { 0.78 }
+        .PopLayout => if entering { 1.0 } else { 0.72 }
+        .Slide => 1.0
+    }
+    let dst_drop: f32 = match s.pill_style {
+        .PopLayout => if entering { 0.0 } else { 18.0 }
+        .ScaleFade | .Slide => 0.0
+    }
+    p.alpha.retarget(dst_a, ca, now)
+    p.slot.retarget(dst_slot, cg, now, 0.01)
+    p.scale.retarget(dst_sc, cg, now)
+    p.drop.retarget(dst_drop, cg, now, 0.01)
+}
+
+priv fn Lab.add_pill(mut s: Lab, now: u64) {
+    if s.pills.len() >= 8 { return }
+    let start_sc: f32 = if s.pill_style is .Slide { 1.0 } else { 0.78 }
+    let start_drop: f32 = if s.pill_style is .PopLayout { -14.0 } else { 0.0 }
+    let n = s.next_pill; s.next_pill = n + 1
+    let p = make_pill(
+        s.scope.key("p${n}"), n,
+        ui.motion.Track.rest(0.0), ui.motion.Track.rest(0.0),
+        ui.motion.Track.rest(start_sc), ui.motion.Track.rest(start_drop),
+    )
+    s.drive_pill(mut p, true, now)
+    s.pills.push(p)
+}
+
+priv fn Lab.remove_pill(mut s: Lab, now: u64) {
+    let i = s.pills.len()
+    while i > 0 {
+        i = i - 1
+        if !s.pills[i].exiting {
+            s.pills[i].exiting = true
+            let p = s.pills[i]
+            s.drive_pill(mut p, false, now)
+            s.pills[i] = p
+            return
+        }
+    }
+}
+
+priv fn Lab.reverse_pill(mut s: Lab, now: u64) {
+    if s.pills.len() == 0 { s.add_pill(now); return }
+    let i = s.pills.len() - 1
+    if s.pills[i].exiting {
+        s.pills[i].exiting = false
+        let p = s.pills[i]
+        s.drive_pill(mut p, true, now)
+        s.pills[i] = p
+    } else {
+        s.remove_pill(now)
+    }
+}
+
+priv fn Lab.retarget_block(mut s: Lab, now: u64) {
+    let target: f32 = if s.block_open { if s.tall { 1200.0 } else { MAX_VIS_H } } else { 0.0 }
+    let m = ui.motion.Motion { presence: ui.motion.Pair.from_token(ui.motion.REFLOW), space: s.space, snap_over: s.snap_over }
+    let phase: ui.motion.Phase = if s.block_open { .Enter } else { .Exit }
+    s.block_h.retarget(target, m.resolve(s.pref, .Geometry, phase, target - s.block_h.sample(now).x, .None), now, 0.01)
+}
+
+priv fn Lab.retarget_stream(mut s: Lab, target: f32, now: u64) {
+    s.stream_target = target
+    let cr = ui.motion.Curve.resolve(.Rate(s.stream_rate.to_f32()), s.pref, .Reveal, .None)
+    let cs = ui.motion.Curve.resolve(.Spring(ui.motion.REFLOW.enter), s.pref, .Reveal, .None)
+    s.reveal.retarget(target, cr, now, 0.01)
+    s.reveal_ref.retarget(target, cs, now, 0.01)
+}
+
+priv fn txt_st(mut v: ui.View<Msg>, c: ui.Color, sz: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c), font: ui.Font.sized(sz, face) })
+}
+
+priv fn hairline_h(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(c_line()) })
+    v.rect(key, ui.Box { style: st, w: .Fill, h: .Fixed(0.5) })
+}
+
+priv fn mac_btn(mut v: ui.View<Msg>, key: str, label: str, primary: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if primary { c_accent() } else { c_btn() })
+        hover_bg: .Some(if primary { c_accent_hi() } else { c_btn_hi() })
+        pressed_bg: .Some(if primary { c_accent_lo() } else { c_btn_lo() })
+        border: .Some(if primary { c_accent_hi() } else { c_line_hi() })
+        border_w: 0.5, radius: 6.0, pad: ui.Insets.xy(11.0, 4.5)
+        color: .Some(c_ink()), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn sel_flags(selected: bool) -> u8 { if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE } }
+
+priv fn seg_cell(mut v: ui.View<Msg>, key: str, label: str, w: f32, selected: bool, on_t: ui.StyleId, off_t: ui.StyleId, move msg: Msg) {
+    let cell = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
+        pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
+    })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, cell, move msg)
+        v.describe(sel_flags(selected), "")
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.text("t", label, if selected { on_t } else { off_t })
+        }
+    }
+}
+
+priv fn mac_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let bg = if on { c_accent() } else { ui.Color.from_rgb(0x48484au32, 1.0) }
+    let track = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(bg), pressed_bg: .Some(bg)
+        radius: 10.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
+    })
+    let pad2 = v.style(ui.Style { pad: ui.Insets.all(2.0) })
+    let knob = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), radius: 8.0
+        transition: .Curve(ui.motion.SNAP.enter)
+    })
+    v.stack(key, ui.Box { w: .Fixed(36.0), h: .Fixed(20.0) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, track, move msg)
+        v.describe_switch(on)
+        v.row("vis", ui.Box { style: pad2, w: .Fill, h: .Fill, align: .Center, gap: 0.0 }) { mut v =>
+            v.decorative()
+            v.spacer("l", .Fixed(if on { 16.0 } else { 0.0 }), .Fixed(1.0))
+            v.rect("k", ui.Box { style: knob, w: .Fixed(16.0), h: .Fixed(16.0) })
+        }
+    }
+}
+
+priv fn seg_bar2(mut v: ui.View<Msg>, key: str, a: str, b: str, sel: u64, accent: bool, item_w: f32, move ma: Msg, move mb: Msg) {
+    let w = item_w * 2.0 + 4.0
+    let shell = v.style(ui.Style { bg: .Some(c_track()), border: .Some(c_line()), border_w: 0.5, radius: 7.5, pad: ui.Insets.all(2.0) })
+    let thumb = v.style(ui.Style {
+        bg: .Some(if accent { c_accent() } else { ui.Color.from_rgb(0x454549u32, 1.0) })
+        radius: 5.5, transition: .Curve(ui.motion.SNAP.enter)
+    })
+    let on_t = txt_st(mut v, c_ink(), 11.5, ui.FACE_MEDIUM); let off_t = txt_st(mut v, c_muted(), 11.5, ui.FACE_MEDIUM)
+    v.stack(key, ui.Box { style: shell, w: .Fixed(w), h: .Fixed(25.0) }) { mut v =>
+        v.row("rail", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.spacer("off", .Fixed(if sel == 1 { item_w } else { 0.0 }), .Fill)
+            v.rect("th", ui.Box { style: thumb, w: .Fixed(item_w), h: .Fill })
+        }
+        v.row("btns", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            seg_cell(mut v, "b0", a, item_w, sel == 0, on_t, off_t, move ma)
+            seg_cell(mut v, "b1", b, item_w, sel == 1, on_t, off_t, move mb)
+        }
+    }
+}
+
+priv fn seg_bar3(mut v: ui.View<Msg>, key: str, a: str, b: str, c: str, sel: u64, accent: bool, item_w: f32, move ma: Msg, move mb: Msg, move mc: Msg) {
+    let w = item_w * 3.0 + 4.0
+    let shell = v.style(ui.Style { bg: .Some(c_track()), border: .Some(c_line()), border_w: 0.5, radius: 7.5, pad: ui.Insets.all(2.0) })
+    let thumb = v.style(ui.Style {
+        bg: .Some(if accent { c_accent() } else { ui.Color.from_rgb(0x454549u32, 1.0) })
+        radius: 5.5, transition: .Curve(ui.motion.SNAP.enter)
+    })
+    let on_t = txt_st(mut v, c_ink(), 11.5, ui.FACE_MEDIUM); let off_t = txt_st(mut v, c_muted(), 11.5, ui.FACE_MEDIUM)
+    v.stack(key, ui.Box { style: shell, w: .Fixed(w), h: .Fixed(25.0) }) { mut v =>
+        v.row("rail", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.spacer("off", .Fixed(sel.to_f32() * item_w), .Fill)
+            v.rect("th", ui.Box { style: thumb, w: .Fixed(item_w), h: .Fill })
+        }
+        v.row("btns", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            seg_cell(mut v, "b0", a, item_w, sel == 0, on_t, off_t, move ma)
+            seg_cell(mut v, "b1", b, item_w, sel == 1, on_t, off_t, move mb)
+            seg_cell(mut v, "b2", c, item_w, sel == 2, on_t, off_t, move mc)
+        }
+    }
+}
+
+priv fn speed_bar(mut v: ui.View<Msg>, scale_milli: u32) {
+    let sel: u64 = match scale_milli { 100 => 0, 250 => 1, 500 => 2, 2000 => 4, _ => 3 }
+    let iw: f32 = 40.0
+    let shell = v.style(ui.Style { bg: .Some(c_track()), border: .Some(c_line()), border_w: 0.5, radius: 7.5, pad: ui.Insets.all(2.0) })
+    let thumb = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x454549u32, 1.0)), radius: 5.5, transition: .Curve(ui.motion.SNAP.enter) })
+    let on_t = txt_st(mut v, c_ink(), 11.5, ui.FACE_MEDIUM); let off_t = txt_st(mut v, c_muted(), 11.5, ui.FACE_MEDIUM)
+    let labels = ["0.1×", "0.25×", "0.5×", "1×", "2×"]
+    let vals: [u32; 5] = [100, 250, 500, 1000, 2000]
+    v.stack("spd", ui.Box { style: shell, w: .Fixed(iw * 5.0 + 4.0), h: .Fixed(25.0) }) { mut v =>
+        v.row("rail", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.spacer("off", .Fixed(sel.to_f32() * iw), .Fill)
+            v.rect("th", ui.Box { style: thumb, w: .Fixed(iw), h: .Fill })
+        }
+        v.row("btns", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            for i in 0..5u64 {
+                seg_cell(mut v, "s${i}", labels[i], iw, sel == i, on_t, off_t, .Scale(vals[i]))
+            }
+        }
+    }
+}
+
+priv fn stage_shell(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(c_stage()), border: .Some(c_line()), border_w: 0.5, radius: 10.0, pad: ui.Insets.all(pad), clip_children: true })
+}
+
+priv fn group_shell(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(c_group()), border: .Some(c_line()), border_w: 0.5, radius: 10.0, clip_children: true })
+}
+
+@inline
+priv fn setting_row(mut v: ui.View<Msg>, key: str, title: str, sub: str, ctrl: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0) })
+    let t_st = txt_st(mut v, c_ink(), 12.5, ui.FACE_MEDIUM)
+    let s_st = txt_st(mut v, c_muted(), 11.0, ui.FACE_REGULAR)
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+        v.col("l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("t", title, t_st)
+            if sub.len() > 0 { v.text("s", sub, s_st) }
+        }
+        v.row("r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v => ctrl(mut v) }
+    }
+}
+
+priv fn code_pal(mut v: ui.View<Msg>) -> CodePal {
+    CodePal {
+        kw: txt_st(mut v, ui.Color.from_rgb(0xff7b72u32, 1.0), 11.5, ui.FACE_MONO)
+        ty: txt_st(mut v, ui.Color.from_rgb(0xffa657u32, 1.0), 11.5, ui.FACE_MONO)
+        call: txt_st(mut v, ui.Color.from_rgb(0xd2a8ffu32, 1.0), 11.5, ui.FACE_MONO)
+        lit: txt_st(mut v, ui.Color.from_rgb(0x79c0ffu32, 1.0), 11.5, ui.FACE_MONO)
+        text: txt_st(mut v, ui.Color.from_rgb(0xa5d6ffu32, 1.0), 11.5, ui.FACE_MONO)
+        cmt: txt_st(mut v, ui.Color.from_rgb(0x6e7681u32, 1.0), 11.5, ui.FACE_MONO)
+        punct: txt_st(mut v, ui.Color.from_rgb(0x8b949eu32, 1.0), 11.5, ui.FACE_MONO)
+        ident: txt_st(mut v, ui.Color.from_rgb(0xe6edf3u32, 1.0), 11.5, ui.FACE_MONO)
+    }
+}
+
+priv fn is_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 }
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn is_ident(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+priv fn is_kw(w: str) -> bool {
+    w == "let" || w == "if" || w == "else" || w == "match" || w == "for" || w == "in"
+        || w == "while" || w == "return" || w == "fn" || w == "mut" || w == "true" || w == "false" || w == "is"
+}
+priv fn is_caps(bytes: [u8], s: u64, e: u64) -> bool {
+    let up = false; let i = s
+    while i < e { if bytes[i] >= 97u8 && bytes[i] <= 122u8 { return false }; if bytes[i] >= 65u8 && bytes[i] <= 90u8 { up = true }; i = i + 1 }
+    up
+}
+
+priv fn draw_code_card(mut v: ui.View<Msg>, lines: [str], pal: CodePal) {
+    let st = v.style(ui.Style { bg: .Some(c_code()), border: .Some(c_line()), border_w: 0.5, radius: 10.0, pad: ui.Insets.xy(14.0, 12.0), clip_children: true })
+    let row_st = v.style(ui.Style {})
+    v.col("code", ui.Box { style: st, w: .Fill, h: .Hug, gap: 1.5 }) { mut v =>
+        for r in 0..lines.len() {
+            let line = lines[r]; let bytes: [u8] = line; let n = bytes.len()
+            v.row("l${r}", ui.Box { style: row_st, w: .Fill, h: .Fixed(CODE_LH), gap: 0.0, align: .Center }) { mut v =>
+                let i: u64 = 0; let tok: u64 = 0
+                while i < n {
+                    let b = bytes[i]
+                    if b == 32u8 {
+                        let s = i; while i < n && bytes[i] == 32u8 { i = i + 1 }
+                        v.spacer("s${tok}", .Fixed((i - s).to_f32() * CODE_CELL), .Fixed(CODE_LH))
+                    } else if b == 47u8 && i + 1 < n && bytes[i + 1] == 47u8 {
+                        v.text_box("t${tok}", line[i..n], .Hug, .Fixed(CODE_LH), pal.cmt); i = n
+                    } else if b == 34u8 {
+                        let s = i; i = i + 1
+                        while i < n { if bytes[i] == 92u8 && i + 1 < n { i = i + 2 } else if bytes[i] == 34u8 { i = i + 1; break } else { i = i + 1 } }
+                        v.text_box("t${tok}", line[s..i], .Hug, .Fixed(CODE_LH), pal.text)
+                    } else if b == 46u8 && i + 1 < n && bytes[i + 1] >= 65u8 && bytes[i + 1] <= 90u8 && (i == 0 || (!is_ident(bytes[i - 1]) && bytes[i - 1] != 41u8)) {
+                        let s = i; i = i + 1; while i < n && is_ident(bytes[i]) { i = i + 1 }
+                        v.text_box("t${tok}", line[s..i], .Hug, .Fixed(CODE_LH), pal.lit)
+                    } else if is_digit(b) {
+                        let s = i; while i < n && (is_digit(bytes[i]) || bytes[i] == 46u8 || bytes[i] == 95u8) { i = i + 1 }
+                        v.text_box("t${tok}", line[s..i], .Hug, .Fixed(CODE_LH), pal.lit)
+                    } else if is_alpha(b) {
+                        let s = i; while i < n && is_ident(bytes[i]) { i = i + 1 }
+                        let w: str = line[s..i]
+                        let tst = if is_kw(w) { pal.kw } else if is_caps(bytes, s, i) { pal.lit } else if bytes[s] >= 65u8 && bytes[s] <= 90u8 { pal.ty } else if i < n && bytes[i] == 40u8 { pal.call } else { pal.ident }
+                        v.text_box("t${tok}", w, .Hug, .Fixed(CODE_LH), tst)
+                    } else {
+                        let s = i; i = i + 1
+                        while i < n && bytes[i] != 32u8 && bytes[i] != 34u8 && bytes[i] != 46u8 && bytes[i] != 47u8 && !is_ident(bytes[i]) { i = i + 1 }
+                        v.text_box("t${tok}", line[s..i], .Hug, .Fixed(CODE_LH), pal.punct)
+                    }
+                    tok = tok + 1
+                }
+            }
+        }
+    }
+}
+
+priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, sym: str, badge_rgb: u32, active: bool, page: Page) {
+    let btn_st = v.style(ui.Style {
+        bg: .Some(if active { c_accent() } else { ui.Color.clear() })
+        hover_bg: .Some(if active { c_accent() } else { c_hover() })
+        pressed_bg: .Some(if active { c_accent() } else { c_hover() })
+        radius: 7.5, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
+    })
+    let pad_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0) })
+    let b_st = v.style(ui.Style { bg: .Some(if active { ui.Color.from_rgb(0xffffffu32, 0.22) } else { ui.Color.from_rgb(badge_rgb, 1.0) }), radius: 5.0 })
+    let l_st = txt_st(mut v, if active { c_ink() } else { c_sec() }, 12.5, ui.FACE_MEDIUM)
+    let ispec = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 11.0, tint: .Color { color: c_ink() } }
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(30.0) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, btn_st, .SelectPage(page))
+        v.describe(sel_flags(active), "")
+        v.row("vis", ui.Box { style: pad_st, w: .Fill, h: .Fill, gap: 9.0, align: .Center }) { mut v =>
+            v.decorative()
+            v.row("b", ui.Box { style: b_st, w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                v.icon("i", sym, ui.Size { w: 12.0, h: 12.0 }, ispec)
+            }
+            v.text("t", label, l_st)
+        }
+    }
+}
+
+priv fn draw_sidebar(s: Lab, mut v: ui.View<Msg>) {
+    let sb_st = v.style(ui.Style { vibrancy: true, pad: ui.Insets { left: 10.0, right: 10.0, top: TOOLBAR_H, bottom: 12.0 } })
+    let sec_st = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 10.0, bottom: 3.0 }, color: .Some(c_muted()), font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD) })
+    let sec0_st = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 2.0, bottom: 3.0 }, color: .Some(c_muted()), font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD) })
+    let clk_st = txt_st(mut v, c_muted(), 11.0, ui.FACE_TABULAR_MONO)
+    let pref_ix: u64 = match s.pref { .Full => 0, .Reduced => 1, .Instant => 2 }
+    v.col("sb", ui.Box { style: sb_st, w: .Fixed(SIDEBAR_W), h: .Fill, gap: 2.0 }) { mut v =>
+        v.text("g1", "OPENCODE", sec0_st)
+        nav_item(mut v, "n0", "Timeline Carry", "arrow.up.message.fill", 0x8b5cf6u32, s.page is .Carry, .Carry)
+        nav_item(mut v, "n1", "Disclosure", "chevron.down.square.fill", 0xf59e0bu32, s.page is .Disclosure, .Disclosure)
+        nav_item(mut v, "n2", "Sticky Headers", "pin.fill", 0x30d158u32, s.page is .Sticky, .Sticky)
+        nav_item(mut v, "n3", "Segmented Pill", "slider.horizontal.3", 0xff375fu32, s.page is .Segmented, .Segmented)
+        v.text("g2", "PRIMITIVES", sec_st)
+        nav_item(mut v, "n4", "Presence", "plus.circle.fill", 0x2f7cf6u32, s.page is .Presence, .Presence)
+        nav_item(mut v, "n5", "Flow vs Paint", "rectangle.split.2x1.fill", 0x5e5ce6u32, s.page is .Flow, .Flow)
+        nav_item(mut v, "n6", "Rate & Stream", "text.alignleft", 0x14b8a6u32, s.page is .Stream, .Stream)
+        v.spacer("sp", .Fill, .Fill)
+        hairline_h(mut v, "fd")
+        v.spacer("fg", .Fill, .Fixed(8.0))
+        let state_lbl = if s.clock.is_paused() { "PAUSED" } else if s.any_active(s.clock.now_ns()) { "RUNNING" } else { "IDLE" }
+        v.text("ck", "${s.clock.now_ns() / 1_000_000} ms · ${state_lbl}", clk_st)
+        v.spacer("fg2", .Fill, .Fixed(4.0))
+        seg_bar3(mut v, "pr", "Full", "Reduced", "Instant", pref_ix, false, 65.0, .Pref(.Full), .Pref(.Reduced), .Pref(.Instant))
+    }
+}
+
+priv fn draw_toolbar(s: Lab, mut v: ui.View<Msg>) {
+    let tb_st = v.style(ui.Style { bg: .Some(c_canvas()), pad: ui.Insets.xy(24.0, 0.0) })
+    let t_st = txt_st(mut v, c_ink(), 15.0, ui.FACE_SEMIBOLD)
+    v.row("tb", ui.Box { style: tb_st, w: .Fill, h: .Fixed(TOOLBAR_H), align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("ttl", page_title(s.page), t_st)
+        v.row("clk", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            mac_btn(mut v, "pp", if s.clock.is_paused() { "Play" } else { "Pause" }, s.clock.is_paused(), .TogglePause)
+            speed_bar(mut v, s.clock.scale_milli())
+            mac_btn(mut v, "sf", "+1f", false, .StepFrame)
+        }
+    }
+    hairline_h(mut v, "tbd")
+}
+
+impl ui.App<Msg> for Lab {
+    fn draw(s: Lab, mut v: ui.View<Msg>) {
+        let now = s.clock.now_ns(); let pal = code_pal(mut v)
+        let div_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55)) })
+        let main_st = v.style(ui.Style { bg: .Some(c_canvas()) })
+        let sc_st = v.style(ui.Style { clip_children: true })
+        let sub_st = txt_st(mut v, c_muted(), 12.0, ui.FACE_REGULAR)
+        let sec_st = txt_st(mut v, c_sec(), 12.5, ui.FACE_SEMIBOLD)
+        v.row("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .Quit)
+            draw_sidebar(s, mut v)
+            v.rect("sdiv", ui.Box { style: div_st, w: .Fixed(1.0), h: .Fill })
+            v.col("main", ui.Box { style: main_st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                draw_toolbar(s, mut v)
+                v.scroll("body", ui.Box { style: sc_st, w: .Fill, h: .Fill }) { mut v =>
+                    v.row("wrap", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                        let col_st = v.style(ui.Style { pad: ui.Insets.xy(28.0, 16.0) })
+                        v.col("cnt", ui.Box { style: col_st, w: .Fill, max_w: 700.0, h: .Hug, gap: 13.0 }) { mut v =>
+                            v.text("sub", page_subtitle(s.page), sub_st)
+                            draw_page(s, now, pal, sec_st, mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn on(mut s: Lab, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        let now = s.clock.now_ns()
+        match msg {
+            .SelectPage(p) => s.page = p
+            .SetDraft(text) => s.draft = text.clone()
+            .TogglePause => s.clock.toggle()
+            .Scale(m) => s.clock.set_scale(m)
+            .StepFrame => { let t = s.clock.step(FRAME_NS); s.prune(t) }
+            .Pref(p) => s.pref = p
+            .CarrySend(u) => {
+                let text = if u && s.draft.len() > 0 { let d = move s.draft; s.draft = ""; move d } else { "" }
+                s.push_chat(u, text, now)
+            }
+            .CarryBurst => { s.push_chat(true, "", now); s.push_chat(false, "", now); s.push_chat(false, "", now) }
+            .CarryReset => { let (c, b) = seed_chat(); s.chat = move c; s.chat_body = move b; s.next_chat = 6; s.chat_scroll = 26.0; s.carry.snap(0.0) }
+            .ToggleCarry => s.carry_on = !s.carry_on
+            .SetCarryTall(t) => s.carry_tall = t
+            .DiscToggle(i) => if i < s.disc.len() { let o = !s.disc[i].open; s.set_disc(i, o, now) }
+            .DiscAll(o) => for i in 0..s.disc.len() { s.set_disc(i, o, now) }
+            .SetDiscCurve(c) => s.disc_curve = c
+            .SnapSticky(y) => s.sticky_track.snap(clamp_sticky(y))
+            .SpringSticky(y) => {
+                let c = ui.motion.Curve.resolve(.Spring(ui.motion.REFLOW.enter), s.pref, .Scroll, .None)
+                s.sticky_track.retarget(clamp_sticky(y), c, now, 0.01)
+            }
+            .SetSeg(i) => s.select_seg(i, now)
+            .SetSegMode(m) => s.seg_mode = m
+            .PillAdd => s.add_pill(now)
+            .PillRemove => s.remove_pill(now)
+            .PillReverse => s.reverse_pill(now)
+            .SetPillCurve(c) => s.pill_curve = c
+            .SetPillStyle(st) => s.pill_style = st
+            .ToggleBlock => { s.block_open = !s.block_open; s.retarget_block(now) }
+            .SetSpace(sp) => s.space = sp
+            .ToggleTall => { s.tall = !s.tall; s.retarget_block(now) }
+            .ToggleSnapOver => s.snap_over = if s.snap_over > 0.0 { 0.0 } else { 1000.0 }
+            .StreamChunk => s.retarget_stream(std.num.min<f32>(REVEAL_W, s.stream_target + 96.0), now)
+            .StreamReset => { s.stream_target = 0.0; s.reveal.snap(0.0); s.reveal_ref.snap(0.0) }
+            .SetStreamRate(r) => { s.stream_rate = r; if s.reveal.is_active(now) { s.reveal.retarget(s.stream_target, ui.motion.Curve.resolve(.Rate(r.to_f32()), s.pref, .Reveal, .None), now, 0.01) } }
+            .Quit => cmds.quit()
+        }
+        s.prune(s.clock.now_ns())
+    }
+}
+
+priv fn find_tag(shown: ui.engine.Shown, tag: str) -> Option<u64> {
+    let id = ui.key(tag)
+    for sh in shown.tags { if sh.tag == id { return .Some(sh.node.to_u64()) } }
+    .None
+}
+
+priv fn shift_sub(decl: ui.engine.Decl, mut shown: ui.engine.Shown, tag: str, dy: f32, clip_r: ui.Rect, clip_rad: [f32; 4], ov: bool) -> bool {
+    let .Some(root) = find_tag(shown, tag) else { return false }
+    if root >= decl.end.len() { return false }
+    let stop = std.num.min(decl.end[root].to_u64(), std.num.min(shown.presented.len(), std.num.min(shown.clip.len(), shown.style.len())))
+    let changed = false
+    for j in root..stop {
+        if dy != 0.0 { shown.presented[j] = shown.presented[j].offset(0.0, dy); changed = true }
+        let c = ui.engine.clip_to(shown.clip[j], clip_r)
+        if c.x != shown.clip[j].x || c.y != shown.clip[j].y || c.w != shown.clip[j].w || c.h != shown.clip[j].h {
+            shown.clip[j] = c; changed = true
+        }
+        if j < shown.clip_radii.len() { shown.clip_radii[j] = clip_rad }
+        if ov && !shown.style[j].overlay { shown.style[j].overlay = true; changed = true }
+    }
+    changed
+}
+
+priv fn project_lab(app: Lab, now: u64, mut w: ui.Scene<Msg>, mut sh: ui.Window, kind: ui.engine.FrameKind, reused_pose: bool) {
+    if kind is .Idle { return }
+    let decl = w.slab.v.decl
+    let shifted = false
+    if reused_pose {
+    } else if app.page is .Carry {
+        if find_tag(w.slab.shown, "chat-vp") is .Some(vi) && vi < w.slab.shown.presented.len() {
+            let vr = w.slab.shown.presented[vi].inset(0.5)
+            let rad: [f32; 4] = [9.5, 9.5, 9.5, 9.5]
+            let dy = 256.0 - app.chat_content_h() + app.carry.sample(now).x + app.chat_scroll
+            if shift_sub(decl, mut w.slab.shown, "chat-content", dy, vr, rad, false) { shifted = true }
+            for m in app.chat {
+                let ly = m.lift.sample(now).x
+                if ly.abs() > 0.01 {
+                    if shift_sub(decl, mut w.slab.shown, "cm-${m.num}", ly, vr, rad, false) { shifted = true }
+                }
+            }
+            if shift_sub(decl, mut w.slab.shown, "chat-ov", 0.0, vr, rad, true) { shifted = true }
+        }
+    } else if app.page is .Sticky {
+        if find_tag(w.slab.shown, "sticky-vp") is .Some(vi) && vi < w.slab.shown.presented.len() {
+            let vr = w.slab.shown.presented[vi].inset(0.5)
+            let rad: [f32; 4] = [9.5, 9.5, 9.5, 9.5]
+            let sc = app.sticky_track.sample(now).x
+            if shift_sub(decl, mut w.slab.shown, "sticky-content", -sc, vr, rad, false) { shifted = true }
+            let pa = ui.motion.sticky_clamp(ui.motion.StickyOptions { top_y: 32.0 - sc, bottom_y: 172.0 - sc, header_height: 28.0, fade_distance: 12.0 })
+            let pb = ui.motion.sticky_clamp(ui.motion.StickyOptions { top_y: 172.0 - sc, bottom_y: 312.0 - sc, header_height: 28.0, fade_distance: 12.0 })
+            let pc = ui.motion.sticky_clamp(ui.motion.StickyOptions { top_y: 312.0 - sc, bottom_y: 452.0 - sc, header_height: 28.0, fade_distance: 12.0 })
+            let pin_dy: f32 = if pa.active { pa.offset_y } else if pb.active { pb.offset_y } else if pc.active { pc.offset_y } else { 0.0 }
+            if shift_sub(decl, mut w.slab.shown, "sticky-pin", pin_dy, vr, rad, true) { shifted = true }
+        }
+    } else if app.page is .Presence && app.pill_style is .PopLayout {
+        if find_tag(w.slab.shown, "pres-vp") is .Some(vi) && vi < w.slab.shown.presented.len() {
+            let vr = w.slab.shown.presented[vi].inset(0.5)
+            let rad: [f32; 4] = [9.5, 9.5, 9.5, 9.5]
+            for p in app.pills {
+                let dy = p.drop.sample(now).x
+                if dy.abs() > 0.01 {
+                    if shift_sub(decl, mut w.slab.shown, "pp-${p.num}", dy, vr, rad, false) { shifted = true }
+                }
+            }
+        }
+    }
+    let laid_out = (kind is ui.engine.FrameKind.Rebuild { cause: _ } || kind is ui.engine.FrameKind.Relayout) || shifted
+    w.a11y.begin()
+    w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, laid_out)
+    if !w.a11y.update.is_empty() { ui.engine.Backend.access(mut sh, w.a11y) }
+    sh.encode(w, kind)
+}
+
+priv fn step_lab_deferred(mut w: ui.Scene<Msg>, app: Lab, mut sh: ui.Window) -> (ui.engine.FrameKind, bool) needs { ui.WindowHost } {
+    let prev = w.a11y.swap_defer_sync(true)
+    defer { let _ = w.a11y.swap_defer_sync(prev) }
+    let fast0 = w.hover_fast_hits
+    let kind = w.step_host_deferred(app, mut sh)
+    if !(kind is .Idle) && w.slab.shown.cancel_ime { sh.core.cancel_ime = true }
+    (kind, w.hover_fast_hits != fast0)
+}
+
+priv fn finish_lab_step(app: Lab, mut w: ui.Scene<Msg>, mut sh: ui.Window, kind: ui.engine.FrameKind, reused_pose: bool) -> u64 {
+    if !(kind is .Idle) {
+        project_lab(app, app.clock.now_ns(), mut w, mut sh, kind, reused_pose)
+    }
+    w.frames
+}
+
+priv fn route_lab_event(mut sh: ui.Window, e: ui.engine.HostEvent, mut w: ui.Scene<Msg>, mut app: Lab) -> bool needs { ui.WindowHost } {
+    let was_carry = app.page is .Carry
+    let prev_a = w.a11y.swap_defer_sync(true)
+    defer { let _ = w.a11y.swap_defer_sync(prev_a) }
+    let ok = ui.engine.route_event_step(mut sh, e, mut w, mut app)
+    if ok && !w.quit && !was_carry && (app.page is .Carry) {
+        let was_frozen = w.routing.pointer_frozen
+        let prev_preserve = w.routing.preserve_pointer
+        w.routing.freeze_pointer(w.latch.routes())
+        w.routing.preserve_pointer = true
+        let stepped = false
+        defer {
+            w.routing.preserve_pointer = prev_preserve
+            if !stepped && !was_frozen {
+                w.routing.pointer_frozen = false
+                w.routing.pointer_frame.block = .None
+            }
+        }
+        let (kind, _) = step_lab_deferred(mut w, app, mut sh)
+        stepped = !(kind is .Idle)
+        focus_composer(mut w, mut app)
+    }
+    ok
+}
+
+priv fn route_lab_scroll(w: ui.Scene<Msg>, mut app: Lab, now: u64, has_ptr: bool, px: f32, py: f32, delta_y: i32) -> bool {
+    !w.routing.pointer_frozen && try_stage_scroll(mut app, w.slab.shown, now, has_ptr, px, py, delta_y)
+}
+
+priv fn ptr_in_tag(shown: ui.engine.Shown, tag: str, x: f32, y: f32) -> bool {
+    let .Some(vi) = find_tag(shown, tag) else { return false }
+    if vi >= shown.presented.len() { return false }
+    let raw = shown.presented[vi]
+    let r = if vi < shown.clip.len() && !ui.engine.is_no_clip(shown.clip[vi]) {
+        ui.engine.clip_to(shown.clip[vi], raw)
+    } else {
+        raw
+    }
+    r.w > 0.0 && r.h > 0.0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+}
+
+priv fn try_stage_scroll(mut app: Lab, shown: ui.engine.Shown, now: u64, has_ptr: bool, px: f32, py: f32, delta_y: i32) -> bool {
+    if !has_ptr { return false }
+    if app.page is .Sticky && ptr_in_tag(shown, "sticky-vp", px, py) {
+        let cur = app.sticky_track.sample(now).x
+        let next = clamp_sticky(cur - delta_y.to_f32() / 16.0)
+        if next != cur { app.sticky_track.snap(next); return true }
+    } else if app.page is .Carry && ptr_in_tag(shown, "chat-vp", px, py) {
+        let max_s = app.chat_max_scroll()
+        let next = std.num.max<f32>(0.0, std.num.min<f32>(max_s, app.chat_scroll + delta_y.to_f32() / 16.0))
+        if next != app.chat_scroll { app.chat_scroll = next; return true }
+    }
+    false
+}
+
+priv fn focus_composer(mut w: ui.Scene<Msg>, mut app: Lab) {
+    if find_tag(w.slab.shown, "composer-field") is .Some(ix) && ix < w.slab.shown.id.len() {
+        let id = w.slab.shown.id[ix]
+        w.input(mut app, ui.Input.Focus { id })
+    }
+}
+
+priv fn fit_window_size(want_w: f32, want_h: f32, min_w: f32, min_h: f32, visible: ui.Rect) -> (u32, u32) {
+    let w = if visible.w > 0.0 { std.num.max<f32>(min_w, std.num.min<f32>(want_w, visible.w - 24.0)) } else { want_w }
+    let h = if visible.h > 0.0 { std.num.max<f32>(min_h, std.num.min<f32>(want_h, visible.h - 48.0)) } else { want_h }
+    (w.to_u32(), h.to_u32())
+}
+
+priv fn sync_clock(mut app: Lab, raw_ns: u64, mut w: ui.Scene<Msg>) -> u64 {
+    if raw_ns == 0u64 { return app.clock.now_ns() }
+    let prev = app.clock.now_ns(); let was_active = app.any_active(prev)
+    let now = app.clock.advance(raw_ns)
+    if now != prev && was_active { app.prune(now); w.invalidate() }
+    now
+}
+
+/// Native entry point (wire `provide { ui.WindowHost }` from a root entry while `pkg/ui/examples/package.blood` pins `entry: "ui.smoke.main"`).
+pub fn main() -> u8 needs { ui.WindowHost } { ui.motion_lab.run() }
+
+/// Opens Motion Lab and drives every track through `ui.motion.Clock`.
+pub fn run() -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(W.to_f32(), H.to_f32(), "Motion Lab", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 820.0, min_h_pt: 580.0 })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let (fw, fh) = match sh.window_display() {
+        .Some(dm) => fit_window_size(W.to_f32(), H.to_f32(), 820.0, 580.0, dm.visible_rect())
+        .None => (W.to_u32(), H.to_u32())
+    }
+    if fw != W.to_u32() || fh != H.to_u32() { sh.set_logical_size(fw, fh) }
+    sh.core.sidebar_w = SIDEBAR_W
+    let app = make_lab()
+    let w = ui.Scene.open<Msg>(1024, fw.to_f32(), fh.to_f32())
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.0 }
+    let (init, init_reused) = step_lab_deferred(mut w, app, mut sh)
+    if !(init is .Idle) {
+        focus_composer(mut w, mut app)
+        if !(w.pending is .Idle) {
+            let (k2, r2) = step_lab_deferred(mut w, app, mut sh)
+            if !(k2 is .Idle) { init = init.join(k2); init_reused = r2 }
+        }
+    }
+    let last_tick = !(init is .Idle) && !app.clock.is_frozen() && (w.wants_frame() || app.needs_tick())
+    let last_proj_frame = finish_lab_step(app, mut w, mut sh, init, init_reused)
+    if !(init is .Idle) {
+        let _ = sh.present(mut w, init, last_tick)
+    }
+    let open = true; let saw_live_tick = false
+    let has_ptr = false; let ptr_x: f32 = 0.0; let ptr_y: f32 = 0.0
+    while open && !w.quit {
+        let wait_ms: u64 = if saw_live_tick && last_tick { 34u64 } else { 12u64 }
+        let before_frames = w.frames; let before_now = w.now_ns
+        let n = { let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32); sh.poll_window(wait_ms, mut into, mut w, text) }
+        let modal_ran = w.frames != before_frames || w.now_ns != before_now
+        if modal_ran { w.invalidate() }
+        let saw_tick = false; let had_discrete = false
+        for i in 0..n {
+            let e = ev.get(i)
+            if e.kind == ui.engine.EV_MOVE || e.kind == ui.engine.EV_DOWN || e.kind == ui.engine.EV_UP {
+                has_ptr = true
+                ptr_x = e.a.to_f32() / 16.0
+                ptr_y = e.b.to_f32() / 16.0
+            }
+            let is_tick = e.kind == ui.engine.EV_TICK; let live_paced = saw_live_tick && (last_tick || saw_tick)
+            if !is_tick && e.kind != ui.engine.EV_MOVE && e.kind != ui.engine.EV_SCROLL { had_discrete = true }
+            let now = if is_tick { saw_live_tick = true; saw_tick = true; sync_clock(mut app, e.t_ns, mut w) }
+                else if live_paced { app.clock.now_ns() } else { sync_clock(mut app, e.t_ns, mut w) }
+            if is_tick {
+                w.input(mut app, ui.Input.Tick { now_ns: now })
+            } else if e.kind == ui.engine.EV_SCROLL && route_lab_scroll(w, mut app, now, has_ptr, ptr_x, ptr_y, e.b) {
+                w.invalidate()
+            } else {
+                let scaled_e = ui.engine.HostEvent { t_ns: now, ..e }
+                if !route_lab_event(mut sh, scaled_e, mut w, mut app) { open = false; break }
+            }
+        }
+        if open && w.frames != last_proj_frame { w.invalidate(); had_discrete = true }
+        if !saw_live_tick && n == 0 && app.needs_tick() {
+            let now = app.clock.step((FRAME_NS * app.clock.scale_milli().to_u64()) / 1000)
+            saw_tick = true; app.prune(now); w.invalidate(); w.input(mut app, ui.Input.Tick { now_ns: now })
+        }
+        if open && !w.quit {
+            w.prefer(app.pref)
+            let pre_active = !app.clock.is_frozen() && (w.wants_frame() || app.needs_tick())
+            let need_rearm = modal_ran || (n == 0u64 && saw_live_tick && last_tick && pre_active)
+            if !saw_live_tick || !last_tick || saw_tick || had_discrete || need_rearm || sh.has_pending_submit() || pre_active != last_tick {
+                let (kind, reused_pose) = step_lab_deferred(mut w, app, mut sh)
+                let tick_active = !app.clock.is_frozen() && (w.wants_frame() || app.needs_tick())
+                last_proj_frame = finish_lab_step(app, mut w, mut sh, kind, reused_pose)
+                if !(kind is .Idle) || sh.has_pending_submit() {
+                    let _ = sh.present(mut w, kind, tick_active); last_tick = tick_active
+                } else if tick_active != last_tick || (need_rearm && tick_active) {
+                    let _ = sh.present(mut w, .Paint, tick_active); last_tick = tick_active
+                }
+            }
+        }
+    }
+    0u8
+}

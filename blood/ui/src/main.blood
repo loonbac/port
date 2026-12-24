@@ -1,0 +1,871 @@
+//! PORT window entry (`port.ui.main.main`): CLI + real PTY terminal rendered
+//! with the vendored pkg/ui toolkit.
+//!
+//! Wiring (T6 slice, S1-S2):
+//! - CLI: `port.app.cli.parse(std.os.args())` handles help/version/plugin and
+//!   exits 0/1 exactly like `blood/app/src/main.blood`; `.RunTerminal` opens
+//!   the window.
+//! - Terminal state: one `port.term_core.session.SessionManager` (PTY + VT +
+//!   frame) lives in a `std.hot` box handle; the handle is a plain `u64` and
+//!   the box is consumed with `box_into_inner` and `SessionManager.close_all()`
+//!   on every exit path.
+//! - Draw: `draw(state, mut v)` is pure and renders the cached active-session
+//!   `Frame` as one `v.row` per terminal row, one `v.text` per styled segment
+//!   (per-run styles from `term_view.row_segments`, cursor cell swapped/marked,
+//!   plain-styled spacer padded to `frame.columns`).
+//! - Input (L32): the window runs the direct bterm-style loop (`Window.open`
+//!   + `Scene.open` + `poll_window`), not `ui.app.Runner`: `routes.blood`
+//!   projects only `.Button | .Scroll` nodes into the Control lane, so a plain
+//!   col never becomes a control and the Runner's focused-control routing
+//!   never delivered `.Input.Key`/`.Text` to the col's `on_input`. Raw host
+//!   events are decoded directly instead: key/text via
+//!   `term_view.key_from_host` -> `port.term_core.input.encode` -> PTY write,
+//!   wheel via `term_view.wheel_lines`, and pointer press/move/release drive
+//!   `SessionManager.select_start/select_update/selected_text` with the
+//!   release copied to the clipboard via `Window.clipboard_write`. The
+//!   clipboard edit chords (`Ctrl+Shift+C` / `Ctrl+Shift+V`) and middle-click
+//!   paste resolve through `port.app.keys.edit_action` BEFORE any PTY write
+//!   (Rust `app/input.rs` order), and IME commits (`EV_COMMIT`) are drained
+//!   via `ui.field_ime_text` into the same per-scalar text path as `Msg.Text`.
+//!   The PTY is pumped on a ~16 ms clock; each loop pass steps and presents
+//!   the scene.
+//! - Plugins (T6 registry slice): `run_terminal` builds the
+//!   `port.plugin_api.registry.PluginRegistry` through `registry_wire.load`
+//!   with the Rust composition (`main.rs` + `app/bootstrap.rs`): config
+//!   load-or-create (native font/mouse sections), external plugins started
+//!   with handshake + config block, effective appearance/mouse policy
+//!   applied to the window and the session. Keys dispatch through
+//!   `registry.dispatch_key` before the PTY (an in-process hook or a
+//!   declared external binding can consume them), quit consults
+//!   `registry.close_decision`, and each Tick reloads the config when the
+//!   file changed, re-applying appearance + policy. The in-process set is
+//!   closed empty (`registry_wire.UiPlugin` — herdr/smooth-cursor need GPUI
+//!   or the overlay canvas, deferred); the plugin-painted overlay hook and
+//!   the session lifecycle notifications (cwd/app/agent/frame) are not
+//!   wired in this slice. Gap vs bterm: `pkg/ui/terminal` is not used, so
+//!   there is no IME preedit rendering (commits ARE routed to the PTY via
+//!   `field_ime_text`; preedit text is ignored — showing it would need
+//!   synthetic cursor-cell segments) and no mouse reporting to the PTY (mouse
+//!   only drives local selection, copy and paste).
+//! - Images (T6 polish): RGBA and PNG-encoded kitty images are decoded (PNG
+//!   via `pkg/image` through `term_view.decode_png`) and uploaded to the GPU
+//!   with a content-hash upload cache; decode failures skip the image
+//!   without trapping.
+//! - Hot dylib plugins (T9 slice, `port.ui.hot_plugins`): the window also
+//!   loads `*.dylib`/`*.so` code patches from the hot-plugins directory
+//!   (default `~/.local/share/port/hot-plugins/`, `PORT_HOT_PLUGINS_DIR`
+//!   override) — sidecar-verified (`<image>.state-abi.json`, schema always
+//!   checked, hash checked when the host's own sidecar sits next to the
+//!   binary), gated by the same per-plugin `enabled` config blocks, loaded
+//!   with the `port.hot_plugins.loader` dlopen service, and dispatched:
+//!   key hooks run BEFORE the registry + PTY (a hot plugin may consume or
+//!   replace a key), tick hooks run before the PTY pump, image mtimes are
+//!   watched on every tick (a changed image reloads in place with its
+//!   `std.hot` state box surviving), the directory + config blocks are
+//!   re-scanned on every config reload tick (real-time enable/disable), and
+//!   everything unloads when the window closes. The host binary must be
+//!   built with `--export-rt --state-type port.hot_plugins.PluginState`
+//!   (see `ui/scripts/build-host.sh`) so images share its runtime + state
+//!   ABI.
+
+namespace port.ui.main
+
+/// UI messages: timer tick, packed key input, committed text, wheel scroll
+/// (terminal lines: positive = up into history), pointer selection, clean quit.
+@derive(Eq)
+pub enum Msg {
+    Tick
+    Key(u32)
+    Text(str)
+    Wheel(i64)
+    SelectStart(u16, u16)
+    SelectUpdate(u16, u16)
+    SelectEnd
+    Quit
+}
+
+/// PTY pump cadence: the frame refresh that feeds the VT from the PTY.
+priv const PUMP_INTERVAL_NS: u64 = 16_000_000u64
+
+/// Uploaded GPU image keyed by terminal image id.
+@derive(Copy, Eq)
+priv struct CachedImage {
+    image_id: u32
+    hash: u64
+    width: u64
+    height: u64
+    ui_id: ui.ImageId
+}
+
+/// Loop state. Only box handles and plain snapshots cross into the scene
+/// callbacks; the `SessionManager`, the plugin registry and the live
+/// external plugins stay in hot boxes. Hot dylib images (T9) are plain
+/// values (the loader entry is not linear) and travel in `hot`.
+pub struct AppState {
+    session: u64
+    registry: u64
+    externals: Vec<u64>
+    appearance: port.ui.registry_wire.AppliedAppearance
+    frame: port.term_core.frame.Frame
+    dragging: bool
+    // Draw face: the app-registered family slot when the configured family
+    // bound, else the system mono slot (`Window.font` only registers faces
+    // `ui.FACE_USER` and above, so `ui.FACE_MONO` itself cannot be rebound).
+    face: u8
+    images: Vec<CachedImage>
+    // Hot dylib tier (T9): the loaded images, the directory they came from
+    // (re-scanned on config reload ticks) and the host's own state-ABI hash
+    // when its sidecar is available (empty when the hash check is
+    // best-effort).
+    hot: Vec<port.ui.hot_plugins.HotEntry>
+    hot_dir: str
+    host_hash: Option<str>
+}
+
+priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
+    port.term_core.pty.PtyConfig.default()
+}
+
+/// Terminal cell under a logical point, using the effective metrics and
+/// padding (the same source `draw` uses, so they can never disagree).
+priv fn cell_at_xy(x: f32, y: f32, font_size: f32) -> port.term_core.session_selection.CellPos {
+    let m = port.ui.registry_wire.applied_metrics(font_size)
+    port.ui.term_view.pointer_cell(x, y, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+}
+
+/// Terminal cell under a scene input event.
+priv fn cell_at(e: ui.InputEvent, font_size: f32) -> port.term_core.session_selection.CellPos {
+    cell_at_xy(e.x, e.y, font_size)
+}
+
+/// Root `View.on_input` handler: turns focused key/text events into `Msg.Key`,
+/// wheel into `Msg.Wheel`, and pointer press/move/release into selection messages.
+/// Scene-routed fallback path (the direct loop decodes raw host events); the
+/// effective font size rides along so cell mapping matches `draw`.
+priv fn on_term_input(move e: ui.InputEvent, font_size: f32) -> ui.Reply<Msg> {
+    if e.kind is .Key { key, repeat: _ } {
+        let packed = port.ui.term_view.pack_keyin(key, e.mods, false)
+        if packed == 0u32 {
+            return .Pass
+        }
+        return .Send(Msg.Key(packed))
+    }
+    if e.kind is .Text { text } {
+        if text.len() == 0u64 {
+            return .Pass
+        }
+        return .Send(Msg.Text(text.clone()))
+    }
+    if e.kind is .Wheel { dx: _, dy, precise: _ } {
+        let lines = port.ui.term_view.wheel_lines(dy)
+        if lines == 0i64 {
+            return .Pass
+        }
+        return .Send(Msg.Wheel(lines))
+    }
+    if e.kind is .Down { button, clicks: _ } {
+        // Left press captures the pointer (focus + drag selection); other
+        // buttons are ignored so key/text events keep routing here.
+        if button is .Left {
+            let cell = cell_at(e, font_size)
+            return .Send(Msg.SelectStart(cell.column, cell.row))
+        }
+        return .Take
+    }
+    if e.kind is .Move {
+        let cell = cell_at(e, font_size)
+        return .Send(Msg.SelectUpdate(cell.column, cell.row))
+    }
+    if e.kind is .Up { button } {
+        if button is .Left {
+            return .Send(Msg.SelectEnd)
+        }
+        return .Pass
+    }
+    .Pass
+}
+
+priv fn cached_ui_image(images: [CachedImage], image_id: u32, hash: u64, width: u64, height: u64) -> Option<ui.ImageId> {
+    let k = 0u64
+    while k < images.len() {
+        let c = images[k]
+        if c.image_id == image_id && c.hash == hash && c.width == width && c.height == height {
+            return .Some(c.ui_id)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+/// Cache lookup for an encoded image: its decoded dimensions are not known
+/// to the draw path, so match on the (PNG-byte) content hash alone.
+priv fn cached_ui_image_encoded(images: [CachedImage], image_id: u32, hash: u64) -> Option<ui.ImageId> {
+    let k = 0u64
+    while k < images.len() {
+        let c = images[k]
+        if c.image_id == image_id && c.hash == hash {
+            return .Some(c.ui_id)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+/// Cache entry lookup for an encoded image (keeps the known dimensions so a
+/// repeated PNG frame avoids decoding and re-uploading).
+priv fn cached_encoded_entry(images: [CachedImage], image_id: u32, hash: u64) -> Option<CachedImage> {
+    let k = 0u64
+    while k < images.len() {
+        let c = images[k]
+        if c.image_id == image_id && c.hash == hash {
+            return .Some(c)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+/// Upload RGBA frame images to the GPU and cache their ui.ImageId by (image id,
+/// content hash). Encoded PNG images are decoded to RGBA via `pkg/image`
+/// (`term_view.decode_png`): a successful decode follows the same upload/cache
+/// path (keyed by a hash of the PNG bytes), and a decode failure skips the
+/// image without trapping.
+priv fn sync_frame_images(mut sh: ui.Window, mut s: AppState) needs { ui.WindowHost } {
+    let next: Vec<CachedImage> = []
+    for i in 0..s.frame.images.len() {
+        let placed = s.frame.images[i]
+        if placed.pixels is .Rgba { width, height, data } {
+            let hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
+            if cached_ui_image(s.images[0..s.images.len()], placed.image, hash, width, height) is .Some(id) {
+                next.push(CachedImage { image_id: placed.image, hash, width, height, ui_id: id })
+            } else {
+                let ui_id = sh.upload_image(data[0..data.len()], width, height)
+                if !ui_id.is_none() {
+                    next.push(CachedImage { image_id: placed.image, hash, width, height, ui_id })
+                }
+            }
+        } else if placed.pixels is .Encoded { format, bytes } {
+            if format is .Png {
+                let hash = port.ui.term_view.encoded_cache_hash(placed.image, bytes[0..bytes.len()])
+                if cached_encoded_entry(s.images[0..s.images.len()], placed.image, hash) is .Some(entry) {
+                    next.push(entry)
+                } else if port.ui.term_view.decode_png(bytes[0..bytes.len()]) is .Some(dec) {
+                    let width = dec.width
+                    let height = dec.height
+                    let data = dec.data
+                    let ui_id = sh.upload_image(data[0..data.len()], width, height)
+                    if !ui_id.is_none() {
+                        next.push(CachedImage { image_id: placed.image, hash, width, height, ui_id })
+                    }
+                }
+            }
+        }
+    }
+    // Release GPU images no longer referenced by this frame.
+    let k = 0u64
+    while k < s.images.len() {
+        let old = s.images[k]
+        let keep = false
+        let j = 0u64
+        while j < next.len() {
+            let n = next[j]
+            if n.ui_id.raw == old.ui_id.raw {
+                keep = true
+            }
+            j += 1u64
+        }
+        if !keep {
+            sh.release_image(old.ui_id)
+        }
+        k += 1u64
+    }
+    s.images = next
+}
+
+priv fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let default_style = port.term_core.frame.Style.plain()
+    let _ = default_style
+    let ap = s.appearance
+    // Effective background (native section + plugin tints) and the clamped
+    // opacity (default 1.0 = opaque, so the no-plugin window is unchanged).
+    let bg = port.ui.term_view.rgb_to_ui(ap.background)
+    let fg = port.ui.term_view.rgb_to_ui(default_style.fg)
+    let root_style = v.style(ui.Style {
+        bg: .Some(bg),
+        color: .Some(fg),
+        pad: ui.Insets.all(port.ui.term_view.PAD_PT),
+        font: ui.Font.sized(ap.font_size, s.face),
+        opacity: ap.opacity,
+    })
+    let m = port.ui.registry_wire.applied_metrics(ap.font_size)
+    v.zstack { mut v =>
+        // Behind-text images (z < 0), drawn before the text layer.
+        let i = 0u64
+        while i < s.frame.images.len() {
+            let placed = s.frame.images[i]
+            if port.ui.term_view.image_is_behind(placed.z) {
+                let cached: Option<ui.ImageId> = .None
+                if placed.pixels is .Rgba { width, height, data } {
+                    let hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
+                    cached = cached_ui_image(s.images[0..s.images.len()], placed.image, hash, width, height)
+                } else if placed.pixels is .Encoded { format, bytes } {
+                    if format is .Png {
+                        let hash = port.ui.term_view.encoded_cache_hash(placed.image, bytes[0..bytes.len()])
+                        cached = cached_ui_image_encoded(s.images[0..s.images.len()], placed.image, hash)
+                    }
+                }
+                if cached is .Some(ui_id) {
+                    let r = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+                    let key = "imgb"
+                    std.text.push_u64(mut key, placed.image.to_u64())
+                    key.push("-")
+                    std.text.push_u64(mut key, placed.placement.to_u64())
+                    let img_style = v.style(ui.Style { pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0, specified: true } })
+                    v.col(key, ui.Box { w: .Fill, h: .Fill, style: img_style }) { mut v =>
+                        let ik = "im"
+                        std.text.push_u64(mut ik, placed.image.to_u64())
+                        v.image(ik, ui.Size { w: r.w, h: r.h }, ui_id)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        // Text layer.
+        v.col("term", ui.Box {
+            style: root_style,
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0,
+        }) { mut v =>
+            let r: u64 = 0
+            while r < s.frame.rows.len() {
+                let row = s.frame.rows[r]
+                let segs = port.ui.term_view.row_segments(row, s.frame.columns, s.frame.cursor, r)
+                let row_key = "row"
+                std.text.push_u64(mut row_key, r)
+                v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                    let i2 = 0u64
+                    while i2 < segs.len() {
+                        let seg = segs[i2]
+                        let seg_style = v.style(port.ui.term_view.style_to_ui(seg.style, s.face))
+                        let seg_key = "seg"
+                        std.text.push_u64(mut seg_key, i2)
+                        v.text(seg_key, seg.text, seg_style)
+                        i2 += 1u64
+                    }
+                }
+                r += 1u64
+            }
+        }
+        // Attach to the term col (last node before above-image layer) so the
+        // node is a press control and raw host events still route to it. The
+        // fallback path maps cells with the effective font size.
+        let fsize = ap.font_size
+        v.on_click(Msg.Tick)
+        v.on_input(|move e| on_term_input(move e, fsize))
+        // Above-text images (z >= 0), drawn after the text layer.
+        let j = 0u64
+        while j < s.frame.images.len() {
+            let placed = s.frame.images[j]
+            if !port.ui.term_view.image_is_behind(placed.z) {
+                let cached: Option<ui.ImageId> = .None
+                if placed.pixels is .Rgba { width, height, data } {
+                    let hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
+                    cached = cached_ui_image(s.images[0..s.images.len()], placed.image, hash, width, height)
+                } else if placed.pixels is .Encoded { format, bytes } {
+                    if format is .Png {
+                        let hash = port.ui.term_view.encoded_cache_hash(placed.image, bytes[0..bytes.len()])
+                        cached = cached_ui_image_encoded(s.images[0..s.images.len()], placed.image, hash)
+                    }
+                }
+                if cached is .Some(ui_id) {
+                    let r2 = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+                    let key = "imgf"
+                    std.text.push_u64(mut key, placed.image.to_u64())
+                    key.push("-")
+                    std.text.push_u64(mut key, placed.placement.to_u64())
+                    let img_style = v.style(ui.Style { pad: ui.Insets { left: r2.x, top: r2.y, right: 0.0, bottom: 0.0, specified: true } })
+                    v.col(key, ui.Box { w: .Fill, h: .Fill, style: img_style }) { mut v =>
+                        let ik = "im"
+                        std.text.push_u64(mut ik, placed.image.to_u64())
+                        v.image(ik, ui.Size { w: r2.w, h: r2.h }, ui_id)
+                    }
+                }
+            }
+            j += 1u64
+        }
+    }
+}
+
+priv fn refresh_frame(session: u64) -> port.term_core.frame.Frame needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let _ = mgr.pump()
+    let frame = mgr.frame()
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    frame
+}
+
+priv fn send_key(session: u64, core_key: port.term_core.input.Key) needs { pty.PtySys, std.os.Libc } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let mode = mgr.cursor_key_mode()
+    if port.term_core.input.encode(core_key, mode) is .Some(bytes) {
+        let _ = try { mgr.write(bytes)?; true } catch { _ => false }
+    }
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+}
+
+/// Routes one packed key through the plugin tiers in order: the hot dylib
+/// hooks first (a hot plugin may consume or replace the key), then the
+/// registry's input hooks + the externals' declared bindings, then the PTY
+/// (Rust `app/input.rs` order, with the hot tier in front). The frame is
+/// refreshed by the caller.
+priv fn route_packed_key(mut s: AppState, packed: u32) needs { port.hot_plugins.loader.Dl, std.sys.Clock, std.sys.Stdio, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let dispatched = port.ui.hot_plugins.dispatch_key(s.hot[0..s.hot.len()], packed)
+    match dispatched {
+        .Some(routed) => {
+            if port.ui.term_view.core_key_from_packed(routed) is .Some(core_key) {
+                if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                    send_key(s.session, core_key)
+                }
+            }
+        }
+        .None => {},
+    }
+}
+
+priv fn send_wheel(session: u64, lines: i64) needs { pty.PtySys, std.os.Libc } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let cell = port.term_core.session_selection.CellPos.new(1, 1)
+    let _ = mgr.wheel(lines, cell, false)
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+}
+
+priv fn select_start(session: u64, column: u16, row: u16) {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    mgr.select_start(port.term_core.session_selection.CellPos { column: column, row: row })
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+}
+
+priv fn select_update(session: u64, column: u16, row: u16) {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    mgr.select_update(port.term_core.session_selection.CellPos { column: column, row: row })
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+}
+
+priv fn select_end(session: u64) -> str {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let text = mgr.selected_text()
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    text
+}
+
+/// Copies the active session's selected text to the system clipboard
+/// (`Ctrl+Shift+C`; the selection-end copy in the direct loop reads the same
+/// text). No-op on empty text.
+priv fn copy_selection_text(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
+    let text = mgr.selected_text()
+    std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
+    if text.len() > 0u64 {
+        let _ = ui.Window.clipboard_write(sh, text)
+    }
+}
+
+/// Pastes the system clipboard into the active session (`Ctrl+Shift+V` and
+/// middle click). GAP (documented): the bracketed-paste path —
+/// `Session.paste`, which reads the VT's `bracketed_paste` mode — is not
+/// reachable through `SessionManager` (no paste forwarder, no public modes
+/// reader, and `vt.Event` carries no mode-change event), and term-core is
+/// outside this slice's edit surfaces, so the text is written WITHOUT
+/// bracketed wrapping (`paste_bytes(text, false)`): in shells with bracketed
+/// paste enabled a multi-line paste can execute lines immediately.
+priv fn paste_clipboard(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if ui.Window.clipboard_read(sh) is .Some(text) {
+        if text.len() > 0u64 {
+            let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
+            let _ = try { mgr.paste(text)?; true } catch { _ => false }
+            std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
+        }
+    }
+}
+
+priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    match move msg {
+        .Tick => {
+            // Config watch (Rust `spawn_config_watcher`): reload when the
+            // file changed on disk and re-apply appearance + policy. (The
+            // hot dylib tier ticks only on the direct loop: a scene callback
+            // cannot capture the `std.mem.Arena` region the loader needs.)
+            if port.ui.registry_wire.reload_tick(s.registry, s.session) is .Some(rl) {
+                s.appearance = rl.appearance
+            }
+            s.frame = refresh_frame(s.session)
+        }
+        .Key(packed) => {
+            if port.ui.term_view.core_key_from_packed(packed) is .Some(core_key) {
+                // Hooks first: a plugin that consumes the key keeps it from
+                // the PTY (Rust `app/input.rs`).
+                if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                    send_key(s.session, core_key)
+                }
+            }
+            s.frame = refresh_frame(s.session)
+        }
+        .Text(text) => {
+            let packed_keys: Vec<u32> = []
+            port.ui.term_view.pack_text_into(mut packed_keys, text, ui.Mods {})
+            for i in 0..packed_keys.len() {
+                if port.ui.term_view.core_key_from_packed(packed_keys[i]) is .Some(core_key) {
+                    if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                        send_key(s.session, core_key)
+                    }
+                }
+            }
+            s.frame = refresh_frame(s.session)
+        }
+        .Wheel(lines) => {
+            send_wheel(s.session, lines)
+            s.frame = refresh_frame(s.session)
+        }
+        .SelectStart(column, row) => {
+            s.dragging = true
+            select_start(s.session, column, row)
+            s.frame = refresh_frame(s.session)
+        }
+        .SelectUpdate(column, row) => {
+            if s.dragging {
+                select_update(s.session, column, row)
+                s.frame = refresh_frame(s.session)
+            }
+        }
+        .SelectEnd => {
+            if s.dragging {
+                s.dragging = false
+                // The direct loop copies on release via Window.clipboard_write;
+                // scene-routed ends read the text only.
+                let _ = select_end(s.session)
+                s.frame = refresh_frame(s.session)
+            }
+        }
+        .Quit => {
+            // Cierre protegido: si algún plugin detecta trabajo en curso,
+            // cancela el cierre (Rust muestra su diálogo; aquí se bloquea y
+            // se avisa por stderr hasta que la interfaz lo dibuje).
+            if port.ui.registry_wire.close_window(s.registry) {
+                cmds.quit()
+            }
+        }
+    }
+    cmds
+}
+
+priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, port.term_core.sysinfo.PosixSysinfo, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+    // Registro de plugins y carga de configuración central (Rust
+    // `run_terminal`): config load-or-create, externos vivos con handshake,
+    // apariencia efectiva compuesta por el registro.
+    let loaded = match port.ui.registry_wire.load() {
+        .Some(l) => l,
+        .None => {
+            std.sys.Stdio.eprintln("port: no se pudieron levantar los plugins")
+            return 1u8
+        },
+    }
+    let cfg = default_cfg()
+    // El tamaño de fuente inicial se deriva de los plugins (ej. font-zoom);
+    // sin nadie hablando es el tamaño de fábrica.
+    let m = port.ui.registry_wire.applied_metrics(loaded.appearance.font_size)
+    let grid = m.grid_for(
+        port.ui.term_view.INITIAL_W,
+        port.ui.term_view.INITIAL_H,
+    )
+    let mgr = try {
+        port.term_core.session.SessionManager.new(cfg, grid)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("port: could not start shell session")
+            return 1u8
+        },
+    }
+    // La primera sesión nace con la política vigente, no con su default
+    // interno: el registro ya compone la lista de externos vivos.
+    mgr.set_mouse_policy(port.ui.registry_wire.mouse_policy_of(loaded.registry))
+    let frame = mgr.frame()
+    let session = match std.hot.try_box_new<port.term_core.session.SessionManager>(move mgr) {
+        .Ok(handle) => handle,
+        .Err(back) => {
+            back.close_all()
+            port.ui.registry_wire.shutdown_externals(loaded.externals.clone())
+            return 1u8
+        },
+    }
+    // Hot dylib plugins (T9): the compatibility-layer composition proof
+    // runs first (the demo `PluginHook` service a hot plugin can wrap),
+    // then discovery + load of every enabled, sidecar-verified image.
+    let patched = provide { port.hot_plugins.compat.PluginHook.Base, port.hot_plugins.compat.PluginHook.Compat } {
+        port.ui.hot_plugins.compat_probe()
+    }
+    if patched != 11203u64 {
+        std.sys.Stdio.eprintln("port: composición de compatibilidad de plugins inesperada")
+    }
+    let hot_dir = port.ui.hot_plugins.hot_plugins_dir()
+    let host_hash = port.ui.hot_plugins.self_state_abi_hash()
+    let hot = port.ui.hot_plugins.load_all(hot_dir.clone(), loaded.configs, host_hash)
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, frame, dragging: false, face: ui.FACE_MONO, images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash }
+    let code = run_window(mut state)
+    // Unload every hot image now that the window closed (before the process
+    // may continue on other paths).
+    port.ui.hot_plugins.unload_all(state.hot)
+    let closed = std.hot.box_into_inner<port.term_core.session.SessionManager>(session)
+    closed.close_all()
+    port.ui.registry_wire.shutdown_externals(state.externals.clone())
+    code
+}
+
+/// Decodes one raw host event into PTY input / selection / resize, bypassing
+/// the scene's focused-control routing (a plain col never becomes a control,
+/// so key/text must be decoded from the HostEvent directly). `sh` is used for
+/// the clipboard copy on selection release, the `Ctrl+Shift+C`/`Ctrl+Shift+V`
+/// edit chords, middle-click paste, and the IME commit text.
+priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { port.hot_plugins.loader.Dl, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, std.mem.Arena } {
+    if ev.kind == ui.engine.EV_RESIZE {
+        let w = ev.a.to_f32() / 16.0
+        let h = ev.b.to_f32() / 16.0
+        scene.input_with(mut s, ui.Input.Resize { width: w, height: h }, draw, on)
+        let grid = port.ui.registry_wire.applied_metrics(s.appearance.font_size).grid_for(w, h)
+        let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
+        let _ = try { mgr.resize(grid)?; true } catch { _ => false }
+        std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
+        s.frame = refresh_frame(s.session)
+        return
+    }
+    if ev.kind == ui.engine.EV_KEY {
+        if port.ui.term_view.key_from_host(ui.engine.EV_KEY, ev.mods, ev.a, ev.b) is .Some(core_key) {
+            // Copiar/pegar de PORT (`Ctrl+Shift+C` / `Ctrl+Shift+V`): van
+            // antes de cualquier ruta que mande bytes al PTY para que nunca
+            // lleguen a la shell (Rust `app/input.rs`, `edit_action`).
+            if port.app.keys.edit_action(core_key.clone()) is .Some(action) {
+                if action is .Copy {
+                    copy_selection_text(mut s, mut sh)
+                } else {
+                    paste_clipboard(mut s, mut sh)
+                }
+                s.frame = refresh_frame(s.session)
+            } else {
+                // Hooks first: a hot dylib or a registry plugin that consumes
+                // the key keeps it from the PTY (Rust `app/input.rs`).
+                let packed = port.ui.term_view.packed_from_core_key(core_key)
+                route_packed_key(mut s, packed)
+                s.frame = refresh_frame(s.session)
+            }
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_TEXT {
+        if port.ui.term_view.key_from_host(ui.engine.EV_TEXT, ev.mods, 0, ev.b) is .Some(core_key) {
+            let packed = port.ui.term_view.packed_from_core_key(core_key)
+            route_packed_key(mut s, packed)
+            s.frame = refresh_frame(s.session)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_COMMIT {
+        // IME commit: `mods` is a flag word (COMMIT_COMPOSED/MOD_REPEAT), not
+        // modifier bits. The committed UTF-8 text is queued in the host FIFO
+        // (`ev.b` only carries the FIRST scalar, which truncated multi-scalar
+        // commits): `field_ime_text` pops exactly one FIFO entry per
+        // EV_COMMIT event. Committed text rides the same per-scalar path as
+        // `Msg.Text` (pack_text_into -> per-scalar send).
+        let text = ui.field_ime_text(sh.host_handle(), ev)
+        if text.len() > 0u64 {
+            let packed_keys: Vec<u32> = []
+            port.ui.term_view.pack_text_into(mut packed_keys, text, ui.Mods {})
+            for i in 0..packed_keys.len() {
+                route_packed_key(mut s, packed_keys[i])
+            }
+            s.frame = refresh_frame(s.session)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_DOWN {
+        // `mods` bits 16..17 carry the button (0 = Left, 2 = Middle).
+        let btn = (ev.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
+        if btn == 0u32 {
+            let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.appearance.font_size)
+            s.dragging = true
+            select_start(s.session, cell.column, cell.row)
+        }
+        if btn == 2u32 {
+            // Middle click pastes the clipboard (terminal convention).
+            paste_clipboard(mut s, mut sh)
+            s.frame = refresh_frame(s.session)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_MOVE {
+        if s.dragging {
+            let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.appearance.font_size)
+            select_update(s.session, cell.column, cell.row)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_UP {
+        let btn = (ev.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
+        if btn == 0u32 {
+            if s.dragging {
+                s.dragging = false
+                let text = select_end(s.session)
+                if text.len() > 0u64 {
+                    let _ = ui.Window.clipboard_write(sh, text)
+                }
+            }
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        // Content-motion sign: +b is content down, the terminal wants the flip.
+        let dy = 0.0 - ev.b.to_f32() / 16.0
+        let lines = port.ui.term_view.wheel_lines(dy)
+        if lines != 0i64 {
+            send_wheel(s.session, lines)
+            s.frame = refresh_frame(s.session)
+        }
+        return
+    }
+}
+
+/// Drives the window directly (bterm-style, no `ui.app.Runner`): poll host
+/// events, decode keys/text/wheel/pointer into the PTY or selection, pump the
+/// PTY every ~16 ms, and step+present the scene. Returns 2 when the window
+/// cannot open. Binds the registry's effective font family to `ui.FACE_USER`
+/// (the lowest registrable slot; when the lookup fails the terminal keeps the
+/// system mono face) and the first effective fallback to the Nerd-fallback
+/// slot 255 (see the vendored `linux/text_linux.c` patch). Quit consults the
+/// registry's close decision.
+priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+    // The registry already resolved the family (native section, then the
+    // appearance hooks, then the externals, then the factory default).
+    let family = state.appearance.font_family.clone()
+    let sh = ui.Window.open(port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H, "PORT", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        return 2u8
+    }
+    defer sh.close()
+    // `Window.font` only registers faces from `ui.FACE_USER` up: the system
+    // slots (including `ui.FACE_MONO`) are fontconfig-resolved and refuse
+    // rebinds. The effective family therefore binds to `ui.FACE_USER`, and
+    // the first effective fallback takes the Nerd-fallback slot 255 (see the
+    // vendored `linux/text_linux.c` patch). When the family lookup fails, the
+    // terminal keeps the system mono face.
+    state.face = if sh.font(ui.FACE_USER, family, 0u8) {
+        port.ui.registry_wire.family_face(true)
+    } else {
+        port.ui.registry_wire.family_face(false)
+    }
+    let fallbacks = state.appearance.font_fallbacks.clone()
+    if port.ui.registry_wire.fallback_to_bind(fallbacks) is .Some(fb) {
+        let _ = sh.font(255u8, fb, 0u8)
+    }
+    let scene = ui.Scene.open<Msg>(512u64, port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H)
+    defer scene.close()
+    // First frame before the first poll so the window never shows empty.
+    state.frame = refresh_frame(state.session)
+    sync_frame_images(mut sh, mut state)
+    scene.invalidate()
+    let kind0 = scene.step_host_with(state, mut sh, draw)
+    let _ = sh.present(mut scene, kind0, scene.wants_frame())
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+    let last_tick_ns: u64 = std.sys.Clock.now()
+    let running = true
+    while running {
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ns: u64 = now_ns - last_tick_ns
+        let wait_ms: u64 = if elapsed_ns >= PUMP_INTERVAL_NS {
+            0u64
+        } else {
+            let rem_ns: u64 = PUMP_INTERVAL_NS - elapsed_ns
+            let rem_ms: u64 = (rem_ns + 999_999u64) / 1_000_000u64
+            if rem_ms > 16u64 { 16u64 } else { rem_ms }
+        }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        let count: u64 = sh.poll_window(wait_ms, mut into, mut scene, ui.OutlineText {})
+        let i: u64 = 0
+        while i < count {
+            let ev = ev_buf.get(i)
+            if ev.kind == ui.engine.EV_QUIT {
+                // Cierre protegido: si algún plugin pide confirmar, la
+                // ventana sigue abierta (el diálogo se dibuja más adelante).
+                if port.ui.registry_wire.close_window(state.registry) {
+                    running = false
+                }
+            } else {
+                handle_host_event(mut state, ev, mut scene, mut sh)
+            }
+            i += 1u64
+        }
+        if !running {
+            break
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns - last_tick_ns >= PUMP_INTERVAL_NS {
+            last_tick_ns = now_ns
+            // Config watch + hot-tier re-gate: reload when the file changed
+            // on disk, re-apply appearance + policy, and reconcile the hot
+            // dylib set with the fresh config blocks.
+            if port.ui.registry_wire.reload_tick(state.registry, state.session) is .Some(rl) {
+                state.appearance = rl.appearance
+                let synced = port.ui.hot_plugins.sync_all(move state.hot, state.hot_dir.clone(), rl.configs, state.host_hash)
+                state.hot = synced
+            }
+            // Hot plugin tick hooks (and image mtime reload) before the
+            // pump, so a plugin can mutate its state first.
+            let hot = port.ui.hot_plugins.tick_all(move state.hot)
+            state.hot = hot
+            state.frame = refresh_frame(state.session)
+            scene.invalidate()
+        }
+        sync_frame_images(mut sh, mut state)
+        let kind = scene.step_host_with(state, mut sh, draw)
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Host } {
+    provide { std.Unsafe } {
+        provide { port.hot_plugins.loader.Dl, std.mem.Arena } {
+            provide { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+                main_inner()
+            }
+        }
+    }
+}
+
+priv fn main_inner() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, port.term_core.sysinfo.PosixSysinfo, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+    // `std.os.args()` omits argv[0], while `port.app.cli.parse` expects the
+    // program name at index 0 (as its tests pass it), so prepend a synthetic one.
+    let raw = std.os.args()
+    let args: Vec<str> = ["port"]
+    for a in raw {
+        args.push(a.clone())
+    }
+    let cmd = port.app.cli.parse(args)
+    if cmd is .Help {
+        let line = std.text.concat(port.app.cli.HELP, "\n")
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { _ => false }
+        return 0u8
+    }
+    if cmd is .Version {
+        let line = std.text.concat(port.app.cli.version(), "\n")
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { _ => false }
+        return 0u8
+    }
+    if cmd is .Plugin { cmd: pcmd } {
+        let code = port.app.cli.run(pcmd)
+        if code == 0 { return 0u8 }
+        return 1u8
+    }
+    run_terminal()
+}

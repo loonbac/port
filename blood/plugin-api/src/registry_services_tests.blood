@@ -1,0 +1,52 @@
+//! Contract: the services directory — calls between plugins.
+//!
+//! Ported from `crates/plugin-api/tests/registry_contract/services.rs`
+//! (2 tests).
+
+namespace port.plugin_api.registry_services_tests
+
+test "registering_a_plugin_publishes_its_services" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+
+        // Antes de registrar el plugin, el servicio no existe.
+        assert !port.plugin_api.services.Services.has(registry.services, "counter")
+        assert port.plugin_api.services.Services.call(mut registry.services, "counter", "read", []) == .Err(
+            port.plugin_api.services.ServiceError.UnknownService { id: "counter" },
+        )
+
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Counting(
+            port.plugin_api.registry_mocks.MockCounting { id_tag: "counter", value: 1 },
+        ))
+        assert port.plugin_api.services.Services.has(registry.services, "counter")
+        assert port.plugin_api.services.Services.published(registry.services) == ["counter"]
+
+        // Invocación con argumentos y retorno de valor.
+        assert port.plugin_api.services.Services.call(mut registry.services, "counter", "add", [
+            port.plugin_api.services.Arg.Num(5.0),
+        ]) == .Ok(port.plugin_api.services.Ret.Num(105.0))
+
+        // Acción inexistente: error explícito, no silencio.
+        assert port.plugin_api.services.Services.call(mut registry.services, "counter", "nope", []) == .Err(
+            port.plugin_api.services.ServiceError.UnknownAction { service: "counter", action: "nope" },
+        )
+    }
+}
+
+test "a_service_action_can_fail_with_a_reason" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Counting(
+            port.plugin_api.registry_mocks.MockCounting { id_tag: "counter", value: 1 },
+        ))
+
+        // `add` sin argumento debe explicar por qué falló.
+        assert port.plugin_api.services.Services.call(mut registry.services, "counter", "add", [
+            port.plugin_api.services.Arg.Unit,
+        ]) == .Err(port.plugin_api.services.ServiceError.Failed { msg: "add requiere un número" })
+        // Y con el argumento correcto, funciona.
+        assert port.plugin_api.services.Services.call(mut registry.services, "counter", "add", [
+            port.plugin_api.services.Arg.Num(1.0),
+        ]) == .Ok(port.plugin_api.services.Ret.Num(101.0))
+    }
+}

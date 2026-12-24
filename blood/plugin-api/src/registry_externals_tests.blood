@@ -1,0 +1,168 @@
+//! Contract: externals' appearance — the registry composes both sources.
+//!
+//! Ported from `crates/plugin-api/tests/registry_contract/externals.rs`
+//! (6 tests). The harness starts a real probe process that speaks the
+//! protocol over stdio (`std.sys.spawn_io` with piped stdio), snapshots its
+//! greeting-cached declaration and hands the snapshot to the registry —
+//! Rust handed an `Arc<ExternalPlugin>` handle, and the registry only ever
+//! read the cached fields. The probe process is shut down before the
+//! snapshot is returned.
+
+namespace port.plugin_api.registry_externals_tests
+
+/// Starts a fake external plugin declaring `appearance_json` in its
+/// greeting and returns the declaration the registry composes.
+priv fn external_with_appearance(id: str, appearance_json: str) -> port.plugin_api.host_process.ExternalDeclaration needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, port.plugin_api.host.PluginError } {
+    let dir = std.r#test.TempDir.with_prefix("port-registry-ext-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join(id.clone())?
+    let script_head = "#!/bin/sh\nprintf '{\"t\":\"ready\",\"name\":\""
+    let script_tail = "\",\"version\":\"0.1.0\",\"capabilities\":[\"appearance\"],\"appearance\":"
+    let script_end = "}\\n'\nwhile IFS= read -r line; do :; done\n"
+    let script = {
+        let s = script_head
+        s.push(id.clone())
+        s.push(script_tail)
+        s.push(appearance_json)
+        s.push(script_end)
+        s
+    }
+    if !port.plugin_api.host.write_executable(path, script) {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: "" }
+    }
+    let manifest = port.plugin_sdk.protocol.PluginManifest {
+        id: id.clone(),
+        name: id.clone(),
+        version: "0.1.0",
+        executable: path.clone(),
+        source: "test",
+        capabilities: [port.plugin_sdk.protocol.Capability.Appearance],
+    }
+    let plugin = port.plugin_api.host_process.ExternalPlugin.start(manifest)?
+    let decl = port.plugin_api.host_process.ExternalPlugin.declaration(plugin)
+    port.plugin_api.host_process.ExternalPlugin.shutdown(plugin)
+    decl
+}
+
+/// Opacidad: el mínimo entre ambas fuentes, igual que ya hacía solo el
+/// registro.
+test "la_opacidad_externa_se_combina_por_minimo" {
+    provide { std.sys.Host } {
+        // Solo el externo: aporta su valor.
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let decl = external_with_appearance("transparency", "{\"opacity\":0.85}")?
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [decl])
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 0.85
+
+        // In-process más opaco: gana el mínimo, que es el externo.
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let decl = external_with_appearance("transparency", "{\"opacity\":0.85}")?
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [decl])
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.95 },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 0.85
+
+        // In-process más translúcido: gana el mínimo, que es el in-process.
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let decl = external_with_appearance("transparency", "{\"opacity\":0.85}")?
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [decl])
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.60 },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 0.60
+    }
+}
+
+/// Un externo no puede sacar la opacidad de su rango válido.
+test "la_opacidad_externa_se_recorta_al_rango_valido" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let decl = external_with_appearance("transparency", "{\"opacity\":1.7}")?
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [decl])
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 1.0
+
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let decl = external_with_appearance("transparency", "{\"opacity\":-0.4}")?
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [decl])
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 0.0
+    }
+}
+
+/// Familia y tamaño: primero el registro en proceso —es la configuración
+/// propia del núcleo— y, si no se pronuncia, el primer externo no vacío.
+test "la_familia_y_el_tamano_en_proceso_tienen_precedencia_sobre_los_externos" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let decl = external_with_appearance("font", "{\"font_family\":\"External Mono\",\"font_size\":20.0}")?
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [decl])
+
+        // Sin in-process, el externo sí cambia la fuente.
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut registry, "Fira Code") == "External Mono"
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut registry, 14.0) == 20.0
+
+        // Con in-process, manda el núcleo.
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Font(
+            port.plugin_api.registry_mocks.MockFont { family: "Core Mono", size: 12.0 },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut registry, "Fira Code") == "Core Mono"
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut registry, 14.0) == 12.0
+    }
+}
+
+/// Un valor vacío o ausente no se pronuncia: pasa al siguiente candidato.
+test "un_valor_externo_vacio_o_ausente_cede_ante_el_siguiente" {
+    provide { std.sys.Host } {
+        // El primero declara una familia en blanco y sin tamaño; el segundo
+        // sí aporta. Ninguno debe dejar la fuente a medias.
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let primero = external_with_appearance("font-a", "{\"font_family\":\"   \",\"font_size\":null}")?
+        let segundo = external_with_appearance("font-b", "{\"font_family\":\"Segunda Mono\",\"font_size\":16.0}")?
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [primero, segundo])
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut registry, "Fira Code") == "Segunda Mono"
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut registry, 14.0) == 16.0
+
+        // Si ninguno aporta, queda el valor por defecto.
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let decl = external_with_appearance("font-a", "{\"font_family\":\"\",\"font_size\":null}")?
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [decl])
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut registry, "Fira Code") == "Fira Code"
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut registry, 14.0) == 14.0
+    }
+}
+
+/// Un externo apagado desde el menú sale de la lista de vivos y no aporta
+/// nada.
+test "un_externo_apagado_no_aporta_nada" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let decl = external_with_appearance("transparency", "{\"opacity\":0.85,\"font_family\":\"External Mono\",\"font_size\":20.0}")?
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [decl])
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 0.85
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut registry, 14.0) == 20.0
+
+        // Así apaga el menú: se retira de la lista de externos vivos.
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [])
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 1.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut registry, "Fira Code") == "Fira Code"
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut registry, 14.0) == 14.0
+    }
+}
+
+/// Las fallbacks no viajan en el protocolo `Appearance`, así que siguen
+/// siendo competencia exclusiva del registro en proceso.
+test "las_fallbacks_siguen_siendo_solo_del_registro_en_proceso" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        let decl = external_with_appearance("font", "{\"font_family\":\"External Mono\",\"font_size\":20.0}")?
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [decl])
+        // Un externo no puede aportar fallbacks: quedan las de fábrica.
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_fallbacks(mut registry).len() == 3
+
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Font(
+            port.plugin_api.registry_mocks.MockFont { family: "Core Mono", size: 12.0 },
+        ))
+        let fallbacks = port.plugin_api.registry_hooks.PluginRegistry.effective_font_fallbacks(mut registry)
+        assert fallbacks == ["Custom Fallback"]
+    }
+}

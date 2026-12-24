@@ -1,0 +1,411 @@
+/// Bounded, generational ticket table and `Inbox` service for async host completions.
+///
+/// The table owns only ticket lifecycle mechanics and opaque POD identifiers (`tag`, `payload_id`);
+/// payload storage and disposal remain owned by each caller/provider (e.g. `ui.desktop`), keeping
+/// `ui.inbox` free of renderer, OS, and FFI dependencies.
+namespace ui.inbox
+
+/// Default endpoint capacity for `Inbox.Memory`.
+pub const DEFAULT_MAX_ENDPOINTS: u32 = 64
+/// Default concurrent ticket capacity (in-flight + cancelling + undrained completed) for `Inbox.Memory`.
+pub const DEFAULT_MAX_TICKETS: u32 = 1024
+
+/// Generational identifier for an inbox owner (packed `(gen << 32) | slot`, `gen >= 1`).
+@derive(Copy, Eq, Show)
+pub struct Endpoint { priv raw: u64 }
+
+/// Generational identifier for one reserved completion slot (packed `(gen << 32) | slot`, `gen >= 1`).
+/// `0` is always invalid/stale.
+@derive(Copy, Eq, Show)
+pub struct Ticket { priv raw: u64 }
+
+/// Failure returned when reserving a ticket cannot proceed.
+@derive(Copy, Eq, Show)
+pub enum ReserveError {
+    /// All ticket slots are currently occupied (in-flight, cancelling, or undrained).
+    Full,
+    /// The endpoint handle is closed, never opened, or stale.
+    StaleEndpoint,
+}
+
+/// Terminal outcome reported for a reserved ticket.
+/// `tag` and `payload_id` are opaque provider-owned identifiers; `ui.inbox` never inspects or frees them.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Ready { tag: u32, payload_id: u64 },
+    Cancelled,
+    Failed { code: u32 },
+}
+
+/// Verdict returned by `finish`.
+/// Only `Accepted` transfers responsibility for `payload_id` to the inbox's drain queue; for every
+/// other variant, the caller must dispose any associated `payload_id` immediately.
+@derive(Copy, Eq, Show)
+pub enum FinishStatus {
+    /// Completion was accepted and queued for `drain`.
+    Accepted,
+    /// Ticket handle is invalid, out of range, already freed, or has a mismatched generation.
+    Stale,
+    /// Ticket already reached a terminal state and is awaiting `drain`.
+    Duplicate,
+    /// Ticket was cancelled (or its endpoint closed while in-flight); its slot has now been reclaimed.
+    Cancelled,
+    /// Ticket's endpoint is no longer open; its slot has now been reclaimed.
+    Closed,
+}
+
+/// One completed ticket returned by `drain` (or flushed into `dropped` by `close_endpoint`).
+@derive(Copy, Eq, Show)
+pub struct Completed {
+    pub endpoint: Endpoint,
+    pub ticket: Ticket,
+    pub outcome: Outcome,
+}
+
+@derive(Copy)
+priv struct EndpointSlot {
+    priv gen: u32,
+    priv open: bool,
+}
+
+@derive(Copy)
+priv enum SlotState {
+    Free,
+    InFlight { endpoint_raw: u64 },
+    Cancelling,
+    Completed { endpoint_raw: u64, outcome: Outcome },
+}
+
+@derive(Copy)
+priv struct TicketSlot {
+    priv gen: u32,
+    priv state: SlotState,
+}
+
+/// Returns the packed `(gen << 32) | slot` representation for diagnostics or wire transport.
+pub fn Endpoint.raw(ep: Endpoint) -> u64 { ep.raw }
+
+/// Returns the packed `(gen << 32) | slot` representation to pass through a native producer context.
+pub fn Ticket.raw(t: Ticket) -> u64 { t.raw }
+
+/// Reconstructs a `Ticket` from its packed `u64` wire value. Every operation validates slot bounds
+/// and generation; `0` and stale/forged values are rejected safely.
+pub fn Ticket.from_raw(raw: u64) -> Ticket { Ticket { raw } }
+
+priv fn pack_id(gen: u32, slot: u32) -> u64 {
+    (gen.to_u64() << 32u64) | slot.to_u64()
+}
+
+priv fn unpack_gen(raw: u64) -> u32 {
+    ((raw >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn unpack_slot(raw: u64) -> u32 {
+    (raw & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn next_gen(gen: u32) -> u32 {
+    if gen == 0xFFFF_FFFFu32 { 1u32 } else { gen + 1u32 }
+}
+
+/// Fixed-capacity, UI-thread-owned generational ticket table.
+/// Performs no heap allocations after `TicketTable.new` (and `reset`).
+pub struct TicketTable {
+    priv endpoints: Vec<EndpointSlot>,
+    priv free_endpoints: Vec<u32>,
+    priv open_endpoints: u32,
+    priv slots: Vec<TicketSlot>,
+    priv free_slots: Vec<u32>,
+    priv active: u32,
+    priv ring: Vec<u32>,
+    priv ring_head: u64,
+    priv ring_len: u64,
+    priv pending: u32,
+}
+
+priv fn build_table(max_endpoints: u32, max_tickets: u32) -> TicketTable {
+    let ne = max_endpoints.to_u64()
+    let nt = max_tickets.to_u64()
+    let endpoints: Vec<EndpointSlot> = Vec.with_capacity(ne)
+    let free_endpoints: Vec<u32> = Vec.with_capacity(ne)
+    for i in 0..ne {
+        endpoints.push(EndpointSlot { gen: 1u32, open: false })
+        free_endpoints.push((ne - 1u64 - i).to_u32())
+    }
+    let slots: Vec<TicketSlot> = Vec.with_capacity(nt)
+    let free_slots: Vec<u32> = Vec.with_capacity(nt)
+    let ring: Vec<u32> = Vec.with_capacity(nt)
+    for i in 0..nt {
+        slots.push(TicketSlot { gen: 1u32, state: SlotState.Free })
+        free_slots.push((nt - 1u64 - i).to_u32())
+        ring.push(0u32)
+    }
+    TicketTable {
+        endpoints,
+        free_endpoints,
+        open_endpoints: 0u32,
+        slots,
+        free_slots,
+        active: 0u32,
+        ring,
+        ring_head: 0u64,
+        ring_len: 0u64,
+        pending: 0u32,
+    }
+}
+
+/// Allocates a new `TicketTable` with fixed endpoint and ticket capacities.
+pub fn TicketTable.new(max_endpoints: u32, max_tickets: u32) -> TicketTable {
+    build_table(max_endpoints, max_tickets)
+}
+
+/// Maximum number of concurrent tickets (in-flight + cancelling + undrained completed).
+pub fn TicketTable.capacity(t: TicketTable) -> u32 { t.slots.len().to_u32() }
+
+/// Number of ticket slots currently held (in-flight, cancelling, or awaiting `drain`).
+pub fn TicketTable.active_count(t: TicketTable) -> u32 { t.active }
+
+/// Number of completed tickets currently queued for `drain`.
+pub fn TicketTable.pending_count(t: TicketTable) -> u32 { t.pending }
+
+/// Number of currently open endpoints.
+pub fn TicketTable.endpoint_count(t: TicketTable) -> u32 { t.open_endpoints }
+
+priv fn endpoint_open_raw(t: TicketTable, raw: u64) -> bool {
+    let gen = unpack_gen(raw)
+    if gen == 0u32 { return false }
+    let idx = unpack_slot(raw).to_u64()
+    if idx >= t.endpoints.len() { return false }
+    let ep = t.endpoints[idx]
+    ep.open && ep.gen == gen
+}
+
+/// Returns `true` when `ep` is currently open and matches its live generation.
+pub fn TicketTable.is_endpoint_open(t: TicketTable, ep: Endpoint) -> bool {
+    endpoint_open_raw(t, ep.raw)
+}
+
+/// Opens a new endpoint, or returns `.None` when `max_endpoints` are already open.
+pub fn TicketTable.open_endpoint(mut t: TicketTable) -> Option<Endpoint> {
+    if t.free_endpoints.len() == 0u64 { return .None }
+    let slot = t.free_endpoints.pop() catch { NotFound { .. } => return .None }
+    let idx = slot.to_u64()
+    let gen = t.endpoints[idx].gen
+    t.endpoints[idx] = EndpointSlot { gen, open: true }
+    t.open_endpoints += 1u32
+    .Some(Endpoint { raw: pack_id(gen, slot) })
+}
+
+priv fn release_slot(mut t: TicketTable, slot: u32) {
+    let idx = slot.to_u64()
+    let gen = next_gen(t.slots[idx].gen)
+    t.slots[idx] = TicketSlot { gen, state: SlotState.Free }
+    t.free_slots.push(slot)
+    t.active -= 1u32
+}
+
+/// Reserves one terminal-completion ticket owned by `ep`.
+pub fn TicketTable.reserve(mut t: TicketTable, ep: Endpoint) -> Result<Ticket, ReserveError> {
+    if !endpoint_open_raw(t, ep.raw) { return .Err(ReserveError.StaleEndpoint) }
+    if t.free_slots.len() == 0u64 { return .Err(ReserveError.Full) }
+    let slot = t.free_slots.pop() catch { NotFound { .. } => return .Err(ReserveError.Full) }
+    let idx = slot.to_u64()
+    let gen = t.slots[idx].gen
+    t.slots[idx] = TicketSlot { gen, state: SlotState.InFlight { endpoint_raw: ep.raw } }
+    t.active += 1u32
+    .Ok(Ticket { raw: pack_id(gen, slot) })
+}
+
+/// Marks an `InFlight` ticket as `Cancelling`. Returns `true` if it transitioned.
+/// The slot remains reserved against `capacity()` until `finish` signals producer quiescence.
+pub fn TicketTable.cancel(mut t: TicketTable, ticket: Ticket) -> bool {
+    let gen = unpack_gen(ticket.raw)
+    if gen == 0u32 { return false }
+    let idx = unpack_slot(ticket.raw).to_u64()
+    if idx >= t.slots.len() { return false }
+    let cur = t.slots[idx]
+    if cur.gen != gen { return false }
+    if !(cur.state is SlotState.InFlight { .. }) { return false }
+    t.slots[idx] = TicketSlot { gen, state: SlotState.Cancelling }
+    true
+}
+
+/// Records the terminal `outcome` for `ticket`.
+/// Only `FinishStatus.Accepted` queues the completion for `drain`; any other status means the
+/// caller retains responsibility for disposing `payload_id`.
+pub fn TicketTable.finish(mut t: TicketTable, ticket: Ticket, outcome: Outcome) -> FinishStatus {
+    let gen = unpack_gen(ticket.raw)
+    if gen == 0u32 { return FinishStatus.Stale }
+    let slot = unpack_slot(ticket.raw)
+    let idx = slot.to_u64()
+    if idx >= t.slots.len() { return FinishStatus.Stale }
+    let cur = t.slots[idx]
+    if cur.gen != gen { return FinishStatus.Stale }
+    match cur.state {
+        SlotState.Free => FinishStatus.Stale
+        SlotState.Completed { .. } => FinishStatus.Duplicate
+        SlotState.Cancelling => {
+            release_slot(mut t, slot)
+            FinishStatus.Cancelled
+        }
+        SlotState.InFlight { endpoint_raw } => {
+            if !endpoint_open_raw(t, endpoint_raw) {
+                release_slot(mut t, slot)
+                FinishStatus.Closed
+            } else {
+                t.slots[idx] = TicketSlot { gen, state: SlotState.Completed { endpoint_raw, outcome } }
+                let cap = t.ring.len()
+                let tail = (t.ring_head + t.ring_len) % cap
+                t.ring[tail] = slot
+                t.ring_len += 1u64
+                t.pending += 1u32
+                FinishStatus.Accepted
+            }
+        }
+    }
+}
+
+/// Drains up to `limit` completed entries in FIFO order, appending them to `out` and freeing their
+/// slots with bumped generations. Returns the number of entries appended.
+pub fn TicketTable.drain(mut t: TicketTable, mut out: Vec<Completed>, limit: u32) -> u32 {
+    if limit == 0u32 || t.pending == 0u32 { return 0u32 }
+    let cap = t.ring.len()
+    let count: u32 = 0u32
+    while count < limit && t.ring_len > 0u64 {
+        let slot = t.ring[t.ring_head]
+        t.ring_head = (t.ring_head + 1u64) % cap
+        t.ring_len -= 1u64
+        let idx = slot.to_u64()
+        let cur = t.slots[idx]
+        if cur.state is SlotState.Completed { endpoint_raw, outcome } {
+            out.push(Completed {
+                endpoint: Endpoint { raw: endpoint_raw },
+                ticket: Ticket { raw: pack_id(cur.gen, slot) },
+                outcome,
+            })
+            t.pending -= 1u32
+            release_slot(mut t, slot)
+            count += 1u32
+        }
+    }
+    count
+}
+
+/// Closes `ep`, marks its `InFlight` tickets `Cancelling` (awaiting producer `finish`), and
+/// flushes any already-`Completed` (undrained) tickets for `ep` into `dropped` so the caller can
+/// dispose their `payload_id`s. Returns the total count of affected tickets (`0` if `ep` was stale).
+pub fn TicketTable.close_endpoint(mut t: TicketTable, ep: Endpoint, mut dropped: Vec<Completed>) -> u32 {
+    if !endpoint_open_raw(t, ep.raw) { return 0u32 }
+    let ep_slot = unpack_slot(ep.raw)
+    let ep_idx = ep_slot.to_u64()
+    t.endpoints[ep_idx] = EndpointSlot { gen: next_gen(t.endpoints[ep_idx].gen), open: false }
+    t.free_endpoints.push(ep_slot)
+    t.open_endpoints -= 1u32
+
+    let affected: u32 = 0u32
+    // Drain the ready ring in FIFO order, preserving other endpoints and flushing `ep`.
+    let cap = t.ring.len()
+    let kept_len: u64 = 0u64
+    let old_len = t.ring_len
+    let write_pos = t.ring_head
+    for i in 0..old_len {
+        let pos = (t.ring_head + i) % cap
+        let slot = t.ring[pos]
+        let idx = slot.to_u64()
+        let cur = t.slots[idx]
+        if cur.state is SlotState.Completed { endpoint_raw, outcome } {
+            if endpoint_raw == ep.raw {
+                dropped.push(Completed {
+                    endpoint: ep,
+                    ticket: Ticket { raw: pack_id(cur.gen, slot) },
+                    outcome,
+                })
+                t.pending -= 1u32
+                release_slot(mut t, slot)
+                affected += 1u32
+            } else {
+                t.ring[(write_pos + kept_len) % cap] = slot
+                kept_len += 1u64
+            }
+        }
+    }
+    t.ring_len = kept_len
+
+    for slot in mut t.slots {
+        let cur = slot
+        if cur.state is SlotState.InFlight { endpoint_raw } && endpoint_raw == ep.raw {
+            slot = TicketSlot { gen: cur.gen, state: SlotState.Cancelling }
+            affected += 1u32
+        }
+    }
+    affected
+}
+
+/// Replaces `t` with a fresh empty table of the requested capacities.
+pub fn TicketTable.reset(mut t: TicketTable, max_endpoints: u32, max_tickets: u32) {
+    t = build_table(max_endpoints, max_tickets)
+}
+
+/// Injected inbox service for async host completion tickets.
+pub service Inbox {
+    fn open_endpoint() -> Option<Endpoint>
+    fn close_endpoint(ep: Endpoint, mut dropped: Vec<Completed>) -> u32
+    fn is_endpoint_open(ep: Endpoint) -> bool
+    fn reserve(ep: Endpoint) -> Result<Ticket, ReserveError>
+    fn cancel(ticket: Ticket) -> bool
+    fn finish(ticket: Ticket, outcome: Outcome) -> FinishStatus
+    fn drain(mut out: Vec<Completed>, limit: u32) -> u32
+    fn active_count() -> u32
+    fn pending_count() -> u32
+}
+
+/// Test-control companion service paired with `Inbox.Memory`.
+pub service MemoryInboxCtrl {
+    /// Resets the in-memory table with custom capacities for deterministic tests.
+    fn reset(max_endpoints: u32, max_tickets: u32)
+    fn capacity() -> u32
+    fn endpoint_count() -> u32
+}
+
+/// Pure, deterministic `Inbox` layer for unit tests (`TestTier.Pure`, zero `extern service`).
+pub layer Inbox.Memory: Inbox, MemoryInboxCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<TicketTable>> =
+        std.sync.Shared.new_mutex<TicketTable>(build_table(DEFAULT_MAX_ENDPOINTS, DEFAULT_MAX_TICKETS))
+
+    fn open_endpoint() -> Option<Endpoint> {
+        std.sync.Shared.with_mutex<TicketTable, Option<Endpoint>>(state, |mut t: TicketTable| t.open_endpoint())
+    }
+    fn close_endpoint(ep: Endpoint, mut dropped: Vec<Completed>) -> u32 {
+        std.sync.Shared.with_mutex<TicketTable, u32>(state, |mut t: TicketTable| t.close_endpoint(ep, mut dropped))
+    }
+    fn is_endpoint_open(ep: Endpoint) -> bool {
+        std.sync.Shared.with_mutex<TicketTable, bool>(state, |mut t: TicketTable| t.is_endpoint_open(ep))
+    }
+    fn reserve(ep: Endpoint) -> Result<Ticket, ReserveError> {
+        std.sync.Shared.with_mutex<TicketTable, Result<Ticket, ReserveError>>(state, |mut t: TicketTable| t.reserve(ep))
+    }
+    fn cancel(ticket: Ticket) -> bool {
+        std.sync.Shared.with_mutex<TicketTable, bool>(state, |mut t: TicketTable| t.cancel(ticket))
+    }
+    fn finish(ticket: Ticket, outcome: Outcome) -> FinishStatus {
+        std.sync.Shared.with_mutex<TicketTable, FinishStatus>(state, |mut t: TicketTable| t.finish(ticket, outcome))
+    }
+    fn drain(mut out: Vec<Completed>, limit: u32) -> u32 {
+        std.sync.Shared.with_mutex<TicketTable, u32>(state, |mut t: TicketTable| t.drain(mut out, limit))
+    }
+    fn active_count() -> u32 {
+        std.sync.Shared.with_mutex<TicketTable, u32>(state, |mut t: TicketTable| t.active_count())
+    }
+    fn pending_count() -> u32 {
+        std.sync.Shared.with_mutex<TicketTable, u32>(state, |mut t: TicketTable| t.pending_count())
+    }
+    fn reset(max_endpoints: u32, max_tickets: u32) {
+        std.sync.Shared.with_mutex<TicketTable, ()>(state, |mut t: TicketTable| t.reset(max_endpoints, max_tickets))
+    }
+    fn capacity() -> u32 {
+        std.sync.Shared.with_mutex<TicketTable, u32>(state, |mut t: TicketTable| t.capacity())
+    }
+    fn endpoint_count() -> u32 {
+        std.sync.Shared.with_mutex<TicketTable, u32>(state, |mut t: TicketTable| t.endpoint_count())
+    }
+}

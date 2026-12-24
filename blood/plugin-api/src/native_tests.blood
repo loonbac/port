@@ -1,0 +1,37 @@
+//! Tests ported from `crates/plugin-api/src/native.rs` (`mod tests`, 2 tests).
+
+namespace port.plugin_api.native_tests
+
+test "el_bloque_por_defecto_es_estable" {
+    provide { std.sys.Host } {
+        // The distributed file names the kernel family, so reading it pins it
+        // — with the same value — and writing it back changes nothing.
+        let once = port.plugin_api.native.font_from_config(
+            port.plugin_api.native.font_default_config(port.plugin_api.native.Font.default()),
+        )
+        assert once.family == .Some(port.plugin_api.native.DEFAULT_FAMILY)
+        let twice = port.plugin_api.native.font_from_config(
+            port.plugin_api.native.font_default_config(once),
+        )
+        assert once == twice
+        let policy = port.plugin_api.native.mouse_policy_from_config(
+            port.plugin_api.native.mouse_policy_default_config(
+                port.term_core.session_mouse.MousePolicy.default(),
+            ),
+        )
+        assert policy == port.term_core.session_mouse.MousePolicy.default()
+    }
+}
+
+test "los_colores_admiten_las_dos_formas" {
+    provide { std.sys.Host } {
+        assert port.plugin_api.native.parse_hex_color("#0a0b0c") == .Some(
+            port.term_core.frame.Rgb.new(10u8, 11u8, 12u8),
+        )
+        assert port.plugin_api.native.parse_hex_color("0A0B0C") == .Some(
+            port.term_core.frame.Rgb.new(10u8, 11u8, 12u8),
+        )
+        assert port.plugin_api.native.parse_hex_color("#0a0b") == .None
+        assert port.plugin_api.native.parse_hex_color("#zzzzzz") == .None
+    }
+}

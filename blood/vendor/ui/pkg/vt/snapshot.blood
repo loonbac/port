@@ -1,0 +1,934 @@
+/// Renderer-ready viewport snapshot with merged background, style, and hyperlink runs.
+namespace vt
+
+/// Coarse viewport dirty classification for incremental rendering.
+@derive(Copy, Eq, Hash, Show)
+pub enum DirtyState {
+    Clean,
+    Partial,
+    Full,
+}
+
+/// Visibility and viewport-relative location of the cursor in a rendered frame.
+@derive(Copy, Eq, Hash, Show)
+pub enum CursorSnapshot {
+    Hidden,
+    ScrolledAway,
+    Visible { row: u64, col: u64, shape: CursorShape, blink: bool },
+}
+
+/// Contiguous half-open `[start_col, end_col)` background color span on a row.
+@derive(Copy, Eq, Hash, Show)
+pub struct BgSpan {
+    pub start_col: u64,
+    pub end_col: u64,
+    pub color: Color,
+}
+
+/// Contiguous half-open `[start_col, end_col)` OSC 8 hyperlink span on a row.
+@derive(Eq, Show)
+pub struct LinkSpan {
+    pub start_col: u64,
+    pub end_col: u64,
+    pub id: str,
+    pub uri: str,
+}
+
+/// Contiguous half-open `[start_col, end_col)` styled text run (`pinned` when non-ASCII/wide/grapheme).
+@derive(Eq, Show)
+pub struct CellRun {
+    pub start_col: u64,
+    pub end_col: u64,
+    pub text: str,
+    pub style: Style,
+    pub pinned: bool,
+}
+
+/// Rendered representation of one visible viewport row.
+@derive(Eq, Show)
+pub struct RowSnapshot {
+    pub key: RowKey,
+    pub wrapped: bool,
+    pub line_size: LineSize,
+    pub dirty: bool,
+    /// Merged non-default background spans; `ATTR_REVERSE` cells with default foreground are
+    /// signaled via `CellRun.style` so renderers swap against theme foreground/background colors.
+    pub bg_spans: Vec<BgSpan>,
+    pub runs: Vec<CellRun>,
+    pub links: Vec<LinkSpan>,
+}
+
+/// Scrollbar geometry of the active screen at snapshot time.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScrollInfo {
+    pub scrollback_len: u64,
+    pub viewport_offset: u64,
+    pub viewport_rows: u64,
+}
+
+/// Reusable snapshot of the active viewport; pass back to `Terminal.snapshot_into` to skip clean rows.
+pub struct Snapshot {
+    pub size: GridSize,
+    pub generation: u64,
+    pub screen: ActiveScreen,
+    pub cursor: CursorSnapshot,
+    pub sync_output: bool,
+    pub dirty: DirtyState,
+    pub scroll: ScrollInfo,
+    pub rows: Vec<RowSnapshot>,
+    priv source_id: u64,
+}
+
+pub fn Snapshot.empty() -> Snapshot {
+    Snapshot {
+        size: GridSize { rows: 0u64, cols: 0u64 },
+        generation: 0u64,
+        screen: .Primary,
+        cursor: .Hidden,
+        sync_output: false,
+        dirty: .Full,
+        scroll: ScrollInfo { scrollback_len: 0u64, viewport_offset: 0u64, viewport_rows: 0u64 },
+        rows: Vec.new<RowSnapshot>(),
+        source_id: 0u64,
+    }
+}
+
+/// Populate `out` from `t`'s active viewport, reusing unchanged `RowSnapshot`s when `key` matches.
+pub fn build_snapshot_into(t: Terminal, mut out: Snapshot) {
+    let source_id: u64 = t.instance_id()
+    let generation: u64 = t.generation
+    let screen: ActiveScreen = t.modes.screen
+    let sync_output: bool = t.modes.sync_output
+    let cursor_visible: bool = t.modes.cursor_visible
+    match screen {
+        .Primary => sn_fill_screen(t.primary, source_id, generation, screen, sync_output, cursor_visible, mut out),
+        .Alternate => sn_fill_screen(t.alt, source_id, generation, screen, sync_output, cursor_visible, mut out),
+    }
+}
+
+priv fn sn_blank_row() -> RowSnapshot {
+    RowSnapshot {
+        key: RowKey.new(RowId.new(0u64), RowGen.new(0u32)),
+        wrapped: false,
+        line_size: .Single,
+        dirty: true,
+        bg_spans: Vec.new<BgSpan>(),
+        runs: Vec.new<CellRun>(),
+        links: Vec.new<LinkSpan>(),
+    }
+}
+
+priv fn sn_fill_screen(
+    s: Screen,
+    source_id: u64,
+    generation: u64,
+    screen: ActiveScreen,
+    sync_output: bool,
+    cursor_visible: bool,
+    mut out: Snapshot,
+) {
+    let old_size: GridSize = out.size
+    let old_screen: ActiveScreen = out.screen
+    let old_generation: u64 = out.generation
+    let old_cursor: CursorSnapshot = out.cursor
+    let old_scroll: ScrollInfo = out.scroll
+    let old_rows_len: u64 = out.rows.len()
+    let source_changed: bool = out.source_id != source_id
+    if source_changed {
+        for row in mut out.rows {
+            row.key = RowKey.new(RowId.new(0u64), RowGen.new(0u32))
+        }
+    }
+
+    let new_size: GridSize = GridSize { rows: s.rows, cols: s.cols }
+    let rows: u64 = s.rows
+    let same_layout: bool = !source_changed && old_size == new_size && old_screen == screen && old_rows_len == rows
+
+    let cursor: CursorSnapshot = if !s.cursor.visible || !cursor_visible {
+        .Hidden
+    } else if s.scroll_offset > 0u64 && s.cursor.row + s.scroll_offset >= s.rows {
+        .ScrolledAway
+    } else {
+        .Visible {
+            row: s.cursor.row + s.scroll_offset,
+            col: s.cursor.col,
+            shape: s.cursor.shape,
+            blink: s.cursor.blink,
+        }
+    }
+    let raw_sb: u64 = s.scrollback_len()
+    let sb_len: u64 = if screen is .Alternate { 0u64 } else { raw_sb }
+    let vp_offset: u64 = if screen is .Alternate { 0u64 } else { s.scroll_offset }
+    let scroll: ScrollInfo = ScrollInfo {
+        scrollback_len: sb_len,
+        viewport_offset: vp_offset,
+        viewport_rows: s.rows,
+    }
+    if same_layout
+        && old_generation == generation
+        && old_cursor == cursor
+        && old_scroll == scroll
+        && out.sync_output == sync_output
+        && (out.dirty is .Clean)
+    {
+        return
+    }
+    let vp_base: u64 = if s.scroll_offset >= raw_sb { 0u64 } else { raw_sb - s.scroll_offset }
+
+    while out.rows.len() < rows {
+        out.rows.push(sn_blank_row())
+    }
+    if out.rows.len() > rows {
+        out.rows.truncate(rows)
+    }
+
+    let cache: PageReadCache = cm_cache_new()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sbuf: [u8; 512] = [0u8; 512]
+    let r_b0: [u32; 128] = [0u32; 128]
+    let r_b1: [u32; 128] = [0u32; 128]
+    let r_ascii: [bool; 128] = [false; 128]
+    let rebuilt: u64 = 0u64
+    let row_idx: u64 = 0u64
+    let has_cold: bool = s.pages.cold_count > 0u64
+    for row in mut out.rows {
+        let abs_r: u64 = vp_base + row_idx
+        let loc: RowLoc = s.pages.locate(abs_r)
+        let pid: u64 = loc.page_id.to_u64()
+        let rip: u64 = loc.row_in_page.to_u64()
+        let is_cold: bool = has_cold && cm_cache_load(mut cache, s.pages, pid)
+        let meta: RowMeta = if is_cold { std.buf.get<RowMeta>(cache.page.meta, rip) } else { std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip) }
+        if same_layout && row.key == meta.key() {
+            row.wrapped = meta.is_wrapped(); row.line_size = meta.line_size(); row.dirty = false
+        } else {
+            if is_cold { sn_fill_row_page(cache.page, loc.cell_off, s.cols, meta, mut row, mut scratch, mut sbuf, mut r_b0, mut r_b1, mut r_ascii) }
+            else { sn_fill_row_page(s.pages.pages[pid], loc.cell_off, s.cols, meta, mut row, mut scratch, mut sbuf, mut r_b0, mut r_b1, mut r_ascii) }
+            rebuilt += 1u64
+        }
+        row_idx += 1u64
+    }
+
+    let size_changed: bool = old_size != new_size
+    let screen_changed: bool = old_screen != screen
+    let full: bool = source_changed || size_changed || screen_changed || old_rows_len == 0u64 || rebuilt == rows
+    let clean: bool = !full
+        && rebuilt == 0u64
+        && old_cursor == cursor
+        && old_scroll == scroll
+        && old_generation == generation
+    let dirty: DirtyState = if full { .Full } else if clean { .Clean } else { .Partial }
+
+    out.size = new_size
+    out.generation = generation
+    out.screen = screen
+    out.sync_output = sync_output
+    out.cursor = cursor
+    out.scroll = scroll
+    out.dirty = dirty
+    out.source_id = source_id
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sn_str_eq_bytes(s: str, seg: [u8]) -> bool {
+    let sb: [u8] = s
+    if sb.len() != seg.len() { return false }
+    if sb.len() == 0u64 { return true }
+    std.bytes.eq(sb, seg)
+}
+
+@cold
+priv fn sn_try_copy_ascii_long(cells: [u64], used_end: u64, mut scratch: std.bytes.Bytes) -> bool {
+    let i: u64 = 0u64
+    while i < used_end {
+        if (cells[i] & ~0xE000_007Fu64) != 0u64 { return false }
+        i += 1u64
+    }
+    scratch.clear()
+    sn_push_ascii(cells, 0u64, used_end, mut scratch)
+    true
+}
+
+priv fn sn_store_ascii_run(mut runs: Vec<CellRun>, end_col: u64, seg: [u8]) {
+    if runs.len() >= 1u64 {
+        if !sn_str_eq_bytes(runs[0u64].text, seg) {
+            runs[0u64].text = std.bytes.to_str_ascii(seg) ?? ""
+        }
+        runs[0u64].start_col = 0u64
+        runs[0u64].end_col = end_col
+        runs[0u64].style = Style.default()
+        runs[0u64].pinned = false
+        if runs.len() > 1u64 { runs.truncate(1u64) }
+    } else {
+        runs.push(CellRun {
+            start_col: 0u64,
+            end_col: end_col,
+            text: std.bytes.to_str_ascii(seg) ?? "",
+            style: Style.default(),
+            pinned: false,
+        })
+    }
+}
+
+priv fn sn_fill_row_page(
+    p: Page,
+    cell_off: u64,
+    cols: u64,
+    meta: RowMeta,
+    mut row: RowSnapshot,
+    mut scratch: std.bytes.Bytes,
+    mut sbuf: [u8; 512],
+    mut r_b0: [u32; 128],
+    mut r_b1: [u32; 128],
+    mut r_ascii: [bool; 128],
+) {
+    row.key = meta.key()
+    row.wrapped = meta.is_wrapped()
+    row.line_size = meta.line_size()
+    row.dirty = true
+    if row.bg_spans.len() > 0u64 { row.bg_spans.clear() }
+    if row.links.len() > 0u64 { row.links.clear() }
+    let lim: u64 = if meta.used_cols.to_u64() < cols { meta.used_cols.to_u64() } else { cols }
+    if lim == 0u64 {
+        if row.runs.len() > 0u64 { row.runs.clear() }
+        return
+    }
+    let styled: bool = (meta.flags & ROW_STYLED) != 0u16
+    let cells: [u64] = std.buf.slice<u64>(p.cells, cell_off, cell_off + lim)
+    let used_end: u64 = sn_row_used_end(p, cells, lim, styled)
+    if used_end == 0u64 {
+        if row.runs.len() > 0u64 { row.runs.clear() }
+        if (meta.flags & ROW_HAS_HYPERLINK) != 0u16 { sn_fill_links(p, cell_off, lim, mut row.links) }
+        return
+    }
+    if (meta.flags & (ROW_STYLED | ROW_HAS_WIDE | ROW_HAS_GRAPHEME | ROW_HAS_HYPERLINK)) == 0u16 {
+        if used_end <= 512u64 {
+            let i: u64 = 0u64
+            while i < used_end {
+                let raw: u64 = cells[i]
+                if (raw & ~0xE000_007Fu64) != 0u64 { break }
+                let cp: u64 = raw & 0x7Fu64
+                sbuf[i] = if cp == 0u64 { 32u8 } else { cp.to_u8() }
+                i += 1u64
+            }
+            if i == used_end {
+                sn_store_ascii_run(mut row.runs, used_end, sbuf[0u64..used_end])
+                return
+            }
+        } else if sn_try_copy_ascii_long(cells, used_end, mut scratch) {
+            sn_store_ascii_run(mut row.runs, used_end, scratch.view_of())
+            return
+        }
+    }
+    let new_runs: u64 = sn_fill_runs(p, cells, used_end, styled, mut row.runs, mut row.bg_spans, mut scratch, mut sbuf, mut r_b0, mut r_b1, mut r_ascii)
+    if row.runs.len() > new_runs { row.runs.truncate(new_runs) }
+    if (meta.flags & ROW_HAS_HYPERLINK) != 0u16 { sn_fill_links(p, cell_off, lim, mut row.links) }
+}
+
+/// Canonical non-aliasing style key from raw cell bits (`0` iff `Style.default()`).
+/// For `TAG_CODEPOINT`/`TAG_GRAPHEME` (bit 25 clear), `resolve_cell_style` depends only on
+/// `style_id` (bits 32..47); for `TAG_BG_PALETTE`/`TAG_BG_RGB` (bit 25 set), it ignores
+/// `style_id` and depends on tag + payload (bits 0..25).
+@inline(always)
+@overflow(wrap)
+priv fn sn_cell_sbits(raw: u64) -> u64 {
+    if (raw & 0x0200_0000u64) == 0u64 { raw & 0xFFFF_0000_0000u64 }
+    else { raw & 0x03FF_FFFFu64 }
+}
+
+/// Caller must ensure `sbits != 0u64`.
+@inline(always)
+@overflow(wrap)
+priv fn sn_resolve_cached(p: Page, raw: u64, c: Cell, sbits: u64, mut prev_sbits: u64, mut prev_st: Style) -> Style {
+    if sbits == prev_sbits {
+        prev_st
+    } else {
+        let resolved: Style = if (raw & 0x0200_0000u64) == 0u64 {
+            p.styles.get(c.style_id())
+        } else {
+            resolve_cell_style(c, Style.default())
+        }
+        prev_sbits = sbits
+        prev_st = resolved
+        resolved
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sn_bg_push(
+    mut spans: Vec<BgSpan>,
+    mut active: bool,
+    mut start: u64,
+    mut end: u64,
+    mut color: Color,
+    from: u64,
+    to: u64,
+    eff: Color,
+) {
+    if eff is .Default {
+        if active {
+            spans.push(BgSpan { start_col: start, end_col: end, color })
+            active = false
+        }
+    } else if active && color == eff && end == from {
+        end = to
+    } else {
+        if active {
+            spans.push(BgSpan { start_col: start, end_col: end, color })
+        }
+        active = true
+        start = from
+        end = to
+        color = eff
+    }
+}
+
+@overflow(wrap)
+priv fn sn_row_used_end(p: Page, cells: [u64], limit: u64, styled: bool) -> u64 {
+    let last: u64 = limit
+    while last > 0u64 {
+        let raw: u64 = cells[last - 1u64]
+        if raw != 0u64 {
+            if !styled {
+                if (raw & 0x031F_FFFFu64) != 0u64 { break }
+            } else {
+                let c: Cell = Cell.from_raw(raw)
+                if !c.is_empty() { break }
+                if (raw & 0xFFFF_0200_0000u64) != 0u64 {
+                    if (raw & 0x0200_0000u64) != 0u64 || !p.styles.get(c.style_id()).is_default() { break }
+                }
+            }
+        }
+        last -= 1u64
+    }
+    last
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sn_enc_utf8_at(cp: u32, mut buf: [u8; 512], at: u64) -> u64 {
+    if cp < 0x80u32 {
+        buf[at] = cp.to_u8()
+        1u64
+    } else if cp < 0x800u32 {
+        buf[at] = 0xC0u8 | (cp >> 6u32).to_u8()
+        buf[at + 1u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+        2u64
+    } else if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        buf[at] = 0xEFu8
+        buf[at + 1u64] = 0xBFu8
+        buf[at + 2u64] = 0xBDu8
+        3u64
+    } else if cp < 0x10000u32 {
+        buf[at] = 0xE0u8 | (cp >> 12u32).to_u8()
+        buf[at + 1u64] = 0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8()
+        buf[at + 2u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+        3u64
+    } else {
+        buf[at] = 0xF0u8 | (cp >> 18u32).to_u8()
+        buf[at + 1u64] = 0x80u8 | ((cp >> 12u32) & 0x3Fu32).to_u8()
+        buf[at + 2u64] = 0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8()
+        buf[at + 3u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+        4u64
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn sn_enc_utf8_bytes(cp: u32, mut out: std.bytes.Bytes) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte(0xC0u8 | (cp >> 6u32).to_u8())
+        out.push_byte(0x80u8 | (cp & 0x3Fu32).to_u8())
+    } else if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    } else if cp < 0x10000u32 {
+        out.push_byte(0xE0u8 | (cp >> 12u32).to_u8())
+        out.push_byte(0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8())
+        out.push_byte(0x80u8 | (cp & 0x3Fu32).to_u8())
+    } else {
+        out.push_byte(0xF0u8 | (cp >> 18u32).to_u8())
+        out.push_byte(0x80u8 | ((cp >> 12u32) & 0x3Fu32).to_u8())
+        out.push_byte(0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8())
+        out.push_byte(0x80u8 | (cp & 0x3Fu32).to_u8())
+    }
+}
+
+@cold
+priv fn sn_spill(xs: [u8], mut scratch: std.bytes.Bytes) {
+    scratch.clear()
+    scratch.push_bytes(xs)
+}
+
+@cold
+priv fn sn_push_space_spill(xs: [u8], mut spilled: bool, mut scratch: std.bytes.Bytes) {
+    if !spilled {
+        sn_spill(xs, mut scratch)
+        spilled = true
+    }
+    scratch.push_byte(32u8)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sn_push_space(mut sbuf: [u8; 512], mut slen: u64, mut spilled: bool, mut scratch: std.bytes.Bytes) {
+    if !spilled && slen < 512u64 {
+        sbuf[slen] = 32u8
+        slen += 1u64
+    } else {
+        sn_push_space_spill(sbuf[0u64..slen], mut spilled, mut scratch)
+    }
+}
+
+@cold
+priv fn sn_push_cp_spill(cp: u32, xs: [u8], mut spilled: bool, mut scratch: std.bytes.Bytes) {
+    if !spilled {
+        sn_spill(xs, mut scratch)
+        spilled = true
+    }
+    sn_enc_utf8_bytes(cp, mut scratch)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sn_push_cp(cp: u32, mut sbuf: [u8; 512], mut slen: u64, mut spilled: bool, mut scratch: std.bytes.Bytes) {
+    if !spilled && slen <= 508u64 {
+        slen += sn_enc_utf8_at(cp, mut sbuf, slen)
+    } else {
+        sn_push_cp_spill(cp, sbuf[0u64..slen], mut spilled, mut scratch)
+    }
+}
+
+priv fn sn_store_run(
+    mut runs: Vec<CellRun>,
+    idx: u64,
+    start_col: u64,
+    end_col: u64,
+    style: Style,
+    pinned: bool,
+) {
+    if idx < runs.len() {
+        runs[idx].start_col = start_col
+        runs[idx].end_col = end_col
+        runs[idx].style = style
+        runs[idx].pinned = pinned
+    } else {
+        runs.push(CellRun {
+            start_col: start_col,
+            end_col: end_col,
+            text: "",
+            style: style,
+            pinned: pinned,
+        })
+    }
+}
+
+@overflow(wrap)
+priv fn sn_commit_run_texts(
+    mut runs: Vec<CellRun>,
+    chunk_start: u64,
+    chunk_n: u64,
+    r_b0: [u32],
+    r_b1: [u32],
+    r_ascii: [bool],
+    buf: [u8],
+    chunk_all_ascii: bool,
+    old_runs_len: u64,
+) {
+    if chunk_all_ascii {
+        let k: u64 = 0u64
+        while k < chunk_n {
+            let ri: u64 = chunk_start + k
+            let b0: u64 = r_b0[k].to_u64()
+            let b1: u64 = r_b1[k].to_u64()
+            if b0 == b1 {
+                if ri < old_runs_len && runs[ri].text.len() > 0u64 {
+                    runs[ri].text = ""
+                }
+            } else {
+                let seg: [u8] = buf[b0..b1]
+                if !(ri < old_runs_len && sn_str_eq_bytes(runs[ri].text, seg)) {
+                    runs[ri].text = std.bytes.to_str_ascii(seg) ?? ""
+                }
+            }
+            k += 1u64
+        }
+    } else {
+        let k: u64 = 0u64
+        while k < chunk_n {
+            let ri: u64 = chunk_start + k
+            let b0: u64 = r_b0[k].to_u64()
+            let b1: u64 = r_b1[k].to_u64()
+            if b0 == b1 {
+                if ri < old_runs_len && runs[ri].text.len() > 0u64 {
+                    runs[ri].text = ""
+                }
+            } else {
+                let seg: [u8] = buf[b0..b1]
+                if !(ri < old_runs_len && sn_str_eq_bytes(runs[ri].text, seg)) {
+                    runs[ri].text = if r_ascii[k] {
+                        std.bytes.to_str_ascii(seg) ?? ""
+                    } else {
+                        std.bytes.to_str(seg) ?? ""
+                    }
+                }
+            }
+            k += 1u64
+        }
+    }
+}
+
+@cold
+priv fn sn_flush_spilled(
+    mut runs: Vec<CellRun>,
+    chunk_start: u64,
+    chunk_n: u64,
+    r_b0: [u32],
+    r_b1: [u32],
+    r_ascii: [bool],
+    mut scratch: std.bytes.Bytes,
+    chunk_all_ascii: bool,
+    old_runs_len: u64,
+) {
+    sn_commit_run_texts(mut runs, chunk_start, chunk_n, r_b0, r_b1, r_ascii, scratch.view_of(), chunk_all_ascii, old_runs_len)
+    scratch.clear()
+}
+
+@cold
+@overflow(wrap)
+priv fn sn_append_cell_text(
+    p: Page,
+    c: Cell,
+    mut sbuf: [u8; 512],
+    mut slen: u64,
+    mut spilled: bool,
+    mut run_ascii: bool,
+    mut scratch: std.bytes.Bytes,
+) {
+    let tag: u64 = c.tag_bits()
+    if tag == TAG_GRAPHEME {
+        run_ascii = false
+        let sc: [u32] = p.graphemes.get(c.grapheme_index())
+        let i: u64 = 0u64
+        while i < sc.len() {
+            sn_push_cp(sc[i], mut sbuf, mut slen, mut spilled, mut scratch)
+            i += 1u64
+        }
+    } else if tag == TAG_CODEPOINT {
+        let cp: u32 = c.codepoint()
+        if cp == 0u32 {
+            sn_push_space(mut sbuf, mut slen, mut spilled, mut scratch)
+        } else {
+            if cp >= 0x80u32 { run_ascii = false }
+            sn_push_cp(cp, mut sbuf, mut slen, mut spilled, mut scratch)
+        }
+    } else {
+        sn_push_space(mut sbuf, mut slen, mut spilled, mut scratch)
+    }
+}
+
+@cold
+priv fn sn_push_ascii(cells: [u64], start: u64, n: u64, mut out: std.bytes.Bytes) {
+    let _: u64 = out.write_spare(n, |mut w: std.bytes.SpareWriter| -> () {
+        let i: u64 = 0u64
+        while i < n {
+            let cp: u64 = cells[start + i] & 0x7Fu64
+            w.push(if cp == 0u64 { 32u8 } else { cp.to_u8() })
+            i += 1u64
+        }
+    })
+}
+
+@cold
+@overflow(wrap)
+priv fn sn_scan_ascii_spill(
+    cells: [u64],
+    start: u64,
+    used_end: u64,
+    a_mask: u64,
+    a_want: u64,
+    xs: [u8],
+    mut spilled: bool,
+    mut scratch: std.bytes.Bytes,
+) -> u64 {
+    if !spilled {
+        sn_spill(xs, mut scratch)
+        spilled = true
+    }
+    let scan: u64 = start + 1u64
+    while scan < used_end {
+        if (cells[scan] & a_mask) != a_want { break }
+        scan += 1u64
+    }
+    sn_push_ascii(cells, start, scan - start, mut scratch)
+    scan
+}
+
+@cold
+@overflow(wrap)
+priv fn sn_scan_utf8_spill(
+    cells: [u64],
+    col: u64,
+    start: u64,
+    used_end: u64,
+    u_mask: u64,
+    u_want: u64,
+    mut scratch: std.bytes.Bytes,
+) -> u64 {
+    let scan: u64 = start
+    while scan < used_end {
+        let r2: u64 = cells[scan]
+        if scan > col && ((r2 & u_mask) != u_want || (r2 & 0x001F_FF80u64) == 0u64) { break }
+        sn_enc_utf8_bytes((r2 & CELL_SCALAR_MASK).to_u32(), mut scratch)
+        scan += 1u64
+    }
+    scan
+}
+
+@overflow(wrap)
+priv fn sn_fill_runs(
+    p: Page,
+    cells: [u64],
+    used_end: u64,
+    styled: bool,
+    mut runs: Vec<CellRun>,
+    mut bg_spans: Vec<BgSpan>,
+    mut scratch: std.bytes.Bytes,
+    mut sbuf: [u8; 512],
+    mut r_b0: [u32; 128],
+    mut r_b1: [u32; 128],
+    mut r_ascii: [bool; 128],
+) -> u64 {
+    let old_runs_len: u64 = runs.len()
+    let out_idx: u64 = 0u64
+    let active: bool = false
+    let run_start: u64 = 0u64
+    let run_end: u64 = 0u64
+    let run_style: Style = Style.default()
+    let run_sbits: u64 = 0u64
+    let run_pinned: bool = false
+    let run_b0: u64 = 0u64
+    let run_ascii: bool = true
+    let slen: u64 = 0u64
+    let spilled: bool = false
+    let chunk_start: u64 = 0u64
+    let chunk_n: u64 = 0u64
+    let chunk_all_ascii: bool = true
+    let bg_active: bool = false
+    let bg_start: u64 = 0u64
+    let bg_end: u64 = 0u64
+    let bg_color: Color = .Default
+    let prev_sbits: u64 = 0u64
+    let prev_st: Style = Style.default()
+    let col: u64 = 0u64
+    while col < used_end {
+        let raw: u64 = cells[col]
+        let c: Cell = Cell.from_raw(raw)
+        let wb: u64 = c.width_bits()
+        if wb == WIDE_TAIL || wb == WIDE_HEAD {
+            if styled {
+                let wsbits: u64 = sn_cell_sbits(raw)
+                let eff: Color = if wsbits == 0u64 {
+                    .Default
+                } else {
+                    let wst: Style = sn_resolve_cached(p, raw, c, wsbits, mut prev_sbits, mut prev_st)
+                    if wst.has_attr(ATTR_REVERSE) { wst.fg() } else { wst.bg() }
+                }
+                if bg_active || !(eff is .Default) {
+                    sn_bg_push(mut bg_spans, mut bg_active, mut bg_start, mut bg_end, mut bg_color, col, col + 1u64, eff)
+                }
+            }
+            col += 1u64
+            continue
+        }
+        let sbits: u64 = if styled { sn_cell_sbits(raw) } else { 0u64 }
+        let st: Style = if sbits == 0u64 {
+            Style.default()
+        } else {
+            sn_resolve_cached(p, raw, c, sbits, mut prev_sbits, mut prev_st)
+        }
+        let tag: u64 = c.tag_bits()
+        let is_narrow_cp: bool = tag == TAG_CODEPOINT && wb == WIDE_NARROW
+        let ascii: bool = is_narrow_cp && (raw & 0x001F_FF80u64) == 0u64
+        let pinned: bool = if is_narrow_cp { !ascii } else { (tag == TAG_GRAPHEME) || (wb == WIDE_PRIMARY) }
+        if !(active && run_end == col && (sbits == run_sbits || run_style == st) && run_pinned == pinned) {
+            if active {
+                let cur_len: u64 = if spilled { scratch.len() } else { slen }
+                sn_store_run(mut runs, out_idx, run_start, run_end, run_style, run_pinned)
+                out_idx += 1u64
+                r_b0[chunk_n] = run_b0.to_u32()
+                r_b1[chunk_n] = cur_len.to_u32()
+                r_ascii[chunk_n] = run_ascii
+                if !run_ascii { chunk_all_ascii = false }
+                chunk_n += 1u64
+                if chunk_n == 128u64 {
+                    if spilled {
+                        sn_flush_spilled(mut runs, chunk_start, chunk_n, r_b0[0u64..chunk_n], r_b1[0u64..chunk_n], r_ascii[0u64..chunk_n], mut scratch, chunk_all_ascii, old_runs_len)
+                        spilled = false
+                    } else {
+                        sn_commit_run_texts(mut runs, chunk_start, chunk_n, r_b0[0u64..chunk_n], r_b1[0u64..chunk_n], r_ascii[0u64..chunk_n], sbuf[0u64..slen], chunk_all_ascii, old_runs_len)
+                    }
+                    chunk_start = out_idx
+                    chunk_n = 0u64
+                    slen = 0u64
+                    chunk_all_ascii = true
+                    run_b0 = 0u64
+                } else {
+                    run_b0 = cur_len
+                }
+            } else {
+                run_b0 = 0u64
+            }
+            active = true
+            run_start = col
+            run_style = st
+            run_sbits = sbits
+            run_pinned = pinned
+            run_ascii = true
+        }
+        let next_col: u64 = col + 1u64
+        if ascii {
+            let a_mask: u64 = if styled { 0xFFFF_0FFF_FF80u64 } else { 0x0FFF_FF80u64 }
+            let a_want: u64 = if styled { raw & 0xFFFF_0000_0000u64 } else { 0u64 }
+            let scan: u64 = col
+            if !spilled {
+                while scan < used_end {
+                    let r2: u64 = cells[scan]
+                    if scan > col && (r2 & a_mask) != a_want { break }
+                    if slen >= 512u64 { break }
+                    let b: u64 = r2 & 0x7Fu64
+                    sbuf[slen] = if b == 0u64 { 32u8 } else { b.to_u8() }
+                    slen += 1u64
+                    scan += 1u64
+                }
+            }
+            if scan < used_end && (scan == col || (cells[scan] & a_mask) == a_want) {
+                scan = sn_scan_ascii_spill(cells, scan, used_end, a_mask, a_want, sbuf[0u64..slen], mut spilled, mut scratch)
+            }
+            run_end = scan
+            next_col = scan
+        } else if is_narrow_cp {
+            run_ascii = false
+            let u_mask: u64 = if styled { 0xFFFF_0F00_0000u64 } else { 0x0F00_0000u64 }
+            let u_want: u64 = if styled { raw & 0xFFFF_0000_0000u64 } else { 0u64 }
+            let scan: u64 = col
+            if !spilled {
+                while scan < used_end {
+                    let r2: u64 = cells[scan]
+                    if scan > col && ((r2 & u_mask) != u_want || (r2 & 0x001F_FF80u64) == 0u64) { break }
+                    if slen > 508u64 {
+                        sn_spill(sbuf[0u64..slen], mut scratch)
+                        spilled = true
+                        break
+                    }
+                    slen += sn_enc_utf8_at((r2 & CELL_SCALAR_MASK).to_u32(), mut sbuf, slen)
+                    scan += 1u64
+                }
+            }
+            if spilled {
+                scan = sn_scan_utf8_spill(cells, col, scan, used_end, u_mask, u_want, mut scratch)
+            }
+            run_end = scan
+            next_col = scan
+        } else {
+            let span_cols: u64 = if wb == WIDE_PRIMARY { 2u64 } else { 1u64 }
+            sn_append_cell_text(p, c, mut sbuf, mut slen, mut spilled, mut run_ascii, mut scratch)
+            run_end = col + span_cols
+        }
+        if styled {
+            let eff: Color = if st.has_attr(ATTR_REVERSE) { st.fg() } else { st.bg() }
+            if bg_active || !(eff is .Default) {
+                sn_bg_push(mut bg_spans, mut bg_active, mut bg_start, mut bg_end, mut bg_color, col, next_col, eff)
+            }
+        }
+        col = next_col
+    }
+    if active {
+        let cur_len: u64 = if spilled { scratch.len() } else { slen }
+        sn_store_run(mut runs, out_idx, run_start, run_end, run_style, run_pinned)
+        out_idx += 1u64
+        r_b0[chunk_n] = run_b0.to_u32()
+        r_b1[chunk_n] = cur_len.to_u32()
+        r_ascii[chunk_n] = run_ascii
+        if !run_ascii { chunk_all_ascii = false }
+        chunk_n += 1u64
+    }
+    if chunk_n > 0u64 {
+        if spilled {
+            sn_flush_spilled(mut runs, chunk_start, chunk_n, r_b0[0u64..chunk_n], r_b1[0u64..chunk_n], r_ascii[0u64..chunk_n], mut scratch, chunk_all_ascii, old_runs_len)
+        } else {
+            sn_commit_run_texts(mut runs, chunk_start, chunk_n, r_b0[0u64..chunk_n], r_b1[0u64..chunk_n], r_ascii[0u64..chunk_n], sbuf[0u64..slen], chunk_all_ascii, old_runs_len)
+        }
+    }
+    if bg_active {
+        bg_spans.push(BgSpan { start_col: bg_start, end_col: bg_end, color: bg_color })
+    }
+    out_idx
+}
+
+@cold
+priv fn sn_fill_links(p: Page, cell_off: u64, cols: u64, mut spans: Vec<LinkSpan>) {
+    let active: bool = false
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    let active_lid: u16 = 0u16
+    let active_id: str = ""
+    let active_uri: str = ""
+    let col: u64 = 0u64
+    while col < cols {
+        let raw: u64 = std.buf.get<u64>(p.cells, cell_off + col)
+        let c: Cell = Cell.from_raw(raw)
+        let found: bool = false
+        if c.has_hyperlink() {
+            let off_u32: u32 = (cell_off + col).to_u32()
+            let lid: u16 = p.links.get_id_for_cell(off_u32)
+            if active && end == col && lid != 0u16 && lid == active_lid {
+                found = true
+                end = col + 1u64
+            } else {
+                let lid_u64: u64 = lid.to_u64()
+                if lid != 0u16
+                    && lid_u64 < p.links.links.len()
+                    && p.links.refcounts[lid_u64] != 0u32
+                {
+                    if p.links.links.get_view(lid_u64) is .Some(hl) {
+                        found = true
+                        if active && end == col && active_id == hl.id && active_uri == hl.uri {
+                            active_lid = lid
+                            end = col + 1u64
+                        } else {
+                            if active {
+                                let done_id: str = std.mem.replace(mut active_id, "")
+                                let done_uri: str = std.mem.replace(mut active_uri, "")
+                                spans.push(LinkSpan { start_col: start, end_col: end, id: done_id, uri: done_uri })
+                            }
+                            active = true
+                            active_lid = lid
+                            start = col
+                            end = col + 1u64
+                            active_id = hl.id.clone()
+                            active_uri = hl.uri.clone()
+                        }
+                    }
+                }
+            }
+        }
+        if !found && active {
+            let done_id: str = std.mem.replace(mut active_id, "")
+            let done_uri: str = std.mem.replace(mut active_uri, "")
+            spans.push(LinkSpan { start_col: start, end_col: end, id: done_id, uri: done_uri })
+            active = false
+            active_lid = 0u16
+        }
+        col += 1u64
+    }
+    if active {
+        let done_id: str = std.mem.replace(mut active_id, "")
+        let done_uri: str = std.mem.replace(mut active_uri, "")
+        spans.push(LinkSpan { start_col: start, end_col: end, id: done_id, uri: done_uri })
+    }
+}

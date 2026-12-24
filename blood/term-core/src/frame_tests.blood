@@ -1,0 +1,319 @@
+namespace port.term_core.frame_tests
+
+priv fn make_empty_grid(columns: u64, rows: u64) -> port.term_core.frame.GridSnapshot {
+    let cells: Vec<port.term_core.frame.GridCell> = []
+    for r in 0..rows {
+        for c in 0..columns {
+            cells.push(port.term_core.frame.GridCell {
+                line: r.to_i32(),
+                column: c,
+                text: " ",
+            })
+        }
+    }
+    port.term_core.frame.GridSnapshot {
+        rows: rows,
+        columns: columns,
+        cells: cells,
+    }
+}
+
+priv fn put_ascii(
+    mut grid: port.term_core.frame.GridSnapshot,
+    row: u64,
+    start_col: u64,
+    text: str,
+    fg: port.term_core.frame.Color,
+    bg: port.term_core.frame.Color,
+    flags: port.term_core.frame.CellFlags,
+) {
+    for i in 0..text.len() {
+        let col = start_col + i
+        let idx = row * grid.columns + col
+        let ch = ""
+        ch.push_byte(text.byte(i))
+        grid.cells[idx] = port.term_core.frame.GridCell {
+            line: row.to_i32(),
+            column: col,
+            text: ch,
+            fg: fg,
+            bg: bg,
+            flags: flags,
+        }
+    }
+}
+
+priv fn painted_runs(frame: port.term_core.frame.Frame, row: u64) -> Vec<port.term_core.frame.Run> {
+    let runs = frame.rows[row].runs
+    if frame.cursor_run is .Some(cr) {
+        if cr.row == row {
+            let out: Vec<port.term_core.frame.Run> = []
+            for i in 0..cr.run_index {
+                out.push(runs[i].clone())
+            }
+            return out
+        }
+    }
+    runs.clone()
+}
+
+test "plain_text_becomes_one_run" {
+    let grid = make_empty_grid(20, 3)
+    put_ascii(
+        mut grid,
+        0,
+        0,
+        "hola",
+        .Named(.Foreground),
+        .Named(.Background),
+        port.term_core.frame.CellFlags {},
+    )
+    grid.cursor.column = 4
+    let frame = port.term_core.frame.build(grid)
+    assert frame.columns == 20
+    assert frame.rows.len() == 3
+    let runs = painted_runs(frame, 0)
+    assert runs.len() == 1
+    assert runs[0].text == "hola"
+    assert runs[0].columns == 4
+}
+
+test "adjacent_cells_with_different_colors_split_into_runs" {
+    let grid = make_empty_grid(20, 2)
+    put_ascii(
+        mut grid,
+        0,
+        0,
+        "rojo",
+        .Named(.Red),
+        .Named(.Background),
+        port.term_core.frame.CellFlags {},
+    )
+    put_ascii(
+        mut grid,
+        0,
+        4,
+        "azul",
+        .Named(.Blue),
+        .Named(.Background),
+        port.term_core.frame.CellFlags {},
+    )
+    grid.cursor.column = 8
+    let frame = port.term_core.frame.build(grid)
+    let runs = painted_runs(frame, 0)
+    assert runs.len() == 2
+    assert runs[0].text == "rojo"
+    assert runs[1].text == "azul"
+    assert runs[0].style.fg != runs[1].style.fg
+    assert runs[0].style.fg == port.term_core.frame.Rgb.new(0xffu8, 0x7bu8, 0x72u8)
+    assert runs[1].style.fg == port.term_core.frame.Rgb.new(0x58u8, 0xa6u8, 0xffu8)
+}
+
+test "many_cells_of_one_style_stay_one_run" {
+    let grid = make_empty_grid(200, 2)
+    let filler = ""
+    for _ in 0..150 {
+        filler.push_byte('x')
+    }
+    put_ascii(
+        mut grid,
+        0,
+        0,
+        filler,
+        .Named(.Foreground),
+        .Named(.Background),
+        port.term_core.frame.CellFlags {},
+    )
+    grid.cursor.column = 150
+    let frame = port.term_core.frame.build(grid)
+    let runs = painted_runs(frame, 0)
+    assert runs.len() == 1
+    assert runs[0].columns == 150
+}
+
+test "wide_characters_occupy_two_columns" {
+    let grid = make_empty_grid(10, 2)
+    let wide = port.term_core.frame.CellFlags { wide_char: true }
+    let spacer = port.term_core.frame.CellFlags { wide_char_spacer: true }
+    grid.cells[0] = port.term_core.frame.GridCell { line: 0, column: 0, text: "日", flags: wide }
+    grid.cells[1] = port.term_core.frame.GridCell { line: 0, column: 1, text: " ", flags: spacer }
+    grid.cells[2] = port.term_core.frame.GridCell { line: 0, column: 2, text: "本", flags: wide }
+    grid.cells[3] = port.term_core.frame.GridCell { line: 0, column: 3, text: " ", flags: spacer }
+    grid.cursor.column = 4
+
+    let frame = port.term_core.frame.build(grid)
+    let runs = painted_runs(frame, 0)
+    assert runs.len() == 1
+    assert runs[0].columns == 4
+    assert runs[0].text == "日本"
+}
+
+test "cursor_reports_position_and_shape" {
+    let grid = make_empty_grid(20, 3)
+    put_ascii(mut grid, 0, 0, "ab", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    grid.cursor.column = 2
+
+    let frame = port.term_core.frame.build(grid)
+    let .Some(cursor) = frame.cursor else {
+        assert false
+        return
+    }
+    assert cursor.row == 0
+    assert cursor.column == 2
+    assert cursor.shape == .Block
+    assert cursor.visible
+}
+
+test "cursor_cell_is_delivered_as_its_own_run" {
+    let grid = make_empty_grid(20, 3)
+    put_ascii(mut grid, 0, 0, "ab", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    grid.cursor.column = 1
+
+    let frame = port.term_core.frame.build(grid)
+    let .Some(cursor) = frame.cursor else {
+        assert false
+        return
+    }
+    let .Some(cursor_run) = frame.cursor_run else {
+        assert false
+        return
+    }
+    assert cursor_run.row == cursor.row
+    let row = frame.rows[cursor_run.row]
+    let run = row.runs[cursor_run.run_index]
+    assert run.text == "b"
+    assert run.columns == 1
+    assert cursor.column == 1
+}
+
+test "cursor_on_blank_keeps_a_run_to_paint_the_block" {
+    let grid = make_empty_grid(20, 3)
+    put_ascii(mut grid, 0, 0, "ab", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    grid.cursor.column = 2
+
+    let frame = port.term_core.frame.build(grid)
+    let .Some(cursor_run) = frame.cursor_run else {
+        assert false
+        return
+    }
+    let row = frame.rows[cursor_run.row]
+    let run = row.runs[cursor_run.run_index]
+    assert cursor_run.run_index == row.runs.len() - 1
+    assert run.columns == 1
+    assert run.text == " "
+}
+
+test "cursor_moves_to_next_row_after_newline" {
+    let grid = make_empty_grid(20, 3)
+    put_ascii(mut grid, 0, 0, "linea1", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    grid.cursor.line = 1
+    grid.cursor.column = 0
+
+    let frame = port.term_core.frame.build(grid)
+    let .Some(cursor) = frame.cursor else {
+        assert false
+        return
+    }
+    assert cursor.row == 1
+    assert cursor.column == 0
+}
+
+test "reverse_video_swaps_foreground_and_background" {
+    let grid = make_empty_grid(20, 2)
+    put_ascii(
+        mut grid,
+        0,
+        0,
+        "X",
+        .Named(.Foreground),
+        .Named(.Background),
+        port.term_core.frame.CellFlags { inverse: true },
+    )
+    grid.cursor.column = 1
+
+    let frame = port.term_core.frame.build(grid)
+    let style = frame.rows[0].runs[0].style
+    assert style.fg == port.term_core.frame.RGB_DEFAULT_BG
+    assert style.bg == port.term_core.frame.RGB_DEFAULT_FG
+}
+
+test "attributes_are_reported" {
+    let grid = make_empty_grid(20, 2)
+    put_ascii(mut grid, 0, 0, "A", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags { bold: true })
+    put_ascii(mut grid, 0, 1, "B", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags { italic: true })
+    put_ascii(mut grid, 0, 2, "C", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags { underline: true })
+    grid.cursor.column = 3
+
+    let frame = port.term_core.frame.build(grid)
+    let runs = frame.rows[0].runs
+    assert runs[0].text == "A" && runs[0].style.bold
+    assert runs[1].text == "B" && runs[1].style.italic
+    assert runs[2].text == "C" && runs[2].style.underline
+}
+
+test "indexed_palette_follows_the_xterm_cube" {
+    assert port.term_core.frame.indexed_color(16u8) == port.term_core.frame.Rgb.new(0u8, 0u8, 0u8)
+    assert port.term_core.frame.indexed_color(196u8) == port.term_core.frame.Rgb.new(255u8, 0u8, 0u8)
+    assert port.term_core.frame.indexed_color(232u8) == port.term_core.frame.Rgb.new(8u8, 8u8, 8u8)
+}
+
+test "selection_marks_single_row_column_range" {
+    let grid = make_empty_grid(10, 3)
+    put_ascii(mut grid, 0, 0, "abcdef", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    put_ascii(mut grid, 1, 0, "ghijkl", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    put_ascii(mut grid, 2, 0, "mnopqr", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})
+    grid.selection = .Some(port.term_core.frame.GridSelection {
+        start_line: 0,
+        start_col: 1,
+        end_line: 0,
+        end_col: 3,
+    })
+
+    let frame = port.term_core.frame.build(grid)
+    assert frame.rows[0].selection == .Some(port.term_core.frame.SelectionSpan { start: 1, end: 3 })
+    assert frame.rows[1].selection == .None
+    assert frame.rows[2].selection == .None
+}
+
+test "selection_covers_first_middle_and_last_row" {
+    let grid = make_empty_grid(10, 3)
+    grid.selection = .Some(port.term_core.frame.GridSelection {
+        start_line: 0,
+        start_col: 2,
+        end_line: 2,
+        end_col: 4,
+    })
+
+    let frame = port.term_core.frame.build(grid)
+    assert frame.rows[0].selection == .Some(port.term_core.frame.SelectionSpan { start: 2, end: 9 })
+    assert frame.rows[1].selection == .Some(port.term_core.frame.SelectionSpan { start: 0, end: 9 })
+    assert frame.rows[2].selection == .Some(port.term_core.frame.SelectionSpan { start: 0, end: 4 })
+}
+
+test "selection_span_follows_viewport_scroll" {
+    let grid = make_empty_grid(10, 3)
+    // Viewport scrolled by 1: visible lines are -1, 0, 1 -> viewport rows 0, 1, 2
+    let cells: Vec<port.term_core.frame.GridCell> = []
+    for line in -1i32..2i32 {
+        for c in 0u64..10u64 {
+            cells.push(port.term_core.frame.GridCell {
+                line: line,
+                column: c,
+                text: " ",
+            })
+        }
+    }
+    grid.cells = cells
+    grid.display_offset = 1
+    grid.selection = .Some(port.term_core.frame.GridSelection {
+        start_line: 0,
+        start_col: 2,
+        end_line: 0,
+        end_col: 4,
+    })
+
+    let frame = port.term_core.frame.build(grid)
+    assert frame.display_offset == 1
+    assert frame.rows[0].selection == .None
+    assert frame.rows[1].selection == .Some(port.term_core.frame.SelectionSpan { start: 2, end: 4 })
+}

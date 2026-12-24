@@ -1,0 +1,7 @@
+Package {
+    name: "port_term_core"
+    ffi: Ffi {
+        symbols: ["tcgetpgrp", "readlink"]
+    }
+    deps: [Dep { name: "pty", allow_ffi: true }, Dep { name: "vt", caps: [.Env] }]
+}

@@ -1,0 +1,103 @@
+// C23 Android JNI text measurement, font metrics, and alpha rasterization backend.
+//
+// Targets Android API 28+ using `android.graphics.{Paint,Typeface,Rect,Bitmap,Canvas}`
+// over JNI (backed by Minikin/HarfBuzz/Skia). No `-ljnigraphics` link dependency is
+// required; rasterized bitmaps are allocated as `ARGB_8888` and read back in fixed
+// chunks via `Bitmap.getPixels` to extract tightly packed R8 alpha coverage.
+//
+// Threading, lifetime, and JNI exception contract:
+// - All operations on a `BloodAndroidText` handle are thread-safe (serialized by an
+//   internal mutex). Calling threads not yet attached to `vm` are attached for the
+//   duration of the call and detached before returning; already-attached threads stay
+//   attached.
+// - The `JavaVM` passed to `blood_android_text_create` must remain alive until
+//   `blood_android_text_destroy` returns, and callers must not race `destroy` with
+//   other calls on the same handle. `destroy` must only be called from an attached
+//   thread or while `vm` is attachable (`AttachCurrentThread` succeeds); if attach
+//   fails, cached JNI global references cannot be released while host memory is freed.
+// - Do not invoke `create`, `measure`, `font_metrics`, or `rasterize` with a pending
+//   JNI exception. If one is already pending on entry, those functions fail closed
+//   (`NULL`, `0.0f`, or `false`) without clearing the caller-owned exception. Any
+//   exception thrown by internal JNI calls is cleared before returning.
+// - `destroy` may be called with a pending JNI exception; it releases cached global
+//   references via `DeleteGlobalRef` and preserves the caller's exception.
+// - `face` matches the `ui` face slots in `pkg/ui/gpu/abi.blood`:
+//     0 = regular (400), 1 = medium (500), 2 = semibold (600), 3 = bold (700),
+//     4 = mono (400), 5 = light (300), 6 = tabular mono (400, OpenType `tnum`).
+//   Unknown face indices fall back to slot 0.
+#pragma once
+
+#include <jni.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "android_renderer.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct BloodAndroidText BloodAndroidText;
+
+typedef struct BloodAndroidTextBitmap {
+    uint32_t width;      // Physical pixel width.
+    uint32_t height;     // Physical pixel height.
+    int32_t offset_x;    // Horizontal bearing from pen origin x=0 to left edge (px; may be < 0).
+    int32_t baseline_y;  // Distance from top edge y=0 down to baseline (px; >= 0).
+    float advance_dp;    // Horizontal advance in logical dp.
+    uint8_t *alpha;      // Tightly packed `width * height` R8 coverage (0..255).
+} BloodAndroidTextBitmap;
+
+// Create a text backend bound to `vm` (API 28+). Caches class, method, field, and
+// default typeface references. Returns `NULL` on failure or pending JNI exception.
+BLOOD_ANDROID_EXPORT BloodAndroidText *blood_android_text_create(JavaVM *vm);
+
+// Release all cached JNI global references, synchronization state, and memory for `t`.
+// Must only be called while `vm` is attachable (or from an already-attached thread)
+// so global references can be deleted. Safe to call with `NULL`.
+BLOOD_ANDROID_EXPORT void blood_android_text_destroy(BloodAndroidText *t);
+
+// Measure UTF-8 `text` (`text_len` bytes, `1..1048576`) at logical `size_pt` (quantized
+// to 1/16 pt) and `face` slot, optionally requesting a UTF-8 `family` name (<= 4096
+// bytes, no embedded NUL; falls back to the built-in slot if unavailable or if Android
+// returns `Typeface.DEFAULT` for a name other than `sans-serif` / `roboto`). Returns advance
+// in logical dp, or `0.0f` on invalid input, error, or pending JNI exception.
+BLOOD_ANDROID_EXPORT float blood_android_text_measure(
+    BloodAndroidText *t,
+    const uint8_t *text,
+    uint64_t text_len,
+    float size_pt,
+    uint32_t face,
+    const uint8_t *family,
+    uint64_t family_len);
+
+// Query vertical font metrics for `size_pt` and `face` slot in logical dp:
+// `out[4]` receives `{ ascent, descent, leading, cap_height }`, all `>= 0` with
+// `ascent > 0`. Returns `false` on invalid input, error, or pending JNI exception.
+BLOOD_ANDROID_EXPORT bool blood_android_text_font_metrics(
+    BloodAndroidText *t,
+    float size_pt,
+    uint32_t face,
+    float out[4]);
+
+// Rasterize UTF-8 `text` at `size_pt * scale` physical pixels into `out` (zeroed on
+// entry). On success returns `true` and transfers ownership of `out->alpha` to the
+// caller until `blood_android_text_free_bitmap` is called.
+BLOOD_ANDROID_EXPORT bool blood_android_text_rasterize(
+    BloodAndroidText *t,
+    const uint8_t *text,
+    uint64_t text_len,
+    float size_pt,
+    uint32_t face,
+    const uint8_t *family,
+    uint64_t family_len,
+    float scale,
+    BloodAndroidTextBitmap *out);
+
+// Free `bmp->alpha` and zero `*bmp`. Safe to call with `NULL` or an empty bitmap.
+BLOOD_ANDROID_EXPORT void blood_android_text_free_bitmap(BloodAndroidTextBitmap *bmp);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,376 @@
+//! Registry wiring for the PORT window: the plugin composition Rust performs
+//! in `crates/port-app/src/main.rs` + `app/bootstrap.rs`, closed over the
+//! in-process plugin set this slice can express.
+//!
+//! Composition (Rust parity): create the registry, load-or-create
+//! `~/.config/port/config.md` (applies the native font/mouse sections),
+//! start every installed+enabled external plugin (process + handshake +
+//! config block), hand the live declarations to the registry
+//! (`set_externals`), and apply the effective appearance/mouse policy to the
+//! window and the session. The view keeps consulting a single object (the
+//! registry) for opacity, background, font and policy, and routes keys and
+//! the close decision through the same hooks the Rust app does.
+//!
+//! # Adaptations from Rust
+//!
+//! - Blood has no trait objects, so the composition point closes the plugin
+//!   set: `UiPlugin`/`UiService`. The window ships NO in-process plugins
+//!   yet — Rust registers `HerdrPlugin` (draws with GPUI) and
+//!   `SmoothCursorPlugin` (overlay hook; pkg/ui has no per-cell overlay
+//!   canvas in this slice), so the window runs with externals only until
+//!   the hot-plugin slice (T9) lands.
+//! - The registry and the live `Vec<ExternalPlugin>` (linear) live in
+//!   `std.hot` box handles owned by `AppState`, the same pattern as the
+//!   `SessionManager` box; every accessor takes/puts around the call.
+//! - A plugin that fails to start is logged (`plugin no cargado: ...`) and
+//!   skipped, like Rust's start-up loop.
+//! - Rust's menu info list (installed-but-disabled plugins listed so the
+//!   menu can switch them on) is deferred with the menu slice; only running
+//!   externals are reported here.
+//! - The close prompt dialog (Rust `ClosePromptState` +
+//!   `on_window_should_close`) is not rendered in pkg/ui yet: a `Confirm`
+//!   decision blocks the close and logs, the same way Rust's prompt blocks
+//!   it; a future slice renders the dialog.
+//! - A font-size change picked up on reload applies to the drawing metrics
+//!   immediately; the PTY grid reflows at the next resize (Rust resizes the
+//!   grid through the view; the minimal wire defers it).
+
+namespace port.ui.registry_wire
+
+/// Service type closing the in-process set of the window. No plugin
+/// publishes a service yet, so the directory stays empty (the stub is never
+/// registered).
+pub struct UiService {}
+
+impl port.plugin_api.services.Service for UiService {
+    fn id(p: UiService) -> str {
+        "port-ui"
+    }
+    fn name(p: UiService) -> str {
+        "PORT UI"
+    }
+    fn actions(p: UiService) -> Vec<str> {
+        []
+    }
+    fn invoke(p: UiService, action: str, args: Vec<port.plugin_api.services.Arg>) -> Option<Result<port.plugin_api.services.Ret, port.plugin_api.services.ServiceError>> {
+        let _ = action
+        let _ = args
+        .None
+    }
+}
+
+/// In-process plugin set of the window, closed and empty for now (see the
+/// file header). The trait's `id`/`name` are the only required methods;
+/// every hook keeps the passthrough default, so an empty registry behaves
+/// exactly like the pre-plugin window.
+pub struct UiPlugin {}
+
+impl port.plugin_api.hooks.Plugin<UiService> for UiPlugin {
+    fn id(p: UiPlugin) -> str {
+        "port-ui"
+    }
+    fn name(p: UiPlugin) -> str {
+        "PORT UI"
+    }
+}
+
+/// Creates the empty registry with the window's closed plugin/service set.
+pub fn new_registry() -> port.plugin_api.registry.PluginRegistry<UiPlugin, UiService> {
+    port.plugin_api.registry.PluginRegistry.new()
+}
+
+/// Appearance the window applies, resolved from the registry (in-process
+/// hooks + live externals + the file's native sections) at load and after
+/// every reload that changed the file.
+pub struct AppliedAppearance {
+    pub opacity: f32
+    pub background: port.term_core.frame.Rgb
+    pub font_family: str
+    pub font_size: f32
+    pub font_fallbacks: Vec<str>
+}
+
+/// Clamps a hook- or external-reported opacity to 0.0..=1.0. The registry
+/// already clamps; re-pinned at the application boundary so the window can
+/// never see an out-of-range value.
+pub fn clamp_opacity(opacity: f32) -> f32 {
+    if opacity < 0.0 {
+        0.0
+    } else if opacity > 1.0 {
+        1.0
+    } else {
+        opacity
+    }
+}
+
+/// Draw face for the configured family: `ui.FACE_USER` when the family
+/// registered (`Window.font` refuses the system slots), else the system
+/// mono face the window falls back to.
+pub fn family_face(bound: bool) -> u8 {
+    if bound {
+        ui.FACE_USER
+    } else {
+        ui.FACE_MONO
+    }
+}
+
+/// Assembles the appearance the window applies from the registry's
+/// effective values: clamped opacity, tinted background, resolved family,
+/// size and fallbacks. Pure seam between the registry composition and the
+/// draw parameters.
+pub fn apply_appearance(
+    effective_bg: port.term_core.frame.Rgb,
+    opacity: f32,
+    family: str,
+    size: f32,
+    move fallbacks: Vec<str>,
+) -> AppliedAppearance {
+    AppliedAppearance {
+        opacity: clamp_opacity(opacity),
+        background: effective_bg,
+        font_family: family.clone(),
+        font_size: size,
+        font_fallbacks: fallbacks,
+    }
+}
+
+/// The metrics the window draws with and maps pointers through, derived
+/// from the effective font size so the two can never disagree.
+pub fn applied_metrics(font_size: f32) -> port.app.metrics.Metrics {
+    port.app.metrics.Metrics.new(font_size, port.ui.term_view.PAD_PT)
+}
+
+/// First configured fallback to bind to the Nerd-fallback slot 255, if any.
+pub fn fallback_to_bind(move fallbacks: Vec<str>) -> Option<str> {
+    if fallbacks.len() == 0u64 {
+        return .None
+    }
+    .Some(fallbacks[0].clone())
+}
+
+/// Rust `bootstrap::load_config`: reads —or creates— the central config and
+/// applies the native sections (`load_or_create_default_config` walks
+/// `load_configs`, which resolves `font`/`selection` into
+/// `native_font`/`native_mouse_policy`). On any failure the default path is
+/// used, as Rust's `unwrap_or_else(|_| ConfigFile::default_path())`.
+pub fn load_config(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let loaded: Option<str> = try {
+        .Some(port.plugin_api.registry.PluginRegistry.load_or_create_default_config(mut r)?)
+    } catch {
+        _ => .None,
+    }
+    match loaded {
+        .Some(path) => path,
+        .None => port.plugin_api.config.ConfigFile.default_path(),
+    }
+}
+
+/// Rust `read_external_configs`: the file's plugin blocks, or an empty map
+/// when it cannot be read.
+pub fn read_external_configs(path: str) -> Map<str, port.plugin_api.config.PluginConfig> needs { std.sys.Fs } {
+    let content: Option<str> = try { std.sys.Fs.read_text(path)? }
+    match content {
+        .Some(text) => port.plugin_api.config.ConfigFile.parse(text),
+        .None => Map.new(),
+    }
+}
+
+/// The effective appearance of the registry: the single object the view
+/// consults, composed from the in-process hooks, the live externals and the
+/// native sections.
+pub fn appearance_of(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>) -> AppliedAppearance needs { std.sys.Clock, std.sys.Stdio } {
+    let base = port.term_core.frame.Style.plain()
+    let bg = port.plugin_api.registry_hooks.PluginRegistry.effective_background(mut r, base.bg)
+    let opacity = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut r)
+    let family = port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut r, port.plugin_api.native.DEFAULT_FAMILY.clone())
+    let size = port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut r, port.ui.term_view.FONT_SIZE_PT)
+    let fallbacks = port.plugin_api.registry_hooks.PluginRegistry.effective_font_fallbacks(mut r)
+    apply_appearance(bg, opacity, family, size, fallbacks)
+}
+
+/// The composed mouse policy (first plugin with a mouse hook wins, else the
+/// file's native section), read through the registry box.
+pub fn mouse_policy_of(registry: u64) -> port.term_core.session_mouse.MousePolicy needs { std.sys.Clock, std.sys.Stdio } {
+    let r = std.hot.box_take<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry)
+    let policy = port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut r)
+    std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
+    policy
+}
+
+/// Applies an already-composed policy to the boxed session manager (Rust
+/// `apply_mouse_policy`): the manager stores it as the policy in force and
+/// applies it to the sessions created from now on.
+pub fn apply_mouse_policy_to_session(session: u64, policy: port.term_core.session_mouse.MousePolicy) needs { pty.PtySys, std.os.Libc } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    mgr.set_mouse_policy(policy)
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+}
+
+/// Rust `bootstrap::start_external_plugins`: starts every installed+enabled
+/// external (process + handshake, then its config block), registers the
+/// live declarations in the registry, and returns the box handle of every
+/// live process for the window's lifetime (one box per process: a
+/// `Vec<ExternalPlugin>` cannot be drained — `for` borrows the elements and
+/// a failed removal leaves the linear value unconsumed). A plugin that
+/// fails to start is logged and skipped (Rust parity: the rest start
+/// anyway).
+pub fn start_externals(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>, configs: Map<str, port.plugin_api.config.PluginConfig>) -> Vec<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let manifests = port.plugin_api.host.enabled_manifests(port.plugin_api.host.installed(), configs)
+    let handles: Vec<u64> = []
+    let declarations: Vec<port.plugin_api.host_process.ExternalDeclaration> = []
+    for m in manifests {
+        let started: Result<port.plugin_api.host_process.ExternalPlugin, port.plugin_api.host.PluginError> = try {
+            .Ok(port.plugin_api.host_process.ExternalPlugin.start(m.clone())?)
+        } catch {
+            err => .Err(err),
+        }
+        match started {
+            .Ok(plugin) => {
+                let configured = port.plugin_api.host_process.ExternalPlugin.configure_from_config(plugin, configs)
+                let decl = port.plugin_api.host_process.ExternalPlugin.declaration(configured)
+                match std.hot.try_box_new<port.plugin_api.host_process.ExternalPlugin>(move configured) {
+                    .Ok(handle) => {
+                        handles.push(handle)
+                        declarations.push(decl)
+                    }
+                    .Err(back) => {
+                        port.plugin_api.host_process.ExternalPlugin.abort(back)
+                        std.sys.Stdio.eprintln("plugin no cargado: no se pudo reservar estado para el proceso")
+                    }
+                }
+            }
+            .Err(err) => {
+                let line = "plugin no cargado: "
+                line.push(port.plugin_api.host.PluginError.message(err))
+                std.sys.Stdio.eprintln(line)
+            }
+        }
+    }
+    // El registro compone la apariencia de ambas fuentes, así que recibe la
+    // lista de declaraciones vivas antes de que la ventana lea la primera.
+    port.plugin_api.registry.PluginRegistry.set_externals(mut r, declarations)
+    handles
+}
+
+/// Shuts every live external down at window exit (Rust's `Arc` drop →
+/// `Shutdown`) and releases each box.
+pub fn shutdown_externals(move handles: Vec<u64>) needs { std.sys.Process } {
+    for h in handles {
+        let p = std.hot.box_into_inner<port.plugin_api.host_process.ExternalPlugin>(h)
+        port.plugin_api.host_process.ExternalPlugin.shutdown(p)
+    }
+}
+
+/// Rust `app/input.rs`, plugin half: dispatch the key through the input
+/// hooks first; a plugin that consumes it keeps it from the PTY. Otherwise
+/// the externals' declared bindings are resolved locally (no pipe is
+/// touched unless a combination matches) and the owning plugin's action is
+/// invoked over the pipe. Returns true when the key was consumed.
+pub fn route_key(registry: u64, move externals: Vec<u64>, move key: port.term_core.input.Key) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let r = std.hot.box_take<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry)
+    let action = port.plugin_api.registry_hooks.PluginRegistry.dispatch_key(mut r, key.clone())
+    if action == port.plugin_api.hooks.KeyAction.Consume {
+        std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
+        return true
+    }
+    let hit = port.plugin_api.host_process.resolve_action(r.externals.clone(), key.key.clone(), key.ctrl, key.alt, key.shift)
+    std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
+    match hit {
+        .Some((plugin_id, action)) => {
+            invoke_external(externals, plugin_id, action)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Invokes one live external plugin's action. The process keeps running; a
+/// plugin that answers nothing in time degrades to no-op.
+pub fn invoke_external(move handles: Vec<u64>, plugin_id: str, move action: str) needs { std.sys.Process, std.sys.Clock } {
+    for h in handles {
+        let p = std.hot.box_take<port.plugin_api.host_process.ExternalPlugin>(h)
+        let manifest = port.plugin_api.host_process.ExternalPlugin.manifest_of(p)
+        if manifest.id == plugin_id {
+            let _ = port.plugin_api.host_process.ExternalPlugin.invoke(mut p, action.clone())
+            std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move p)
+            break
+        }
+        std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move p)
+    }
+}
+
+/// Rust `on_window_should_close`: one plugin asking to confirm blocks the
+/// close; with nobody asking, the plugins are told the close was accepted.
+/// The dialog itself is not rendered in pkg/ui yet, so a `Confirm` blocks
+/// and logs. Returns true when the window may close.
+pub fn close_window(registry: u64) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let r = std.hot.box_take<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry)
+    let decision = port.plugin_api.registry_hooks.PluginRegistry.close_decision(mut r)
+    if decision == port.plugin_api.hooks.CloseDecision.Confirm {
+        std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
+        std.sys.Stdio.eprintln("port: un plugin pidió confirmar el cierre; el diálogo aún no se dibuja en pkg/ui")
+        return false
+    }
+    let _ = port.plugin_api.registry_hooks.PluginRegistry.on_close_confirmed(mut r)
+    std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
+    true
+}
+
+/// What one config reload hands the window: the fresh appearance snapshot
+/// and the re-read plugin blocks (the hot dylib tier re-gates on them).
+pub struct Reloaded {
+    pub appearance: AppliedAppearance
+    pub configs: Map<str, port.plugin_api.config.PluginConfig>
+}
+
+/// Rust `spawn_config_watcher`'s per-tick half: reload the config when the
+/// file changed on disk (an lstat when nothing changed); when it did,
+/// recompute the appearance snapshot and re-apply the policy in force to
+/// the sessions. The fresh appearance and config blocks travel back so the
+/// window applies them.
+pub fn reload_tick(registry: u64, session: u64) -> Option<Reloaded> needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let r = std.hot.box_take<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry)
+    let reloaded: bool = try {
+        port.plugin_api.registry.PluginRegistry.reload_if_modified(mut r)?
+    } catch {
+        _ => false,
+    }
+    if !reloaded {
+        std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
+        return .None
+    }
+    let ap = appearance_of(mut r)
+    let policy = port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut r)
+    let configs = r.last_configs.clone()
+    std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
+    apply_mouse_policy_to_session(session, policy)
+    .Some(Reloaded { appearance: ap, configs })
+}
+
+/// Everything the window needs from the plugin side, loaded once at start
+/// (Rust `run_terminal`'s plugin half, in the same order).
+pub struct Loaded {
+    pub registry: u64
+    pub externals: Vec<u64>
+    pub appearance: AppliedAppearance
+    /// The file's plugin blocks, as loaded: the hot dylib tier gates on the
+    /// same `enabled` blocks (see `port.ui.hot_plugins`).
+    pub configs: Map<str, port.plugin_api.config.PluginConfig>
+}
+
+pub fn load() -> Option<Loaded> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let registry = new_registry()
+    // La configuración se carga ANTES de arrancar externos: el `enabled`
+    // persistido decide quién arranca.
+    let config_path = load_config(mut registry)
+    let configs = read_external_configs(config_path)
+    let externals = start_externals(mut registry, configs)
+    let appearance = appearance_of(mut registry)
+    match std.hot.try_box_new<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(move registry) {
+        .Ok(handle) => .Some(Loaded { registry: handle, externals, appearance, configs }),
+        .Err(_) => {
+            shutdown_externals(externals)
+            .None
+        }
+    }
+}

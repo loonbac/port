@@ -1,0 +1,111 @@
+//! PORT application entry point (Blood port, T6 UI slice).
+//!
+//! Rust reference: `crates/port-app/src/main.rs` + `view/*` + `app/*`.
+//! This slice wires the CLI and a minimal headless terminal loop that pumps a
+//! SessionManager and prints a frame snapshot.
+//!
+//! Gaps vs the Rust/GPUI app (deferred / not expressible in this slice):
+//! - No pkg/ui window: ui.terminal depends on `pty`, which conflicts with the
+//!   vendored workspace `pty` member (L7). Adding ui/ui.app to this package
+//!   also broke native test linking for app tests. A pkg/ui window entry needs
+//!   the pty dependency conflict resolved (rename vendor or upstream manifest fix).
+//! - No GPUI canvas paint_frame, no image blit, no Wayland IME.
+//! - Menu rendering/execution is pure-logic only (`port.app.menu`).
+//! - Plugin registry hooks not wired into a UI loop.
+//! - Close-confirmation dialog is state-only (`port.app.close_prompt`).
+
+namespace port.app.main
+
+priv const FONT_SIZE_PT: f32 = 13.0
+priv const PAD_PT: f32 = 10.0
+priv const INITIAL_W: f32 = 960.0
+priv const INITIAL_H: f32 = 620.0
+
+priv fn default_cfg() -> port.term_core.pty.PtyConfig {
+    let env: Vec<(str, str)> = []
+    port.term_core.pty.PtyConfig {
+        command: "/bin/sh",
+        args: [],
+        cwd: .None,
+        env: env,
+    }
+}
+
+priv fn grid_for(width: f32, height: f32) -> port.term_core.session.GridSize {
+    let m = port.app.metrics.Metrics.new(FONT_SIZE_PT, PAD_PT)
+    m.grid_for(width, height)
+}
+
+priv fn frame_to_text(frame: port.term_core.frame.Frame) -> str {
+    let out = std.text.with_capacity(frame.rows.len() * (frame.columns + 1))
+    let r: u64 = 0
+    while r < frame.rows.len() {
+        if r > 0 {
+            std.text.push(mut out, "\n")
+        }
+        let rw = frame.rows[r]
+        let k: u64 = 0
+        while k < rw.runs.len() {
+            let rn = rw.runs[k]
+            std.text.push(mut out, rn.text)
+            k += 1
+        }
+        r += 1
+    }
+    out
+}
+
+priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys, std.sys.Host, std.sys.Stdio } {
+    let cfg = default_cfg()
+    let grid = grid_for(INITIAL_W, INITIAL_H)
+    let mgr = try {
+        port.term_core.session.SessionManager.new(cfg, grid)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("port: could not start shell session")
+            return 1u8
+        },
+    }
+    // Give the shell a moment to produce a prompt, then print a snapshot.
+    let i: u64 = 0
+    while i < 20 {
+        let _ = mgr.pump()
+        std.time.sleep(std.time.millis(25))
+        i += 1
+    }
+    let frame = mgr.frame()
+    let text = frame_to_text(frame)
+    let line = std.text.concat(text, "\n")
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { _ => false }
+    mgr.close_all()
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Host } {
+    provide { std.Unsafe } {
+        provide { pty.PtySys } {
+            main_inner()
+        }
+    }
+}
+
+priv fn main_inner() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host } {
+    let args = std.os.args()
+    let cmd = port.app.cli.parse(args)
+    if cmd is .Help {
+        let line = std.text.concat(port.app.cli.HELP, "\n")
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { _ => false }
+        return 0u8
+    }
+    if cmd is .Version {
+        let line = std.text.concat(port.app.cli.version(), "\n")
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { _ => false }
+        return 0u8
+    }
+    if cmd is .Plugin { cmd: pcmd } {
+        let code = port.app.cli.run(pcmd)
+        if code == 0 { return 0u8 }
+        return 1u8
+    }
+    run_terminal()
+}

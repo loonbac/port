@@ -1,0 +1,50 @@
+//! Selection model for terminal sessions.
+//!
+//! Translates viewport cells into absolute grid buffer coordinates (`cell_to_abs_point`)
+//! and exposes pure selection helpers without requiring a PTY.
+
+namespace port.term_core.session_selection
+
+/// 1-based cell coordinate under the pointer, clamped to at least (1, 1)
+/// so SGR mouse reporting and viewport clamping stay valid.
+@derive(Eq, Copy)
+pub struct CellPos {
+    pub column: u16
+    pub row: u16
+}
+
+priv fn clamp_coord(v: i32) -> u16 {
+    if v <= 1 {
+        1u16
+    } else if v > 65535 {
+        65535u16
+    } else {
+        v.to_u16()
+    }
+}
+
+pub fn CellPos.new(column: i32, row: i32) -> CellPos {
+    CellPos {
+        column: clamp_coord(column),
+        row: clamp_coord(row),
+    }
+}
+
+/// Convert a 1-based viewport cell position into an absolute `vt.AbsPoint`
+/// given `display_offset`, `columns`, `rows`, and `scrollback_len`.
+pub fn cell_to_abs_point(
+    display_offset: u64,
+    columns: u64,
+    rows: u64,
+    scrollback_len: u64,
+    cell: CellPos,
+) -> vt.AbsPoint {
+    let max_col = if columns == 0 { 0u64 } else { columns - 1 }
+    let max_row = if rows == 0 { 0u64 } else { rows - 1 }
+    let col = if cell.column.to_u64() > 0 { cell.column.to_u64() - 1 } else { 0u64 }
+    let row = if cell.row.to_u64() > 0 { cell.row.to_u64() - 1 } else { 0u64 }
+    let clamped_col = if col > max_col { max_col } else { col }
+    let clamped_row = if row > max_row { max_row } else { row }
+    let base_row = scrollback_len.saturating_sub(display_offset)
+    vt.AbsPoint.new(base_row + clamped_row, clamped_col)
+}

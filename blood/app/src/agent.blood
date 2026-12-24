@@ -1,0 +1,554 @@
+//! Detection and arbitration of per-session agent state.
+//!
+//! This module implements the pure, I/O-free logic that computes the agent
+//! state (`Unknown`, `Idle`, `Working`, `Blocked`) and the `seen` flag for
+//! each active PORT session, following herdr's model. Ported from
+//! `crates/port-app/src/agent.rs`.
+//!
+//! # Adaptation from Rust
+//!
+//! Rust measures time with `Instant`; Blood has no monotonic instant type in
+//! this port, so times are `u64` nanoseconds (the `std.sys.Clock.now()`
+//! unit) passed in by the caller — the functions stay pure and the tests
+//! pass explicit times. `decide` takes the manifest registry as a parameter
+//! (Rust read a global); the tracker owns one built at construction. The
+//! `BTreeMap` of sessions is a Vec scan (lookups are by id and the change
+//! order follows the input signals, never the map order). Rust mutated the
+//! session entry in place through `get_mut`; the entry is copied, mutated
+//! and written back on every tick (the anti-flicker counters advance even
+//! when no change is emitted).
+
+namespace port.app.agent
+
+/// Time window after the last PTY output during which a known agent without
+/// OSC is still considered actively running (`Working`), in nanoseconds.
+pub const WORKING_WINDOW_NS: u64 = 1_000_000_000
+
+/// Minimum interval between manifest evaluations when the output sequence
+/// (`output_seq`) changed, in nanoseconds.
+pub const MANIFEST_MIN_INTERVAL_NS: u64 = 200_000_000
+
+/// Maximum interval after which a manifest re-evaluation is forced even
+/// without new output, in nanoseconds.
+pub const MANIFEST_MAX_INTERVAL_NS: u64 = 1_000_000_000
+
+/// Number of consecutive idle confirmations required to move from `Working`
+/// to `Idle` without an explicit (`idle` or `clear`) signal from the program.
+pub const IDLE_CONFIRMATIONS: u64 = 3
+
+/// Maximum time `Working` may be held before accepting the transition to
+/// `Idle` by anti-flicker, in nanoseconds.
+pub const IDLE_CAP_NS: u64 = 700_000_000
+
+priv const KNOWN_AGENTS: Vec<str> = [
+    "pi",
+    "claude",
+    "codex",
+    "gemini",
+    "opencode",
+    "cursor",
+    "antigravity",
+    "droid",
+    "amp",
+    "grok",
+    "aider",
+]
+
+/// Declared aliases of the embedded manifests: alias binary base name to
+/// manifest id.
+priv const KNOWN_ALIASES: Vec<(str, str)> = [
+    ("amp-local", "amp"),
+    ("antigravity", "agy"),
+    ("antigravity-cli", "agy"),
+    ("claude-code", "claude"),
+    ("cursor-agent", "cursor"),
+    ("grok-build", "grok"),
+    ("open-code", "opencode"),
+    ("herdr:opencode", "opencode"),
+    ("herdr:pi", "pi"),
+]
+
+priv fn leaf_of(bin: str) -> str {
+    try {
+        std.path.file_name_in(std.path.host_flavor(), bin)?
+    } catch {
+        _ => bin,
+    }
+}
+
+priv fn exe_stripped(bin: str) -> str {
+    let leaf = leaf_of(bin)
+    if std.text.ends_with(leaf, ".exe") {
+        try {
+            std.text.strip_suffix(leaf, ".exe")?
+        } catch {
+            _ => leaf,
+        }
+    } else {
+        leaf
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    try {
+        std.text.from_utf8_slice(out)?
+    } catch {
+        _ => s,
+    }
+}
+
+/// Checks whether the foreground process's binary is an AI agent known to
+/// PORT.
+///
+/// Compares the lowercased base name against the fixed list of recognized
+/// agents.
+pub fn is_known_agent(bin: str) -> bool {
+    let base = ascii_lower(exe_stripped(bin))
+    for known in KNOWN_AGENTS {
+        if known == base {
+            return true
+        }
+    }
+    for i in 0..KNOWN_ALIASES.len() {
+        if KNOWN_ALIASES[i].0 == base {
+            return true
+        }
+    }
+    false
+}
+
+/// Maps the foreground process's binary to the id of the matching detection
+/// manifest.
+///
+/// Returns `.Some("pi")`, `.Some("claude")`, `.Some("codex")`,
+/// `.Some("gemini")`, `.Some("opencode")`, `.Some("cursor")`,
+/// `.Some("agy")`, `.Some("droid")`, `.Some("amp")`, `.Some("grok")` per
+/// agent, or `.None` when no manifest exists (e.g. `aider`).
+pub fn manifest_id_for_bin(bin: str) -> Option<str> {
+    let base = ascii_lower(exe_stripped(bin))
+    if base == "pi" { return .Some("pi") }
+    if base == "claude" { return .Some("claude") }
+    if base == "codex" { return .Some("codex") }
+    if base == "gemini" { return .Some("gemini") }
+    if base == "opencode" { return .Some("opencode") }
+    if base == "cursor" { return .Some("cursor") }
+    if base == "antigravity" { return .Some("agy") }
+    if base == "droid" { return .Some("droid") }
+    if base == "amp" { return .Some("amp") }
+    if base == "grok" { return .Some("grok") }
+    for i in 0..KNOWN_ALIASES.len() {
+        if KNOWN_ALIASES[i].0 == base {
+            return .Some(KNOWN_ALIASES[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Maps a binary base name to its manifest id using the manifest `id` and
+/// declared `aliases` of the loaded registry.
+pub fn registry_manifest_id_for_bin(
+    r: port.app.agent_manifest.Registry,
+    bin: str,
+) -> Option<str> {
+    let base = ascii_lower(exe_stripped(bin))
+    for i in 0..r.manifests.len() {
+        let m = r.manifests[i]
+        if m.id == base {
+            return .Some(m.id.clone())
+        }
+        for j in 0..m.aliases.len() {
+            if ascii_lower(m.aliases[j]) == base {
+                return .Some(m.id.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// `true` if the binary is an agent known by the loaded registry manifests
+/// (by id or declared alias) or by the fixed known list.
+pub fn registry_is_known_agent(r: port.app.agent_manifest.Registry, bin: str) -> bool {
+    if registry_manifest_id_for_bin(r, bin) is .Some(_) {
+        return true
+    }
+    is_known_agent(bin)
+}
+
+/// Signals derived from the screen content and OSC sequences, for manifest
+/// evaluation.
+@derive(Eq)
+pub struct ScreenSignals {
+    /// Recent fragment of text visible on the session's screen.
+    pub screen: str
+    /// Title reported by OSC sequences.
+    pub osc_title: str
+    /// Progress reported by OSC sequences.
+    pub osc_progress: str
+    /// Identifier of the manifest applicable to the agent.
+    pub agent_id: str
+}
+
+/// Signals observed on a session at one evaluation instant.
+@derive(Eq)
+pub struct SessionSignals {
+    /// State announced by the program via OSC 7501 (`"working"`,
+    /// `"blocked"`, `"idle"`, `"clear"`).
+    pub program_state: Option<str>
+    /// Incremental sequence of PTY reads for this session.
+    pub output_seq: u64
+    /// Whether the foreground program is a recognized agent.
+    pub known_agent: bool
+    /// Screen signals for manifest evaluation (only present when it makes
+    /// sense to evaluate).
+    pub screen: Option<ScreenSignals>
+}
+
+/// Result of arbitrating the signals before anti-flicker is applied.
+@derive(Eq, Copy)
+pub struct Decision {
+    /// State deduced from the signals.
+    pub state: port.plugin_api.hooks.AgentState
+    /// Whether the `Idle` state came from an explicit program signal
+    /// (`"idle"` or `"clear"`), which exempts it from anti-flicker.
+    pub explicit_idle: bool
+}
+
+/// Purely decides the state that matches the given signals.
+pub fn decide(
+    registry: port.app.agent_manifest.Registry,
+    signals: port.app.agent.SessionSignals,
+    output_changed: bool,
+    last_output_at: Option<u64>,
+    now: u64,
+) -> port.app.agent.Decision {
+    let manifest_detection: Option<port.app.agent_manifest.ManifestDetection> = .None
+    if signals.screen is .Some(sc) {
+        manifest_detection = .Some(port.app.agent_manifest.detect(
+            registry,
+            sc.agent_id.clone(),
+            sc.screen.clone(),
+            sc.osc_title.clone(),
+            sc.osc_progress.clone(),
+        ))
+    }
+    decide_with_manifest_detection(signals, manifest_detection, output_changed, last_output_at, now)
+}
+
+priv fn decide_with_manifest_detection(
+    signals: port.app.agent.SessionSignals,
+    manifest: Option<port.app.agent_manifest.ManifestDetection>,
+    output_changed: bool,
+    last_output_at: Option<u64>,
+    now: u64,
+) -> port.app.agent.Decision {
+    // 1. OSC state announced by the program (authoritative when present)
+    if signals.program_state is .Some(st) {
+        let st_norm = ascii_lower(std.text.trim(st))
+        if st_norm == "blocked" {
+            return Decision { state: port.plugin_api.hooks.AgentState.Blocked, explicit_idle: false }
+        }
+        if st_norm == "working" {
+            return Decision { state: port.plugin_api.hooks.AgentState.Working, explicit_idle: false }
+        }
+        if st_norm == "idle" || st_norm == "clear" {
+            return Decision { state: port.plugin_api.hooks.AgentState.Idle, explicit_idle: true }
+        }
+    }
+
+    // 2 and 3. Arbitration by manifest over the screen when available
+    if manifest is .Some(det) {
+        // 2) screen present and visible_blocker -> Blocked
+        if det.visible_blocker {
+            return Decision { state: port.plugin_api.hooks.AgentState.Blocked, explicit_idle: false }
+        }
+        // 3) screen present, no skip, and the manifest state is not Unknown -> that state
+        if !det.skip && det.state != port.plugin_api.hooks.AgentState.Unknown {
+            return Decision { state: det.state, explicit_idle: false }
+        }
+    }
+
+    // 4. No OSC state and no conclusive manifest: activity/rest as before
+    if !signals.known_agent {
+        return Decision { state: port.plugin_api.hooks.AgentState.Unknown, explicit_idle: false }
+    }
+
+    // Known agent: checks recent PTY activity. A timestamp in the future
+    // counts as recent (Rust's `checked_duration_since` returning `None`).
+    let recent_output = if output_changed {
+        true
+    } else {
+        if last_output_at is .Some(at) {
+            if at > now {
+                true
+            } else {
+                now - at <= WORKING_WINDOW_NS
+            }
+        } else {
+            false
+        }
+    };
+
+    if recent_output {
+        Decision { state: port.plugin_api.hooks.AgentState.Working, explicit_idle: false }
+    } else {
+        Decision { state: port.plugin_api.hooks.AgentState.Idle, explicit_idle: false }
+    }
+}
+
+priv struct SessionEntry {
+    id: u64 = 0
+    last_output_seq: u64 = 0
+    last_output_at: Option<u64> = .None
+    last_manifest_at: Option<u64> = .None
+    last_manifest_output_seq: u64 = 0
+    last_manifest_detection: Option<port.app.agent_manifest.ManifestDetection> = .None
+    state: port.plugin_api.hooks.AgentState = port.plugin_api.hooks.AgentState.Unknown
+    seen: bool = false
+    pending_idle_started_at: Option<u64> = .None
+    pending_idle_confirmations: u64 = 0
+}
+
+/// Stateful tracker arbitrating agent state and visibility per session.
+pub struct AgentTracker {
+    sessions: Vec<SessionEntry>
+    registry: port.app.agent_manifest.Registry
+}
+
+pub fn AgentTracker.new() -> port.app.agent.AgentTracker {
+    AgentTracker {
+        sessions: [],
+        registry: port.app.agent_manifest.Registry.load(),
+    }
+}
+
+/// Number of actively tracked sessions.
+pub fn AgentTracker.len(t: port.app.agent.AgentTracker) -> u64 {
+    t.sessions.len()
+}
+
+/// Whether no sessions are tracked.
+pub fn AgentTracker.is_empty(t: port.app.agent.AgentTracker) -> bool {
+    t.sessions.is_empty()
+}
+
+priv fn entry_index(t: port.app.agent.AgentTracker, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < t.sessions.len() {
+        let s = t.sessions.get(i) ?? SessionEntry {}
+        if s.id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Queries a session's state and `seen` flag, if it exists.
+pub fn AgentTracker.get(t: port.app.agent.AgentTracker, id: u64) -> Option<(port.plugin_api.hooks.AgentState, bool)> {
+    let idx = entry_index(t, id)
+    let .Some(idx) = idx else { return .None }
+    let s = t.sessions.get(idx) ?? SessionEntry {}
+    .Some((s.state, s.seen))
+}
+
+/// Decides whether the manifest engine must run for a session at `now`.
+///
+/// `true` when the session was never evaluated, when the output sequence
+/// changed and at least `MANIFEST_MIN_INTERVAL_NS` (200 ms) passed, or when
+/// `MANIFEST_MAX_INTERVAL_NS` (1000 ms) passed since the last evaluation.
+pub fn AgentTracker.is_manifest_due(t: port.app.agent.AgentTracker, session_id: u64, output_seq: u64, now: u64) -> bool {
+    let idx = entry_index(t, session_id)
+    let .Some(idx) = idx else { return true }
+    let rec = t.sessions.get(idx) ?? SessionEntry {}
+    let last_at = rec.last_manifest_at
+    let .Some(last_at) = last_at else { return true }
+    let elapsed = if now >= last_at { now - last_at } else { 0 }
+    if elapsed >= MANIFEST_MAX_INTERVAL_NS {
+        return true
+    }
+    if output_seq != rec.last_manifest_output_seq && elapsed >= MANIFEST_MIN_INTERVAL_NS {
+        return true
+    }
+    false
+}
+
+/// Anti-flicker arbitration for a `Working` -> non-explicit `Idle`
+/// transition; returns the next state with the entry's updated pending
+/// counters (Rust mutated the entry in place).
+priv fn apply_decision(
+    mut rec: port.app.agent.SessionEntry,
+    decision: port.app.agent.Decision,
+    now: u64,
+) -> port.plugin_api.hooks.AgentState {
+    if !((rec.state is .Working) && (decision.state is .Idle)) {
+        rec.pending_idle_started_at = .None
+        rec.pending_idle_confirmations = 0
+        return decision.state
+    }
+    if decision.explicit_idle {
+        rec.pending_idle_started_at = .None
+        rec.pending_idle_confirmations = 0
+        return port.plugin_api.hooks.AgentState.Idle
+    }
+    if rec.pending_idle_started_at is .None {
+        rec.pending_idle_started_at = .Some(now)
+        rec.pending_idle_confirmations = 0
+        return port.plugin_api.hooks.AgentState.Working
+    }
+    let .Some(started) = rec.pending_idle_started_at else {
+        return port.plugin_api.hooks.AgentState.Working
+    }
+    let elapsed = if now >= started { now - started } else { 0 }
+    if elapsed >= IDLE_CAP_NS {
+        rec.pending_idle_started_at = .None
+        rec.pending_idle_confirmations = 0
+        return port.plugin_api.hooks.AgentState.Idle
+    }
+    rec.pending_idle_confirmations = rec.pending_idle_confirmations + 1
+    if rec.pending_idle_confirmations >= IDLE_CONFIRMATIONS {
+        rec.pending_idle_started_at = .None
+        rec.pending_idle_confirmations = 0
+        return port.plugin_api.hooks.AgentState.Idle
+    }
+    port.plugin_api.hooks.AgentState.Working
+}
+
+/// Drops the tracked sessions absent from `present` (Rust's `retain`).
+priv fn prune_absent(sessions: Vec<port.app.agent.SessionEntry>, present: Vec<u64>) -> Vec<port.app.agent.SessionEntry> {
+    let out: Vec<SessionEntry> = []
+    for s in sessions {
+        if present.contains(s.id) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Updates the sessions' state from their signals at `now`.
+///
+/// Returns only the changes with respect to the previous evaluation
+/// `(session, state, seen)`. Sessions absent from `signals` are pruned from
+/// the tracker.
+pub fn AgentTracker.update(
+    mut t: port.app.agent.AgentTracker,
+    signals: Vec<(u64, port.app.agent.SessionSignals)>,
+    active_id: u64,
+    now: u64,
+) -> Vec<(u64, port.plugin_api.hooks.AgentState, bool)> {
+    let changes: Vec<(u64, port.plugin_api.hooks.AgentState, bool)> = []
+    let present: Vec<u64> = []
+
+    for sig_pair in signals {
+        let (id, sig) = sig_pair
+        present.push(id)
+
+        let idx = entry_index(t, id)
+        if idx is .Some(idx) {
+            let rec = t.sessions.get(idx) ?? SessionEntry {}
+
+            let output_changed = sig.output_seq != rec.last_output_seq
+            if output_changed {
+                rec.last_output_seq = sig.output_seq
+                rec.last_output_at = .Some(now)
+            }
+
+            let manifest_detection: Option<port.app.agent_manifest.ManifestDetection> = .None
+            if sig.screen is .Some(sc) {
+                let det = port.app.agent_manifest.detect(
+                    t.registry,
+                    sc.agent_id.clone(),
+                    sc.screen.clone(),
+                    sc.osc_title.clone(),
+                    sc.osc_progress.clone(),
+                )
+                rec.last_manifest_at = .Some(now)
+                rec.last_manifest_output_seq = sig.output_seq
+                rec.last_manifest_detection = .Some(det)
+                manifest_detection = .Some(det)
+            } else {
+                if sig.known_agent {
+                    manifest_detection = rec.last_manifest_detection
+                } else {
+                    rec.last_manifest_detection = .None
+                }
+            }
+
+            let decision = decide_with_manifest_detection(
+                sig,
+                manifest_detection,
+                output_changed,
+                rec.last_output_at,
+                now,
+            )
+
+            let next_state = apply_decision(mut rec, decision, now)
+
+            let next_seen = if next_state != port.plugin_api.hooks.AgentState.Idle || id == active_id {
+                true
+            } else {
+                if (rec.state is .Working || rec.state is .Blocked) && next_state is .Idle {
+                    false
+                } else {
+                    rec.seen
+                }
+            };
+
+            if next_state != rec.state || next_seen != rec.seen {
+                rec.state = next_state
+                rec.seen = next_seen
+                changes.push((id, next_state, next_seen))
+            }
+            try {
+                t.sessions.set(idx, rec)?
+            } catch {
+                _ => {}
+            }
+        } else {
+            let last_output_at: Option<u64> = if sig.output_seq > 0 { .Some(now) } else { .None }
+            let manifest_detection: Option<port.app.agent_manifest.ManifestDetection> = .None
+            let last_manifest_at: Option<u64> = .None
+            let last_manifest_output_seq: u64 = 0
+            if sig.screen is .Some(sc) {
+                let det = port.app.agent_manifest.detect(
+                    t.registry,
+                    sc.agent_id.clone(),
+                    sc.screen.clone(),
+                    sc.osc_title.clone(),
+                    sc.osc_progress.clone(),
+                )
+                manifest_detection = .Some(det)
+                last_manifest_at = .Some(now)
+                last_manifest_output_seq = sig.output_seq
+            }
+            let decision = decide_with_manifest_detection(sig, manifest_detection, false, last_output_at, now)
+            let state = decision.state
+            let seen = true
+
+            t.sessions.push(SessionEntry {
+                id: id,
+                last_output_seq: sig.output_seq,
+                last_output_at: last_output_at,
+                last_manifest_at: last_manifest_at,
+                last_manifest_output_seq: last_manifest_output_seq,
+                last_manifest_detection: manifest_detection,
+                state: state,
+                seen: seen,
+                pending_idle_started_at: .None,
+                pending_idle_confirmations: 0,
+            })
+            changes.push((id, state, seen))
+        }
+    }
+
+    t.sessions = prune_absent(t.sessions, present)
+    changes
+}

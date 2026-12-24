@@ -1,0 +1,157 @@
+//! Directory of services published between plugins.
+//!
+//! This holds a single capability: a plugin announces what it exposes and
+//! another invokes it by stable identifier, without knowing its concrete
+//! type. This module knows nothing about hooks, the plugin registry or the
+//! window; that is why it can be read and tested separately.
+//!
+//! # Adaptation from Rust
+//!
+//! Rust's `Services` stored `HashMap<String, Arc<dyn Service>>`. Blood has
+//! no trait objects (the compiler suggests a closed `enum` with one variant
+//! per case, a generic parameter, or a `service` with one `layer` per
+//! implementation) and closures cannot be stored in fields, so the directory
+//! is generic over the service type `S: Service`: it stores the published
+//! service values and dispatches through the trait. The set of service types
+//! is closed at the composition point (the registry is generic over `S` too,
+//! and the tests/port-app close it with their own enum implementing
+//! `Service`). `publish` replaces any previous version by id, `has` and
+//! `published` consult the directory, and `call` dispatches by id + action
+//! with the Rust error semantics.
+
+namespace port.plugin_api.services
+
+/// Argument of a call between plugins.
+@derive(Eq)
+pub enum Arg {
+    Unit
+    Num(f32)
+    Text(str)
+}
+
+/// Result returned by a service.
+@derive(Eq)
+pub enum Ret {
+    Unit
+    Num(f32)
+    Text(str)
+    Bool(bool)
+}
+
+/// Error invoking a service.
+@derive(Eq)
+pub enum ServiceError {
+    /// That identifier does not belong to any active plugin.
+    UnknownService { id: str }
+    /// The service exists but does not expose that action.
+    UnknownAction { service: str, action: str }
+    /// The action ran but returned a failure.
+    Failed { msg: str }
+}
+
+/// Capability a plugin publishes so others can use it.
+///
+/// It is the native way for a plugin to call another without knowing its
+/// concrete type: it is requested by stable identifier and an action is
+/// invoked by name.
+pub trait Service {
+    /// Stable identifier used to look the service up. Usually the `id()` of
+    /// the plugin publishing it.
+    fn id(p: Self) -> str;
+
+    /// Readable name, for diagnostics and the configuration UI.
+    fn name(p: Self) -> str;
+
+    /// Actions this service publishes.
+    fn actions(p: Self) -> Vec<str>;
+
+    /// Runs an action. `None` when the action does not exist in this service.
+    fn invoke(p: Self, action: str, args: Vec<Arg>) -> Option<Result<Ret, ServiceError>>;
+}
+
+/// Directory of services published by the plugins.
+///
+/// The registry creates it, each plugin publishes what it exposes and any
+/// other consults it by identifier, without knowing its implementation.
+pub struct Services<S: Service> {
+    pub entries: Vec<(str, str, Vec<str>, S)> = []
+}
+
+pub fn Services.new<S: Service>() -> Services<S> {
+    Services {}
+}
+
+/// Publishes a service, replacing any previous version.
+pub fn Services.publish<S: Service>(mut s: Services<S>, move svc: S) {
+    let id = Service.id(svc)
+    let name = Service.name(svc)
+    let acts = Service.actions(svc)
+    // Replace any previous version with the same id.
+    let found: Option<u64> = loop (i: u64 = 0, acc: Option<u64> = .None) {
+        if i >= s.entries.len() {
+            break .None
+        }
+        if s.entries[i].0 == id {
+            break .Some(i)
+        }
+        continue(i + 1, acc)
+    }
+    match found {
+        .Some(i) => {
+            let removed = try { std.Vec.remove(mut s.entries, i)? } catch { _ => return }
+            let _ = removed
+            let inserted = try { std.Vec.insert(mut s.entries, i, (id, name, acts, svc))? } catch { _ => return }
+            let _ = inserted
+        }
+        .None => s.entries.push((id, name, acts, svc)),
+    }
+}
+
+/// `true` if some active plugin publishes that service.
+pub fn Services.has<S: Service>(s: Services<S>, service_id: str) -> bool {
+    let out = loop (i: u64 = 0, found: bool = false) {
+        if i >= s.entries.len() {
+            break false
+        }
+        if s.entries[i].0 == service_id {
+            break true
+        }
+        continue(i + 1, found)
+    }
+    out
+}
+
+/// Invokes an action over a service published by another plugin.
+pub fn Services.call<S: Service>(mut s: Services<S>, move service_id: str, move action: str, args: Vec<Arg>) -> Result<Ret, ServiceError> {
+    let found: Option<u64> = loop (i: u64 = 0, acc: Option<u64> = .None) {
+        if i >= s.entries.len() {
+            break .None
+        }
+        if s.entries[i].0 == service_id {
+            break .Some(i)
+        }
+        continue(i + 1, acc)
+    }
+    let .Some(i) = found else {
+        return .Err(ServiceError.UnknownService { id: service_id })
+    }
+    // Take the entry out, dispatch through the trait, put it back in place.
+    let entry = try { std.Vec.remove(mut s.entries, i)? } catch { _ => return .Err(ServiceError.UnknownService { id: service_id }) }
+    let res = Service.invoke(entry.3, action, args)
+    let inserted = try { std.Vec.insert(mut s.entries, i, entry)? } catch { _ => return .Err(ServiceError.UnknownService { id: service_id }) }
+    let _ = inserted
+    match res {
+        .Some(r) => r,
+        .None => .Err(ServiceError.UnknownAction { service: service_id, action: action }),
+    }
+}
+
+/// Identifiers of all the published services, sorted.
+pub fn Services.published<S: Service>(s: Services<S>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for e in s.entries {
+        ids.push(e.0.clone())
+    }
+    std.Vec.sort(mut ids)
+    ids
+}

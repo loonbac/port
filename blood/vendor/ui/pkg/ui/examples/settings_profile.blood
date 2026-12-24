@@ -1,0 +1,261 @@
+/// Representative settings viewport. Match the node and label counts at 64
+/// and 200 rows, with distinct strings prepared outside the measured draw.
+/// Set UI_SETTINGS_PROFILE=1 and run this file with
+/// `test --release --format=tty --show-output` for paired warm timings.
+/// UI_MEMO_PROFILE=1 prints the sparse 64-row comparison in the same run.
+/// Only counts, geometry and allocations are assertions, never elapsed time.
+namespace ui.settings_profile
+
+struct Setting { title: str, detail: str, status: str }
+struct Scene { rows: Vec<Setting>, headings: Vec<str>, memo: bool = false, checked: bool = false }
+const TOGGLE_ROW: u64 = 5
+
+fn scene(n: u64) -> Scene {
+    let rows = Vec.with_capacity<Setting>(n)
+    for i in 0..n {
+        rows.push(Setting { title: "Signal setting ${i}", detail: "Keep channel ${i} notifications in sync", status: "Room ${i}" })
+    }
+    let headings = Vec.with_capacity<str>(34)
+    for i in 0..34u64 { headings.push("S${i}") }
+    Scene { rows: move rows, headings: move headings }
+}
+
+fn card(mut v: ui.View<u64>, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { radius, bg: .Some(ui.Color { r: 0.3, g: 0.4, b: 0.8, a: 0.75 }) })
+}
+
+impl ui.App<u64> for Scene {
+    fn draw(s: Scene, mut v: ui.View<u64>) {
+        v.col("root", ui.Box {}, |mut v| {
+            v.row("header", ui.Box { h: .Fixed(48.0) }, |mut v| {
+                for j in 0..34u64 {
+                    let col_st = card(mut v, 6.0)
+                    v.col(s.headings[j], ui.Box { style: col_st, w: .Fixed(28.0), h: .Fill }, |mut v| {
+                        if j < 19 {
+                            let tag_st = v.style(ui.Style { font: ui.Font.sized(11.0, 0) })
+                            v.text_box("tag", s.headings[j], .Fill, .Fixed(18.0), tag_st)
+                        }
+                        if j < 21 {
+                            v.spacer("a", .Fill, .Fixed(2.0))
+                            v.spacer("b", .Fill, .Fixed(2.0))
+                        }
+                    })
+                }
+            })
+            v.scroll("feed", ui.Box.fill(), |mut v| {
+                if s.memo && s.rows.len() > TOGGLE_ROW {
+                    v.memo("above", 0, |mut v| { settings_rows(s, 0, TOGGLE_ROW, mut v) })
+                    settings_rows(s, TOGGLE_ROW, TOGGLE_ROW + 1, mut v)
+                    v.memo("below", 0, |mut v| { settings_rows(s, TOGGLE_ROW + 1, s.rows.len(), mut v) })
+                } else { settings_rows(s, 0, s.rows.len(), mut v) }
+            })
+        })
+    }
+    fn on(mut s: Scene, msg: u64, mut _cmds: ui.Cmds<u64>) {
+        if msg == TOGGLE_ROW { s.checked = !s.checked }
+    }
+}
+
+fn settings_rows(s: Scene, first: u64, end: u64, mut v: ui.View<u64>) {
+    for i in first..end {
+        let row_st = card(mut v, 7.0)
+        v.row_ix(i, ui.Box { style: row_st, h: .Fixed(48.0) }, |mut v| {
+            v.spacer("in", .Fixed(16.0), .Fill)
+            let badge_st = card(mut v, 9.0)
+            v.rect("badge", ui.Box { style: badge_st, w: .Fixed(34.0), h: .Fixed(34.0) })
+            v.spacer("left", .Fixed(12.0), .Fill)
+            v.col("labels", ui.Box { gap: 1.0 }, |mut v| {
+                let label_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+                v.text_box("label", s.rows[i].title, .Fill, .Fixed(20.0), label_st)
+                let detail_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+                v.text_box("detail", s.rows[i].detail, .Fill, .Fixed(19.0), detail_st)
+            })
+            v.spacer("middle", .Fixed(12.0), .Fill)
+            let state_st = card(mut v, 14.0)
+            v.col("state", ui.Box { style: state_st, w: .Fixed(96.0), h: .Fixed(28.0) }, |mut v| {
+                let value_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+                v.text_box("value", if i == TOGGLE_ROW && s.checked { "Enabled" } else { s.rows[i].status }, .Fill, .Fixed(20.0), value_st)
+            })
+            v.spacer("right", .Fixed(12.0), .Fill)
+            let toggle_st = card(mut v, 14.0)
+            v.stack("toggle", ui.Box { style: toggle_st, w: .Fixed(44.0), h: .Fixed(28.0) }, |mut v| {
+                let track_st = card(mut v, 11.0)
+                v.rect("track", ui.Box { style: track_st, w: .Fixed(40.0), h: .Fixed(22.0) })
+                let knob_st = card(mut v, 9.0)
+                v.rect("knob", ui.Box { style: knob_st, w: .Fixed(18.0), h: .Fixed(18.0) })
+                v.button_box("hit", "", .Fill, .Fill, ui.StyleId.none(), i)
+            })
+            v.spacer("r0", .Fixed(3.0), .Fill)
+            v.spacer("r1", .Fixed(3.0), .Fill)
+            v.spacer("r2", .Fixed(3.0), .Fill)
+            v.spacer("r3", .Fixed(3.0), .Fill)
+            v.spacer("r4", .Fixed(3.0), .Fill)
+        })
+    }
+}
+
+fn measure(n: u64, profile: bool) -> (u64, u64) needs { ui.WindowHost, std.sys.Stdio } {
+    let app = scene(n)
+    let count = n * 20 + 98
+    let w = ui.Scene.open<u64>(count + 16, 1024.0, 624.0)
+    let sh = ui.Window.open(1024.0, 624.0, "Settings", .Dark, .Headless {})
+    defer sh.close()
+    assert sh.is_open()
+    let text = sh.host_text()
+    w.prefer(.Instant)
+    let open = w.step_host(app, mut sh)
+    assert w.slab.v.decl.len() == count
+    let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), open, false)
+    let laid = ui.engine.Laid.new(count + 16)
+    let out = ui.engine.Laid.new(count + 16)
+    let fast = ui.engine.Laid.new(count + 16)
+    let samples: u64 = if profile { 100 } else { 2 }
+    let warmup: u64 = if profile { 16 } else { 2 }
+    let cached = Vec.with_capacity<u64>(samples)
+    let total = Vec.with_capacity<u64>(samples)
+    let draw = Vec.with_capacity<u64>(samples)
+    let host = Vec.with_capacity<u64>(samples)
+    let outline = Vec.with_capacity<u64>(samples)
+    let gpu = Vec.with_capacity<u64>(samples)
+    let v = ui.View.new<u64>(count + 16, 1024.0, 624.0)
+    let before: u64 = 0
+    for i in 0..(warmup + samples) {
+        if i == warmup { before = std.perf.heap_allocs() }
+        let start = std.perf.now_ns()
+        w.pending = .Rebuild(.Msg)
+        let _ = w.step_host(app, mut sh)
+        let a = std.perf.now_ns()
+        v.begin()
+        ui.App.draw(app, mut v)
+        v.finish_build()
+        let b = std.perf.now_ns()
+        // Alternate the order to give both paths the freshly read declaration.
+        let native_ns: u64 = 0
+        let cached_ns: u64 = 0
+        if i % 2 == 0 {
+            ui.engine.place_host_text(v.decl, 1024.0, 624.0, text, mut laid)
+            let mid = std.perf.now_ns()
+            ui.engine.place_host(v.decl, 1024.0, 624.0, sh, mut fast)
+            native_ns = mid - b
+            cached_ns = std.perf.now_ns() - mid
+        } else {
+            ui.engine.place_host(v.decl, 1024.0, 624.0, sh, mut fast)
+            let mid = std.perf.now_ns()
+            ui.engine.place_host_text(v.decl, 1024.0, 624.0, text, mut laid)
+            native_ns = std.perf.now_ns() - mid
+            cached_ns = mid - b
+        }
+        let c = std.perf.now_ns()
+        ui.engine.place(v.decl, 1024.0, 624.0, ui.OutlineText {}, mut out)
+        let d = std.perf.now_ns()
+        sh.encode(w, .Paint)
+        let e = std.perf.now_ns()
+        if i >= warmup {
+            total.push(a - start)
+            draw.push(b - a)
+            host.push(native_ns)
+            cached.push(cached_ns)
+            outline.push(d - c)
+            gpu.push(e - d)
+        }
+    }
+    assert std.perf.heap_allocs() == before
+    assert fast.all_probes() == 0 && w.slab.laid.all_probes() == 0
+    assert laid.target == fast.target && laid.nat == fast.nat && laid.base == fast.base && laid.line == fast.line
+    assert w.a11y.diffs > 0 && laid.target.len() == count && out.target.len() == count
+    let quads = sh.core.fb.quads.len()
+    let runs = sh.core.fb.runs.len()
+    check_edge(sh.core.fb.runs, w.slab.v.decl.bytes, app.rows[12])
+    if profile {
+        total.sort()
+        draw.sort()
+        host.sort()
+        cached.sort()
+        outline.sort()
+        gpu.sort()
+        std.sys.Stdio.eprintln("rows=$n nodes=$count quads=$quads runs=$runs native_probes=${laid.all_probes()}")
+        std.sys.Stdio.eprintln("median ns: step=${total[50]} draw=${draw[50]} encode=${gpu[50]}")
+        std.sys.Stdio.eprintln("layout ns: native=${host[50]} memo=${cached[50]} outline=${outline[50]} p95_native=${host[95]} p95_memo=${cached[95]}")
+    }
+    (quads, runs)
+}
+
+test "settings viewport emits the same GPU workload at 64 and 200 rows and matches uncached layout" {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if ui.host_capabilities().is_empty() { return }
+        let profile = (std.sys.Env.var("UI_SETTINGS_PROFILE") ?? "") == "1"
+        let small = measure(64, profile)
+        let large = measure(200, profile)
+        assert small == large && small.0 > 0 && small.0 < 160
+    }
+}
+
+/// The header has 19 labels and 12 complete rows fit below it. The
+/// thirteenth title and status start at the clip edge. The glyph overhang
+/// pad keeps both, but not the detail 21 pt farther down.
+fn check_edge(runs: Vec<ui.engine.TextRun>, bytes: [u8], row: Setting) {
+    let visible: u64 = 19 + 12 * 3
+    assert runs.len() == visible + 2
+    for i in 0..visible { assert std.simd.f32x4.to_array(runs[i].rect)[1] < 624.0 }
+    for i in 0..2u64 {
+        let run = runs[visible + i]
+        let at = run.byte_off.to_u64()
+        let label = if i == 0 { row.title } else { row.status }
+        assert std.simd.f32x4.to_array(run.rect)[1] == 624.0
+        assert std.bytes.eq(bytes[at..at + run.byte_len.to_u64()], label)
+    }
+}
+
+fn activate(mut w: ui.Scene<u64>, mut app: Scene, mut sh: ui.Window) needs { ui.WindowHost } {
+    let old = app.checked
+    let id = ui.key("root").child("feed").index(TOGGLE_ROW).child("toggle").child("hit")
+    w.input(mut app, .Activate(id))
+    assert old != app.checked
+    assert w.step_host(app, mut sh) == .Rebuild(.Msg)
+}
+
+@budget(max_heap_allocs: 0)
+fn timed_toggles(mut w: ui.Scene<u64>, mut app: Scene, mut sh: ui.Window,
+    samples: u64, mut times: Vec<u64>) needs { ui.WindowHost } {
+    for _ in 0..samples {
+        let start = std.perf.now_ns()
+        activate(mut w, mut app, mut sh)
+        times.push(std.perf.now_ns() - start)
+    }
+}
+
+/// One changed row, the other 63 split into two closed regions. Includes
+/// the input and host frame through encoding, without a GPU submission.
+fn sparse64(memo: bool, samples: u64) -> (u64, u64) needs { ui.WindowHost, std.sys.Stdio } {
+    let app = scene(64)
+    app.memo = memo
+    let w = ui.Scene.open<u64>(1400, 1024.0, 624.0)
+    let sh = ui.Window.open(1024.0, 624.0, "Settings", .Dark, .Headless {})
+    defer sh.close()
+    assert sh.is_open()
+    w.prefer(.Instant)
+    let _ = w.step_host(app, mut sh)
+    for _ in 0..8u64 { activate(mut w, mut app, mut sh) }
+    let times = Vec.with_capacity<u64>(samples)
+    let before = std.perf.heap_allocs()
+    timed_toggles(mut w, mut app, mut sh, samples, mut times)
+    assert std.perf.heap_allocs() == before
+    assert w.slab.v.decl.len() == 1378 && w.slab.laid.all_probes() == 1
+    let quads = sh.core.fb.quads.len()
+    let runs = sh.core.fb.runs.len()
+    if samples == 101 {
+        times.sort()
+        std.sys.Stdio.eprintln("settings64 memo=$memo median_ns=${times[50]} p95_ns=${times[95]} quads=$quads runs=$runs")
+    }
+    (quads, runs)
+}
+
+test "the dense Settings toggle encodes the same workload with and without region replay" {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if ui.host_capabilities().is_empty() { return }
+        let samples: u64 = if (std.sys.Env.var("UI_MEMO_PROFILE") ?? "") == "1" { 101 } else { 3 }
+        let rebuilt = sparse64(false, samples)
+        let replayed = sparse64(true, samples)
+        assert rebuilt == replayed
+    }
+}

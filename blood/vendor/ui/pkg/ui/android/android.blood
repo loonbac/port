@@ -1,0 +1,116 @@
+/// An Android `ANativeActivity` drives one surface on the UI thread. The `WindowHost` calls
+/// borrow its native surface only during `frame()`; nothing native escapes into `draw`.
+///
+/// Delegates scene stepping, routing, scroll clamping, accessibility projection, and request
+/// packing to the pure-Blood `ui.ios` surface helpers so `ui.android` calls only public `pkg/ui`
+/// APIs without duplicating `WindowHost` plumbing.
+namespace ui.android
+
+/// Request bit asking the host to schedule the next vsync/Choreographer frame.
+pub const REQ_WANTS_FRAME: u32 = 1u32
+/// Request bit asking the host to keep the soft keyboard (IME) open.
+pub const REQ_WANTS_KEYBOARD: u32 = 2u32
+/// Request bit asking the host to persist a serialized state snapshot.
+pub const REQ_SNAPSHOT: u32 = 4u32
+/// Maximum UTF-8 byte budget packed into the upper 24 bits of `Surface.requests`.
+pub const MAX_EDITOR_BYTES: u32 = 0xFF_FFFFu32
+
+/// System bar and soft-keyboard (IME) insets in logical density-independent points
+/// (stored for the host/app to read; not automatically injected into layout).
+/// Field order matches `ui.Insets` (`left`, `top`, `right`, `bottom`).
+@derive(Copy, Eq, Show)
+pub struct Insets {
+    pub left: f32
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+}
+
+/// Zero insets on all four edges.
+pub fn Insets.zero() -> Insets {
+    Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+}
+
+priv fn sanitize_insets(insets: Insets) -> Insets {
+    Insets {
+        left: ui.nonneg_f32(insets.left),
+        top: ui.nonneg_f32(insets.top),
+        right: ui.nonneg_f32(insets.right),
+        bottom: ui.nonneg_f32(insets.bottom),
+    }
+}
+
+/// One retained Android surface bridging a `ui.Scene<Msg>` and headless `ui.Window`
+/// to an `ANativeActivity` host implementing `ui.WindowHost`.
+pub struct Surface<Msg> {
+    pub inner: ui.ios.Surface<Msg>
+    pub insets: Insets = Insets.zero()
+}
+
+/// Create a surface pre-sized for `capacity` live nodes with the given theme.
+pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
+    Surface<Msg> {
+        inner: ui.ios.Surface.new<Msg>(capacity, theme)
+    }
+}
+
+/// Replace the active system-bar/IME insets (normalized via `ui.nonneg_f32`, clamping negative,
+/// `-0.0`, `NaN`, and `±Inf` to `0.0` and capping above `ui.MAX_LAYOUT_F32`). Returns `true` only
+/// when the normalized insets changed.
+pub fn Surface.set_insets<Msg>(mut s: Surface<Msg>, insets: Insets) -> bool {
+    let clean = sanitize_insets(insets)
+    if s.insets == clean { return false }
+    s.insets = clean
+    true
+}
+
+/// A cancelled press must never turn into a release over the original button.
+pub fn cancel<Msg>(mut w: ui.Scene<Msg>) {
+    ui.ios.cancel(mut w)
+}
+
+/// Route one host wire event into the scene, cancelling active presses/drags on
+/// resize or scroll and ignoring out-of-order `EV_TICK` timestamps.
+pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
+    ui.ios.route(mut w, mut app, ev)
+}
+
+@inline
+pub fn route_with<A, Msg: std.Clone + std.Storable>(
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    ev: ui.engine.HostEvent,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) {
+    ui.ios.route_with(mut w, mut app, ev, draw, on)
+}
+
+/// Project visible semantic nodes into clipped presentation coordinates for the Android
+/// accessibility bridge, including on paint-only scroll frames.
+pub fn visible<Msg>(w: ui.Scene<Msg>, mut nodes: Vec<ui.engine.A11yNode>) {
+    ui.ios.visible(w, mut nodes)
+}
+
+/// Step the scene, sync visible accessibility nodes, and present the frame buffers
+/// to the host borrowing `handle` strictly for the duration of this call.
+pub fn Surface.frame<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
+    s.inner.frame(app, handle)
+}
+
+@inline
+pub fn Surface.frame_with<A, Msg: std.Storable>(
+    mut s: Surface<Msg>,
+    app: A,
+    handle: u64,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+) needs { ui.WindowHost } {
+    s.inner.frame_with(app, handle, draw)
+}
+
+/// Low bits drive Choreographer framing, keyboard (IME) visibility and snapshot
+/// persistence. The upper 24 bits are the active editor's UTF-8 budget; zero
+/// closes the input session.
+pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) -> u32 requires editor_bytes <= MAX_EDITOR_BYTES {
+    s.inner.requests(editor_bytes, dirty)
+}

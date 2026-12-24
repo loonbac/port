@@ -1,0 +1,90 @@
+//! Pure tests for the registry wiring (`port.ui.registry_wire`): the
+//! appearance-application mapping and the closed in-process plugin set.
+//!
+//! The effectful wiring (registry construction, config load, external
+//! process start/handshake, reload, close decision) runs inside the window
+//! loop and is exercised through `blood check` + `blood build` + the live
+//! smoke runs; these tests pin the pure seams only.
+
+namespace port.ui.registry_wire_tests
+
+test "clamp_opacity_pins_to_unit_range" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.registry_wire.clamp_opacity(0.85) == 0.85
+    assert port.ui.registry_wire.clamp_opacity(0.0 - 0.5) == 0.0
+    assert port.ui.registry_wire.clamp_opacity(1.5) == 1.0
+    assert port.ui.registry_wire.clamp_opacity(1.0) == 1.0
+}
+
+test "family_face_prefers_bound_family" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.registry_wire.family_face(true) == ui.FACE_USER
+    assert port.ui.registry_wire.family_face(false) == ui.FACE_MONO
+}
+
+test "applied_appearance_carries_effective_values" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let bg = port.term_core.frame.Rgb.new(0x11u8, 0x22u8, 0x33u8)
+    let fallbacks: Vec<str> = ["Symbols Nerd Font Mono"]
+    let ap = port.ui.registry_wire.apply_appearance(bg, 0.5, "Obel Mono", 15.0, fallbacks)
+    assert ap.opacity == 0.5
+    assert ap.background.r == 0x11u8 && ap.background.g == 0x22u8 && ap.background.b == 0x33u8
+    assert ap.font_family == "Obel Mono"
+    assert ap.font_size == 15.0
+    assert ap.font_fallbacks.len() == 1u64
+}
+
+test "applied_appearance_clamps_out_of_range_opacity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let bg = port.term_core.frame.Style.plain().bg
+    let ap = port.ui.registry_wire.apply_appearance(bg, 2.0, "Fira Code", 13.0, [])
+    assert ap.opacity == 1.0
+    let ap_low = port.ui.registry_wire.apply_appearance(bg, 0.0 - 1.0, "Fira Code", 13.0, [])
+    assert ap_low.opacity == 0.0
+}
+
+test "applied_metrics_follow_effective_font_size" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let m = port.ui.registry_wire.applied_metrics(15.0)
+    let want = port.app.metrics.Metrics.new(15.0, port.ui.term_view.PAD_PT)
+    assert m.cell_width == want.cell_width
+    assert m.cell_height == want.cell_height
+    // A plugin font size must actually move the metrics (draw and the
+    // pointer mapping share this one source).
+    let default_m = port.ui.registry_wire.applied_metrics(port.ui.term_view.FONT_SIZE_PT)
+    assert m.cell_width != default_m.cell_width
+}
+
+test "fallback_to_bind_takes_first_or_none" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let fallbacks: Vec<str> = ["Symbols Nerd Font Mono", "DejaVu Sans Mono"]
+    assert port.ui.registry_wire.fallback_to_bind(fallbacks) == .Some("Symbols Nerd Font Mono")
+    assert port.ui.registry_wire.fallback_to_bind([]) is .None
+}
+
+test "ui_plugin_hooks_default_to_passthrough" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let p = port.ui.registry_wire.UiPlugin {}
+    assert port.plugin_api.hooks.Plugin.id(p) == "port-ui"
+    assert port.plugin_api.hooks.Plugin.name(p) == "PORT UI"
+    assert port.plugin_api.hooks.Plugin.opacity(mut p) is .None
+    assert port.plugin_api.hooks.Plugin.font_family(p) is .None
+    let key = port.term_core.input.Key.new("a")
+    assert port.plugin_api.hooks.Plugin.on_key(p, key) == port.plugin_api.hooks.KeyAction.Pass
+    assert port.plugin_api.hooks.Plugin.on_close_request(p) == port.plugin_api.hooks.CloseDecision.Allow
+}
+
+test "ui_service_stub_publishes_nothing" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let svc = port.ui.registry_wire.UiService {}
+    assert port.plugin_api.services.Service.id(svc) == "port-ui"
+    assert port.plugin_api.services.Service.actions(svc).len() == 0u64
+}

@@ -1,0 +1,300 @@
+//! Contract: lifecycle and registration — values by default, activation and
+//! configuration.
+//!
+//! Ported from `crates/plugin-api/tests/registry_contract/registration.rs`
+//! (6 tests) plus the 3 remaining `native_sections_contract.rs` tests that
+//! drive the registry directly (`sin_plugins_manda_la_seccion_nativa`,
+//! `un_plugin_gana_sobre_la_seccion_nativa`, `la_plantilla_trae_las_dos_
+//! secciones`).
+//!
+//! Adaptation: Rust read the delivery counters of the mock plugins from
+//! shared `Arc<AtomicUsize>`; the registry owns the plugin values here, so
+//! `MockCounting` echoes its counter in `save_config` and the test reads it
+//! from the file `save_plugin_config` writes.
+
+namespace port.plugin_api.registry_tests
+
+/// Reads the delivery counter of a counting plugin from its display name
+/// (Rust read it from a shared `AtomicUsize`; the registry owns the plugin
+/// value here, so the count rides in the name that `list_plugins` shows).
+priv fn loads_of(registry: port.plugin_api.registry.PluginRegistry<port.plugin_api.registry_mocks.AnyTestPlugin, port.plugin_api.registry_mocks.TestService>, id: str) -> Option<u64> {
+    let plugins = port.plugin_api.registry.PluginRegistry.list_plugins(registry)
+    let out = loop (i: u64 = 0, acc: Option<u64> = .None) {
+        if i >= plugins.len() {
+            break .None
+        }
+        if plugins[i].id == id {
+            let name = plugins[i].name.clone()
+            // "Counting Plugin (id=<id>, loads=<n>)"
+            let marker = "loads="
+            let at = try { std.text.find(name, marker)? } catch { _ => break .None }
+            let rest = name[at + marker.len()..name.len()].clone()
+            let end = try { std.text.find(rest, ")")? } catch { _ => break .None }
+            let raw = rest[0..end].clone()
+            let n: Option<u64> = try { .Some(std.text.parse_u64(raw)?) } catch { _ => .None }
+            break n
+        }
+        continue(i + 1, acc)
+    }
+    out
+}
+
+test "empty_registry_has_default_values" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        assert port.plugin_api.registry.PluginRegistry.len(registry) == 0
+        assert port.plugin_api.registry.PluginRegistry.is_empty(registry)
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 1.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_background(
+            mut registry,
+            port.term_core.frame.Rgb.new(10u8, 10u8, 10u8),
+        ) == port.term_core.frame.Rgb.new(10u8, 10u8, 10u8)
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut registry, "Fira Code") == "Fira Code"
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut registry, 14.0) == 14.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_fallbacks(mut registry).len() == 3
+        assert port.plugin_api.registry_hooks.PluginRegistry.dispatch_key(
+            mut registry,
+            port.term_core.input.Key.new("a"),
+        ) == port.plugin_api.hooks.KeyAction.Pass
+        // The element slot collectors are deferred to the T6 UI slice; the
+        // numeric layout parts answer 0.0 with no plugins.
+        assert port.plugin_api.registry_hooks.PluginRegistry.top_bar_height(mut registry) == 0.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.left_sidebar_width(mut registry) == 0.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut registry) == port.term_core.session_mouse.MousePolicy.default()
+    }
+}
+
+test "disabling_plugin_omits_its_effects" {
+    provide { std.sys.Host } {
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Transparency(
+            port.plugin_api.registry_mocks.MockTransparency { opacity_value: 0.70 },
+        ))
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 0.70
+
+        // We disable the transparency plugin.
+        assert port.plugin_api.registry.PluginRegistry.set_enabled(mut registry, "transparency", false)
+        assert !port.plugin_api.registry.PluginRegistry.is_enabled(registry, "transparency")
+
+        // The opacity goes back to the 1.0 default.
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 1.0
+
+        // Toggling makes it active again.
+        assert port.plugin_api.registry.PluginRegistry.toggle_enabled(mut registry, "transparency") == .Some(true)
+        assert port.plugin_api.registry.PluginRegistry.is_enabled(registry, "transparency")
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry) == 0.70
+    }
+}
+
+test "registry_creates_and_loads_configuration_file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-test-cfg-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config.md")?
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Configurable(
+            port.plugin_api.registry_mocks.MockConfigurable { font_size: 0 },
+        ))
+
+        // 1. The file does not exist: it is created with the font-zoom block
+        //    including enabled = true.
+        port.plugin_api.registry.PluginRegistry.load_or_create_config(mut registry, path.clone())?
+        let _ = std.sys.Fs.lstat(path.clone())?
+        let file_text = std.sys.Fs.read_text(path.clone())?
+        assert file_text.contains("default_size = 14")
+        assert file_text.contains("enabled = true")
+
+        // 2. The file is edited by hand (default_size = 22, enabled = false).
+        let modified = std.text.replace(file_text, "default_size = 14", "default_size = 22")
+        let modified = std.text.replace(modified, "enabled = true", "enabled = false")
+        std.sys.write_text(path.clone(), modified)?
+
+        // 3. Loading again reflects 22 and inactive.
+        port.plugin_api.registry.PluginRegistry.load_or_create_config(mut registry, path.clone())?
+        assert !port.plugin_api.registry.PluginRegistry.is_enabled(registry, "font-zoom")
+
+        // 4. The plugin updates its size and saves: load_config stored 22
+        //    and the save echoes the state.
+        let saved = port.plugin_api.registry.PluginRegistry.save_plugin_config(mut registry, "font-zoom", path.clone())?
+        assert saved
+
+        let updated_text = std.sys.Fs.read_text(path.clone())?
+        assert updated_text.contains("default_size = 22")
+        assert updated_text.contains("enabled = false")
+
+    }
+}
+
+test "registry_reloads_config_in_real_time_when_modified" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-test-hotreload-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config.md")?
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Configurable(
+            port.plugin_api.registry_mocks.MockConfigurable { font_size: 0 },
+        ))
+
+        port.plugin_api.registry.PluginRegistry.load_or_create_config(mut registry, path.clone())?
+
+        // Initial check: no modifications yet.
+        assert !port.plugin_api.registry.PluginRegistry.reload_if_modified(mut registry)?
+
+        // The file is modified externally.
+        std.time.sleep(std.time.millis(50i64))
+        let content = std.sys.Fs.read_text(path.clone())?
+        std.sys.write_text(path.clone(), std.text.replace(content, "default_size = 14", "default_size = 24"))?
+
+        // Now reload_if_modified detects the change.
+        assert port.plugin_api.registry.PluginRegistry.reload_if_modified(mut registry)?
+
+        // Later check: already synchronized.
+        assert !port.plugin_api.registry.PluginRegistry.reload_if_modified(mut registry)?
+
+    }
+}
+
+test "reloading_the_file_only_notifies_the_plugin_whose_block_changed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-test-reload-isolation-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config.md")?
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Counting(
+            port.plugin_api.registry_mocks.MockCounting { id_tag: "herdr", value: 1 },
+        ))
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Counting(
+            port.plugin_api.registry_mocks.MockCounting { id_tag: "font-zoom", value: 5 },
+        ))
+
+        port.plugin_api.registry.PluginRegistry.load_or_create_config(mut registry, path.clone())?
+
+        // The scratch file where the delivery counters are echoed.
+        assert loads_of(registry, "herdr") == .Some(1)
+        assert loads_of(registry, "font-zoom") == .Some(1)
+
+        // ONLY the native font section is edited. No plugin has to know:
+        // re-sending an intact block authorizes a plugin that rebuilds state
+        // from its configuration to destroy it unasked.
+        std.time.sleep(std.time.millis(50i64))
+        let content = std.sys.Fs.read_text(path.clone())?
+        let lines = std.text.lines(content)
+        let edited: Vec<str> = []
+        for line in move lines {
+            if std.text.starts_with(line, "family = ") {
+                edited.push("family = Obel Mono")
+            } else {
+                edited.push(line)
+            }
+        }
+        let edited_text = std.text.join(edited, "\n")
+        assert edited_text != content
+        std.sys.write_text(path.clone(), edited_text)?
+
+        assert port.plugin_api.registry.PluginRegistry.reload_if_modified(mut registry)?
+        // An intact foreign block does not warn the plugin.
+        assert loads_of(registry, "herdr") == .Some(1)
+        assert loads_of(registry, "font-zoom") == .Some(1)
+
+        // And one's own change does arrive, and only to the interested
+        // party: the filter can neither silence whoever changed nor wake
+        // whoever did not.
+        std.time.sleep(std.time.millis(50i64))
+        let content = std.sys.Fs.read_text(path.clone())?
+        std.sys.write_text(path.clone(), std.text.replace(content, "value = 1", "value = 2"))?
+        assert port.plugin_api.registry.PluginRegistry.reload_if_modified(mut registry)?
+        assert loads_of(registry, "herdr") == .Some(2)
+        // Only the plugin whose block changed is warned.
+        assert loads_of(registry, "font-zoom") == .Some(1)
+
+    }
+}
+
+test "a_plugin_registered_after_the_load_still_receives_its_block" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-test-late-register-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config.md")?
+        std.sys.write_text(path.clone(), "```herdr\nvalue = 1\n```\n\n```late\nvalue = 7\n```\n")?
+
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Counting(
+            port.plugin_api.registry_mocks.MockCounting { id_tag: "herdr", value: 1 },
+        ))
+        port.plugin_api.registry.PluginRegistry.load_or_create_config(mut registry, path.clone())?
+
+        // The block of `late` was already in the file when it was loaded,
+        // but the plugin did not exist yet. Registering has to hand it over
+        // anyway: the map remembers file blocks, not registered plugins.
+        port.plugin_api.registry.PluginRegistry.register(mut registry, port.plugin_api.registry_mocks.AnyTestPlugin.Counting(
+            port.plugin_api.registry_mocks.MockCounting { id_tag: "late", value: 7 },
+        ))
+        port.plugin_api.registry.PluginRegistry.load_or_create_config(mut registry, path.clone())?
+
+        // A plugin registered late receives its block exactly once.
+        assert loads_of(registry, "late") == .Some(1)
+
+    }
+}
+
+// --- The 3 remaining native_sections_contract tests (registry side). ---
+
+test "sin_plugins_manda_la_seccion_nativa" {
+    provide { std.sys.Host } {
+        let registro = port.plugin_api.registry_mocks.new_registry()
+        let font = port.plugin_api.native.Font {
+            family: .Some("Mi Mono"),
+            size: .Some(17.0),
+        }
+        port.plugin_api.registry.PluginRegistry.set_native_font(mut registro, font)
+        let policy = port.term_core.session_mouse.MousePolicy.default()
+        policy.copy_on_select = false
+        port.plugin_api.registry.PluginRegistry.set_native_mouse_policy(mut registro, policy)
+
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut registro, "otra") == "Mi Mono"
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut registro, 12.0) == 17.0
+        assert port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut registro) == policy
+    }
+}
+
+test "un_plugin_gana_sobre_la_seccion_nativa" {
+    provide { std.sys.Host } {
+        let registro = port.plugin_api.registry_mocks.new_registry()
+        let font = port.plugin_api.native.Font {
+            family: .Some("Mi Mono"),
+            size: .Some(17.0),
+        }
+        port.plugin_api.registry.PluginRegistry.set_native_font(mut registro, font)
+        port.plugin_api.registry.PluginRegistry.set_native_mouse_policy(mut registro, port.term_core.session_mouse.MousePolicy.default())
+        port.plugin_api.registry.PluginRegistry.register(mut registro, port.plugin_api.registry_mocks.AnyTestPlugin.Font(
+            port.plugin_api.registry_mocks.MockFont { family: "Plugin Mono", size: 21.0 },
+        ))
+        let plugin_policy = port.term_core.session_mouse.MousePolicy.default()
+        plugin_policy.copy_on_select = false
+        port.plugin_api.registry.PluginRegistry.register(mut registro, port.plugin_api.registry_mocks.AnyTestPlugin.Mouse(
+            port.plugin_api.registry_mocks.MockMouse { policy: plugin_policy },
+        ))
+
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut registro, "otra") == "Plugin Mono"
+        assert port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut registro, 12.0) == 21.0
+        assert !port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut registro).copy_on_select
+    }
+}
+
+test "la_plantilla_trae_las_dos_secciones" {
+    provide { std.sys.Host } {
+        let registro = port.plugin_api.registry_mocks.new_registry()
+        let defaults = port.plugin_api.registry.PluginRegistry.default_configs(registro)
+
+        assert defaults.contains_str(port.plugin_api.native.SELECTION_SECTION)
+        assert defaults.contains_str(port.plugin_api.native.FONT_SECTION)
+
+        let section = defaults.lookup_str(port.plugin_api.native.SELECTION_SECTION) ?? port.plugin_api.config.PluginConfig.new()
+        let policy = port.plugin_api.native.mouse_policy_from_config(section)
+        // La plantilla no puede divergir.
+        assert policy == port.term_core.session_mouse.MousePolicy.default()
+        let font_section = defaults.lookup_str(port.plugin_api.native.FONT_SECTION) ?? port.plugin_api.config.PluginConfig.new()
+        // El archivo documenta la familia del núcleo.
+        assert font_section.get("family") == .Some(port.plugin_api.native.DEFAULT_FAMILY)
+    }
+}
