@@ -65,11 +65,18 @@ pub fn Session.spawn(
     }
 }
 
-/// True when the plain byte stream contains CSI erase-display (`ESC [ 2 J` or
-/// `ESC [ 3 J`, tolerating intermediate bytes before `J`). ED 1J (erase above
+/// Ordered list of screens (alternate flag) targeted by CSI erase-display
+/// (`ESC [ 2 J` or `ESC [ 3 J`, tolerating intermediate bytes before `J`) in
+/// `bytes`, attributed to the screen active at each ED's position in the byte
+/// stream. `alt_start` is the VT alternate state before this segment is fed;
+/// DECSET/DECRST for the alternate screen modes (47, 1047, 1049) update the
+/// tracked state as the scan walks the segment, so an ED emitted before
+/// `ESC [ ? 1049 l` is attributed to the alternate screen. ED 1J (erase above
 /// cursor) is out of scope: it only clears part of the screen and placements
 /// have no cell-overlap tracking yet.
-priv fn plain_has_erase_display(bytes: [u8]) -> bool {
+priv fn plain_erase_display_screens(bytes: [u8], alt_start: bool) -> Vec<bool> {
+    let clears: Vec<bool> = []
+    let alt = alt_start
     let i = 0u64
     while i + 2u64 < bytes.len() {
         if bytes[i] == 0x1bu8 && bytes[i + 1u64] == '[' {
@@ -84,19 +91,45 @@ priv fn plain_has_erase_display(bytes: [u8]) -> bool {
             while q < bytes.len() && bytes[q] >= 0x20u8 && bytes[q] <= 0x2fu8 {
                 q += 1u64
             }
-            if q < bytes.len() && bytes[q] == 'J' {
-                let plen = pend - pstart
-                if plen == 1u64 {
-                    let param = bytes[pstart]
-                    if param == '2' || param == '3' {
-                        return true
+            if q < bytes.len() {
+                let final = bytes[q]
+                if final == 'J' {
+                    let plen = pend - pstart
+                    if plen == 1u64 {
+                        let param = bytes[pstart]
+                        if param == '2' || param == '3' {
+                            clears.push(alt)
+                        }
+                    }
+                } else if final == 'h' || final == 'l' {
+                    if pend > pstart && bytes[pstart] == '?' {
+                        let k = pstart + 1u64
+                        let ps = k
+                        while k <= pend {
+                            let is_sep = k == pend || bytes[k] == ';'
+                            if is_sep {
+                                let len = k - ps
+                                let is_alt_mode = (len == 2u64 && bytes[ps] == '4' && bytes[ps + 1u64] == '7')
+                                    || (len == 4u64 && bytes[ps] == '1' && bytes[ps + 1u64] == '0' && bytes[ps + 2u64] == '4' && bytes[ps + 3u64] == '7')
+                                    || (len == 4u64 && bytes[ps] == '1' && bytes[ps + 1u64] == '0' && bytes[ps + 2u64] == '4' && bytes[ps + 3u64] == '9')
+                                if is_alt_mode {
+                                    if final == 'h' {
+                                        alt = true
+                                    } else {
+                                        alt = false
+                                    }
+                                }
+                                ps = k + 1u64
+                            }
+                            k += 1u64
+                        }
                     }
                 }
             }
         }
         i += 1u64
     }
-    false
+    clears
 }
 
 priv fn bytes_from_str(s: str) -> Vec<u8> {
@@ -365,11 +398,11 @@ pub fn Session.pump(
                 let _ = try { s.pty.write(resp)? } catch { _ => {} }
             }
         }
-        let erased = plain_has_erase_display(scan.plain)
+        let alt_before = s.term.modes().screen is .Alternate
+        let clears = plain_erase_display_screens(scan.plain, alt_before)
         s.term.feed(scan.plain)
-        if erased {
-            let alt_now = s.term.modes().screen is .Alternate
-            s.graphics.clear_screen(alt_now)
+        for i in 0..clears.len() {
+            s.graphics.clear_screen(clears[i])
         }
     }
 
