@@ -307,6 +307,139 @@ priv fn word_class_at(s: Session, viewport_row: u64, col: u64) -> u64 {
     word_class_cell(cell, grapheme)
 }
 
+priv fn cell_flags_of(style: vt.Style, reverse_video: bool) -> port.term_core.frame.CellFlags {
+    port.term_core.frame.CellFlags {
+        bold: style.has_attr(vt.ATTR_BOLD),
+        italic: style.has_attr(vt.ATTR_ITALIC),
+        underline: !(style.underline() is .None),
+        inverse: style.has_attr(vt.ATTR_REVERSE) || reverse_video,
+        wide_char: false,
+        wide_char_spacer: false,
+        leading_wide_char_spacer: false,
+    }
+}
+
+/// One GridCell via direct VT queries (the pre-L87 path for a cell).
+priv fn grid_cell_at(s: Session, r: u64, c: u64, reverse_video: bool) -> port.term_core.frame.GridCell {
+    let cell = s.term.cell(r, c)
+    let style = s.term.style_at(r, c)
+    let display_ch = match cell.content() {
+        .Scalar(cp) => if cp == 0 { " " } else if cp < 128u32 { s.ascii_chars[cp.to_u64()].clone() } else { std.text.from_scalar(cp) }
+        .Grapheme(_) => s.term.grapheme_at(r, c)
+        _ => " ",
+    }
+    let width = cell.width()
+    let flags = port.term_core.frame.CellFlags {
+        bold: style.has_attr(vt.ATTR_BOLD),
+        italic: style.has_attr(vt.ATTR_ITALIC),
+        underline: !(style.underline() is .None),
+        inverse: style.has_attr(vt.ATTR_REVERSE) || reverse_video,
+        wide_char: width is .Wide,
+        wide_char_spacer: width is .WideTail,
+        leading_wide_char_spacer: width is .WideHead,
+    }
+    port.term_core.frame.GridCell {
+        line: r.to_i32(),
+        column: c,
+        text: display_ch,
+        fg: style_to_frame_color(style.fg(), false),
+        bg: style_to_frame_color(style.bg(), true),
+        flags: flags,
+    }
+}
+
+priv fn build_row_cells_per_cell(s: Session, r: u64, cols: u64, reverse_video: bool) -> Vec<port.term_core.frame.GridCell> {
+    let out: Vec<port.term_core.frame.GridCell> = []
+    for c in 0..cols {
+        out.push(grid_cell_at(s, r, c, reverse_video))
+    }
+    out
+}
+
+/// Build one dirty row's cells: unpinned snapshot runs are pure ASCII
+/// (one byte per cell by vt construction) and are decoded straight from
+/// the run text; bg spans fill styled blanks; pinned/wide/grapheme
+/// columns and the cursor-on-blank case fall back to per-cell VT queries.
+priv fn build_row_cells_hybrid(
+    s: Session,
+    r: u64,
+    cols: u64,
+    reverse_video: bool,
+    cursor_line: i32,
+    cursor_col: u64,
+    cursor_show: bool,
+) -> Vec<port.term_core.frame.GridCell> {
+    if r >= s.snap.rows.len() {
+        return build_row_cells_per_cell(s, r, cols, reverse_video)
+    }
+    if cursor_show && cursor_line == r.to_i32() {
+        let covered = false
+        for run in s.snap.rows[r].runs {
+            if cursor_col >= run.start_col && cursor_col < run.end_col {
+                covered = true
+            }
+        }
+        if !covered {
+            return build_row_cells_per_cell(s, r, cols, reverse_video)
+        }
+    }
+    let out: Vec<port.term_core.frame.GridCell> = []
+    let run_idx = 0u64
+    for c in 0..cols {
+        while run_idx < s.snap.rows[r].runs.len() && c >= s.snap.rows[r].runs[run_idx].end_col {
+            run_idx += 1u64
+        }
+        let done = false
+        let in_run = run_idx < s.snap.rows[r].runs.len() && c >= s.snap.rows[r].runs[run_idx].start_col && c < s.snap.rows[r].runs[run_idx].end_col
+        if in_run && !s.snap.rows[r].runs[run_idx].pinned {
+            let run = s.snap.rows[r].runs[run_idx]
+            let b = run.text.byte(c - run.start_col)
+            if b < 0x80u8 {
+                out.push(port.term_core.frame.GridCell {
+                    line: r.to_i32(),
+                    column: c,
+                    text: s.ascii_chars[b.to_u64()].clone(),
+                    fg: style_to_frame_color(run.style.fg(), false),
+                    bg: style_to_frame_color(run.style.bg(), true),
+                    flags: cell_flags_of(run.style, reverse_video),
+                })
+                done = true
+            }
+        }
+        if !done && !in_run {
+            let span_bg: Option<vt.Color> = .None
+            for span in s.snap.rows[r].bg_spans {
+                if c >= span.start_col && c < span.end_col {
+                    span_bg = .Some(span.color)
+                }
+            }
+            if span_bg is .Some(colr) {
+                out.push(port.term_core.frame.GridCell {
+                    line: r.to_i32(),
+                    column: c,
+                    text: " ",
+                    fg: style_to_frame_color(.Default, false),
+                    bg: style_to_frame_color(colr, true),
+                    flags: port.term_core.frame.CellFlags {
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                        inverse: reverse_video,
+                        wide_char: false,
+                        wide_char_spacer: false,
+                        leading_wide_char_spacer: false,
+                    },
+                })
+                done = true
+            }
+        }
+        if !done {
+            out.push(grid_cell_at(s, r, c, reverse_video))
+        }
+    }
+    out
+}
+
 priv fn build_snapshot(mut s: Session) -> port.term_core.frame.GridSnapshot {
     let rows = s.term.rows()
     let cols = s.term.cols()
@@ -358,41 +491,9 @@ priv fn build_snapshot(mut s: Session) -> port.term_core.frame.GridSnapshot {
                 })
             }
         } else {
-            let row_start = cells.len()
-            for c in 0..cols {
-                let cell = s.term.cell(r, c)
-                let style = s.term.style_at(r, c)
-                let display_ch = match cell.content() {
-                    .Scalar(cp) => if cp == 0 { " " } else if cp < 128u32 { s.ascii_chars[cp.to_u64()].clone() } else { std.text.from_scalar(cp) }
-                    .Grapheme(_) => s.term.grapheme_at(r, c)
-                    _ => " ",
-                }
-                let width = cell.width()
-                let is_wide = width is .Wide
-                let is_spacer = width is .WideTail
-                let is_leading = width is .WideHead
-                let flags = port.term_core.frame.CellFlags {
-                    bold: style.has_attr(vt.ATTR_BOLD),
-                    italic: style.has_attr(vt.ATTR_ITALIC),
-                    underline: !(style.underline() is .None),
-                    inverse: style.has_attr(vt.ATTR_REVERSE) || modes.reverse_video,
-                    wide_char: is_wide,
-                    wide_char_spacer: is_spacer,
-                    leading_wide_char_spacer: is_leading,
-                }
+            let built = build_row_cells_hybrid(s, r, cols, modes.reverse_video, cursor.row.to_i32(), cursor.col, cursor.visible && modes.cursor_visible)
+            for cell in built {
                 cells.push(port.term_core.frame.GridCell {
-                    line: r.to_i32(),
-                    column: c,
-                    text: display_ch,
-                    fg: style_to_frame_color(style.fg(), false),
-                    bg: style_to_frame_color(style.bg(), true),
-                    flags: flags,
-                })
-            }
-            let built: Vec<port.term_core.frame.GridCell> = []
-            for idx in row_start..cells.len() {
-                let cell = cells[idx]
-                built.push(port.term_core.frame.GridCell {
                     line: cell.line,
                     column: cell.column,
                     text: cell.text.clone(),
