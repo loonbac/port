@@ -78,7 +78,7 @@ jobs:
       - name: Validar workspace Blood
         run: |
           set -euo pipefail
-          nix shell nixpkgs#clang nixpkgs#lld -c bash -c '
+          nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#clang nixpkgs#lld -c bash -c '
             export BLOOD_CC="$(command -v clang)"
             cd blood
             blood pkg lock
@@ -90,5 +90,5 @@ jobs:
       - name: Compilar y probar binario de humo
         run: |
           set -euo pipefail
-          nix shell nixpkgs#clang nixpkgs#lld -c bash scripts/build-blood.sh /tmp/port-blood-smoke
+          nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#clang nixpkgs#lld -c bash scripts/build-blood.sh /tmp/port-blood-smoke
           LD_LIBRARY_PATH="$GITHUB_WORKSPACE/blood/vendor/ui/pkg/ui/linux/third_party/libs" /tmp/port-blood-smoke --version
