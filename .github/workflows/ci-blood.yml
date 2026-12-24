@@ -49,8 +49,11 @@ jobs:
           # Las librerías de runtime hacen falta para el test nativo de
           # `decode_png` (enlaza contra pkg/ui) y para que el binario de humo
           # pueda cargarse si alguna vez se ejecuta algo más que `--version`.
+          # Ubuntu 24.04 trae clang 18: no soporta `#embed` (C23) que usa
+          # `pkg/ui/linux/shaders_wgsl.h`; los pasos de Blood corren bajo
+          # `nix shell nixpkgs#clang` (21) más abajo.
           sudo apt-get install -y --no-install-recommends \
-            clang lld ca-certificates curl \
+            ca-certificates curl nix-bin \
             libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 \
             libxcb1 libxcb-xkb1 libxcb-randr0 \
             libharfbuzz0b libfreetype6 libfontconfig1 libvulkan1
@@ -75,14 +78,17 @@ jobs:
       - name: Validar workspace Blood
         run: |
           set -euo pipefail
-          cd blood
-          blood pkg lock
-          blood pkg fetch
-          blood check
-          blood test
+          nix shell nixpkgs#clang nixpkgs#lld -c bash -c '
+            export BLOOD_CC="$(command -v clang)"
+            cd blood
+            blood pkg lock
+            blood pkg fetch
+            blood check
+            blood test
+          
 
       - name: Compilar y probar binario de humo
         run: |
           set -euo pipefail
-          scripts/build-blood.sh /tmp/port-blood-smoke
-          /tmp/port-blood-smoke --version
+          nix shell nixpkgs#clang nixpkgs#lld -c bash scripts/build-blood.sh /tmp/port-blood-smoke
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/blood/vendor/ui/pkg/ui/linux/third_party/libs" /tmp/port-blood-smoke --version
