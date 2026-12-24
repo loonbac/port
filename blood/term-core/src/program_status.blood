@@ -119,19 +119,17 @@ priv fn bytes_to_utf8(bytes: Vec<u8>) -> Option<str> {
             return .None
         }
     }
-    let out = ""
-    for j in 0..n {
-        out.push_byte(bytes[j])
-    }
+    // Validated UTF-8 above: materialize in one shot (per-byte
+    // push_byte traps on any non-ASCII payload).
+    let out: str = try { std.text.from_utf8(bytes)? } catch { _ => return .None }
     .Some(out)
 }
 
 priv fn slice_str(s: str, start: u64, end: u64) -> str {
-    let out = ""
-    for i in start..end {
-        out.push_byte(s.byte(i))
-    }
-    out
+    // Callers slice at ASCII-derived boundaries; copy as one slice
+    // (per-byte push_byte traps on non-ASCII text).
+    let sliced: view str = s[start..end]
+    sliced.to_owned()
 }
 
 priv fn starts_with(s: str, prefix: str) -> bool {

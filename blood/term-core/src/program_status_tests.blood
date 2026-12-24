@@ -122,3 +122,19 @@ test "screen_tail_over_text" {
     assert port.term_core.program_status.screen_tail_from_text(sample, 2) == "linea 2\nlinea 3"
     assert port.term_core.program_status.screen_tail_from_text(sample, 5) == "linea 1\nlinea 2\nlinea 3"
 }
+
+test "osc_title_non_ascii_no_trap" {
+    let scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let _ = scanner.advance(bytes_of("\x1b]0;café ☕\x1b\\"))
+    assert scanner.title() == "café ☕"
+}
+
+test "osc_title_invalid_utf8_ignored" {
+    let scanner = port.term_core.program_status.ProgramStatusScanner.new()
+    let bad: Vec<u8> = bytes_of("\x1b]0;bad")
+    bad.push(0xffu8)
+    bad.push(0x1bu8)
+    bad.push(0x5cu8)
+    let _ = scanner.advance(bad)
+    assert scanner.title() == ""
+}
