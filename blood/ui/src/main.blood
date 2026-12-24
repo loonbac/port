@@ -112,6 +112,7 @@ pub struct AppState {
     // bound, else the system mono slot (`Window.font` only registers faces
     // `ui.FACE_USER` and above, so `ui.FACE_MONO` itself cannot be rebound).
     face: u8
+    metrics: port.app.metrics.Metrics
     images: Vec<CachedImage>
     // Hot dylib tier (T9): the loaded images, the directory they came from
     // (re-scanned on config reload ticks) and the host's own state-ABI hash
@@ -128,6 +129,10 @@ priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
 
 /// Terminal cell under a logical point, using the effective metrics and
 /// padding (the same source `draw` uses, so they can never disagree).
+priv fn cell_at_xy_m(x: f32, y: f32, m: port.app.metrics.Metrics) -> port.term_core.session_selection.CellPos {
+    port.ui.term_view.pointer_cell(x, y, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+}
+
 priv fn cell_at_xy(x: f32, y: f32, font_size: f32) -> port.term_core.session_selection.CellPos {
     let m = port.ui.registry_wire.applied_metrics(font_size)
     port.ui.term_view.pointer_cell(x, y, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
@@ -610,7 +615,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
     let hot_dir = port.ui.hot_plugins.hot_plugins_dir()
     let host_hash = port.ui.hot_plugins.self_state_abi_hash()
     let hot = port.ui.hot_plugins.load_all(hot_dir.clone(), loaded.configs, host_hash)
-    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, frame, dragging: false, face: ui.FACE_MONO, images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash }
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, frame, dragging: false, face: ui.FACE_MONO, metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash }
     let code = run_window(mut state)
     // Unload every hot image now that the window closed (before the process
     // may continue on other paths).
@@ -631,7 +636,7 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
         let w = ev.a.to_f32() / 16.0
         let h = ev.b.to_f32() / 16.0
         scene.input_with(mut s, ui.Input.Resize { width: w, height: h }, draw, on)
-        let grid = port.ui.registry_wire.applied_metrics(s.appearance.font_size).grid_for(w, h)
+        let grid = s.metrics.grid_for(w, h)
         let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
         let _ = try { mgr.resize(grid)?; true } catch { _ => false }
         std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
@@ -690,7 +695,7 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
         // `mods` bits 16..17 carry the button (0 = Left, 2 = Middle).
         let btn = (ev.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
         if btn == 0u32 {
-            let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.appearance.font_size)
+            let cell = cell_at_xy_m(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.metrics)
             s.dragging = true
             select_start(s.session, cell.column, cell.row)
         }
@@ -703,7 +708,7 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
     }
     if ev.kind == ui.engine.EV_MOVE {
         if s.dragging {
-            let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.appearance.font_size)
+            let cell = cell_at_xy_m(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.metrics)
             select_update(s.session, cell.column, cell.row)
         }
         return
@@ -764,6 +769,31 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
     let fallbacks = state.appearance.font_fallbacks.clone()
     if port.ui.registry_wire.fallback_to_bind(fallbacks) is .Some(fb) {
         let _ = sh.font(255u8, fb, 0u8)
+    }
+    // Measured cell size from the bound face, so the grid fills the window
+    // height (the assumed 1.35 line height overestimates pitch and left the
+    // bottom of the window empty).
+    let measured_w = sh.measure_text("MMMMMMMMMM", port.ui.term_view.FONT_SIZE_PT, state.face, "")
+    let cell_w_meas = if measured_w >= 20.0 { measured_w / 10.0 } else { 0.0 }
+    let fallback_metrics = port.ui.registry_wire.applied_metrics(state.appearance.font_size)
+    let cell_h_meas = match sh.font_metrics(port.ui.term_view.FONT_SIZE_PT, state.face) {
+        .Some(fm) => {
+            if fm.valid() {
+                let lh = fm.line_h()
+                if lh >= 8.0 { lh * 1.12 } else { 0.0 }
+            } else {
+                0.0
+            }
+        }
+        .None => 0.0
+    }
+    if cell_w_meas > 0.0 || cell_h_meas > 0.0 {
+        state.metrics = port.app.metrics.Metrics.with_cell(
+            state.appearance.font_size,
+            port.ui.term_view.PAD_PT,
+            if cell_w_meas > 0.0 { cell_w_meas } else { fallback_metrics.cell_width },
+            if cell_h_meas > 0.0 { cell_h_meas } else { fallback_metrics.cell_height },
+        )
     }
     let scene = ui.Scene.open<Msg>(512u64, port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H)
     defer scene.close()

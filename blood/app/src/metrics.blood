@@ -44,6 +44,18 @@ pub fn Metrics.new(font_size: f32, padding: f32) -> Metrics {
     }
 }
 
+/// Metrics with an explicitly measured cell size (from the host font
+/// metrics at runtime), keeping the default family.
+pub fn Metrics.with_cell(font_size: f32, padding: f32, cell_width: f32, cell_height: f32) -> Metrics {
+    Metrics {
+        font_family: FONT_FAMILY,
+        font_size: font_size,
+        cell_width: cell_width,
+        cell_height: cell_height,
+        padding: padding,
+    }
+}
+
 /// Usable area: the window minus the margin on the four edges.
 ///
 /// Never below one cell: a window smaller than its own margin must still
