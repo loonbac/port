@@ -451,7 +451,12 @@ priv fn build_snapshot(mut s: Session) -> port.term_core.frame.GridSnapshot {
     let modes = s.term.modes()
     // Refresh the reusable vt snapshot: clean rows keep their RowKey and
     // dirty flag, so unchanged rows skip the per-cell term queries below.
-    s.term.snapshot_into(mut s.snap)
+    // Skip the refresh entirely when the VT generation is unchanged
+    // (only possible when the pump changed nothing in the grid, e.g.
+    // title/bell-only batches): the cached snapshot is still exact.
+    if !(s.snap.generation == s.term.generation() && s.snap.size.rows == rows && s.snap.size.cols == cols && s.snap.screen == modes.screen && s.snap.rows.len() == rows) {
+        s.term.snapshot_into(mut s.snap)
+    }
     if s.ascii_chars.len() == 0u64 {
         for cp in 0..128u64 {
             s.ascii_chars.push(std.text.from_scalar(cp.to_u32()))

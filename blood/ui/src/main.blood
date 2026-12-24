@@ -1145,18 +1145,18 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
     let _ = sh.present(mut scene, kind0, scene.wants_frame())
     let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
-    let last_tick_ns: u64 = std.sys.Clock.now()
-    let pump_interval_ns = PUMP_INTERVAL_NS
+    let last_full_ns: u64 = std.sys.Clock.now()
     let pump_saturated = false
+    let last_pumped = false
     let last_present_ns = 0u64
     let running = true
     while running {
         let now_ns: u64 = std.sys.Clock.now()
-        let elapsed_ns: u64 = now_ns - last_tick_ns
-        let wait_ms: u64 = if elapsed_ns >= pump_interval_ns {
+        let full_elapsed = now_ns - last_full_ns
+        let wait_ms: u64 = if last_pumped || full_elapsed >= PUMP_INTERVAL_NS {
             0u64
         } else {
-            let rem_ns: u64 = pump_interval_ns - elapsed_ns
+            let rem_ns: u64 = PUMP_INTERVAL_NS - full_elapsed
             let rem_ms: u64 = (rem_ns + 999_999u64) / 1_000_000u64
             if rem_ms > 16u64 { 16u64 } else { rem_ms }
         }
@@ -1185,12 +1185,13 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             break
         }
         let now_ns: u64 = std.sys.Clock.now()
-        if now_ns - last_tick_ns >= pump_interval_ns {
-            last_tick_ns = now_ns
+        let full_due = now_ns - last_full_ns >= PUMP_INTERVAL_NS
+        let appearance_changed = false
+        if full_due {
+            last_full_ns = now_ns
             // Config watch + hot-tier re-gate: reload when the file changed
             // on disk, re-apply appearance + policy, and reconcile the hot
             // dylib set with the fresh config blocks.
-            let appearance_changed = false
             if port.ui.registry_wire.reload_tick(state.registry, state.session) is .Some(rl) {
                 appearance_changed = true
                 state.appearance = rl.appearance
@@ -1205,30 +1206,25 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             // pump, so a plugin can mutate its state first.
             let hot = port.ui.hot_plugins.tick_all(move state.hot)
             state.hot = hot
-            // Batch the pump (up to 8 budgets) and rebuild the frame
-            // once; skip rebuild + invalidate entirely on idle ticks
-            // (nothing changed = no pixels to repaint).
-            let rounds = if pump_saturated { 64u64 } else { 8u64 }
-            let pump_status = pump_batch(state.session, rounds)
-            let pumped = pump_status != 0u64
-            pump_saturated = pump_status == 2u64
-            // Adaptive interval: any data drops to 2ms so serial
-            // query/echo latency is not quantized to 16ms; a quiet
-            // tick restores the idle interval. Saturation widens the
-            // next pump batch instead of spinning the whole tick.
-            if pumped {
-                pump_interval_ns = ACTIVE_INTERVAL_NS
-            } else {
-                pump_interval_ns = PUMP_INTERVAL_NS
-            }
-            if pumped || appearance_changed {
-                state.frame = frame_only(state.session)
-                sync_title(mut state, mut sh)
-                scene.invalidate()
-            }
-            // Shell exit: reap exited sessions every tick; when the last
-            // session is gone (typing `exit`), close the window through the
-            // same quit path as EV_QUIT (hot plugins unload after the loop).
+        }
+        // Pump every iteration while data is flowing (poll wait is 0
+        // then); housekeeping above stays at the 16ms cadence, so a
+        // busy spin costs only the pump itself, like a reader thread.
+        let rounds = if pump_saturated { 64u64 } else { 8u64 }
+        let pump_status = pump_batch(state.session, rounds)
+        let pumped = pump_status != 0u64
+        pump_saturated = pump_status == 2u64
+        last_pumped = pumped
+        if pumped || appearance_changed {
+            state.frame = frame_only(state.session)
+            sync_title(mut state, mut sh)
+            scene.invalidate()
+        }
+        if full_due {
+            // Shell exit: reap exited sessions on the housekeeping
+            // cadence; when the last session is gone (typing `exit`),
+            // close the window through the same quit path as EV_QUIT
+            // (hot plugins unload after the loop).
             if reap_sessions(state.session) {
                 if port.ui.registry_wire.close_window(state.registry) {
                     running = false
