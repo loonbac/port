@@ -1,0 +1,304 @@
+//! Plugin marketplace: add a git repo as a module source, browse its
+//! modules from the plugin menu, and install them into the hot dir.
+//!
+//! Format: the repo root carries `marketplace.toml`:
+//!
+//! ```toml
+//! [[module]]
+//! id = "demo"            # optional; defaults to the file stem
+//! file = "demo.so"       # required; path relative to the repo root
+//! sidecar = "demo.so.state-abi.json"  # optional; default below
+//! ```
+//!
+//! The sidecar defaults to `<file>.state-abi.json` beside the image —
+//! the same convention the hot loader already requires. Installing a
+//! module copies image + sidecar into the hot-plugins directory; the
+//! normal sync path then loads it when its sidecar verifies.
+
+namespace port.ui.marketplace
+
+/// One module offered by a marketplace repo.
+pub struct ModuleEntry {
+    pub id: str
+    pub file: str
+    pub sidecar: str
+}
+
+/// One configured marketplace source (name → git URL from the
+/// `marketplaces` config block).
+pub struct Source {
+    pub name: str
+    pub url: str
+}
+
+priv fn trim(s: str) -> str {
+    let start = 0u64
+    while start < s.len() && (s.byte(start) == 32u8 || s.byte(start) == 9u8 || s.byte(start) == 13u8) {
+        start += 1u64
+    }
+    let end = s.len()
+    while end > start && (s.byte(end - 1u64) == 32u8 || s.byte(end - 1u64) == 9u8 || s.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn unquote(s: str) -> str {
+    let t = trim(s)
+    if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
+        return t[1u64..t.len() - 1u64].clone()
+    }
+    t
+}
+
+/// File stem of a path's leaf (last segment minus its final extension).
+priv fn stem_of(path: str) -> str {
+    let leaf = leaf_of(path)
+    let dot = 0u64
+    let i = leaf.len()
+    while i > 0u64 {
+        i -= 1u64
+        if leaf.byte(i) == 46u8 {
+            dot = i
+            break
+        }
+    }
+    if dot > 0u64 {
+        return leaf[0u64..dot].clone()
+    }
+    leaf
+}
+
+priv fn leaf_of(path: str) -> str {
+    let slash = 0u64
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            slash = i + 1u64
+            break
+        }
+    }
+    path[slash..path.len()].clone()
+}
+
+/// Parse marketplace.toml content into module entries. Pure and total:
+/// malformed lines are skipped, entries without `file` are dropped.
+pub fn parse_manifest(content: str) -> Vec<ModuleEntry> {
+    let out: Vec<ModuleEntry> = []
+    let id = ""
+    let file = ""
+    let sidecar = ""
+    let in_block = false
+    let flush = true
+    for raw_line in content.split("\n") {
+        let line = trim(raw_line)
+        if line.len() == 0u64 || line.byte(0u64) == 35u8 {
+            continue
+        }
+        if line == "[[module]]" {
+            if in_block && file.len() > 0u64 {
+                push_entry(mut out, id, file, sidecar)
+            }
+            id = ""
+            file = ""
+            sidecar = ""
+            in_block = true
+            continue
+        }
+        if !in_block {
+            continue
+        }
+        let eq = index_of_char(line, 61u8)
+        if eq >= line.len() {
+            continue
+        }
+        let key = trim(line[0u64..eq])
+        let value = unquote(line[eq + 1u64..line.len()])
+        if key == "id" {
+            id = value
+        } else if key == "file" {
+            file = value
+        } else if key == "sidecar" {
+            sidecar = value
+        }
+    }
+    let _ = flush
+    if in_block && file.len() > 0u64 {
+        push_entry(mut out, id, file, sidecar)
+    }
+    out
+}
+
+priv fn push_entry(mut out: Vec<ModuleEntry>, id: str, file: str, sidecar: str) {
+    let real_id = if id.len() > 0u64 { id.clone() } else { stem_of(file) }
+    let real_sidecar = if sidecar.len() > 0u64 { sidecar.clone() } else { concat(file.clone(), ".state-abi.json") }
+    out.push(ModuleEntry { id: real_id, file: file.clone(), sidecar: real_sidecar })
+}
+
+priv fn index_of_char(s: str, ch: u8) -> u64 {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return i
+        }
+        i += 1u64
+    }
+    s.len()
+}
+
+pub fn concat(a: str, b: str) -> str {
+    let out = a.clone()
+    out.push(b)
+    out
+}
+
+/// Marketplace source name derived from a repo URL: basename without a
+/// trailing `.git`, sanitized to `[A-Za-z0-9_-]` (others become `-`).
+/// Empty results fall back to `"source"`.
+pub fn source_name_from_url(url: str) -> str {
+    let base = trim(url)
+    while base.len() > 0u64 && base.byte(base.len() - 1u64) == 47u8 {
+        base = base[0u64..base.len() - 1u64].clone()
+    }
+    let stem = stem_of(base)
+    let name = stem
+    if name.len() > 4u64 && name.byte(name.len() - 4u64) == 46u8 && name.byte(name.len() - 3u64) == 103u8 && name.byte(name.len() - 2u64) == 105u8 && name.byte(name.len() - 1u64) == 116u8 {
+        name = name[0u64..name.len() - 4u64].clone()
+    }
+    let clean = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if ok {
+            clean.push_byte(b)
+        } else {
+            clean.push("-")
+        }
+    }
+    if clean.len() == 0u64 {
+        return "source"
+    }
+    clean
+}
+
+/// Where cloned marketplace repos live: `$XDG_DATA_HOME/port/marketplaces`
+/// (or `~/.local/share/port/marketplaces`), overridable with
+/// `PORT_MARKETPLACES_DIR`.
+pub fn marketplaces_dir() -> str needs { std.sys.Env } {
+    let direct: Option<str> = try {
+        .Some(std.os.env("PORT_MARKETPLACES_DIR")?)
+    } catch {
+        _ => .None,
+    }
+    match direct {
+        .Some(dir) => return dir,
+        .None => {},
+    }
+    let xdg: Option<str> = try {
+        .Some(std.os.env("XDG_DATA_HOME")?)
+    } catch {
+        _ => .None,
+    }
+    let base = match xdg {
+        .Some(home) => home,
+        .None => {
+            let home: Option<str> = try {
+                .Some(std.os.env("HOME")?)
+            } catch {
+                _ => .None,
+            }
+            match home {
+                .Some(h) => concat(h, "/.local/share"),
+                .None => ".".clone(),
+            }
+        },
+    }
+    concat(base, "/port/marketplaces")
+}
+
+/// Configured marketplace sources from the `marketplaces` config block
+/// (name = url), sorted by name for a stable menu order.
+pub fn sources(configs: Map<str, port.plugin_api.config.PluginConfig>) -> Vec<Source> {
+    let out: Vec<Source> = []
+    let block = try { configs.get("marketplaces")? } catch { _ => return out }
+    let names = block.values.keys()
+    sort_strs(mut names)
+    for name in names {
+        let url_opt: Option<str> = try { .Some(block.values.get(name.clone())?) } catch { _ => .None }
+        if url_opt is .Some(url) {
+            out.push(Source { name: name.clone(), url: url.clone() })
+        }
+    }
+    out
+}
+
+priv fn sort_strs(mut v: Vec<str>) {
+    let n = v.len()
+    let i = 1u64
+    while i < n {
+        let key = v[i].clone()
+        let j = i
+        while j > 0u64 && v[j - 1u64] > key {
+            v[j] = v[j - 1u64].clone()
+            j -= 1u64
+        }
+        v[j] = key
+        i += 1u64
+    }
+}
+
+/// Clone (or fast-forward) one source into the marketplaces dir.
+/// Returns true when a marketplace.toml is readable afterwards.
+pub fn clone_source(name: str, url: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dest = concat(marketplaces_dir(), concat("/", name.clone()))
+    let git_dir = concat(dest.clone(), "/.git")
+    let exists = try { std.sys.Fs.exists(git_dir)? } catch { _ => false }
+    if exists {
+        let cmd = std.sys.command("git")
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, dest.clone())
+        std.sys.arg(mut cmd, "pull")
+        std.sys.arg(mut cmd, "--ff-only")
+        std.sys.arg(mut cmd, "--quiet")
+        let _ = try { let _o = std.sys.run_bytes(cmd, 1048576u64)?; } catch { _ => {} }
+    } else {
+        let cmd = std.sys.command("git")
+        std.sys.arg(mut cmd, "clone")
+        std.sys.arg(mut cmd, "--depth")
+        std.sys.arg(mut cmd, "1")
+        std.sys.arg(mut cmd, "--quiet")
+        std.sys.arg(mut cmd, url.clone())
+        std.sys.arg(mut cmd, dest.clone())
+        let _ = try { let _o = std.sys.run_bytes(cmd, 1048576u64)?; } catch { _ => {} }
+    }
+    let manifest = concat(dest, "/marketplace.toml")
+    try { std.sys.Fs.exists(manifest)? } catch { _ => false }
+}
+
+/// Modules offered by one cloned source (empty when not cloned or the
+/// manifest is unreadable).
+pub fn read_manifest(source_name: str) -> Vec<ModuleEntry> needs { std.sys.Fs, std.sys.Env } {
+    let path = concat(marketplaces_dir(), concat("/", concat(source_name.clone(), "/marketplace.toml")))
+    let content = try { std.sys.Fs.read_text(path)? } catch { _ => return [] }
+    parse_manifest(content)
+}
+
+/// Copy one module's image + sidecar from its source clone into the hot
+/// directory. Returns false when the image copy fails.
+pub fn install_module(source_name: str, entry: ModuleEntry, hot_dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let src_dir = concat(marketplaces_dir(), concat("/", source_name.clone()))
+    let src = concat(src_dir.clone(), concat("/", entry.file.clone()))
+    let dst = concat(hot_dir.clone(), concat("/", leaf_of(entry.file.clone())))
+    let ok = try { std.sys.Fs.copy_file(src.clone(), dst.clone())?; true } catch { _ => false }
+    if !ok {
+        return false
+    }
+    let src_side = concat(src_dir, concat("/", entry.sidecar.clone()))
+    let dst_side = concat(dst.clone(), ".state-abi.json")
+    let has_side = try { std.sys.Fs.exists(src_side.clone())? } catch { _ => false }
+    if has_side {
+        let _ = try { let _c = std.sys.Fs.copy_file(src_side, dst_side)?; } catch { _ => {} }
+    }
+    true
+}

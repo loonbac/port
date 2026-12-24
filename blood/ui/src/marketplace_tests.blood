@@ -1,0 +1,44 @@
+//! Marketplace manifest parsing and source naming (pure functions).
+
+namespace port.ui.marketplace_tests
+
+test "parse_manifest_reads_modules_with_defaults" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let content = "# comment\n[[module]]\nid = \"demo\"\nfile = \"demo.so\"\n\n[[module]]\nfile = \"sub/cool.so\"\n"
+    let mods = port.ui.marketplace.parse_manifest(content)
+    assert mods.len() == 2u64
+    assert mods[0].id == "demo"
+    assert mods[0].file == "demo.so"
+    assert mods[0].sidecar == "demo.so.state-abi.json"
+    assert mods[1].id == "cool"
+    assert mods[1].file == "sub/cool.so"
+    assert mods[1].sidecar == "sub/cool.so.state-abi.json"
+}
+
+test "parse_manifest_skips_entries_without_file" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let mods = port.ui.marketplace.parse_manifest("[[module]]\nid = \"x\"\n")
+    assert mods.len() == 0u64
+    let empty = port.ui.marketplace.parse_manifest("")
+    assert empty.len() == 0u64
+}
+
+test "parse_manifest_respects_explicit_sidecar" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let mods = port.ui.marketplace.parse_manifest("[[module]]\nfile = \"a.so\"\nsidecar = \"custom.json\"\n")
+    assert mods.len() == 1u64
+    assert mods[0].sidecar == "custom.json"
+}
+
+test "source_name_from_url_sanitizes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.marketplace.source_name_from_url("https://github.com/foo/bar.git") == "bar"
+    assert port.ui.marketplace.source_name_from_url("https://github.com/foo/my-mod") == "my-mod"
+    assert port.ui.marketplace.source_name_from_url("/tmp/mkt_src") == "mkt_src"
+    assert port.ui.marketplace.source_name_from_url("https://x.dev/a b.git/") == "a-b"
+    assert port.ui.marketplace.source_name_from_url("") == "source"
+}
