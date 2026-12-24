@@ -990,6 +990,14 @@ pub fn SessionManager.resize_all(
     }
 }
 
+/// Cell size in logical points for every managed session (used by crazy
+/// graphics when a placement omits an explicit cell count).
+pub fn SessionManager.set_cell_size(mut m: SessionManager, width: u64, height: u64) {
+    for i in 0..m.entries.len() {
+        m.entries[i].session.set_cell_size(width, height)
+    }
+}
+
 pub fn SessionManager.frame(
     mut m: SessionManager,
 ) -> port.term_core.frame.Frame needs { std.sys.Fs } {

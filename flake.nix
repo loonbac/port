@@ -84,6 +84,18 @@
                   "$out/8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c"
             cp -a "$out/blood-0d07ddcf89721ce27cff19f8a346029fc0f28937/pkg/image" \
                   "$out/6e666691341a1532843ef5886159b703fc119ce0335d5c1684ff2fca79112ba9"
+            # `pkg/image` carries a nested `cabi` package (`package.blood` in a
+            # subdirectory). `blood pkg fetch` only stages the root package; a
+            # nested package dir in the cache is rejected with "nested package
+            # directory in staged package". Drop every nested package dir.
+            for pkg in \
+              "$out/14f10015cc60b0571aab3d6ad581a14a88347a122ba13e1e3426c3dc47bdcd93" \
+              "$out/8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c" \
+              "$out/6e666691341a1532843ef5886159b703fc119ce0335d5c1684ff2fca79112ba9"; do
+              find "$pkg" -mindepth 1 -type d \
+                -exec test -f '{}/package.blood' \; -print0 | \
+                xargs -0 -r rm -r
+            done
             rm -rf "$out/blood-0d07ddcf89721ce27cff19f8a346029fc0f28937"
             printf '%s' "3cc086bbcb92a517a69061c725d713dd0667dd51238f06a3734c6fcf67f5aa2a" > "$out/.git-3cc086bbcb92a517a69061c725d713dd0667dd51238f06a3734c6fcf67f5aa2a"
             printf '%s' "491beaabd5b628f0dbcbde514487c8e0b181f04325ddb383a816600228d829eb" > "$out/.git-491beaabd5b628f0dbcbde514487c8e0b181f04325ddb383a816600228d829eb"

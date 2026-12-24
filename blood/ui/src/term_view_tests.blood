@@ -121,6 +121,47 @@ test "style_to_ui_passes_registered_family_face_through" (seed: u64, mut t: std.
     assert out.font.face == ui.FACE_USER
 }
 
+test "measured_cell_width_keeps_points_from_host_advance" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    // pkg/ui `Window.measure_text` returns logical points (already divided by
+    // the effective scale in `ui_text_measure`), so the cell advance must NOT
+    // be scaled again. 10 M in Obel Mono at 13 pt = 77.96875 pt -> 7.796875.
+    let cw = port.ui.term_view.measured_cell_width(77.96875, 10u64)
+    assert cw > 7.796 && cw < 7.798
+    assert cw == 77.96875 / 10.0
+    assert port.ui.term_view.measured_cell_width(0.0, 10u64) == 0.0
+    assert port.ui.term_view.measured_cell_width(-1.0, 10u64) == 0.0
+    assert port.ui.term_view.measured_cell_width(77.96875, 0u64) == 0.0
+}
+
+test "image_rect_c40_does_not_reach_text_col_42" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    // Real fastfetch stream: image c=40,r=18 at col 0, each text line starts
+    // at col 42. With the logical measured cell width the image right edge
+    // must leave two empty cells before col 42.
+    let cw = port.ui.term_view.measured_cell_width(77.96875, 10u64)
+    let pad = 10.0
+    let img = port.ui.term_view.image_rect(0u64, 0, 40u64, 18u64, pad, cw, 17.0)
+    let text_x = pad + 42.0 * cw
+    assert img.x == pad
+    assert img.w == 40.0 * cw
+    assert img.x + img.w == pad + 40.0 * cw
+    assert img.x + img.w < text_x
+    assert text_x - (img.x + img.w) == 2.0 * cw
+}
+
+test "style_to_ui_sized_uses_given_font_size" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let style = port.term_core.frame.Style.plain()
+    let out = port.ui.term_view.style_to_ui_sized(style, ui.FACE_USER, 16.0)
+    assert out.font.face == ui.FACE_USER
+    assert out.font.size_pt == 16.0
+    assert out.font.effective_pt() == 16.0
+}
+
 test "pack_keyin_roundtrips_named_and_char_keys" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t

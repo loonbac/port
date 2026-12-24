@@ -147,21 +147,18 @@ priv fn cell_at_xy_m(x: f32, y: f32, m: port.app.metrics.Metrics) -> port.term_c
     port.ui.term_view.pointer_cell(x, y, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
 }
 
-priv fn cell_at_xy(x: f32, y: f32, font_size: f32) -> port.term_core.session_selection.CellPos {
-    let m = port.ui.registry_wire.applied_metrics(font_size)
-    port.ui.term_view.pointer_cell(x, y, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
-}
-
-/// Terminal cell under a scene input event.
-priv fn cell_at(e: ui.InputEvent, font_size: f32) -> port.term_core.session_selection.CellPos {
-    cell_at_xy(e.x, e.y, font_size)
+/// Terminal cell under a scene input event, from the caller's measured cell
+/// size (the same logical-point `Metrics` that `draw` sizes images and
+/// underline rects with, so pointer, image and text geometry share one unit).
+priv fn cell_at_dims(e: ui.InputEvent, cell_w: f32, cell_h: f32) -> port.term_core.session_selection.CellPos {
+    port.ui.term_view.pointer_cell(e.x, e.y, port.ui.term_view.PAD_PT, cell_w, cell_h)
 }
 
 /// Root `View.on_input` handler: turns focused key/text events into `Msg.Key`,
 /// wheel into `Msg.Wheel`, and pointer press/move/release into selection messages.
 /// Scene-routed fallback path (the direct loop decodes raw host events); the
-/// effective font size rides along so cell mapping matches `draw`.
-priv fn on_term_input(move e: ui.InputEvent, font_size: f32) -> ui.Reply<Msg> {
+/// measured cell dimensions ride along so cell mapping matches `draw`.
+priv fn on_term_input(move e: ui.InputEvent, cell_w: f32, cell_h: f32) -> ui.Reply<Msg> {
     if e.kind is .Key { key, repeat: _ } {
         let packed = port.ui.term_view.pack_keyin(key, e.mods, false)
         if packed == 0u32 {
@@ -186,13 +183,13 @@ priv fn on_term_input(move e: ui.InputEvent, font_size: f32) -> ui.Reply<Msg> {
         // Left press captures the pointer (focus + drag selection); other
         // buttons are ignored so key/text events keep routing here.
         if button is .Left {
-            let cell = cell_at(e, font_size)
+            let cell = port.ui.main.cell_at_dims(e, cell_w, cell_h)
             return .Send(Msg.SelectStart(cell.column, cell.row, clicks.to_u64(), e.mods.shift))
         }
         return .Take
     }
     if e.kind is .Move {
-        let cell = cell_at(e, font_size)
+        let cell = port.ui.main.cell_at_dims(e, cell_w, cell_h)
         return .Send(Msg.SelectUpdate(cell.column, cell.row))
     }
     if e.kind is .Up { button } {
@@ -316,7 +313,9 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         font: ui.Font.sized(ap.font_size, s.face),
         opacity: ap.opacity,
     })
-    let m = port.ui.registry_wire.applied_metrics(ap.font_size)
+    // Single metrics source: the measured cell size in logical points (the
+    // same one the grid was sized with), never the analytic 0.6em fallback.
+    let m = s.metrics
     v.zstack { mut v =>
         // Behind-text images (z < 0), drawn before the text layer.
         let i = 0u64
@@ -402,10 +401,11 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         }
         // Attach to the term col (last node before above-image layer) so the
         // node is a press control and raw host events still route to it. The
-        // fallback path maps cells with the effective font size.
-        let fsize = ap.font_size
+        // fallback path maps cells with the same measured cell size as draw.
+        let cw = s.metrics.cell_width
+        let ch = s.metrics.cell_height
         v.on_click(Msg.Tick)
-        v.on_input(|move e| on_term_input(move e, fsize))
+        v.on_input(|move e| on_term_input(move e, cw, ch))
         // Above-text images (z >= 0), drawn after the text layer.
         let j = 0u64
         while j < s.frame.images.len() {
@@ -760,10 +760,7 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
         let w = ev.a.to_f32() / 16.0
         let h = ev.b.to_f32() / 16.0
         scene.input_with(mut s, ui.Input.Resize { width: w, height: h }, draw, on)
-        let grid = s.metrics.grid_for(w, h)
-        let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
-        let _ = try { mgr.resize(grid)?; true } catch { _ => false }
-        std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
+        resize_grid(mut sh, mut s, w, h)
         s.frame = refresh_frame(s.session)
         return
     }
@@ -904,6 +901,54 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
     }
 }
 
+/// Measured cell metrics in logical points for `face` at `font_size` pt.
+///
+/// pkg/ui `Window.measure_text` and `Window.font_metrics` already return
+/// logical points (the host divides the shaped/rasterized advance by the
+/// effective scale), so the advance must not be divided by the host scale a
+/// second time. Falls back to the analytic metric per axis when a host reply
+/// is missing or non-positive.
+priv fn measured_metrics(sh: ui.Window, face: u8, font_size: f32) -> port.app.metrics.Metrics needs { ui.WindowHost } {
+    let fallback_metrics = port.ui.registry_wire.applied_metrics(font_size)
+    let measured_w = sh.measure_text("MMMMMMMMMM", font_size, face, "")
+    let cell_w_meas = port.ui.term_view.measured_cell_width(measured_w, 10u64)
+    let cell_h_meas = match sh.font_metrics(font_size, face) {
+        .Some(fm) => {
+            if fm.valid() {
+                let lh = fm.line_h()
+                if lh >= 8.0 { lh } else { 0.0 }
+            } else {
+                0.0
+            }
+        }
+        .None => 0.0
+    }
+    if cell_w_meas > 0.0 || cell_h_meas > 0.0 {
+        return port.app.metrics.Metrics.with_cell(
+            font_size,
+            port.ui.term_view.PAD_PT,
+            if cell_w_meas > 0.0 { cell_w_meas } else { fallback_metrics.cell_width },
+            if cell_h_meas > 0.0 { cell_h_meas } else { fallback_metrics.cell_height },
+        )
+    }
+    fallback_metrics
+}
+
+/// Resizes the session grid to the measured cell metrics for a window of
+/// `width` by `height` logical points, and publishes the same logical cell
+/// size to the graphics store (used to convert pixel-sized placements to
+/// cells without an explicit `c`/`r`).
+priv fn resize_grid(mut sh: ui.Window, mut s: AppState, width: f32, height: f32) needs { pty.PtySys, std.os.Libc, ui.WindowHost } {
+    let grid = s.metrics.grid_for(width, height)
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
+    let _ = try { mgr.resize(grid)?; true } catch { _ => false }
+    mgr.set_cell_size(
+        std.f32.to_u64(s.metrics.cell_width),
+        std.f32.to_u64(s.metrics.cell_height),
+    )
+    std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
+}
+
 /// Drives the window directly (bterm-style, no `ui.app.Runner`): poll host
 /// events, decode keys/text/wheel/pointer into the PTY or selection, pump the
 /// PTY every ~16 ms, and step+present the scene. Returns 2 when the window
@@ -944,31 +989,11 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
     if port.ui.registry_wire.fallback_to_bind(fallbacks) is .Some(fb) {
         let _ = sh.font(255u8, fb, 0u8)
     }
-    // Measured cell size from the bound face, so the grid fills the window
-    // height (the assumed 1.35 line height overestimates pitch and left the
-    // bottom of the window empty).
-    let measured_w = sh.measure_text("MMMMMMMMMM", port.ui.term_view.FONT_SIZE_PT, state.face, "")
-    let cell_w_meas = if measured_w >= 20.0 { measured_w / 10.0 } else { 0.0 }
-    let fallback_metrics = port.ui.registry_wire.applied_metrics(state.appearance.font_size)
-    let cell_h_meas = match sh.font_metrics(port.ui.term_view.FONT_SIZE_PT, state.face) {
-        .Some(fm) => {
-            if fm.valid() {
-                let lh = fm.line_h()
-                if lh >= 8.0 { lh } else { 0.0 }
-            } else {
-                0.0
-            }
-        }
-        .None => 0.0
-    }
-    if cell_w_meas > 0.0 || cell_h_meas > 0.0 {
-        state.metrics = port.app.metrics.Metrics.with_cell(
-            state.appearance.font_size,
-            port.ui.term_view.PAD_PT,
-            if cell_w_meas > 0.0 { cell_w_meas } else { fallback_metrics.cell_width },
-            if cell_h_meas > 0.0 { cell_h_meas } else { fallback_metrics.cell_height },
-        )
-    }
+    // Measured cell size from the bound face at the effective font size, so
+    // the grid, image rects, underline geometry and pointer mapping all share
+    // the logical-point advance pkg/ui actually lays glyphs out at.
+    state.metrics = measured_metrics(sh, state.face, state.appearance.font_size)
+    resize_grid(mut sh, mut state, port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H)
     let scene = ui.Scene.open<Msg>(512u64, port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H)
     defer scene.close()
     // First frame before the first poll so the window never shows empty.
@@ -1024,6 +1049,9 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             if port.ui.registry_wire.reload_tick(state.registry, state.session) is .Some(rl) {
                 state.appearance = rl.appearance
                 state.mouse_policy = rl.policy
+                // Effective font size may have changed: re-derive the measured
+                // metrics so text, image rects and pointer mapping stay one unit.
+                state.metrics = measured_metrics(sh, state.face, state.appearance.font_size)
                 let synced = port.ui.hot_plugins.sync_all(move state.hot, state.hot_dir.clone(), rl.configs, state.host_hash)
                 state.hot = synced
             }

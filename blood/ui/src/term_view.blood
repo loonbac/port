@@ -44,6 +44,29 @@ pub fn style_to_ui(style: port.term_core.frame.Style, face: u8) -> ui.Style {
     }
 }
 
+/// Same as `style_to_ui`, with the drawn font size carried explicitly so the
+/// text layout matches the face metrics measured at that same size (the
+/// fallback in `style_to_ui` is only the default 13 pt preset).
+pub fn style_to_ui_sized(style: port.term_core.frame.Style, face: u8, size_pt: f32) -> ui.Style {
+    ui.Style {
+        color: .Some(rgb_to_ui(style.fg)),
+        bg: .Some(rgb_to_ui(style.bg)),
+        font: ui.Font.sized(size_pt, face),
+    }
+}
+
+/// Cell width in logical points from a host `Window.measure_text` advance over
+/// `glyphs` monospace glyphs. pkg/ui's `measure_text` already divides the
+/// shaped advance by the effective scale (`ui_text_measure` returns `w_px /
+/// sc` in `wgpu_linux.c`), so the result is points and must NOT be divided by
+/// the host scale again. Non-positive advances return 0.0 (caller falls back).
+pub fn measured_cell_width(measured_advance: f32, glyphs: u64) -> f32 {
+    if !(std.f32.is_finite(measured_advance) && measured_advance > 0.0) || glyphs == 0u64 {
+        return 0.0
+    }
+    measured_advance / glyphs.to_f32()
+}
+
 /// App-registered slot carrying the configured family's bold weight (the base
 /// family binds to `ui.FACE_USER` == 16 and the Nerd fallback to slot 255).
 pub const FACE_BOLD_USER: u8 = 17u8
