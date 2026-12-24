@@ -22,12 +22,14 @@ pub fn rgb_to_ui(rgb: port.term_core.frame.Rgb) -> ui.Color {
     ui.Color.srgb(rgb.r, rgb.g, rgb.b, 1.0)
 }
 
-/// Map a PORT frame style to a pkg/ui text style (foreground, background, mono font).
-pub fn style_to_ui(style: port.term_core.frame.Style) -> ui.Style {
+/// Map a PORT frame style to a pkg/ui text style (foreground, background, the
+/// given font face). The face is the app-registered family slot when the
+/// configured family bound (see `main.blood run_window`), else the system mono.
+pub fn style_to_ui(style: port.term_core.frame.Style, face: u8) -> ui.Style {
     ui.Style {
         color: .Some(rgb_to_ui(style.fg)),
         bg: .Some(rgb_to_ui(style.bg)),
-        font: ui.Font.sized(FONT_SIZE_PT, ui.FACE_MONO),
+        font: ui.Font.sized(FONT_SIZE_PT, face),
     }
 }
 
@@ -49,8 +51,8 @@ pub fn row_style(row: port.term_core.frame.Row) -> port.term_core.frame.Style {
 }
 
 /// pkg/ui style for a row (convenience over `row_style` + `style_to_ui`).
-pub fn row_style_ui(row: port.term_core.frame.Row) -> ui.Style {
-    style_to_ui(row_style(row))
+pub fn row_style_ui(row: port.term_core.frame.Row, face: u8) -> ui.Style {
+    style_to_ui(row_style(row), face)
 }
 
 // ---------------------------------------------------------------------------

@@ -218,6 +218,24 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     } else {
         int w = fc_weight(weight > 3 ? 3 : weight);
         if (!fc_find(FC_FAMILY, name, w, true, &found)) fc_find(FC_POSTSCRIPT_NAME, name, w, true, &found);
+        // PORT (blood/ui): the Nerd-glyph fallback may resolve only through the
+        // system substitution rules on some setups; when both exact lookups fail
+        // for the slot-255 registration, a non-exact match still beats keeping
+        // the generic default fallback for a family the user asked for by name.
+        if (face == 255u && !found.set) fc_find(FC_FAMILY, name, w, false, &found);
+    }
+    // Whatever the slot held before, no glyph or sized face made from it is used again.
+    for (uint32_t i = 0; i < FONT_CACHE; i++) {
+        if (t->fonts[i].used && (t->fonts[i].key >> 16) == face) drop_font(&t->fonts[i]);
+    }
+    // PORT (blood/ui): re-registering the slot-255 fallback also invalidates the
+    // sized fallback fonts: they are cached under FALLBACK_SLOT, one past the
+    // registrable range, so the loop above never sees them and a stale font made
+    // from the previous fallback face would keep shaping every later frame.
+    if (face == 255u) {
+        for (uint32_t i = 0; i < FONT_CACHE; i++) {
+            if (t->fonts[i].used && (t->fonts[i].key >> 16) == FALLBACK_SLOT) drop_font(&t->fonts[i]);
+        }
     }
     // Whatever the slot held before, no glyph or sized face made from it is used again.
     for (uint32_t i = 0; i < FONT_CACHE; i++) {

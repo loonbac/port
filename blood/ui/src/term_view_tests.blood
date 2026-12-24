@@ -101,7 +101,7 @@ test "style_to_ui_carries_fg_bg_and_mono_font" (seed: u64, mut t: std.Tape) {
         underline: false,
         reverse: false,
     }
-    let out = port.ui.term_view.style_to_ui(style)
+    let out = port.ui.term_view.style_to_ui(style, ui.FACE_MONO)
     let .Some(c) = out.color else { assert false; return }
     assert ui.linear_to_srgb_u8(c.r) == 200u8
     assert ui.linear_to_srgb_u8(c.g) == 100u8
@@ -111,6 +111,14 @@ test "style_to_ui_carries_fg_bg_and_mono_font" (seed: u64, mut t: std.Tape) {
     assert ui.linear_to_srgb_u8(b.g) == 20u8
     assert ui.linear_to_srgb_u8(b.b) == 30u8
     assert out.font.face == ui.FACE_MONO
+}
+
+test "style_to_ui_passes_registered_family_face_through" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let style = port.term_core.frame.Style.plain()
+    let out = port.ui.term_view.style_to_ui(style, ui.FACE_USER)
+    assert out.font.face == ui.FACE_USER
 }
 
 test "pack_keyin_roundtrips_named_and_char_keys" (seed: u64, mut t: std.Tape) {
