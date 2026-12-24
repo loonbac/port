@@ -1,0 +1,106 @@
+//! Pure tests for the hot dylib wiring (`port.ui.hot_plugins`): sidecar
+//! parsing and verification, config-block gating, image-name filters, the
+//! key-hook decision mapping, and the compatibility service-layer
+//! composition. The dlopen/dlsym lifecycle itself cannot run under
+//! `blood test` (no native dylib loading on the VM); it is exercised by
+//! `hot-plugins/scripts/run-demo.sh` and the window build.
+
+namespace port.ui.hot_plugins_tests
+
+test "parse_sidecar_reads_schema_and_hash" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let parsed = port.ui.hot_plugins.parse_sidecar("{\"schema\":\"blood.hot_state_abi.v3\",\"hash\":\"abc123\"}")
+    assert !(parsed is .None)
+    if parsed is .Some(sc) {
+        assert sc.schema == "blood.hot_state_abi.v3"
+        assert sc.hash == "abc123"
+    }
+}
+
+test "parse_sidecar_rejects_garbage_and_missing_fields" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.hot_plugins.parse_sidecar("no json aquí") is .None
+    assert port.ui.hot_plugins.parse_sidecar("[1,2,3]") is .None
+    assert port.ui.hot_plugins.parse_sidecar("{}") is .None
+    assert port.ui.hot_plugins.parse_sidecar("{\"schema\":\"blood.hot_state_abi.v3\"}") is .None
+}
+
+test "sidecar_acceptable_requires_the_schema_and_known_hash" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let good = port.ui.hot_plugins.parse_sidecar("{\"schema\":\"blood.hot_state_abi.v3\",\"hash\":\"h1\"}")
+    let bad = port.ui.hot_plugins.parse_sidecar("{\"schema\":\"other.v1\",\"hash\":\"h1\"}")
+    assert port.ui.hot_plugins.sidecar_acceptable(good, .None)
+    assert port.ui.hot_plugins.sidecar_acceptable(good, .Some("h1"))
+    assert !(port.ui.hot_plugins.sidecar_acceptable(good, .Some("h2")))
+    assert !(port.ui.hot_plugins.sidecar_acceptable(bad, .None))
+    assert !(port.ui.hot_plugins.sidecar_acceptable(.None, .None))
+}
+
+test "gating_follows_the_config_enabled_block" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let configs = Map.new()
+    let off = port.plugin_api.config.PluginConfig.new()
+    off.set_bool("enabled", false)
+    let _ = configs.put("patched", off)
+    let on = port.plugin_api.config.PluginConfig.new()
+    let _ = configs.put("on-plugin", on)
+    assert port.plugin_api.config.ConfigFile.is_enabled(configs, "on-plugin")
+    assert !(port.plugin_api.config.ConfigFile.is_enabled(configs, "patched"))
+    // A plugin with no block counts as enabled (long-standing behavior).
+    assert port.plugin_api.config.ConfigFile.is_enabled(configs, "absent")
+}
+
+test "image_id_and_wants_image_filter_images" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.hot_plugins.image_id_for("/x/y/patched.dylib") == "patched"
+    assert port.ui.hot_plugins.image_id_for("/x/y/patched.so") == "patched"
+    assert port.ui.hot_plugins.wants_image("a.dylib")
+    assert port.ui.hot_plugins.wants_image("a.so")
+    assert !(port.ui.hot_plugins.wants_image("a.txt"))
+    assert !(port.ui.hot_plugins.wants_image("dylib"))
+}
+
+test "hook_decision_maps_pass_consume_and_replace" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.hot_plugins.hook_decision(0u64) == 0u32
+    assert port.ui.hot_plugins.hook_payload((2u64 << 32u64) | 97u64) == 97u32
+    // Pass (also what the demo generations' small transform codes decode to).
+    match port.ui.hot_plugins.apply_key_decision(0u64, 97u32) {
+        .Some(k) => assert k == 97u32,
+        .None => assert false,
+    }
+    // Consume: the key is vetoed.
+    assert port.ui.hot_plugins.apply_key_decision(1u64 << 32u64, 97u32) is .None
+    // Replace: the payload key continues through routing.
+    match port.ui.hot_plugins.apply_key_decision((2u64 << 32u64) | 98u64, 97u32) {
+        .Some(k) => assert k == 98u32,
+        .None => assert false,
+    }
+    // Replace with an invalid (zero) payload passes the key through, and so
+    // does an unknown decision code (forward compatibility).
+    match port.ui.hot_plugins.apply_key_decision(2u64 << 32u64, 97u32) {
+        .Some(k) => assert k == 97u32,
+        .None => assert false,
+    }
+    match port.ui.hot_plugins.apply_key_decision(9u64 << 32u64, 97u32) {
+        .Some(k) => assert k == 97u32,
+        .None => assert false,
+    }
+}
+
+test "compat_layer_composes_over_base" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    provide { port.hot_plugins.compat.PluginHook.Base } {
+        assert port.ui.hot_plugins.compat_probe() == 10203u64
+    }
+    provide { port.hot_plugins.compat.PluginHook.Base, port.hot_plugins.compat.PluginHook.Compat } {
+        assert port.ui.hot_plugins.compat_probe() == 11203u64
+    }
+}

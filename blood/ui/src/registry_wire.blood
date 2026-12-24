@@ -316,11 +316,19 @@ pub fn close_window(registry: u64) -> bool needs { std.sys.Clock, std.sys.Stdio 
     true
 }
 
+/// What one config reload hands the window: the fresh appearance snapshot
+/// and the re-read plugin blocks (the hot dylib tier re-gates on them).
+pub struct Reloaded {
+    pub appearance: AppliedAppearance
+    pub configs: Map<str, port.plugin_api.config.PluginConfig>
+}
+
 /// Rust `spawn_config_watcher`'s per-tick half: reload the config when the
 /// file changed on disk (an lstat when nothing changed); when it did,
 /// recompute the appearance snapshot and re-apply the policy in force to
-/// the sessions. The fresh appearance travels back so the window applies it.
-pub fn reload_tick(registry: u64, session: u64) -> Option<AppliedAppearance> needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, pty.PtySys, std.os.Libc } {
+/// the sessions. The fresh appearance and config blocks travel back so the
+/// window applies them.
+pub fn reload_tick(registry: u64, session: u64) -> Option<Reloaded> needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, pty.PtySys, std.os.Libc } {
     let r = std.hot.box_take<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry)
     let reloaded: bool = try {
         port.plugin_api.registry.PluginRegistry.reload_if_modified(mut r)?
@@ -333,9 +341,10 @@ pub fn reload_tick(registry: u64, session: u64) -> Option<AppliedAppearance> nee
     }
     let ap = appearance_of(mut r)
     let policy = port.plugin_api.registry_hooks.PluginRegistry.mouse_policy(mut r)
+    let configs = r.last_configs.clone()
     std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
     apply_mouse_policy_to_session(session, policy)
-    .Some(ap)
+    .Some(Reloaded { appearance: ap, configs })
 }
 
 /// Everything the window needs from the plugin side, loaded once at start
@@ -344,6 +353,9 @@ pub struct Loaded {
     pub registry: u64
     pub externals: Vec<u64>
     pub appearance: AppliedAppearance
+    /// The file's plugin blocks, as loaded: the hot dylib tier gates on the
+    /// same `enabled` blocks (see `port.ui.hot_plugins`).
+    pub configs: Map<str, port.plugin_api.config.PluginConfig>
 }
 
 pub fn load() -> Option<Loaded> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
@@ -355,7 +367,7 @@ pub fn load() -> Option<Loaded> needs { std.sys.Env, std.sys.Fs, std.sys.Process
     let externals = start_externals(mut registry, configs)
     let appearance = appearance_of(mut registry)
     match std.hot.try_box_new<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(move registry) {
-        .Ok(handle) => .Some(Loaded { registry: handle, externals, appearance }),
+        .Ok(handle) => .Some(Loaded { registry: handle, externals, appearance, configs }),
         .Err(_) => {
             shutdown_externals(externals)
             .None

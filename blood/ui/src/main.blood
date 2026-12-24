@@ -40,6 +40,22 @@
 //!   wired in this slice. Gap vs bterm: `pkg/ui/terminal` is not used, so
 //!   there is no IME preedit and no mouse reporting to the PTY (mouse only
 //!   drives local selection).
+//! - Hot dylib plugins (T9 slice, `port.ui.hot_plugins`): the window also
+//!   loads `*.dylib`/`*.so` code patches from the hot-plugins directory
+//!   (default `~/.local/share/port/hot-plugins/`, `PORT_HOT_PLUGINS_DIR`
+//!   override) — sidecar-verified (`<image>.state-abi.json`, schema always
+//!   checked, hash checked when the host's own sidecar sits next to the
+//!   binary), gated by the same per-plugin `enabled` config blocks, loaded
+//!   with the `port.hot_plugins.loader` dlopen service, and dispatched:
+//!   key hooks run BEFORE the registry + PTY (a hot plugin may consume or
+//!   replace a key), tick hooks run before the PTY pump, image mtimes are
+//!   watched on every tick (a changed image reloads in place with its
+//!   `std.hot` state box surviving), the directory + config blocks are
+//!   re-scanned on every config reload tick (real-time enable/disable), and
+//!   everything unloads when the window closes. The host binary must be
+//!   built with `--export-rt --state-type port.hot_plugins.PluginState`
+//!   (see `ui/scripts/build-host.sh`) so images share its runtime + state
+//!   ABI.
 
 namespace port.ui.main
 
@@ -72,7 +88,8 @@ priv struct CachedImage {
 
 /// Loop state. Only box handles and plain snapshots cross into the scene
 /// callbacks; the `SessionManager`, the plugin registry and the live
-/// external plugins stay in hot boxes.
+/// external plugins stay in hot boxes. Hot dylib images (T9) are plain
+/// values (the loader entry is not linear) and travel in `hot`.
 pub struct AppState {
     session: u64
     registry: u64
@@ -85,6 +102,13 @@ pub struct AppState {
     // `ui.FACE_USER` and above, so `ui.FACE_MONO` itself cannot be rebound).
     face: u8
     images: Vec<CachedImage>
+    // Hot dylib tier (T9): the loaded images, the directory they came from
+    // (re-scanned on config reload ticks) and the host's own state-ABI hash
+    // when its sidecar is available (empty when the hash check is
+    // best-effort).
+    hot: Vec<port.ui.hot_plugins.HotEntry>
+    hot_dir: str
+    host_hash: Option<str>
 }
 
 priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
@@ -338,6 +362,25 @@ priv fn send_key(session: u64, core_key: port.term_core.input.Key) needs { pty.P
     std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
 }
 
+/// Routes one packed key through the plugin tiers in order: the hot dylib
+/// hooks first (a hot plugin may consume or replace the key), then the
+/// registry's input hooks + the externals' declared bindings, then the PTY
+/// (Rust `app/input.rs` order, with the hot tier in front). The frame is
+/// refreshed by the caller.
+priv fn route_packed_key(mut s: AppState, packed: u32) needs { port.hot_plugins.loader.Dl, std.sys.Clock, std.sys.Stdio, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let dispatched = port.ui.hot_plugins.dispatch_key(s.hot[0..s.hot.len()], packed)
+    match dispatched {
+        .Some(routed) => {
+            if port.ui.term_view.core_key_from_packed(routed) is .Some(core_key) {
+                if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                    send_key(s.session, core_key)
+                }
+            }
+        }
+        .None => {},
+    }
+}
+
 priv fn send_wheel(session: u64, lines: i64) needs { pty.PtySys, std.os.Libc } {
     let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
     let cell = port.term_core.session_selection.CellPos.new(1, 1)
@@ -368,9 +411,11 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
     match move msg {
         .Tick => {
             // Config watch (Rust `spawn_config_watcher`): reload when the
-            // file changed on disk and re-apply appearance + policy.
-            if port.ui.registry_wire.reload_tick(s.registry, s.session) is .Some(ap) {
-                s.appearance = ap
+            // file changed on disk and re-apply appearance + policy. (The
+            // hot dylib tier ticks only on the direct loop: a scene callback
+            // cannot capture the `std.mem.Arena` region the loader needs.)
+            if port.ui.registry_wire.reload_tick(s.registry, s.session) is .Some(rl) {
+                s.appearance = rl.appearance
             }
             s.frame = refresh_frame(s.session)
         }
@@ -432,7 +477,7 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
     cmds
 }
 
-priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, port.term_core.sysinfo.PosixSysinfo, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
     // Registro de plugins y carga de configuración central (Rust
     // `run_terminal`): config load-or-create, externos vivos con handshake,
     // apariencia efectiva compuesta por el registro.
@@ -471,8 +516,23 @@ priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
             return 1u8
         },
     }
-    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, frame, dragging: false, face: ui.FACE_MONO, images: [] }
+    // Hot dylib plugins (T9): the compatibility-layer composition proof
+    // runs first (the demo `PluginHook` service a hot plugin can wrap),
+    // then discovery + load of every enabled, sidecar-verified image.
+    let patched = provide { port.hot_plugins.compat.PluginHook.Base, port.hot_plugins.compat.PluginHook.Compat } {
+        port.ui.hot_plugins.compat_probe()
+    }
+    if patched != 11203u64 {
+        std.sys.Stdio.eprintln("port: composición de compatibilidad de plugins inesperada")
+    }
+    let hot_dir = port.ui.hot_plugins.hot_plugins_dir()
+    let host_hash = port.ui.hot_plugins.self_state_abi_hash()
+    let hot = port.ui.hot_plugins.load_all(hot_dir.clone(), loaded.configs, host_hash)
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, frame, dragging: false, face: ui.FACE_MONO, images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash }
     let code = run_window(mut state)
+    // Unload every hot image now that the window closed (before the process
+    // may continue on other paths).
+    port.ui.hot_plugins.unload_all(state.hot)
     let closed = std.hot.box_into_inner<port.term_core.session.SessionManager>(session)
     closed.close_all()
     port.ui.registry_wire.shutdown_externals(state.externals.clone())
@@ -483,7 +543,7 @@ priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
 /// the scene's focused-control routing (a plain col never becomes a control,
 /// so key/text must be decoded from the HostEvent directly). `sh` is used for
 /// the clipboard copy on selection release.
-priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost } {
+priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { port.hot_plugins.loader.Dl, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, std.mem.Arena } {
     if ev.kind == ui.engine.EV_RESIZE {
         let w = ev.a.to_f32() / 16.0
         let h = ev.b.to_f32() / 16.0
@@ -497,20 +557,18 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
     }
     if ev.kind == ui.engine.EV_KEY {
         if port.ui.term_view.key_from_host(ui.engine.EV_KEY, ev.mods, ev.a, ev.b) is .Some(core_key) {
-            // Hooks first: a plugin that consumes the key keeps it from the
-            // PTY (Rust `app/input.rs`).
-            if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
-                send_key(s.session, core_key)
-            }
+            // Hooks first: a hot dylib or a registry plugin that consumes
+            // the key keeps it from the PTY (Rust `app/input.rs`).
+            let packed = port.ui.term_view.packed_from_core_key(core_key)
+            route_packed_key(mut s, packed)
             s.frame = refresh_frame(s.session)
         }
         return
     }
     if ev.kind == ui.engine.EV_TEXT {
         if port.ui.term_view.key_from_host(ui.engine.EV_TEXT, ev.mods, 0, ev.b) is .Some(core_key) {
-            if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
-                send_key(s.session, core_key)
-            }
+            let packed = port.ui.term_view.packed_from_core_key(core_key)
+            route_packed_key(mut s, packed)
             s.frame = refresh_frame(s.session)
         }
         return
@@ -519,9 +577,8 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
         // IME commit: `mods` is a flag word (COMMIT_COMPOSED/MOD_REPEAT), not
         // modifier bits, so it is not passed through.
         if port.ui.term_view.key_from_host(ui.engine.EV_TEXT, 0u32, 0, ev.b) is .Some(core_key) {
-            if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
-                send_key(s.session, core_key)
-            }
+            let packed = port.ui.term_view.packed_from_core_key(core_key)
+            route_packed_key(mut s, packed)
             s.frame = refresh_frame(s.session)
         }
         return
@@ -576,7 +633,7 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
 /// system mono face) and the first effective fallback to the Nerd-fallback
 /// slot 255 (see the vendored `linux/text_linux.c` patch). Quit consults the
 /// registry's close decision.
-priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
     // The registry already resolved the family (native section, then the
     // appearance hooks, then the externals, then the factory default).
     let family = state.appearance.font_family.clone()
@@ -644,6 +701,18 @@ priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, s
         let now_ns: u64 = std.sys.Clock.now()
         if now_ns - last_tick_ns >= PUMP_INTERVAL_NS {
             last_tick_ns = now_ns
+            // Config watch + hot-tier re-gate: reload when the file changed
+            // on disk, re-apply appearance + policy, and reconcile the hot
+            // dylib set with the fresh config blocks.
+            if port.ui.registry_wire.reload_tick(state.registry, state.session) is .Some(rl) {
+                state.appearance = rl.appearance
+                let synced = port.ui.hot_plugins.sync_all(move state.hot, state.hot_dir.clone(), rl.configs, state.host_hash)
+                state.hot = synced
+            }
+            // Hot plugin tick hooks (and image mtime reload) before the
+            // pump, so a plugin can mutate its state first.
+            let hot = port.ui.hot_plugins.tick_all(move state.hot)
+            state.hot = hot
             state.frame = refresh_frame(state.session)
             scene.invalidate()
         }
@@ -658,13 +727,15 @@ priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, s
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Host } {
     provide { std.Unsafe } {
-        provide { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
-            main_inner()
+        provide { port.hot_plugins.loader.Dl, std.mem.Arena } {
+            provide { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+                main_inner()
+            }
         }
     }
 }
 
-priv fn main_inner() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+priv fn main_inner() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, port.term_core.sysinfo.PosixSysinfo, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
     // `std.os.args()` omits argv[0], while `port.app.cli.parse` expects the
     // program name at index 0 (as its tests pass it), so prepend a synthetic one.
     let raw = std.os.args()

@@ -365,3 +365,29 @@ test "rgba_cache_hash_changes_with_content_and_id" (seed: u64, mut t: std.Tape) 
     assert ha != hb
     assert ha != hc
 }
+
+test "packed_from_core_key_round_trips_through_the_decoder" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    // Plain char (the packed form Msg.Key carries for a letter keypress).
+    match port.ui.term_view.core_key_from_packed(97u32) {
+        .Some(k) => assert port.ui.term_view.packed_from_core_key(k) == 97u32,
+        .None => assert false,
+    }
+    // Ctrl+char keeps the modifier and never gains the text bit.
+    match port.ui.term_view.core_key_from_packed(1u32 << 24u32 | 97u32) {
+        .Some(k) => assert port.ui.term_view.packed_from_core_key(k) == 1u32 << 24u32 | 97u32,
+        .None => assert false,
+    }
+    // Named keys and function keys round-trip through the name table.
+    match port.ui.term_view.core_key_from_packed(1u32 << 21u32 | 2u32) {
+        .Some(k) => assert port.ui.term_view.packed_from_core_key(k) == 1u32 << 21u32 | 2u32,
+        .None => assert false,
+    }
+    match port.ui.term_view.core_key_from_packed(1u32 << 21u32 | 105u32) {
+        .Some(k) => assert port.ui.term_view.packed_from_core_key(k) == 1u32 << 21u32 | 105u32,
+        .None => assert false,
+    }
+    // An unknown name packs to 0 (never a wrong key).
+    assert port.ui.term_view.packed_from_core_key(port.term_core.input.Key.new("NoSuchKey")) == 0u32
+}
