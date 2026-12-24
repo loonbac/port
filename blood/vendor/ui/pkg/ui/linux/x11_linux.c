@@ -1201,6 +1201,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             x11_repeat_record_release(
                 &s->x11_has_rel, &s->x11_last_rel_detail, &s->x11_last_rel_time,
                 s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);
+            if (s->xkb_st) key_up_sym(s, xkb_state_key_get_one_sym(s->xkb_st, kr->detail));
         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
             s->x11_has_rel = false;
             compose_reset(s);

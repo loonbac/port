@@ -479,8 +479,11 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
             s->rep_key = kc;
             s->rep_next_ns = mono_ns() + (uint64_t)s->rep_delay_ms * 1000000uLL;
         }
-    } else if (s->rep_active && s->rep_key == kc) {
-        s->rep_active = false;
+    } else {
+        if (s->rep_active && s->rep_key == kc) {
+            s->rep_active = false;
+        }
+        if (s->xkb_st) key_up_sym(s, xkb_state_key_get_one_sym(s->xkb_st, kc));
     }
 }
 static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {

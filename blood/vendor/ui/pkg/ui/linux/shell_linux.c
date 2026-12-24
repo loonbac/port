@@ -654,6 +654,11 @@ static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
 }
 
 // One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
+UI_LINUX_INTERNAL void key_up_sym(LinuxShell *s, xkb_keysym_t sym) {
+    if (sym == XKB_KEY_Shift_L) s->shift_l_seen = false;
+    if (sym == XKB_KEY_Shift_R) s->shift_r_seen = false;
+}
+
 UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
     if (!s->xkb_st) return;
     uint32_t mods = xkb_mods(s->xkb_st);
