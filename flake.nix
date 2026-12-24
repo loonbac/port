@@ -64,10 +64,12 @@
             chmod +x "$out/blood" "$out/blood-dev"
           '';
 
-          # El `libwgpu_native.so` vendorizado en `blood/vendor/ui` se copió de un
-          # nixpkgs con glibc más nueva (pide símbolos GLIBC_2.43/2.44 y ld.lld
-          # rechaza el enlace). Es la misma versión; el build lo reemplaza en su
-          # copia por el de este nixpkgs.
+          # El `libwgpu_native.so` vendorizado en `blood/vendor/ui` (v29, el
+          # mismo origen que las cabeceras webgpu vendorizadas) solo pide
+          # símbolos hasta GLIBC_2.28: enlaza contra el stdenv de este flake tal
+          # cual. El `wgpu-native` de este nixpkgs es la 27.0.4.0 y su ABI no
+          # coincide con las cabeceras v29 (en superficie falla con "invalid
+          # bind group layout entry"): no se usa.
 
           # Caché de paquetes offline de Blood para lo que fija
           # `blood/package.lock`: los árboles de `pkg/regex`, `pkg/toml` y
@@ -107,8 +109,9 @@
           '';
 
           # El paquete Blood necesita las mismas libs en ejecución que el Rust,
-          # más `wgpu-native` (el `libwgpu_native.so` que lleva vendorizado
-          # `blood/vendor/ui` es el mismo 29.0.1.1) y el cargador Vulkan.
+          # más el cargador Vulkan (el `libwgpu_native.so` vendorizado hace
+          # dlopen de `libvulkan.so.1` en ejecución) y glibc (para que `libc`
+          # salga de la closure y no del ld.so.cache del sistema).
           bloodRuntimeLibs = with pkgs; [
             wayland
             libxkbcommon
@@ -116,9 +119,9 @@
             harfbuzz
             freetype
             fontconfig.lib
-            wgpu-native
             vulkan-loader
             stdenv.cc.cc.lib
+            stdenv.cc.libc
           ];
           bloodLibPaths =
             lib.concatMapStringsSep ":" (p: "${p}/lib") bloodRuntimeLibs;
@@ -151,14 +154,6 @@
               runHook preBuild
               export HOME="$TMPDIR"
               SRC="$(basename "$PWD")"
-              # El `libwgpu_native.so` vendorizado se copió de una nixpkgs con
-              # glibc más nueva que el stdenv de este flake (pide símbolos
-              # GLIBC_2.43/2.44 y ld.lld rechaza el enlace). Es la misma versión
-              # (wgpu-native 29.0.1.1); se reemplaza en la copia del build por la
-              # de este nixpkgs para enlazar contra el mismo glibc.
-              chmod u+w blood/vendor/ui/pkg/ui/linux/third_party/libs/libwgpu_native.so
-              cp -f ${pkgs.wgpu-native}/lib/libwgpu_native.so \
-                blood/vendor/ui/pkg/ui/linux/third_party/libs/libwgpu_native.so
               # El binario de Blood necesita su intérprete /lib64 en un chroot
               # (no se puede parchear: ver bloodToolchain). En el sandbox sí hay
               # user namespaces: `unshare -Urm` da root con un mount ns privado.
@@ -192,6 +187,13 @@
             installPhase = ''
               runHook preInstall
               install -Dm755 "$TMPDIR/port" "$out/bin/port"
+              # El binario enlaza contra `libwgpu_native.so` (DT_NEEDED) y este
+              # .so hace dlopen de `libvulkan.so.1` en ejecución. DT_RUNPATH no
+              # es transitivo: un dlopen solo consulta el RUNPATH del propio
+              # .so, así que instalamos la copia vendorizada en `$out/lib` y le
+              # ponemos RUNPATH con la closure (postFixup).
+              install -Dm755 blood/vendor/ui/pkg/ui/linux/third_party/libs/libwgpu_native.so \
+                "$out/lib/libwgpu_native.so"
               install -Dm644 assets/port.desktop "$out/share/applications/port.desktop"
               install -Dm644 assets/icon-256.png "$out/share/icons/hicolor/256x256/apps/port-terminal.png"
               install -Dm644 assets/icon-256.png "$out/share/icons/hicolor/256x256/apps/port.png"
@@ -201,12 +203,17 @@
             '';
 
             # En runtime el binario necesita estas libs (antes RPATH apuntaba a
-            # la ruta del build de Blood). Un ICD de Vulkan es obligatorio:
-            # VK_ICD_FILENAMES o VK_DRIVER_FILES (lavapipe sirve en las máquinas
-            # de prueba: lvp_icd.x86_64.json).
+            # la ruta del build de Blood). `$out/lib` primero: ahí vive nuestra
+            # copia de `libwgpu_native.so`. El .so lleva su propio RUNPATH con
+            # la misma lista: su dlopen de `libvulkan.so.1` no consulta el
+            # RUNPATH del ejecutable (DT_RUNPATH no es transitivo). Un ICD de
+            # Vulkan es obligatorio: VK_ICD_FILENAMES o VK_DRIVER_FILES
+            # (lavapipe sirve en las máquinas de prueba: lvp_icd.x86_64.json);
+            # en una sesión real el loader lo encuentra por XDG_DATA_DIRS.
             postFixup = ''
               patchelf --set-interpreter "$(cat ${pkgs.stdenv.cc.libc}/nix-support/dynamic-linker)" "$out/bin/port"
-              patchelf --set-rpath "${bloodLibPaths}" "$out/bin/port"
+              patchelf --set-rpath "${bloodLibPaths}" "$out/lib/libwgpu_native.so"
+              patchelf --set-rpath "$out/lib:${bloodLibPaths}" "$out/bin/port"
             '';
 
             meta = {
@@ -239,7 +246,6 @@
             harfbuzz
             freetype
             fontconfig.lib
-            wgpu-native
             vulkan-loader
             stdenv.cc.cc.lib
           ];
