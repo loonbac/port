@@ -148,6 +148,33 @@ test "wide_characters_occupy_two_columns" {
     assert runs[0].text == "日本"
 }
 
+test "trim_keeps_non_ascii_prefix_of_plain_run" {
+    // A plain-styled run holding a multi-byte UTF-8 scalar followed by
+    // trailing blanks must trim without trapping on push_byte (L74).
+    let grid = make_empty_grid(20, 3)
+    grid.cells[0] = port.term_core.frame.GridCell { line: 0, column: 0, text: "é" }
+    grid.cursor.column = 20
+    let frame = port.term_core.frame.build(grid)
+    let runs = painted_runs(frame, 0)
+    assert runs.len() == 1
+    assert runs[0].text == "é"
+    assert runs[0].columns == 1
+}
+
+test "trim_keeps_four_byte_glyph_prefix_of_plain_run" {
+    // U+F0379 (Nerd Font glyph, 4 UTF-8 bytes) plus a trailing blank: the
+    // live `printf` crash shape from the L73 investigation.
+    let glyph = std.text.from_utf8_lossy([0xf3u8, 0xb0u8, 0x8du8, 0xb9u8])
+    let grid = make_empty_grid(20, 3)
+    grid.cells[0] = port.term_core.frame.GridCell { line: 0, column: 0, text: glyph.clone() }
+    grid.cursor.column = 20
+    let frame = port.term_core.frame.build(grid)
+    let runs = painted_runs(frame, 0)
+    assert runs.len() == 1
+    assert runs[0].text == glyph
+    assert runs[0].columns == 1
+}
+
 test "cursor_reports_position_and_shape" {
     let grid = make_empty_grid(20, 3)
     put_ascii(mut grid, 0, 0, "ab", .Named(.Foreground), .Named(.Background), port.term_core.frame.CellFlags {})

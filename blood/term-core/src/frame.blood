@@ -409,11 +409,11 @@ priv fn trim_trailing_blanks(mut row: Row, protected: Option<u64>) {
             }
             if trimmed_len < last.text.len() {
                 let removed = last.text.len() - trimmed_len
-                let new_text = ""
-                for i in 0..trimmed_len {
-                    new_text.push_byte(last.text.byte(i))
-                }
-                row.runs[index].text = new_text
+                // The trimmed tail is all ' ' bytes, so `trimmed_len` sits on
+                // a UTF-8 scalar boundary: copy the kept prefix as one slice
+                // (per-byte push_byte traps on non-ASCII text).
+                let kept: view str = last.text[0..trimmed_len]
+                row.runs[index].text = kept.to_owned()
                 if row.runs[index].columns >= removed {
                     row.runs[index].columns -= removed
                 } else {
