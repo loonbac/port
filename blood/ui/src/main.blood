@@ -1502,6 +1502,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
     let pump_saturated = false
     let last_pumped = false
     let last_present_ns = 0u64
+    let trail_pending = false
     let running = true
     while running {
         let now_ns: u64 = std.sys.Clock.now()
@@ -1603,7 +1604,12 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
         // floods the display cannot show intermediate frames anyway,
         // and each step re-encodes every mark.
         let now_step_ns: u64 = std.sys.Clock.now()
-        let present_due = last_present_ns == 0u64 || now_step_ns - last_present_ns >= 8_000_000u64 || count > 0u64
+        let cmds_pending = if state.paint_box != 0u64 {
+            (std.hot.try_with_box<port.hot_plugins.paint.TickCtx, u64>(state.paint_box, |c: port.hot_plugins.paint.TickCtx| -> u64 { c.cmds.len() }) ?? 0u64) > 0u64
+        } else {
+            false
+        }
+        let present_due = last_present_ns == 0u64 || now_step_ns - last_present_ns >= 8_000_000u64 || count > 0u64 || cmds_pending || trail_pending
         if present_due {
             sync_frame_images(mut sh, mut state)
             let kind = scene.step_host_with(state, mut sh, draw)
@@ -1611,6 +1617,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                 let _ = sh.present(mut scene, kind, scene.wants_frame())
             }
             last_present_ns = std.sys.Clock.now()
+            trail_pending = cmds_pending
         }
     }
     0u8
