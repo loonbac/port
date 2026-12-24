@@ -391,3 +391,17 @@ test "packed_from_core_key_round_trips_through_the_decoder" (seed: u64, mut t: s
     // An unknown name packs to 0 (never a wrong key).
     assert port.ui.term_view.packed_from_core_key(port.term_core.input.Key.new("NoSuchKey")) == 0u32
 }
+
+test "encoded_cache_hash_changes_with_bytes_and_id" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let a: [u8] = [137u8, 80u8, 78u8, 71u8]
+    let b: [u8] = [137u8, 80u8, 78u8, 72u8]
+    let ha = port.ui.term_view.encoded_cache_hash(7u32, a[0..4])
+    let hb = port.ui.term_view.encoded_cache_hash(7u32, b[0..4])
+    let hc = port.ui.term_view.encoded_cache_hash(8u32, a[0..4])
+    assert ha != hb
+    assert ha != hc
+    assert ha == port.ui.term_view.encoded_cache_hash(7u32, a[0..4])
+}
+

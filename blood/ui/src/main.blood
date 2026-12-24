@@ -47,6 +47,10 @@
 //!   `field_ime_text`; preedit text is ignored — showing it would need
 //!   synthetic cursor-cell segments) and no mouse reporting to the PTY (mouse
 //!   only drives local selection, copy and paste).
+//! - Images (T6 polish): RGBA and PNG-encoded kitty images are decoded (PNG
+//!   via `pkg/image` through `term_view.decode_png`) and uploaded to the GPU
+//!   with a content-hash upload cache; decode failures skip the image
+//!   without trapping.
 //! - Hot dylib plugins (T9 slice, `port.ui.hot_plugins`): the window also
 //!   loads `*.dylib`/`*.so` code patches from the hot-plugins directory
 //!   (default `~/.local/share/port/hot-plugins/`, `PORT_HOT_PLUGINS_DIR`
@@ -193,8 +197,39 @@ priv fn cached_ui_image(images: [CachedImage], image_id: u32, hash: u64, width: 
     .None
 }
 
+/// Cache lookup for an encoded image: its decoded dimensions are not known
+/// to the draw path, so match on the (PNG-byte) content hash alone.
+priv fn cached_ui_image_encoded(images: [CachedImage], image_id: u32, hash: u64) -> Option<ui.ImageId> {
+    let k = 0u64
+    while k < images.len() {
+        let c = images[k]
+        if c.image_id == image_id && c.hash == hash {
+            return .Some(c.ui_id)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+/// Cache entry lookup for an encoded image (keeps the known dimensions so a
+/// repeated PNG frame avoids decoding and re-uploading).
+priv fn cached_encoded_entry(images: [CachedImage], image_id: u32, hash: u64) -> Option<CachedImage> {
+    let k = 0u64
+    while k < images.len() {
+        let c = images[k]
+        if c.image_id == image_id && c.hash == hash {
+            return .Some(c)
+        }
+        k += 1u64
+    }
+    .None
+}
+
 /// Upload RGBA frame images to the GPU and cache their ui.ImageId by (image id,
-/// content hash). Encoded PNG images are skipped (no pkg/ui PNG decode API).
+/// content hash). Encoded PNG images are decoded to RGBA via `pkg/image`
+/// (`term_view.decode_png`): a successful decode follows the same upload/cache
+/// path (keyed by a hash of the PNG bytes), and a decode failure skips the
+/// image without trapping.
 priv fn sync_frame_images(mut sh: ui.Window, mut s: AppState) needs { ui.WindowHost } {
     let next: Vec<CachedImage> = []
     for i in 0..s.frame.images.len() {
@@ -209,8 +244,22 @@ priv fn sync_frame_images(mut sh: ui.Window, mut s: AppState) needs { ui.WindowH
                     next.push(CachedImage { image_id: placed.image, hash, width, height, ui_id })
                 }
             }
+        } else if placed.pixels is .Encoded { format, bytes } {
+            if format is .Png {
+                let hash = port.ui.term_view.encoded_cache_hash(placed.image, bytes[0..bytes.len()])
+                if cached_encoded_entry(s.images[0..s.images.len()], placed.image, hash) is .Some(entry) {
+                    next.push(entry)
+                } else if port.ui.term_view.decode_png(bytes[0..bytes.len()]) is .Some(dec) {
+                    let width = dec.width
+                    let height = dec.height
+                    let data = dec.data
+                    let ui_id = sh.upload_image(data[0..data.len()], width, height)
+                    if !ui_id.is_none() {
+                        next.push(CachedImage { image_id: placed.image, hash, width, height, ui_id })
+                    }
+                }
+            }
         }
-        // Encoded(Png): no pkg/ui PNG decode API; skip (gap documented in L35).
     }
     // Release GPU images no longer referenced by this frame.
     let k = 0u64
@@ -255,29 +304,27 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         while i < s.frame.images.len() {
             let placed = s.frame.images[i]
             if port.ui.term_view.image_is_behind(placed.z) {
-                let hash: u64 = 0u64
-                let pw: u64 = 0u64
-                let ph: u64 = 0u64
-                let has_rgba = false
+                let cached: Option<ui.ImageId> = .None
                 if placed.pixels is .Rgba { width, height, data } {
-                    hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
-                    pw = width
-                    ph = height
-                    has_rgba = true
+                    let hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
+                    cached = cached_ui_image(s.images[0..s.images.len()], placed.image, hash, width, height)
+                } else if placed.pixels is .Encoded { format, bytes } {
+                    if format is .Png {
+                        let hash = port.ui.term_view.encoded_cache_hash(placed.image, bytes[0..bytes.len()])
+                        cached = cached_ui_image_encoded(s.images[0..s.images.len()], placed.image, hash)
+                    }
                 }
-                if has_rgba {
-                    if cached_ui_image(s.images[0..s.images.len()], placed.image, hash, pw, ph) is .Some(ui_id) {
-                        let r = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
-                        let key = "imgb"
-                        std.text.push_u64(mut key, placed.image.to_u64())
-                        key.push("-")
-                        std.text.push_u64(mut key, placed.placement.to_u64())
-                        let img_style = v.style(ui.Style { pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0, specified: true } })
-                        v.col(key, ui.Box { w: .Fill, h: .Fill, style: img_style }) { mut v =>
-                            let ik = "im"
-                            std.text.push_u64(mut ik, placed.image.to_u64())
-                            v.image(ik, ui.Size { w: r.w, h: r.h }, ui_id)
-                        }
+                if cached is .Some(ui_id) {
+                    let r = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+                    let key = "imgb"
+                    std.text.push_u64(mut key, placed.image.to_u64())
+                    key.push("-")
+                    std.text.push_u64(mut key, placed.placement.to_u64())
+                    let img_style = v.style(ui.Style { pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0, specified: true } })
+                    v.col(key, ui.Box { w: .Fill, h: .Fill, style: img_style }) { mut v =>
+                        let ik = "im"
+                        std.text.push_u64(mut ik, placed.image.to_u64())
+                        v.image(ik, ui.Size { w: r.w, h: r.h }, ui_id)
                     }
                 }
             }
@@ -321,29 +368,27 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         while j < s.frame.images.len() {
             let placed = s.frame.images[j]
             if !port.ui.term_view.image_is_behind(placed.z) {
-                let hash: u64 = 0u64
-                let pw: u64 = 0u64
-                let ph: u64 = 0u64
-                let has_rgba = false
+                let cached: Option<ui.ImageId> = .None
                 if placed.pixels is .Rgba { width, height, data } {
-                    hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
-                    pw = width
-                    ph = height
-                    has_rgba = true
+                    let hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
+                    cached = cached_ui_image(s.images[0..s.images.len()], placed.image, hash, width, height)
+                } else if placed.pixels is .Encoded { format, bytes } {
+                    if format is .Png {
+                        let hash = port.ui.term_view.encoded_cache_hash(placed.image, bytes[0..bytes.len()])
+                        cached = cached_ui_image_encoded(s.images[0..s.images.len()], placed.image, hash)
+                    }
                 }
-                if has_rgba {
-                    if cached_ui_image(s.images[0..s.images.len()], placed.image, hash, pw, ph) is .Some(ui_id) {
-                        let r2 = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
-                        let key = "imgf"
-                        std.text.push_u64(mut key, placed.image.to_u64())
-                        key.push("-")
-                        std.text.push_u64(mut key, placed.placement.to_u64())
-                        let img_style = v.style(ui.Style { pad: ui.Insets { left: r2.x, top: r2.y, right: 0.0, bottom: 0.0, specified: true } })
-                        v.col(key, ui.Box { w: .Fill, h: .Fill, style: img_style }) { mut v =>
-                            let ik = "im"
-                            std.text.push_u64(mut ik, placed.image.to_u64())
-                            v.image(ik, ui.Size { w: r2.w, h: r2.h }, ui_id)
-                        }
+                if cached is .Some(ui_id) {
+                    let r2 = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+                    let key = "imgf"
+                    std.text.push_u64(mut key, placed.image.to_u64())
+                    key.push("-")
+                    std.text.push_u64(mut key, placed.placement.to_u64())
+                    let img_style = v.style(ui.Style { pad: ui.Insets { left: r2.x, top: r2.y, right: 0.0, bottom: 0.0, specified: true } })
+                    v.col(key, ui.Box { w: .Fill, h: .Fill, style: img_style }) { mut v =>
+                        let ik = "im"
+                        std.text.push_u64(mut ik, placed.image.to_u64())
+                        v.image(ik, ui.Size { w: r2.w, h: r2.h }, ui_id)
                     }
                 }
             }

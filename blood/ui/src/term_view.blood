@@ -392,6 +392,48 @@ pub fn rgba_cache_hash(id: u32, width: u64, height: u64, data: [u8]) -> u64 {
     h
 }
 
+/// Stable-ish content hash for an encoded (PNG) image: mixes id, byte length
+/// and a sparse sample of the encoded bytes so unchanged uploads can be
+/// skipped without decoding.
+pub fn encoded_cache_hash(id: u32, bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv_mix_u64(h, 0x656E636F64656421u64)
+    h = fnv_mix_u64(h, id.to_u64())
+    h = fnv_mix_u64(h, bytes.len())
+    let step: u64 = if bytes.len() > 64u64 { bytes.len() / 64u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = fnv_mix_u64(h, bytes[i].to_u64())
+        i += step
+    }
+    h
+}
+
+/// Decode a PNG image to tightly-packed straight RGBA8 via `pkg/image`
+/// (`image.decode_into`, which returns the header and appends pixels onto the
+/// output vector). Returns `None` on any decode error (malformed, unsupported
+/// or pixel-limit) so the window can skip the image without trapping.
+pub fn decode_png(bytes: [u8]) -> Option<port.ui.term_view.DecodedRgba> {
+    let out: Vec<u8> = []
+    let header = try {
+        image.decode_into(bytes, image.Caps.default(), mut out)?
+    } catch {
+        _ => return .None,
+    }
+    .Some(port.ui.term_view.DecodedRgba {
+        width: header.w.to_u64(),
+        height: header.h.to_u64(),
+        data: move out,
+    })
+}
+
+/// Decoded RGBA8 PNG image (output of `decode_png`).
+pub struct DecodedRgba {
+    pub width: u64
+    pub height: u64
+    pub data: Vec<u8>
+}
+
 /// Resolve the configured font family, falling back to `default_name`.
 pub fn resolve_family_name(configured: Option<str>, default_name: str) -> str {
     match configured {
