@@ -298,3 +298,24 @@ test "pack_keyin_rejects_function_keys_out_of_range" (seed: u64, mut t: std.Tape
     assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 0u8 }, ui.Mods {}, false) == 0u32
     assert port.ui.term_view.pack_keyin(ui.KeyIn.F { n: 13u8 }, ui.Mods {}, false) == 0u32
 }
+
+test "pack_keyin_packs_plain_letter_char" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let mods = ui.Mods {}
+    let packed = port.ui.term_view.pack_keyin(ui.KeyIn.Char { ch: 97u32 }, mods, false)
+    assert packed != 0u32
+    assert packed == 97u32
+    let key = port.ui.term_view.core_key_from_packed(packed)
+    match key {
+        .Some(k) => { assert k.key == "a" }
+        .None => { assert false }
+    }
+}
+
+test "resolve_family_name_prefers_configured" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.term_view.resolve_family_name(.Some("Obel Mono"), "Default") == "Obel Mono"
+    assert port.ui.term_view.resolve_family_name(.None, "FiraCode Nerd Font Mono") == "FiraCode Nerd Font Mono"
+}

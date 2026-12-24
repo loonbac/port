@@ -338,6 +338,14 @@ pub fn pack_text_into(mut out: Vec<u32>, text: str, mods: ui.Mods) {
     }
 }
 
+/// Resolve the configured font family, falling back to `default_name`.
+pub fn resolve_family_name(configured: Option<str>, default_name: str) -> str {
+    match configured {
+        .Some(f) => f.clone(),
+        .None => default_name.clone(),
+    }
+}
+
 /// Decode the u32 from `Msg.Key` back into a PORT core key.
 pub fn core_key_from_packed(packed: u32) -> Option<port.term_core.input.Key> {
     if packed == 0u32 {

@@ -140,6 +140,13 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             r += 1u64
         }
     }
+    // Register the terminal node as a press control (focusable) and as an input
+    // handler. on_click makes it a control so Cmds.focus/Effect.Focus and
+    // focused_input_target() can resolve it; on_input captures keys/text/wheel
+    // and pointer selection. Without the control, focused_input_target() only
+    // matches controls or offscreen focused_input, so keys never route to the
+    // col and Tick-driven cmds.focus(ui.key("term")) is a no-op.
+    v.on_click(Msg.Tick)
     v.on_input(|move e| on_term_input(move e))
 }
 
@@ -266,10 +273,38 @@ priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
 /// Drives the pkg/ui runner: the shell declares the window and a 16 ms timer
 /// (`Msg.Tick`) that pumps the PTY; `on` refreshes the cached frame and sends
 /// keystrokes to the active session. Returns 2 when the window cannot open.
+/// Loads the native font config from the default PORT config file.
+/// Missing file or missing section falls back to defaults (no hard failure).
+priv fn load_font() -> port.plugin_api.native.Font needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = port.plugin_api.config.ConfigFile.default_path()
+    let content: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let content = match content {
+        .Some(s) => s,
+        .None => return port.plugin_api.native.Font.default(),
+    }
+    let configs = port.plugin_api.config.ConfigFile.parse(content)
+    let found: Option<port.plugin_api.config.PluginConfig> = try { configs.get(port.plugin_api.native.FONT_SECTION)? }
+    match found {
+        .Some(cfg) => port.plugin_api.native.font_from_config(cfg.clone()),
+        .None => port.plugin_api.native.Font.default(),
+    }
+}
+
 priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.set_idle_wait_ms(16u64)
+    let font = load_font()
+    let family = match font.family {
+        .Some(f) => f.clone(),
+        .None => port.plugin_api.native.DEFAULT_FAMILY.clone(),
+    }
+    r.font(ui.FACE_MONO, family, 0u8)
+    if font.fallbacks is .Some(fallbacks) {
+        if fallbacks.len() > 0 {
+            r.font(ui.FACE_USER, fallbacks[0].clone(), 0u8)
+        }
+    }
     let code = 0u8
     let first = true
     let running = true
