@@ -50,3 +50,25 @@ test "compatibility layer overrides transform and forwards version and label" {
         assert port.hot_plugins.compat.demo() == (1u64, 11203u64, "base")
     }
 }
+
+/// Color packing is lossless per channel.
+test "paint color packing round-trips channels" {
+    let c = port.hot_plugins.paint.color(200u8, 16u8, 32u8, 48u8)
+    assert port.hot_plugins.paint.alpha_of(c) > 0.78 && port.hot_plugins.paint.alpha_of(c) < 0.79
+    assert port.hot_plugins.paint.red_of(c) == 16u8
+    assert port.hot_plugins.paint.green_of(c) == 32u8
+    assert port.hot_plugins.paint.blue_of(c) == 48u8
+    assert port.hot_plugins.paint.color_rgb(255u8, 0u8, 128u8) == port.hot_plugins.paint.color(255u8, 255u8, 0u8, 128u8)
+}
+
+/// The paint command box round-trips through std.hot like plugin state.
+test "paint command box round-trips through std.hot" {
+    let cmds: Vec<port.hot_plugins.paint.PaintCmd> = []
+    let box = std.hot.box_new<Vec<port.hot_plugins.paint.PaintCmd>>(move cmds)
+    defer std.hot.box_drop<Vec<port.hot_plugins.paint.PaintCmd>>(box)
+    let cmds = std.hot.box_take<Vec<port.hot_plugins.paint.PaintCmd>>(box)
+    cmds.push(port.hot_plugins.paint.PaintCmd.Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: port.hot_plugins.paint.color_rgb(255u8, 0u8, 0u8) })
+    std.hot.box_put<Vec<port.hot_plugins.paint.PaintCmd>>(box, move cmds)
+    let n = std.hot.try_with_box<Vec<port.hot_plugins.paint.PaintCmd>, u64>(box, |v: Vec<port.hot_plugins.paint.PaintCmd>| -> u64 { v.len() }) ?? 0u64
+    assert n == 1u64
+}
