@@ -321,6 +321,37 @@ pub fn Store.visible(s: Store, top_line: i64, screen_rows: u64, alternate: bool)
     out
 }
 
+/// Erase the current screen: remove placements anchored to it (`.Line` on the
+/// primary screen, `.Screen` on the alternate screen) and prune images no
+/// longer referenced by any placement. Kitty removes images when their area is
+/// erased (ED 2J/3J).
+pub fn Store.clear_screen(mut s: Store, alternate: bool) {
+    let kept: Vec<StoredPlacement> = []
+    for i in 0..s.placements.len() {
+        let item = s.placements[i]
+        if (item.anchor is .Screen(_)) != alternate {
+            kept.push(item)
+        }
+    }
+    s.placements = kept
+    let ids: Vec<u32> = []
+    for i in 0..s.order.len() {
+        ids.push(s.order[i])
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let used = false
+        for j in 0..s.placements.len() {
+            if s.placements[j].image == id {
+                used = true
+            }
+        }
+        if !used {
+            remove_image(mut s, id)
+        }
+    }
+}
+
 /// Whether any placed image exists: the UI uses this to skip its cache.
 pub fn Store.has_placements(s: Store) -> bool {
     s.placements.len() > 0

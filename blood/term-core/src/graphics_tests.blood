@@ -696,3 +696,60 @@ test "placements_are_filtered_by_the_current_screen" {
         assert alt_images[0].row == 2i32
     }
 }
+
+test "clear_screen removes only placements of the current screen and prunes images" {
+    provide { std.sys.Host } {
+        let scanner = port.term_core.graphics.Scanner.new()
+        let store = port.term_core.graphics_store.Store.new()
+        let scan = scanner.advance(bytes_of("\x1b_Ga=T,f=24,s=1,v=1,i=5;/wAA\x1b\\"))
+        assert scan.events.len() == 1
+        if scan.events[0] is .Kitty(payload) {
+            let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+            let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+                line: 0i64, row: 0u64, column: 0u64, alternate: false,
+            })
+        } else {
+            assert false
+        }
+        let scan2 = scanner.advance(bytes_of("\x1b_Ga=T,f=24,s=1,v=1,i=6;/wAA\x1b\\"))
+        assert scan2.events.len() == 1
+        if scan2.events[0] is .Kitty(payload) {
+            let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+            let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+                line: 3i64, row: 2u64, column: 0u64, alternate: true,
+            })
+        } else {
+            assert false
+        }
+        assert store.placement_count() == 2u64
+        // Erasing the primary screen drops only the primary placement.
+        store.clear_screen(false)
+        assert store.placement_count() == 1u64
+        assert store.visible(0i64, 24u64, false).len() == 0u64
+        assert store.visible(0i64, 24u64, true).len() == 1u64
+        // The erased image is pruned: a bare display of id 5 cannot place it.
+        let display = scanner.advance(bytes_of("\x1b_Ga=p,i=5\x1b\\"))
+        if display.events.len() == 1 && display.events[0] is .Kitty(payload) {
+            let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+            let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+                line: 0i64, row: 0u64, column: 0u64, alternate: false,
+            })
+        }
+        assert store.placement_count() == 1u64
+        assert store.visible(0i64, 24u64, false).len() == 0u64
+        // Re-placing id 5 requires a fresh transmit.
+        let scan3 = scanner.advance(bytes_of("\x1b_Ga=T,f=24,s=1,v=1,i=5;/wAA\x1b\\"))
+        if scan3.events[0] is .Kitty(payload) {
+            let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+            let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+                line: 0i64, row: 0u64, column: 0u64, alternate: false,
+            })
+        }
+        assert store.placement_count() == 2u64
+        // Erasing the alternate screen drops the alternate placement only.
+        store.clear_screen(true)
+        assert store.placement_count() == 1u64
+        assert store.visible(0i64, 24u64, false).len() == 1u64
+        assert store.visible(0i64, 24u64, true).len() == 0u64
+    }
+}

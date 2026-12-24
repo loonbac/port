@@ -60,6 +60,40 @@ pub fn Session.spawn(
     }
 }
 
+/// True when the plain byte stream contains CSI erase-display (`ESC [ 2 J` or
+/// `ESC [ 3 J`, tolerating intermediate bytes before `J`). ED 1J (erase above
+/// cursor) is out of scope: it only clears part of the screen and placements
+/// have no cell-overlap tracking yet.
+priv fn plain_has_erase_display(bytes: [u8]) -> bool {
+    let i = 0u64
+    while i + 2u64 < bytes.len() {
+        if bytes[i] == 0x1bu8 && bytes[i + 1u64] == '[' {
+            let j = i + 2u64
+            let pstart = j
+            let p = j
+            while p < bytes.len() && bytes[p] >= 0x30u8 && bytes[p] <= 0x3fu8 {
+                p += 1u64
+            }
+            let pend = p
+            let q = p
+            while q < bytes.len() && bytes[q] >= 0x20u8 && bytes[q] <= 0x2fu8 {
+                q += 1u64
+            }
+            if q < bytes.len() && bytes[q] == 'J' {
+                let plen = pend - pstart
+                if plen == 1u64 {
+                    let param = bytes[pstart]
+                    if param == '2' || param == '3' {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn bytes_from_str(s: str) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..s.len() {
@@ -265,7 +299,12 @@ pub fn Session.pump(
                 let _ = try { s.pty.write(resp)? } catch { _ => {} }
             }
         }
+        let erased = plain_has_erase_display(scan.plain)
         s.term.feed(scan.plain)
+        if erased {
+            let alt_now = s.term.modes().screen is .Alternate
+            s.graphics.clear_screen(alt_now)
+        }
     }
 
     if reply.len() > 0 {

@@ -276,3 +276,54 @@ test "primary screen kitty image is hidden on the alternate screen and returns" 
         let _ = s.kill_and_close()
     }
 }
+
+test "clear (ED 2J) removes the primary screen kitty image from the frame" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("")?
+        let _ = try { s.write("\x1b_Ga=T,f=24,s=1,v=1,i=7;/wAA\x1b\\")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        assert s.frame().images.len() == 1u64
+        let _ = try { s.write("\x1b[H\x1b[2J")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        assert s.frame().images.len() == 0u64
+        let _ = s.kill_and_close()
+    }
+}
+
+test "ED 3J also removes the primary screen kitty image from the frame" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("")?
+        let _ = try { s.write("\x1b_Ga=T,f=24,s=1,v=1,i=8;/wAA\x1b\\")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        assert s.frame().images.len() == 1u64
+        let _ = try { s.write("\x1b[3J")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        assert s.frame().images.len() == 0u64
+        let _ = s.kill_and_close()
+    }
+}
+
+test "ED 2J on the alternate screen removes only the alternate placement" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("")?
+        let _ = try { s.write("\x1b_Ga=T,f=24,s=1,v=1,i=7;/wAA\x1b\\")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        assert s.frame().images.len() == 1u64
+        let _ = try { s.write("\x1b[?1049h")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let _ = try { s.write("\x1b_Ga=T,f=24,s=1,v=1,i=9;/wAA\x1b\\")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let alt_frame = s.frame()
+        assert alt_frame.images.len() == 1u64
+        assert alt_frame.images[0].image == 9u32
+        let _ = try { s.write("\x1b[2J")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        assert s.frame().images.len() == 0u64
+        let _ = try { s.write("\x1b[?1049l")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let frame = s.frame()
+        assert frame.images.len() == 1u64
+        assert frame.images[0].image == 7u32
+        let _ = s.kill_and_close()
+    }
+}
