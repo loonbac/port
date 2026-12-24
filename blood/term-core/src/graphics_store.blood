@@ -128,8 +128,22 @@ pub struct Effect {
 /// Image and placement store.
 @derive(Eq)
 pub struct Store {
-    /// In-transit bytes of a split transmission, by identifier.
-    chunked: Map<u32, Vec<u8>> = Map.new()
+    /// In-transit bytes of the single split transmission that may be open.
+    chunked: Vec<u8> = []
+    chunk_active: bool = false
+    chunk_image: u32 = 0
+    chunk_format: port.term_core.graphics_kitty.Format = .Rgba
+    chunk_width: u64 = 0
+    chunk_height: u64 = 0
+    chunk_quiet: bool = false
+    chunk_has_display: bool = false
+    chunk_placement: Option<u32> = .None
+    chunk_columns: Option<u64> = .None
+    chunk_rows: Option<u64> = .None
+    chunk_col_off: u64 = 0
+    chunk_row_off: u64 = 0
+    chunk_z: i32 = 0
+    chunk_no_cursor: bool = false
     images: Map<u32, Pixels> = Map.new()
     /// Arrival order, to evict oldest first.
     order: Vec<u32> = []
@@ -143,7 +157,21 @@ pub struct Store {
 
 pub fn Store.new() -> Store {
     Store {
-        chunked: Map.new(),
+        chunked: [],
+        chunk_active: false,
+        chunk_image: 0,
+        chunk_format: .Rgba,
+        chunk_width: 0,
+        chunk_height: 0,
+        chunk_quiet: false,
+        chunk_has_display: false,
+        chunk_placement: .None,
+        chunk_columns: .None,
+        chunk_rows: .None,
+        chunk_col_off: 0,
+        chunk_row_off: 0,
+        chunk_z: 0,
+        chunk_no_cursor: false,
         images: Map.new(),
         order: [],
         total: 0,
@@ -223,6 +251,7 @@ pub fn Store.apply(mut s: Store, command: port.term_core.graphics_kitty.Command,
             s.images.clear()
             s.order.clear()
             s.chunked.clear()
+            s.chunk_active = false
             s.total = 0
         } else if delete is .Image(image) {
             remove_image(mut s, image)
@@ -301,37 +330,119 @@ priv fn transmit(
     let effect = Effect { reply: .None, rows: 0 }
 
     if transmission.more {
-        // Split arrival: accumulate until the final chunk.
-        let current: Vec<u8> = s.chunked.get_cloned(transmission.image) ?? []
-        if transmission.payload is .Inline(bytes) {
-            append_bytes(mut current, bytes)
-        }
-        if current.len() > MAX_FILE_BYTES {
-            let _ = s.chunked.remove(transmission.image)
+        // Split arrival: the first chunk carries the control block; later
+        // chunks have no `i` (continuation) and inherit its metadata.
+        let continue_same = s.chunk_active && (transmission.continuation || s.chunk_image == transmission.image)
+        if continue_same {
+            if transmission.payload is .Inline(bytes) {
+                for i in 0..bytes.len() {
+                    s.chunked.push(bytes[i])
+                }
+            }
         } else {
-            s.chunked.insert(transmission.image, current)
+            s.chunked = []
+            s.chunk_active = true
+            s.chunk_image = transmission.image
+            s.chunk_format = transmission.format
+            s.chunk_width = transmission.width
+            s.chunk_height = transmission.height
+            s.chunk_quiet = transmission.quiet
+            s.chunk_has_display = false
+            if transmission.display is .Some(geometry) {
+                s.chunk_has_display = true
+                s.chunk_placement = geometry.placement
+                s.chunk_columns = geometry.columns
+                s.chunk_rows = geometry.rows
+                s.chunk_col_off = geometry.column_offset
+                s.chunk_row_off = geometry.row_offset
+                s.chunk_z = geometry.z
+                s.chunk_no_cursor = geometry.no_cursor_move
+            }
+            if transmission.payload is .Inline(bytes) {
+                for i in 0..bytes.len() {
+                    s.chunked.push(bytes[i])
+                }
+            }
+        }
+        if s.chunked.len() > MAX_FILE_BYTES {
+            s.chunked = []
+            s.chunk_active = false
         }
         return effect
     }
 
-    let pending = s.chunked.remove(transmission.image)
-    let payload: port.term_core.graphics_kitty.Payload = if transmission.payload is .Inline(bytes) {
-        if pending is .Some(p) {
-            let acc = slice_copy(p, 0, p.len())
-            append_bytes(mut acc, bytes)
-            port.term_core.graphics_kitty.Payload.Inline(acc)
-        } else {
-            port.term_core.graphics_kitty.Payload.Inline(slice_copy(bytes, 0, bytes.len()))
+    let image = transmission.image
+    let format = transmission.format
+    let width = transmission.width
+    let height = transmission.height
+    let quiet = transmission.quiet
+    let has_display = transmission.display is .Some(_)
+    let placement: Option<u32> = .None
+    let columns_opt: Option<u64> = .None
+    let rows_opt: Option<u64> = .None
+    let col_off = 0u64
+    let row_off = 0u64
+    let z = 0i32
+    let no_cursor = false
+    if transmission.display is .Some(geometry) {
+        placement = geometry.placement
+        columns_opt = geometry.columns
+        rows_opt = geometry.rows
+        col_off = geometry.column_offset
+        row_off = geometry.row_offset
+        z = geometry.z
+        no_cursor = geometry.no_cursor_move
+    }
+    let payload = clone_payload(transmission.payload)
+
+    // Resolve split transmissions: a continuation inherits the open chunk's
+    // metadata and appends its data; a repeated control block with the same
+    // image merely merges bytes; a different image leaves the open chunk
+    // waiting.
+    let inline_continuation = false
+    if transmission.continuation && s.chunk_active {
+        if transmission.payload is .Inline(_) {
+            inline_continuation = true
         }
-    } else {
-        clone_payload(transmission.payload)
+    }
+    if inline_continuation {
+        if transmission.payload is .Inline(bytes) {
+            for i in 0..bytes.len() {
+                s.chunked.push(bytes[i])
+            }
+        }
+        image = s.chunk_image
+        format = s.chunk_format
+        width = s.chunk_width
+        height = s.chunk_height
+        quiet = s.chunk_quiet
+        has_display = s.chunk_has_display
+        placement = s.chunk_placement
+        columns_opt = s.chunk_columns
+        rows_opt = s.chunk_rows
+        col_off = s.chunk_col_off
+        row_off = s.chunk_row_off
+        z = s.chunk_z
+        no_cursor = s.chunk_no_cursor
+        payload = port.term_core.graphics_kitty.Payload.Inline(slice_copy(s.chunked, 0, s.chunked.len()))
+        s.chunked = []
+        s.chunk_active = false
+    } else if s.chunk_active && !transmission.continuation && s.chunk_image == transmission.image {
+        if transmission.payload is .Inline(bytes) {
+            for i in 0..bytes.len() {
+                s.chunked.push(bytes[i])
+            }
+        }
+        payload = port.term_core.graphics_kitty.Payload.Inline(slice_copy(s.chunked, 0, s.chunked.len()))
+        s.chunked = []
+        s.chunk_active = false
     }
 
     let .Some(pixels) = decode(
-        transmission.format,
+        format,
         payload,
-        transmission.width,
-        transmission.height,
+        width,
+        height,
     ) else {
         return effect
     }
@@ -340,34 +451,34 @@ priv fn transmit(
     }
 
     let dims = pixels.dimensions() ?? (0u64, 0u64)
-    let height = dims.1
-    insert_image(mut s, transmission.image, pixels)
+    let px_height = dims.1
+    insert_image(mut s, image, pixels)
 
-    if transmission.display is .Some(geometry) {
-        let rows_val: Option<u64> = if geometry.rows is .Some(r) {
+    if has_display {
+        let rows_val: Option<u64> = if rows_opt is .Some(r) {
             .Some(r)
-        } else if height > 0 {
-            .Some(ceil_rows(s, height))
+        } else if px_height > 0 {
+            .Some(ceil_rows(s, px_height))
         } else {
             .None
         }
         place(
             mut s,
-            transmission.image,
-            geometry.placement,
+            image,
+            placement,
             at,
-            geometry.column_offset,
-            geometry.row_offset,
-            geometry.z,
-            geometry.columns,
+            col_off,
+            row_off,
+            z,
+            columns_opt,
             rows_val,
         )
-        if !geometry.no_cursor_move {
-            effect.rows = rows_val ?? ceil_rows(s, height)
+        if !no_cursor {
+            effect.rows = rows_val ?? ceil_rows(s, px_height)
         }
     }
-    if !transmission.quiet {
-        effect.reply = .Some(ok_reply(transmission.image))
+    if !quiet {
+        effect.reply = .Some(ok_reply(image))
     }
     effect
 }

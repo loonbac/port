@@ -39,6 +39,9 @@ pub struct Placement {
 @derive(Eq)
 pub struct Transmission {
     pub image: u32
+    /// True when the control block carried no `i`: a continuation chunk of a
+    /// split transmission that inherits the first chunk's metadata.
+    pub continuation: bool
     pub format: Format
     pub width: u64
     pub height: u64
@@ -118,6 +121,37 @@ priv fn parse_i32_opt(s: str) -> Option<i32> {
 
 priv fn ascii_space(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Decode a file/tempfile medium path.
+///
+/// Kitty specifies the path is Base64-encoded (`kitty-direct` sends exactly
+/// that), so decode when possible; a raw unencoded path is kept as-is so plain
+/// fixtures still parse.
+priv fn decode_medium_path(raw: [u8]) -> str {
+    if decode_base64(raw) is .Some(bytes) {
+        if bytes.len() > 0 && !has_nul(bytes) {
+            let decoded: Option<str> = try {
+                .Some(std.text.from_utf8_slice(bytes)?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(path) = decoded else {
+                return std.text.from_utf8_lossy(raw)
+            }
+            return path
+        }
+    }
+    std.text.from_utf8_lossy(raw)
 }
 
 /// Manual Base64 decoder tolerant of whitespace and padding variants.
@@ -383,9 +417,9 @@ pub fn Command.parse(payload: [u8]) -> Command {
                 let .Some(bytes) = decode_base64(raw_data) else { return .Unsupported }
                 Payload.Inline(bytes)
             } else if mv == "f" {
-                Payload.File(std.text.from_utf8_lossy(raw_data))
+                Payload.File(decode_medium_path(raw_data))
             } else if mv == "t" {
-                Payload.TempFile(std.text.from_utf8_lossy(raw_data))
+                Payload.TempFile(decode_medium_path(raw_data))
             } else {
                 return .Unsupported
             }
@@ -411,6 +445,7 @@ pub fn Command.parse(payload: [u8]) -> Command {
 
         return Command.Transmit(Transmission {
             image: image,
+            continuation: image_id is .None,
             format: format,
             width: pixel_width ?? 0u64,
             height: pixel_height ?? 0u64,

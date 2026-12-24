@@ -343,3 +343,51 @@ test "malformed_input_sweep_never_panics" {
         assert cmd.reply() == .None
     }
 }
+
+test "kitty_direct_base64_file_path_is_decoded" {
+    // fastfetch kitty-direct sends the path Base64-encoded in the payload.
+    // fastfetch's kitty-direct has no `i` (implicit image 0), so it is only a
+    // continuation when a split transmission is already open; as a standalone
+    // transmission it is a normal file transfer.
+    let cmd = parse("Ga=T,f=100,t=f,c=40,r=18;L3RtcC9wb3J0LWtpdHR5LWltZy5wbmc=")
+    if cmd is .Transmit(t) {
+        assert t.format == .Png
+        assert t.payload == port.term_core.graphics_kitty.Payload.File("/tmp/port-kitty-img.png")
+    } else {
+        assert false
+    }
+
+    let cmd_temp = parse("Ga=T,f=100,t=t;L3RtcC9raXR0eS10ZW1wLnBuZw==")
+    if cmd_temp is .Transmit(t) {
+        assert t.payload == port.term_core.graphics_kitty.Payload.TempFile("/tmp/kitty-temp.png")
+    } else {
+        assert false
+    }
+}
+
+test "continuation_chunk_without_image_id_is_flagged" {
+    let first = parse("Ga=T,f=100,i=3,m=1;/wAA")
+    if first is .Transmit(t) {
+        assert !t.continuation
+        assert t.image == 3
+        assert t.more
+    } else {
+        assert false
+    }
+
+    let mid = parse("Gm=1;/wD/")
+    if mid is .Transmit(t) {
+        assert t.continuation
+        assert t.more
+    } else {
+        assert false
+    }
+
+    let last = parse("Gm=0;AP8=")
+    if last is .Transmit(t) {
+        assert t.continuation
+        assert !t.more
+    } else {
+        assert false
+    }
+}

@@ -494,3 +494,169 @@ test "kitty_png_payload_split_in_seven_byte_chunks_still_reaches_store" {
         }
     }
 }
+
+
+/// Feeds each APC through Scanner + Command.parse + Store.apply, returning
+/// false if any chunk produces plain text or no kitty event.
+priv fn feed_kitty_chunks(chunks: Vec<str>) -> Option<port.term_core.graphics_store.Store> needs { std.sys.Fs } {
+    let scanner = port.term_core.graphics.Scanner.new()
+    let store = port.term_core.graphics_store.Store.new()
+    let origin = port.term_core.graphics_store.Origin {
+        line: 0i64,
+        row: 0u64,
+        column: 0u64,
+        alternate: false,
+    }
+    for i in 0..chunks.len() {
+        let scan = scanner.advance(bytes_of(chunks[i]))
+        if scan.plain.len() != 0 || scan.events.len() != 1 {
+            return .None
+        }
+        if scan.events[0] is .Kitty(payload) {
+            let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+            let _ = store.apply(cmd, origin)
+        } else {
+            return .None
+        }
+        if i + 1 < chunks.len() && store.visible(0i64, 24u64).len() != 0 {
+            return .None
+        }
+    }
+    .Some(store)
+}
+
+test "chunked_kitty_png_continuations_reassemble_into_encoded_png" {
+    provide { std.sys.Host } {
+        // 32x32 green PNG, Base64 split into 32-char chunks: first APC carries
+        // metadata + m=1, continuations carry only m + data.
+        let chunks: Vec<str> = [
+            "\x1b_Ga=T,f=100,s=32,v=32,i=77,c=6,r=6,m=1;iVBORw0KGgoAAAANSUhEUgAAACAAAAAg\x1b\\",
+            "\x1b_Gm=1;CAYAAABzenr0AAAALUlEQVR4nO3OIQEA\x1b\\",
+            "\x1b_Gm=1;AAgDsEckNq0gxs3E/JKdqxIQEBAQEBAQ\x1b\\",
+            "\x1b_Gm=1;EBAQEBAQEGgHHrj8XHnYwI/nAAAAAElF\x1b\\",
+            "\x1b_Gm=0;TkSuQmCC\x1b\\",
+        ]
+        let .Some(store) = feed_kitty_chunks(chunks) else {
+            assert false
+            return
+        }
+        let images = store.visible(0i64, 24u64)
+        assert images.len() == 1u64
+        let img = images[0]
+        assert img.image == 77u32
+        assert img.columns == 6u64 && img.rows == 6u64
+        if img.pixels is .Encoded { format, bytes } {
+            assert format == .Png
+            assert bytes.len() == 102u64
+            assert bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+        } else {
+            assert false
+        }
+    }
+}
+
+test "chunked_kitty_rgba_continuations_reassemble" {
+    provide { std.sys.Host } {
+        // 2x1 RGBA (red, blue): /wAA/wAA /wD/ /8A  -> wait, use valid base64:
+        // red=[255,0,0,255] -> /wAA/w==; keep the classic 1x2 fixture:
+        // bytes red(255,0,0,255)+green(0,255,0,255) = /wAA/wD/A P8= -> three chunks.
+        let chunks: Vec<str> = [
+            "\x1b_Ga=T,f=32,s=1,v=2,i=3,m=1;/wAA\x1b\\",
+            "\x1b_Gm=1;/wD/\x1b\\",
+            "\x1b_Gm=0;AP8=\x1b\\",
+        ]
+        let .Some(store) = feed_kitty_chunks(chunks) else {
+            assert false
+            return
+        }
+        let images = store.visible(0i64, 10u64)
+        assert images.len() == 1u64
+        assert images[0].image == 3u32
+        if images[0].pixels is .Rgba { width, height, data } {
+            assert width == 1u64 && height == 2u64
+            assert data[0] == 255u8 && data[1] == 0u8 && data[2] == 0u8 && data[3] == 255u8
+            assert data[4] == 0u8 && data[5] == 255u8 && data[6] == 0u8 && data[7] == 255u8
+        } else {
+            assert false
+        }
+    }
+}
+
+const B64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn base64_encode(bytes: [u8]) -> str {
+    let out = ""
+    let i = 0u64
+    while i + 3u64 <= bytes.len() {
+        let b0 = bytes[i]
+        let b1 = bytes[i + 1u64]
+        let b2 = bytes[i + 2u64]
+        out.push_byte(B64_ALPHABET.byte((b0 >> 2).to_u64()))
+        out.push_byte(B64_ALPHABET.byte((((b0 & 0x03u8) << 4) | (b1 >> 4)).to_u64()))
+        out.push_byte(B64_ALPHABET.byte((((b1 & 0x0fu8) << 2) | (b2 >> 6)).to_u64()))
+        out.push_byte(B64_ALPHABET.byte((b2 & 0x3fu8).to_u64()))
+        i += 3u64
+    }
+    let rem = bytes.len() - i
+    if rem == 1u64 {
+        let b0 = bytes[i]
+        out.push_byte(B64_ALPHABET.byte((b0 >> 2).to_u64()))
+        out.push_byte(B64_ALPHABET.byte(((b0 & 0x03u8) << 4).to_u64()))
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if rem == 2u64 {
+        let b0 = bytes[i]
+        let b1 = bytes[i + 1u64]
+        out.push_byte(B64_ALPHABET.byte((b0 >> 2).to_u64()))
+        out.push_byte(B64_ALPHABET.byte((((b0 & 0x03u8) << 4) | (b1 >> 4)).to_u64()))
+        out.push_byte(B64_ALPHABET.byte(((b1 & 0x0fu8) << 2).to_u64()))
+        out.push_byte('=')
+    }
+    out
+}
+
+test "kitty_direct_base64_file_path_loads_the_png_from_disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-kitty-direct-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("logo.png")?
+        // Decode the 102-byte PNG from the inline kitty fixture.
+        let inline_scanner = port.term_core.graphics.Scanner.new()
+        let fixture_scan = inline_scanner.advance(bytes_of(KITTY_PNG_PAYLOAD))
+        let raw: Vec<u8> = []
+        if fixture_scan.events.len() == 1 && fixture_scan.events[0] is .Kitty(payload) {
+            let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+            if cmd is .Transmit(t) {
+                if t.payload is .Inline(bytes) {
+                    for i in 0..bytes.len() { raw.push(bytes[i]) }
+                }
+            }
+        }
+        assert raw.len() == 102u64
+        std.sys.Fs.write_atomic(path.clone(), raw.view_of())?
+        let encoded_path = base64_encode(bytes_of(path.clone()))
+        let apc = "\x1b_Ga=T,f=100,t=f,c=6,r=6,i=91;${encoded_path}\x1b\\"
+        let file_scanner = port.term_core.graphics.Scanner.new()
+        let scan = file_scanner.advance(bytes_of(apc))
+        assert scan.plain.len() == 0 && scan.events.len() == 1
+        let store = port.term_core.graphics_store.Store.new()
+        if scan.events[0] is .Kitty(payload) {
+            let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+            let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+                line: 0i64, row: 0u64, column: 0u64, alternate: false,
+            })
+        } else {
+            assert false
+            return
+        }
+        let images = store.visible(0i64, 24u64)
+        assert images.len() == 1u64
+        if images[0].pixels is .Encoded { format, bytes } {
+            assert format == .Png
+            assert bytes.len() == 102u64
+            assert bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+        } else {
+            assert false
+        }
+    }
+}
