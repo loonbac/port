@@ -24,8 +24,22 @@
 //!   `SessionManager.select_start/select_update/selected_text` with the
 //!   release copied to the clipboard via `Window.clipboard_write`. The PTY is
 //!   pumped on a ~16 ms clock; each loop pass steps and presents the scene.
-//!   Gap vs bterm: `pkg/ui/terminal` is not used, so there is no IME preedit
-//!   and no mouse reporting to the PTY (mouse only drives local selection).
+//! - Plugins (T6 registry slice): `run_terminal` builds the
+//!   `port.plugin_api.registry.PluginRegistry` through `registry_wire.load`
+//!   with the Rust composition (`main.rs` + `app/bootstrap.rs`): config
+//!   load-or-create (native font/mouse sections), external plugins started
+//!   with handshake + config block, effective appearance/mouse policy
+//!   applied to the window and the session. Keys dispatch through
+//!   `registry.dispatch_key` before the PTY (an in-process hook or a
+//!   declared external binding can consume them), quit consults
+//!   `registry.close_decision`, and each Tick reloads the config when the
+//!   file changed, re-applying appearance + policy. The in-process set is
+//!   closed empty (`registry_wire.UiPlugin` — herdr/smooth-cursor need GPUI
+//!   or the overlay canvas, deferred); the plugin-painted overlay hook and
+//!   the session lifecycle notifications (cwd/app/agent/frame) are not
+//!   wired in this slice. Gap vs bterm: `pkg/ui/terminal` is not used, so
+//!   there is no IME preedit and no mouse reporting to the PTY (mouse only
+//!   drives local selection).
 
 namespace port.ui.main
 
@@ -56,10 +70,14 @@ priv struct CachedImage {
     ui_id: ui.ImageId
 }
 
-/// Loop state. Only the box handle and the cached frame cross into the scene
-/// callbacks; `SessionManager` itself stays in the hot box.
+/// Loop state. Only box handles and plain snapshots cross into the scene
+/// callbacks; the `SessionManager`, the plugin registry and the live
+/// external plugins stay in hot boxes.
 pub struct AppState {
     session: u64
+    registry: u64
+    externals: Vec<u64>
+    appearance: port.ui.registry_wire.AppliedAppearance
     frame: port.term_core.frame.Frame
     dragging: bool
     // Draw face: the app-registered family slot when the configured family
@@ -73,20 +91,23 @@ priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
     port.term_core.pty.PtyConfig.default()
 }
 
-/// Terminal cell under a logical point, using the shared metrics and padding.
-priv fn cell_at_xy(x: f32, y: f32) -> port.term_core.session_selection.CellPos {
-    let m = port.app.metrics.Metrics.new(port.ui.term_view.FONT_SIZE_PT, port.ui.term_view.PAD_PT)
+/// Terminal cell under a logical point, using the effective metrics and
+/// padding (the same source `draw` uses, so they can never disagree).
+priv fn cell_at_xy(x: f32, y: f32, font_size: f32) -> port.term_core.session_selection.CellPos {
+    let m = port.ui.registry_wire.applied_metrics(font_size)
     port.ui.term_view.pointer_cell(x, y, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
 }
 
 /// Terminal cell under a scene input event.
-priv fn cell_at(e: ui.InputEvent) -> port.term_core.session_selection.CellPos {
-    cell_at_xy(e.x, e.y)
+priv fn cell_at(e: ui.InputEvent, font_size: f32) -> port.term_core.session_selection.CellPos {
+    cell_at_xy(e.x, e.y, font_size)
 }
 
 /// Root `View.on_input` handler: turns focused key/text events into `Msg.Key`,
 /// wheel into `Msg.Wheel`, and pointer press/move/release into selection messages.
-priv fn on_term_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+/// Scene-routed fallback path (the direct loop decodes raw host events); the
+/// effective font size rides along so cell mapping matches `draw`.
+priv fn on_term_input(move e: ui.InputEvent, font_size: f32) -> ui.Reply<Msg> {
     if e.kind is .Key { key, repeat: _ } {
         let packed = port.ui.term_view.pack_keyin(key, e.mods, false)
         if packed == 0u32 {
@@ -111,13 +132,13 @@ priv fn on_term_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
         // Left press captures the pointer (focus + drag selection); other
         // buttons are ignored so key/text events keep routing here.
         if button is .Left {
-            let cell = cell_at(e)
+            let cell = cell_at(e, font_size)
             return .Send(Msg.SelectStart(cell.column, cell.row))
         }
         return .Take
     }
     if e.kind is .Move {
-        let cell = cell_at(e)
+        let cell = cell_at(e, font_size)
         return .Send(Msg.SelectUpdate(cell.column, cell.row))
     }
     if e.kind is .Up { button } {
@@ -183,15 +204,20 @@ priv fn sync_frame_images(mut sh: ui.Window, mut s: AppState) needs { ui.WindowH
 
 priv fn draw(s: AppState, mut v: ui.View<Msg>) {
     let default_style = port.term_core.frame.Style.plain()
-    let bg = port.ui.term_view.rgb_to_ui(default_style.bg)
+    let _ = default_style
+    let ap = s.appearance
+    // Effective background (native section + plugin tints) and the clamped
+    // opacity (default 1.0 = opaque, so the no-plugin window is unchanged).
+    let bg = port.ui.term_view.rgb_to_ui(ap.background)
     let fg = port.ui.term_view.rgb_to_ui(default_style.fg)
     let root_style = v.style(ui.Style {
         bg: .Some(bg),
         color: .Some(fg),
         pad: ui.Insets.all(port.ui.term_view.PAD_PT),
-        font: ui.Font.sized(port.ui.term_view.FONT_SIZE_PT, s.face),
+        font: ui.Font.sized(ap.font_size, s.face),
+        opacity: ap.opacity,
     })
-    let m = port.app.metrics.Metrics.new(port.ui.term_view.FONT_SIZE_PT, port.ui.term_view.PAD_PT)
+    let m = port.ui.registry_wire.applied_metrics(ap.font_size)
     v.zstack { mut v =>
         // Behind-text images (z < 0), drawn before the text layer.
         let i = 0u64
@@ -254,9 +280,11 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         // Attach to the term col (last node before above-image layer) so the
-        // node is a press control and raw host events still route to it.
+        // node is a press control and raw host events still route to it. The
+        // fallback path maps cells with the effective font size.
+        let fsize = ap.font_size
         v.on_click(Msg.Tick)
-        v.on_input(|move e| on_term_input(move e))
+        v.on_input(|move e| on_term_input(move e, fsize))
         // Above-text images (z >= 0), drawn after the text layer.
         let j = 0u64
         while j < s.frame.images.len() {
@@ -336,14 +364,23 @@ priv fn select_end(session: u64) -> str {
     text
 }
 
-priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
+priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     match move msg {
         .Tick => {
+            // Config watch (Rust `spawn_config_watcher`): reload when the
+            // file changed on disk and re-apply appearance + policy.
+            if port.ui.registry_wire.reload_tick(s.registry, s.session) is .Some(ap) {
+                s.appearance = ap
+            }
             s.frame = refresh_frame(s.session)
         }
         .Key(packed) => {
             if port.ui.term_view.core_key_from_packed(packed) is .Some(core_key) {
-                send_key(s.session, core_key)
+                // Hooks first: a plugin that consumes the key keeps it from
+                // the PTY (Rust `app/input.rs`).
+                if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                    send_key(s.session, core_key)
+                }
             }
             s.frame = refresh_frame(s.session)
         }
@@ -352,7 +389,9 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             port.ui.term_view.pack_text_into(mut packed_keys, text, ui.Mods {})
             for i in 0..packed_keys.len() {
                 if port.ui.term_view.core_key_from_packed(packed_keys[i]) is .Some(core_key) {
-                    send_key(s.session, core_key)
+                    if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                        send_key(s.session, core_key)
+                    }
                 }
             }
             s.frame = refresh_frame(s.session)
@@ -381,14 +420,34 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 s.frame = refresh_frame(s.session)
             }
         }
-        .Quit => cmds.quit()
+        .Quit => {
+            // Cierre protegido: si algún plugin detecta trabajo en curso,
+            // cancela el cierre (Rust muestra su diálogo; aquí se bloquea y
+            // se avisa por stderr hasta que la interfaz lo dibuje).
+            if port.ui.registry_wire.close_window(s.registry) {
+                cmds.quit()
+            }
+        }
     }
     cmds
 }
 
 priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+    // Registro de plugins y carga de configuración central (Rust
+    // `run_terminal`): config load-or-create, externos vivos con handshake,
+    // apariencia efectiva compuesta por el registro.
+    let loaded = match port.ui.registry_wire.load() {
+        .Some(l) => l,
+        .None => {
+            std.sys.Stdio.eprintln("port: no se pudieron levantar los plugins")
+            return 1u8
+        },
+    }
     let cfg = default_cfg()
-    let grid = port.ui.term_view.grid_for_window(
+    // El tamaño de fuente inicial se deriva de los plugins (ej. font-zoom);
+    // sin nadie hablando es el tamaño de fábrica.
+    let m = port.ui.registry_wire.applied_metrics(loaded.appearance.font_size)
+    let grid = m.grid_for(
         port.ui.term_view.INITIAL_W,
         port.ui.term_view.INITIAL_H,
     )
@@ -400,18 +459,23 @@ priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
             return 1u8
         },
     }
+    // La primera sesión nace con la política vigente, no con su default
+    // interno: el registro ya compone la lista de externos vivos.
+    mgr.set_mouse_policy(port.ui.registry_wire.mouse_policy_of(loaded.registry))
     let frame = mgr.frame()
     let session = match std.hot.try_box_new<port.term_core.session.SessionManager>(move mgr) {
         .Ok(handle) => handle,
         .Err(back) => {
             back.close_all()
+            port.ui.registry_wire.shutdown_externals(loaded.externals.clone())
             return 1u8
         },
     }
-    let state = AppState { session, frame, dragging: false, face: ui.FACE_MONO, images: [] }
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, frame, dragging: false, face: ui.FACE_MONO, images: [] }
     let code = run_window(mut state)
     let closed = std.hot.box_into_inner<port.term_core.session.SessionManager>(session)
     closed.close_all()
+    port.ui.registry_wire.shutdown_externals(state.externals.clone())
     code
 }
 
@@ -419,12 +483,12 @@ priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
 /// the scene's focused-control routing (a plain col never becomes a control,
 /// so key/text must be decoded from the HostEvent directly). `sh` is used for
 /// the clipboard copy on selection release.
-priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { std.sys.Env, std.sys.Fs, std.os.Libc, pty.PtySys, ui.WindowHost } {
+priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost } {
     if ev.kind == ui.engine.EV_RESIZE {
         let w = ev.a.to_f32() / 16.0
         let h = ev.b.to_f32() / 16.0
         scene.input_with(mut s, ui.Input.Resize { width: w, height: h }, draw, on)
-        let grid = port.ui.term_view.grid_for_window(w, h)
+        let grid = port.ui.registry_wire.applied_metrics(s.appearance.font_size).grid_for(w, h)
         let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
         let _ = try { mgr.resize(grid)?; true } catch { _ => false }
         std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
@@ -433,14 +497,20 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
     }
     if ev.kind == ui.engine.EV_KEY {
         if port.ui.term_view.key_from_host(ui.engine.EV_KEY, ev.mods, ev.a, ev.b) is .Some(core_key) {
-            send_key(s.session, core_key)
+            // Hooks first: a plugin that consumes the key keeps it from the
+            // PTY (Rust `app/input.rs`).
+            if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                send_key(s.session, core_key)
+            }
             s.frame = refresh_frame(s.session)
         }
         return
     }
     if ev.kind == ui.engine.EV_TEXT {
         if port.ui.term_view.key_from_host(ui.engine.EV_TEXT, ev.mods, 0, ev.b) is .Some(core_key) {
-            send_key(s.session, core_key)
+            if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                send_key(s.session, core_key)
+            }
             s.frame = refresh_frame(s.session)
         }
         return
@@ -449,7 +519,9 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
         // IME commit: `mods` is a flag word (COMMIT_COMPOSED/MOD_REPEAT), not
         // modifier bits, so it is not passed through.
         if port.ui.term_view.key_from_host(ui.engine.EV_TEXT, 0u32, 0, ev.b) is .Some(core_key) {
-            send_key(s.session, core_key)
+            if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                send_key(s.session, core_key)
+            }
             s.frame = refresh_frame(s.session)
         }
         return
@@ -458,7 +530,7 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
         // `mods` bits 16..17 carry the button (0 = Left).
         let btn = (ev.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
         if btn == 0u32 {
-            let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+            let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.appearance.font_size)
             s.dragging = true
             select_start(s.session, cell.column, cell.row)
         }
@@ -466,7 +538,7 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
     }
     if ev.kind == ui.engine.EV_MOVE {
         if s.dragging {
-            let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+            let cell = cell_at_xy(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, s.appearance.font_size)
             select_update(s.session, cell.column, cell.row)
         }
         return
@@ -496,36 +568,18 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
     }
 }
 
-/// Loads the native font config from the default PORT config file.
-/// Missing file or missing section falls back to defaults (no hard failure).
-priv fn load_font() -> port.plugin_api.native.Font needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let path = port.plugin_api.config.ConfigFile.default_path()
-    let content: Option<str> = try { std.sys.Fs.read_text(path)? }
-    let content = match content {
-        .Some(s) => s,
-        .None => return port.plugin_api.native.Font.default(),
-    }
-    let configs = port.plugin_api.config.ConfigFile.parse(content)
-    let found: Option<port.plugin_api.config.PluginConfig> = try { configs.get(port.plugin_api.native.FONT_SECTION)? }
-    match found {
-        .Some(cfg) => port.plugin_api.native.font_from_config(cfg.clone()),
-        .None => port.plugin_api.native.Font.default(),
-    }
-}
-
 /// Drives the window directly (bterm-style, no `ui.app.Runner`): poll host
 /// events, decode keys/text/wheel/pointer into the PTY or selection, pump the
 /// PTY every ~16 ms, and step+present the scene. Returns 2 when the window
-/// cannot open. Binds the configured font family to `ui.FACE_USER` (the
-/// lowest registrable slot; when the lookup fails the terminal keeps the
-/// system mono face) and the first configured fallback to the Nerd-fallback
-/// slot 255 (see the vendored `linux/text_linux.c` patch).
+/// cannot open. Binds the registry's effective font family to `ui.FACE_USER`
+/// (the lowest registrable slot; when the lookup fails the terminal keeps the
+/// system mono face) and the first effective fallback to the Nerd-fallback
+/// slot 255 (see the vendored `linux/text_linux.c` patch). Quit consults the
+/// registry's close decision.
 priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
-    let font = load_font()
-    let family = match font.family {
-        .Some(f) => f.clone(),
-        .None => port.plugin_api.native.DEFAULT_FAMILY.clone(),
-    }
+    // The registry already resolved the family (native section, then the
+    // appearance hooks, then the externals, then the factory default).
+    let family = state.appearance.font_family.clone()
     let sh = ui.Window.open(port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H, "PORT", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
         return 2u8
@@ -533,19 +587,18 @@ priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, s
     defer sh.close()
     // `Window.font` only registers faces from `ui.FACE_USER` up: the system
     // slots (including `ui.FACE_MONO`) are fontconfig-resolved and refuse
-    // rebinds. The configured family therefore binds to `ui.FACE_USER`, and
-    // the first configured fallback takes the Nerd-fallback slot 255 (see the
+    // rebinds. The effective family therefore binds to `ui.FACE_USER`, and
+    // the first effective fallback takes the Nerd-fallback slot 255 (see the
     // vendored `linux/text_linux.c` patch). When the family lookup fails, the
     // terminal keeps the system mono face.
     state.face = if sh.font(ui.FACE_USER, family, 0u8) {
-        ui.FACE_USER
+        port.ui.registry_wire.family_face(true)
     } else {
-        ui.FACE_MONO
+        port.ui.registry_wire.family_face(false)
     }
-    if font.fallbacks is .Some(fallbacks) {
-        if fallbacks.len() > 0u64 {
-            let _ = sh.font(255u8, fallbacks[0].clone(), 0u8)
-        }
+    let fallbacks = state.appearance.font_fallbacks.clone()
+    if port.ui.registry_wire.fallback_to_bind(fallbacks) is .Some(fb) {
+        let _ = sh.font(255u8, fb, 0u8)
     }
     let scene = ui.Scene.open<Msg>(512u64, port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H)
     defer scene.close()
@@ -575,7 +628,11 @@ priv fn run_window(mut state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, s
         while i < count {
             let ev = ev_buf.get(i)
             if ev.kind == ui.engine.EV_QUIT {
-                running = false
+                // Cierre protegido: si algún plugin pide confirmar, la
+                // ventana sigue abierta (el diálogo se dibuja más adelante).
+                if port.ui.registry_wire.close_window(state.registry) {
+                    running = false
+                }
             } else {
                 handle_host_event(mut state, ev, mut scene, mut sh)
             }
