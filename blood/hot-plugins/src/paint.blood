@@ -22,6 +22,8 @@ pub enum PaintCmd {
 /// Frame context the host publishes into a hot box before each tick so
 /// plugins can position their drawings without host feature code.
 /// `cursor_visible` is false when there is no visible cursor cell.
+/// `cursor_row` is ABSOLUTE (viewport row + display_offset): subtract
+/// `display_offset` to paint at viewport coordinates.
 pub struct FrameInfo {
     pub cols: u64
     pub rows: u64
