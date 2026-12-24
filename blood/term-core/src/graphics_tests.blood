@@ -422,7 +422,7 @@ priv fn kitty_png_placement(mut scanner: port.term_core.graphics.Scanner, mut st
     } else {
         return .None
     }
-    let images = store.visible(0i64, 24u64)
+    let images = store.visible(0i64, 24u64, false)
     if images.len() == 0 {
         return .None
     }
@@ -481,7 +481,7 @@ test "kitty_png_payload_split_in_seven_byte_chunks_still_reaches_store" {
         }
         assert events.len() == 1u64
         assert scanner.pending_len() == 0
-        let images = store.visible(0i64, 24u64)
+        let images = store.visible(0i64, 24u64, false)
         assert images.len() == 1u64
         let img = images[0]
         assert img.image == 77u32
@@ -518,7 +518,7 @@ priv fn feed_kitty_chunks(chunks: Vec<str>) -> Option<port.term_core.graphics_st
         } else {
             return .None
         }
-        if i + 1 < chunks.len() && store.visible(0i64, 24u64).len() != 0 {
+        if i + 1 < chunks.len() && store.visible(0i64, 24u64, false).len() != 0 {
             return .None
         }
     }
@@ -540,7 +540,7 @@ test "chunked_kitty_png_continuations_reassemble_into_encoded_png" {
             assert false
             return
         }
-        let images = store.visible(0i64, 24u64)
+        let images = store.visible(0i64, 24u64, false)
         assert images.len() == 1u64
         let img = images[0]
         assert img.image == 77u32
@@ -569,7 +569,7 @@ test "chunked_kitty_rgba_continuations_reassemble" {
             assert false
             return
         }
-        let images = store.visible(0i64, 10u64)
+        let images = store.visible(0i64, 10u64, false)
         assert images.len() == 1u64
         assert images[0].image == 3u32
         if images[0].pixels is .Rgba { width, height, data } {
@@ -649,7 +649,7 @@ test "kitty_direct_base64_file_path_loads_the_png_from_disk" {
             assert false
             return
         }
-        let images = store.visible(0i64, 24u64)
+        let images = store.visible(0i64, 24u64, false)
         assert images.len() == 1u64
         if images[0].pixels is .Encoded { format, bytes } {
             assert format == .Png
@@ -658,5 +658,41 @@ test "kitty_direct_base64_file_path_loads_the_png_from_disk" {
         } else {
             assert false
         }
+    }
+}
+
+test "placements_are_filtered_by_the_current_screen" {
+    provide { std.sys.Host } {
+        // Primary placement (alternate: false) anchored to a Line.
+        let scanner = port.term_core.graphics.Scanner.new()
+        let store = port.term_core.graphics_store.Store.new()
+        let scan = scanner.advance(bytes_of("\x1b_Ga=T,f=24,s=1,v=1,i=5;/wAA\x1b\\"))
+        assert scan.events.len() == 1
+        if scan.events[0] is .Kitty(payload) {
+            let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+            let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+                line: 0i64, row: 0u64, column: 0u64, alternate: false,
+            })
+        } else {
+            assert false
+        }
+        assert store.visible(0i64, 24u64, false).len() == 1u64
+        assert store.visible(0i64, 24u64, true).len() == 0u64
+        // Alternate placement (alternate: true) anchored to a Screen row.
+        let scan2 = scanner.advance(bytes_of("\x1b_Ga=T,f=24,s=1,v=1,i=6;/wAA\x1b\\"))
+        assert scan2.events.len() == 1
+        if scan2.events[0] is .Kitty(payload) {
+            let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+            let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+                line: 3i64, row: 2u64, column: 0u64, alternate: true,
+            })
+        } else {
+            assert false
+        }
+        assert store.visible(0i64, 24u64, false).len() == 1u64
+        let alt_images = store.visible(0i64, 24u64, true)
+        assert alt_images.len() == 1u64
+        assert alt_images[0].image == 6u32
+        assert alt_images[0].row == 2i32
     }
 }

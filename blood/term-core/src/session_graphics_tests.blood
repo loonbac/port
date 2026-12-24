@@ -258,3 +258,21 @@ priv fn b64(text: str) -> Option<str> needs {} {
     }
     .Some(out)
 }
+
+test "primary screen kitty image is hidden on the alternate screen and returns" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("")?
+        let _ = try { s.write("\x1b_Ga=T,f=24,s=1,v=1,i=7;/wAA\x1b\\")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        assert s.frame().images.len() == 1u64
+        let _ = try { s.write("\x1b[?1049h")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        assert s.frame().images.len() == 0u64
+        let _ = try { s.write("\x1b[?1049l")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let frame = s.frame()
+        assert frame.images.len() == 1u64
+        assert frame.images[0].image == 7u32
+        let _ = s.kill_and_close()
+    }
+}

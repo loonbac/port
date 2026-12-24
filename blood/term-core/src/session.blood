@@ -172,7 +172,7 @@ pub fn Session.frame(mut s: Session) -> port.term_core.frame.Frame needs { std.s
     let modes = s.term.modes()
     let is_alt = modes.screen is .Alternate
     let rows = s.term.rows()
-    let images = s.graphics.visible(s.line_origin, rows)
+    let images = s.graphics.visible(s.line_origin, rows, is_alt)
     let frame = port.term_core.frame.build_with(snap, images)
     let flags = s.program_scanner.overlay()
     let stats = if flags.any() {

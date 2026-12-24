@@ -7,7 +7,10 @@
 //!
 //! Anchoring: a primary-screen placement anchors to an absolute stream line so
 //! it scrolls with the text; on the alternate screen it anchors to a screen row
-//! and stays fixed, as full-screen programs expect.
+//! and stays fixed, as full-screen programs expect. Placements belong to the
+//! screen they were placed on: primary-screen placements are hidden while the
+//! alternate screen is active and vice versa (`visible` takes the current
+//! screen state).
 
 namespace port.term_core.graphics_store
 
@@ -278,10 +281,16 @@ pub fn Store.apply(mut s: Store, command: port.term_core.graphics_kitty.Command,
 }
 
 /// Placements visible on a screen starting at `top_line`.
-pub fn Store.visible(s: Store, top_line: i64, screen_rows: u64) -> Vec<PlacedImage> {
+/// `alternate` is the current screen state: `.Line` placements (primary) are
+/// only shown while it is false, `.Screen` placements (alternate) only while
+/// it is true.
+pub fn Store.visible(s: Store, top_line: i64, screen_rows: u64, alternate: bool) -> Vec<PlacedImage> {
     let out: Vec<PlacedImage> = []
     for i in 0..s.placements.len() {
         let placement = s.placements[i]
+        if (placement.anchor is .Screen(_)) != alternate {
+            continue
+        }
         let row: i64 = if placement.anchor is .Line(line) {
             line - top_line
         } else if placement.anchor is .Screen(srow) {
