@@ -75,7 +75,7 @@ TMP_OUT="$OUT.tmp.$$"
 trap 'chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"; rm -f "$TMP_OUT"' EXIT
 (
   cd "$WORK/blood/ui"
-  "$BLOOD_BIN" build -o "$TMP_OUT"
+  "$BLOOD_BIN" build -o "$TMP_OUT" --export-rt --state-type port.hot_plugins.PluginState
 )
 mv -f "$TMP_OUT" "$OUT"
 echo "==> $OUT"

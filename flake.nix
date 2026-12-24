@@ -218,7 +218,7 @@
                   export PATH="${lib.makeBinPath [ pkgs.lld pkgs.clang ]}:/bin"
                   export BLOOD_LLVM_BIN="${pkgs.lld}/bin"
                   cd /build/$SRC/blood/ui
-                  ${bloodToolchain}/blood build -o /build/port
+                  ${bloodToolchain}/blood build -o /build/port --export-rt --state-type port.hot_plugins.PluginState
                 '
               "
               runHook postBuild
@@ -240,6 +240,7 @@
             # VK_ICD_FILENAMES o VK_DRIVER_FILES (lavapipe sirve en las máquinas
             # de prueba: lvp_icd.x86_64.json).
             postFixup = ''
+              patchelf --set-interpreter "$(cat ${pkgs.stdenv.cc.libc}/nix-support/dynamic-linker)" "$out/bin/port"
               patchelf --set-rpath "${bloodLibPaths}" "$out/bin/port"
             '';
 
