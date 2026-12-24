@@ -85,6 +85,15 @@ pub fn Inbox.dropped_bytes(inbox: Inbox) -> u64 {
     inbox.dropped
 }
 
+priv fn inbox_append(mut dest: Vec<u8>, src: [u8]) {
+    if src.len() == 0u64 {
+        return
+    }
+    let at = dest.len()
+    dest.resize_u8(at + src.len(), 0u8)
+    dest.copy_from_slice(at, src, 0u64, src.len())
+}
+
 pub fn Inbox.push(mut inbox: Inbox, chunk: [u8]) {
     if chunk.len() == 0 {
         return
@@ -95,9 +104,7 @@ pub fn Inbox.push(mut inbox: Inbox, chunk: [u8]) {
         inbox.bytes = []
         inbox.head = 0u64
         let start = chunk.len() - MAX_PENDING_BYTES
-        for i in start..chunk.len() {
-            inbox.bytes.push(chunk[i])
-        }
+        inbox_append(mut inbox.bytes, chunk[start..chunk.len()])
         return
     }
     let pend = inbox.bytes.len() - inbox.head
@@ -107,9 +114,7 @@ pub fn Inbox.push(mut inbox: Inbox, chunk: [u8]) {
         inbox.head += overflow
         inbox.dropped += overflow
     }
-    for i in 0..chunk.len() {
-        inbox.bytes.push(chunk[i])
-    }
+    inbox_append(mut inbox.bytes, chunk)
     inbox.compact()
 }
 
@@ -117,8 +122,9 @@ pub fn Inbox.take(mut inbox: Inbox, budget: u64) -> Vec<u8> {
     let avail = inbox.bytes.len() - inbox.head
     let count = if budget < avail { budget } else { avail }
     let out: Vec<u8> = []
-    for i in 0..count {
-        out.push(inbox.bytes[inbox.head + i])
+    if count > 0u64 {
+        out.resize_u8(count, 0u8)
+        out.copy_from_slice(0u64, inbox.bytes, inbox.head, count)
     }
     inbox.head += count
     inbox.compact()
@@ -136,9 +142,9 @@ priv fn Inbox.compact(mut inbox: Inbox) {
     }
     if inbox.head >= MAX_PENDING_BYTES / 2 {
         let rem: Vec<u8> = []
-        for i in inbox.head..inbox.bytes.len() {
-            rem.push(inbox.bytes[i])
-        }
+        let rem_len = inbox.bytes.len() - inbox.head
+        rem.resize_u8(rem_len, 0u8)
+        rem.copy_from_slice(0u64, inbox.bytes, inbox.head, rem_len)
         inbox.bytes = rem
         inbox.head = 0u64
     }
