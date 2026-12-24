@@ -400,3 +400,97 @@ test "sixel_malformed_body_returns_no_image_and_never_panics" {
     let scan = scanner.advance(bytes_of("\x1bPq!@#$%\x1b\\"))
     assert scan.events.len() == 0
 }
+
+/// Exact live failing fixture from L44: kitty f=100, 32x32 green PNG,
+/// Base64 payload, `c=6 r=6`, 174 bytes total.
+priv const KITTY_PNG_PAYLOAD: str = "\x1b_Ga=T,f=100,s=32,v=32,i=77,c=6,r=6;iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAALUlEQVR4nO3OIQEAAAgDsEckNq0gxs3E/JKdqxIQEBAQEBAQEBAQEBAQEGgHHrj8XHnYwI/nAAAAAElFTkSuQmCC\x1b\\"
+
+priv fn kitty_png_placement(mut scanner: port.term_core.graphics.Scanner, mut store: port.term_core.graphics_store.Store) -> Option<port.term_core.graphics_store.PlacedImage> needs { std.sys.Fs } {
+    let fixture = bytes_of(KITTY_PNG_PAYLOAD)
+    let scan = scanner.advance(fixture)
+    if scan.events.len() != 1 {
+        return .None
+    }
+    if scan.events[0] is .Kitty(payload) {
+        let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+        let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+            line: 0i64,
+            row: 0u64,
+            column: 0u64,
+            alternate: false,
+        })
+    } else {
+        return .None
+    }
+    let images = store.visible(0i64, 24u64)
+    if images.len() == 0 {
+        return .None
+    }
+    .Some(images[0].clone())
+}
+
+test "kitty_png_payload_through_scanner_parse_and_store_is_encoded_png" {
+    provide { std.sys.Host } {
+        let scanner = port.term_core.graphics.Scanner.new()
+        let store = port.term_core.graphics_store.Store.new()
+        let placed = kitty_png_placement(mut scanner, mut store)
+        let .Some(img) = placed else {
+            assert false
+            return
+        }
+        assert img.image == 77u32
+        assert img.columns == 6u64
+        assert img.rows == 6u64
+        if img.pixels is .Encoded { format, bytes } {
+            assert format == .Png
+            assert bytes.len() == 102u64
+            assert bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+        } else {
+            assert false
+        }
+    }
+}
+
+test "kitty_png_payload_split_in_seven_byte_chunks_still_reaches_store" {
+    provide { std.sys.Host } {
+        let fixture = bytes_of(KITTY_PNG_PAYLOAD)
+        let scanner = port.term_core.graphics.Scanner.new()
+        let store = port.term_core.graphics_store.Store.new()
+        let events: Vec<u8> = []
+        let at = 0u64
+        while at < fixture.len() {
+            let end = if at + 7u64 > fixture.len() { fixture.len() } else { at + 7u64 }
+            let chunk: [u8] = fixture[at..end]
+            let scan = scanner.advance(chunk)
+            assert scan.plain.len() == 0
+            for i in 0..scan.events.len() {
+                if scan.events[i] is .Kitty(payload) {
+                    let cmd = port.term_core.graphics_kitty.Command.parse(payload.clone())
+                    let _ = store.apply(cmd, port.term_core.graphics_store.Origin {
+                        line: 0i64,
+                        row: 0u64,
+                        column: 0u64,
+                        alternate: false,
+                    })
+                    events.push(1u8)
+                } else {
+                    events.push(2u8)
+                }
+            }
+            at = end
+        }
+        assert events.len() == 1u64
+        assert scanner.pending_len() == 0
+        let images = store.visible(0i64, 24u64)
+        assert images.len() == 1u64
+        let img = images[0]
+        assert img.image == 77u32
+        assert img.columns == 6u64 && img.rows == 6u64
+        if img.pixels is .Encoded { format, bytes } {
+            assert format == .Png
+            assert bytes.len() == 102u64
+        } else {
+            assert false
+        }
+    }
+}

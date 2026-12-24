@@ -130,3 +130,31 @@ test "on the alternate screen the image stays put" {
         let _ = s.kill_and_close()
     }
 }
+
+/// Exact live failing fixture from L44: kitty f=100, 32x32 green PNG,
+/// Base64 payload, `c=6 r=6`, 174 bytes.
+priv const KITTY_PNG: str = "\x1b_Ga=T,f=100,s=32,v=32,i=77,c=6,r=6;iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAALUlEQVR4nO3OIQEAAAgDsEckNq0gxs3E/JKdqxIQEBAQEBAQEBAQEBAQEGgHHrj8XHnYwI/nAAAAAElFTkSuQmCC\x1b\\"
+
+test "png kitty transmit appears encoded in the frame without text gum" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = started("")?
+        let _ = try { s.write(KITTY_PNG)? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 500)
+        let frame = s.frame()
+        let text = port.term_core.session_test_helpers.frame_text(frame)
+        assert text.trim().len() == 0u64
+        assert frame.images.len() == 1u64
+        let image = frame.images[0]
+        assert image.image == 77u32
+        assert image.columns == 6u64 && image.rows == 6u64
+        match image.pixels {
+            .Encoded { format, bytes } => {
+                assert format == .Png
+                assert bytes.len() == 102u64
+                assert bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+            }
+            _ => assert false
+        }
+        let _ = s.kill_and_close()
+    }
+}
