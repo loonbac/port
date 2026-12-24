@@ -1181,7 +1181,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
     let host_hash = port.ui.hot_plugins.self_state_abi_hash()
     let hot = port.ui.hot_plugins.load_all(hot_dir.clone(), loaded.configs, host_hash)
     let paint_entries: Vec<port.hot_plugins.paint.PaintCmd> = []
-    let paint_ctx = port.hot_plugins.paint.TickCtx { cmds: paint_entries, info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 0u64, cursor_col: 0u64, cursor_visible: false, display_offset: 0u64 } }
+    let paint_ctx = port.hot_plugins.paint.TickCtx { cmds: paint_entries, info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 0u64, cursor_col: 0u64, cursor_visible: false, display_offset: 0u64, cell_width: 0.0, cell_height: 0.0 } }
     let paint_box = match std.hot.try_box_new<port.hot_plugins.paint.TickCtx>(move paint_ctx) {
         .Ok(handle) => handle,
         .Err(_) => 0u64,
@@ -1566,6 +1566,8 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                     cursor_col: if state.frame.cursor is .Some(c) { c.column } else { 0u64 },
                     cursor_visible: state.frame.cursor is .Some(_),
                     display_offset: state.frame.display_offset,
+                    cell_width: state.metrics.cell_width,
+                    cell_height: state.metrics.cell_height,
                 }
                 std.hot.box_put<port.hot_plugins.paint.TickCtx>(state.paint_box, move ctx)
             }
