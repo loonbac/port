@@ -75,9 +75,12 @@ pub fn Scanner.new() -> Scanner {
 }
 
 priv fn append_bytes(mut dest: Vec<u8>, src: [u8]) {
-    for i in 0..src.len() {
-        dest.push(src[i])
+    if src.len() == 0u64 {
+        return
     }
+    let at = dest.len()
+    dest.resize_u8(at + src.len(), 0u8)
+    dest.copy_from_slice(at, src, 0u64, src.len())
 }
 
 priv fn contains_escape(bytes: [u8]) -> bool {
@@ -86,8 +89,9 @@ priv fn contains_escape(bytes: [u8]) -> bool {
 
 priv fn slice_copy(bytes: [u8], start: u64, end: u64) -> Vec<u8> {
     let out: Vec<u8> = []
-    for i in start..end {
-        out.push(bytes[i])
+    if end > start {
+        out.resize_u8(end - start, 0u8)
+        out.copy_from_slice(0u64, bytes, start, end - start)
     }
     out
 }
@@ -142,7 +146,8 @@ pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
     let segments: Vec<GraphicsSegment> = []
     let seg_start: u64 = 0
 
-    for i in 0..bytes.len() {
+    let i = 0u64
+    while i < bytes.len() {
         let byte = bytes[i]
         match s.state {
             .Ground => {
@@ -150,7 +155,10 @@ pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
                     s.pending.push(0x1bu8)
                     s.state = .Escape
                 } else {
-                    plain.push(byte)
+                    let j = std.bytes.find_byte(bytes, i, bytes.len(), 0x1bu8)
+                    append_bytes(mut plain, bytes[i..j])
+                    i = j
+                    continue
                 }
             }
             .Escape => {
@@ -183,6 +191,20 @@ pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
                     s.pending.clear()
                     s.state = .Ground
                 } else {
+                    let j = std.bytes.find_byte(bytes, i, bytes.len(), 0x1bu8)
+                    let j_can = std.bytes.find_byte(bytes, i, bytes.len(), 0x18u8)
+                    if j_can < j {
+                        j = j_can
+                    }
+                    let j_sub = std.bytes.find_byte(bytes, i, bytes.len(), 0x1au8)
+                    if j_sub < j {
+                        j = j_sub
+                    }
+                    if s.pending.len() + (j - i) <= MAX_PENDING_SEQUENCE {
+                        append_bytes(mut s.pending, bytes[i..j])
+                        i = j
+                        continue
+                    }
                     s.pending.push(byte)
                 }
             }
@@ -231,6 +253,20 @@ pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
                     s.pending.clear()
                     s.state = .Ground
                 } else {
+                    let j = std.bytes.find_byte(bytes, i, bytes.len(), 0x1bu8)
+                    let j_can = std.bytes.find_byte(bytes, i, bytes.len(), 0x18u8)
+                    if j_can < j {
+                        j = j_can
+                    }
+                    let j_sub = std.bytes.find_byte(bytes, i, bytes.len(), 0x1au8)
+                    if j_sub < j {
+                        j = j_sub
+                    }
+                    if s.pending.len() + (j - i) <= MAX_PENDING_SEQUENCE {
+                        append_bytes(mut s.pending, bytes[i..j])
+                        i = j
+                        continue
+                    }
                     s.pending.push(byte)
                 }
             }
@@ -270,6 +306,7 @@ pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
                 }
             }
         }
+        i += 1u64
     }
 
     if plain.len() > seg_start {
