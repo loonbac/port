@@ -14,7 +14,7 @@
 //!   (per-run styles from `term_view.row_segments`, cursor cell swapped/marked,
 //!   plain-styled spacer padded to `frame.columns`).
 //! - Input (L32): the window runs the direct bterm-style loop (`Window.open`
-//!   + `Scene.open` + `poll_window`), not `ui.app.Runner`: `routes.blood`
+//!   + `Scene.open` + `sh.poll`), not `ui.app.Runner`: `routes.blood`
 //!   projects only `.Button | .Scroll` nodes into the Control lane, so a plain
 //!   col never becomes a control and the Runner's focused-control routing
 //!   never delivered `.Input.Key`/`.Text` to the col's `on_input`. Raw host
@@ -788,7 +788,12 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             if rem_ms > 16u64 { 16u64 } else { rem_ms }
         }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
-        let count: u64 = sh.poll_window(wait_ms, mut into, mut scene, ui.OutlineText {})
+        // Direct `sh.poll`, not `poll_window`: `poll_window` installs the live-relayout
+        // callback and Linux `poll_live` consumes `EV_RESIZE` (handled != 0 -> `continue`),
+        // so the resize event never reached `handle_host_event` and the terminal grid
+        // stayed at its initial 900x600 size. `flush_ime` inside `poll_window` only sends
+        // IME cursor updates, which this loop never sets (no `set_ime_cursor` calls).
+        let count: u64 = sh.poll(wait_ms, mut into)
         let i: u64 = 0
         while i < count {
             let ev = ev_buf.get(i)
