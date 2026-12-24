@@ -251,6 +251,48 @@ test "attributes_are_reported" {
     assert runs[2].text == "C" && runs[2].style.underline
 }
 
+test "default_cell_background_maps_to_default_bg" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = port.term_core.pty.PtyConfig {
+            command: "/bin/sh",
+            args: ["-c", "printf 'ok'; stty -icanon -echo 2>/dev/null; sleep 2"],
+            cwd: .None,
+            env: [],
+        }
+        let s = port.term_core.session.Session.spawn(
+            cfg,
+            port.term_core.session.GridSize.new(20, 2),
+        )?
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 1000)
+        let frame = s.frame()
+        let run = frame.rows[0].runs[0]
+        assert run.style.bg == port.term_core.frame.RGB_DEFAULT_BG
+        assert run.style.fg == port.term_core.frame.RGB_DEFAULT_FG
+        let _ = s.kill_and_close()
+    }
+}
+
+test "explicit_sgr_background_still_maps" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = port.term_core.pty.PtyConfig {
+            command: "/bin/sh",
+            args: ["-c", "printf '\x1b[44mzz'; stty -icanon -echo 2>/dev/null; sleep 2"],
+            cwd: .None,
+            env: [],
+        }
+        let s = port.term_core.session.Session.spawn(
+            cfg,
+            port.term_core.session.GridSize.new(20, 2),
+        )?
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 20, 1000)
+        let frame = s.frame()
+        let run = frame.rows[0].runs[0]
+        assert run.style.bg == port.term_core.frame.Rgb.new(0x58u8, 0xa6u8, 0xffu8)
+        assert run.style.fg == port.term_core.frame.RGB_DEFAULT_FG
+        let _ = s.kill_and_close()
+    }
+}
+
 test "indexed_palette_follows_the_xterm_cube" {
     assert port.term_core.frame.indexed_color(16u8) == port.term_core.frame.Rgb.new(0u8, 0u8, 0u8)
     assert port.term_core.frame.indexed_color(196u8) == port.term_core.frame.Rgb.new(255u8, 0u8, 0u8)

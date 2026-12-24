@@ -148,9 +148,12 @@ priv fn str_from_bytes(bytes: Vec<u8>) -> str {
     out
 }
 
-priv fn style_to_frame_color(c: vt.Color) -> port.term_core.frame.Color {
+/// Maps one `vt.Color` to the frame color: `.Default` resolves by role
+/// (`is_bg`), like upstream `rn_resolve_color` resolves it against the base
+/// fg/bg pair — never one fixed named color for both fields.
+priv fn style_to_frame_color(c: vt.Color, is_bg: bool) -> port.term_core.frame.Color {
     match c {
-        .Default => .Named(.Foreground),
+        .Default => if is_bg { .Named(.Background) } else { .Named(.Foreground) },
         .Indexed(idx) => .Indexed(idx),
         .Rgb { r, g, b } => .Spec(port.term_core.frame.Rgb.new(r, g, b)),
     }
@@ -237,8 +240,8 @@ priv fn build_snapshot(s: Session) -> port.term_core.frame.GridSnapshot {
                 line: r.to_i32(),
                 column: c,
                 text: display_ch,
-                fg: style_to_frame_color(style.fg()),
-                bg: style_to_frame_color(style.bg()),
+                fg: style_to_frame_color(style.fg(), false),
+                bg: style_to_frame_color(style.bg(), true),
                 flags: flags,
             })
         }
