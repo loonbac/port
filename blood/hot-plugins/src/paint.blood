@@ -43,6 +43,10 @@ pub struct FrameInfo {
 /// host publishes `info` before calling hooks; the plugin pushes into
 /// `cmds` during its tick; the draw drains `cmds` after its own layers.
 pub struct TickCtx {
+    // Current paint layer: replaced (cleared) by the host at publish
+    // time before each tick round; tick hooks push this round's cmds.
+    // Draws read the layer without consuming it, so it persists
+    // across presents until the next tick replaces it.
     pub cmds: Vec<PaintCmd>
     pub info: FrameInfo
     // Set by a tick hook that draws its own cursor: the host skips

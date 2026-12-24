@@ -572,10 +572,12 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         if s.paint_box != 0u64 {
-            let ctx = std.hot.box_take<port.hot_plugins.paint.TickCtx>(s.paint_box)
-            let cmds = ctx.cmds
-            ctx.cmds = []
-            std.hot.box_put<port.hot_plugins.paint.TickCtx>(s.paint_box, move ctx)
+            // Persistent paint layer: read (do not consume) the cmds
+            // from the last tick round. The layer is replaced at publish
+            // time each tick, so presents between ticks redraw the same
+            // layer instead of erasing it (no strobe), and a tick that
+            // pushes nothing clears it on the next present.
+            let cmds = std.hot.try_with_box<port.hot_plugins.paint.TickCtx, Vec<port.hot_plugins.paint.PaintCmd>>(s.paint_box, |c: port.hot_plugins.paint.TickCtx| -> Vec<port.hot_plugins.paint.PaintCmd> { c.cmds.clone() }) ?? []
             if cmds.len() > 0u64 {
                 let grid_h = m.cell_height * s.frame.rows.len().to_f32()
                 v.stack("plugpaint", ui.Box { w: .Fixed { pt: row_w }, h: .Fixed { pt: grid_h }, gap: 0.0, style: clip_st }) { mut v =>
@@ -1510,7 +1512,6 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
     let pump_saturated = false
     let last_pumped = false
     let last_present_ns = 0u64
-    let trail_pending = false
     let running = true
     while running {
         let now_ns: u64 = std.sys.Clock.now()
@@ -1595,6 +1596,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                     cell_height: state.metrics.cell_height,
                 }
                 ctx.hide_cursor = false
+                ctx.cmds = []
                 std.hot.box_put<port.hot_plugins.paint.TickCtx>(state.paint_box, move ctx)
             }
             let hot = port.ui.hot_plugins.tick_all(move state.hot, state.paint_box)
@@ -1618,23 +1620,14 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
         // floods the display cannot show intermediate frames anyway,
         // and each step re-encodes every mark.
         let now_step_ns: u64 = std.sys.Clock.now()
-        let cmds_pending = if state.paint_box != 0u64 {
-            (std.hot.try_with_box<port.hot_plugins.paint.TickCtx, u64>(state.paint_box, |c: port.hot_plugins.paint.TickCtx| -> u64 { c.cmds.len() }) ?? 0u64) > 0u64
-        } else {
-            false
-        }
-        let present_due = last_present_ns == 0u64 || now_step_ns - last_present_ns >= 8_000_000u64 || count > 0u64 || cmds_pending || trail_pending
+        let present_due = last_present_ns == 0u64 || now_step_ns - last_present_ns >= 8_000_000u64 || count > 0u64
         if present_due {
-            if cmds_pending || trail_pending {
-                scene.invalidate()
-            }
             sync_frame_images(mut sh, mut state)
             let kind = scene.step_host_with(state, mut sh, draw)
             if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
                 let _ = sh.present(mut scene, kind, scene.wants_frame())
             }
             last_present_ns = std.sys.Clock.now()
-            trail_pending = cmds_pending
         }
     }
     0u8
