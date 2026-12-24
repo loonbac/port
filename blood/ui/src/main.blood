@@ -91,6 +91,7 @@ pub enum Msg {
 
 /// PTY pump cadence: the frame refresh that feeds the VT from the PTY.
 priv const PUMP_INTERVAL_NS: u64 = 16_000_000u64
+priv const ACTIVE_INTERVAL_NS: u64 = 2_000_000u64
 
 /// Uploaded GPU image keyed by terminal image id.
 @derive(Copy, Eq)
@@ -1138,14 +1139,15 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
     let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
     let last_tick_ns: u64 = std.sys.Clock.now()
+    let pump_interval_ns = PUMP_INTERVAL_NS
     let running = true
     while running {
         let now_ns: u64 = std.sys.Clock.now()
         let elapsed_ns: u64 = now_ns - last_tick_ns
-        let wait_ms: u64 = if elapsed_ns >= PUMP_INTERVAL_NS {
+        let wait_ms: u64 = if elapsed_ns >= pump_interval_ns {
             0u64
         } else {
-            let rem_ns: u64 = PUMP_INTERVAL_NS - elapsed_ns
+            let rem_ns: u64 = pump_interval_ns - elapsed_ns
             let rem_ms: u64 = (rem_ns + 999_999u64) / 1_000_000u64
             if rem_ms > 16u64 { 16u64 } else { rem_ms }
         }
@@ -1174,7 +1176,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             break
         }
         let now_ns: u64 = std.sys.Clock.now()
-        if now_ns - last_tick_ns >= PUMP_INTERVAL_NS {
+        if now_ns - last_tick_ns >= pump_interval_ns {
             last_tick_ns = now_ns
             // Config watch + hot-tier re-gate: reload when the file changed
             // on disk, re-apply appearance + policy, and reconcile the hot
@@ -1198,6 +1200,14 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             // once; skip rebuild + invalidate entirely on idle ticks
             // (nothing changed = no pixels to repaint).
             let pumped = pump_batch(state.session, 8u64)
+            // Adaptive interval: while data flows, tick again in 2ms so
+            // serial query/echo latency is not quantized to 16ms; go
+            // back to the idle interval as soon as a tick is quiet.
+            if pumped {
+                pump_interval_ns = ACTIVE_INTERVAL_NS
+            } else {
+                pump_interval_ns = PUMP_INTERVAL_NS
+            }
             if pumped || appearance_changed {
                 state.frame = frame_only(state.session)
                 sync_title(mut state, mut sh)
