@@ -121,6 +121,11 @@ pub struct AppState {
     // bound, else the system mono slot (`Window.font` only registers faces
     // `ui.FACE_USER` and above, so `ui.FACE_MONO` itself cannot be rebound).
     face: u8
+    // Bold face slot when the configured family resolved a bold weight
+    // (`FACE_BOLD_USER`), else equal to `face` (bold renders upright).
+    bold_face: u8
+    // Last VT title applied to the native window (OSC 0/2 Title event).
+    title: str
     metrics: port.app.metrics.Metrics
     images: Vec<CachedImage>
     // Hot dylib tier (T9): the loaded images, the directory they came from
@@ -359,12 +364,36 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                 std.text.push_u64(mut row_key, r)
                 v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
                     let i2 = 0u64
+                    let ul = port.ui.term_view.underline_geometry(m.cell_height)
                     while i2 < segs.len() {
                         let seg = segs[i2]
-                        let seg_style = v.style(port.ui.term_view.style_to_ui(seg.style, s.face))
+                        let face = port.ui.term_view.face_for_style(seg.style, s.face, s.bold_face)
+                        let seg_style = v.style(port.ui.term_view.style_to_ui(seg.style, face))
                         let seg_key = "seg"
                         std.text.push_u64(mut seg_key, i2)
-                        v.text(seg_key, seg.text, seg_style)
+                        if seg.style.underline {
+                            // pkg/ui ui.Style has no underline decoration: draw the
+                            // text in a stack and a proportional underline rect
+                            // below it (geometry from the measured cell height).
+                            let cells = port.ui.term_view.cell_count(seg.text)
+                            let ul_w = cells.to_f32() * m.cell_width
+                            let ul_key = "ul"
+                            std.text.push_u64(mut ul_key, i2)
+                            v.stack(seg_key, ui.Box { w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
+                                v.text("t", seg.text, seg_style)
+                                let ul_style = v.style(ui.Style {
+                                    bg: .Some(port.ui.term_view.rgb_to_ui(seg.style.fg)),
+                                    pad: ui.Insets { left: 0.0, top: ul.y, right: 0.0, bottom: 0.0, specified: true },
+                                })
+                                v.rect(ul_key, ui.Box {
+                                    w: .Fixed { pt: ul_w },
+                                    h: .Fixed { pt: ul.thickness },
+                                    style: ul_style,
+                                })
+                            }
+                        } else {
+                            v.text(seg_key, seg.text, seg_style)
+                        }
                         i2 += 1u64
                     }
                 }
@@ -417,6 +446,35 @@ priv fn refresh_frame(session: u64) -> port.term_core.frame.Frame needs { pty.Pt
     let frame = mgr.frame()
     std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
     frame
+}
+
+/// Active-session VT title (OSC 0/2 Title event stored by the pump).
+priv fn session_title(session: u64) -> str {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let title = mgr.title()
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    title
+}
+
+/// Reap exited sessions; true when no live session remains (Rust
+/// `spawn_poller` closes the window when the manager is empty).
+priv fn reap_sessions(session: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
+    let _ = mgr.reap_exited()
+    let empty = mgr.is_empty()
+    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    empty
+}
+
+/// Apply the VT title to the native window when it changed (OSC 0/2; an
+/// empty title leaves the window's "PORT" title alone).
+priv fn sync_title(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let next = session_title(s.session)
+    if next.len() > 0u64 && next != s.title {
+        if sh.set_title(next) {
+            s.title = next
+        }
+    }
 }
 
 priv fn send_key(session: u64, core_key: port.term_core.input.Key) needs { pty.PtySys, std.os.Libc } {
@@ -681,7 +739,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
     let hot_dir = port.ui.hot_plugins.hot_plugins_dir()
     let host_hash = port.ui.hot_plugins.self_state_abi_hash()
     let hot = port.ui.hot_plugins.load_all(hot_dir.clone(), loaded.configs, host_hash)
-    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash }
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash }
     let code = run_window(mut state)
     // Unload every hot image now that the window closed (before the process
     // may continue on other paths).
@@ -874,6 +932,14 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
     } else {
         port.ui.registry_wire.family_face(false)
     }
+    // Bold variant of the configured family (weight 3 = FC_WEIGHT_BOLD in
+    // ui_text_register_face). pkg/ui has no italic/slant API (Window.font
+    // carries only family + weight), so bold is the only true style face.
+    state.bold_face = if sh.font(port.ui.term_view.FACE_BOLD_USER, family, 3u8) {
+        port.ui.term_view.FACE_BOLD_USER
+    } else {
+        state.face
+    }
     let fallbacks = state.appearance.font_fallbacks.clone()
     if port.ui.registry_wire.fallback_to_bind(fallbacks) is .Some(fb) {
         let _ = sh.font(255u8, fb, 0u8)
@@ -966,6 +1032,15 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             let hot = port.ui.hot_plugins.tick_all(move state.hot)
             state.hot = hot
             state.frame = refresh_frame(state.session)
+            sync_title(mut state, mut sh)
+            // Shell exit: reap exited sessions every tick; when the last
+            // session is gone (typing `exit`), close the window through the
+            // same quit path as EV_QUIT (hot plugins unload after the loop).
+            if reap_sessions(state.session) {
+                if port.ui.registry_wire.close_window(state.registry) {
+                    running = false
+                }
+            }
             scene.invalidate()
         }
         sync_frame_images(mut sh, mut state)

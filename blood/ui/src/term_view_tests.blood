@@ -516,3 +516,55 @@ test "row_segments_with_policy_highlights_padding_for_line_selection" (seed: u64
     assert segs[0].text == "ab   "
     assert segs[0].style.bg == port.term_core.frame.Rgb.new(255u8, 0u8, 0u8)
 }
+
+test "style_to_ui_maps_bold_to_bound_bold_face" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = port.term_core.frame.Style.plain()
+    let bold = port.term_core.frame.Style {
+        fg: plain.fg,
+        bg: plain.bg,
+        bold: true,
+        italic: false,
+        underline: false,
+        reverse: false,
+    }
+    assert port.ui.term_view.face_for_style(plain, ui.FACE_USER, port.ui.term_view.FACE_BOLD_USER) == ui.FACE_USER
+    assert port.ui.term_view.face_for_style(bold, ui.FACE_USER, port.ui.term_view.FACE_BOLD_USER) == port.ui.term_view.FACE_BOLD_USER
+    let out = port.ui.term_view.style_to_ui(bold, port.ui.term_view.FACE_BOLD_USER)
+    assert out.font.face == port.ui.term_view.FACE_BOLD_USER
+    let italic = port.term_core.frame.Style {
+        fg: plain.fg,
+        bg: plain.bg,
+        bold: false,
+        italic: true,
+        underline: false,
+        reverse: false,
+    }
+    // pkg/ui has no slant/italic field: italic keeps the base face.
+    assert port.ui.term_view.face_for_style(italic, ui.FACE_USER, ui.FACE_MONO) == ui.FACE_USER
+    // Without a bound bold face (bold_face == base_face) bold also keeps the base.
+    assert port.ui.term_view.face_for_style(bold, ui.FACE_MONO, ui.FACE_MONO) == ui.FACE_MONO
+}
+
+test "underline_geometry_is_proportional_to_cell_height" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let g = port.ui.term_view.underline_geometry(20.0)
+    assert g.thickness == 1.0
+    assert g.y == 17.6
+    let tall = port.ui.term_view.underline_geometry(32.0)
+    assert tall.thickness == 2.0
+    assert tall.y == 28.16
+    let small = port.ui.term_view.underline_geometry(8.0)
+    assert small.thickness == 1.0
+    assert small.y < 8.0 && small.y + small.thickness <= 8.0
+}
+
+test "cell_count_counts_utf8_scalars" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.term_view.cell_count("abc") == 3u64
+    assert port.ui.term_view.cell_count("a€") == 2u64
+    assert port.ui.term_view.cell_count("") == 0u64
+}

@@ -247,3 +247,19 @@ test "one pump never parses more than its budget" {
         let _ = s.kill_and_close()
     }
 }
+
+test "osc title and bell events update session state" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(60, 10),
+        )?
+        assert s.vt_title() == ""
+        assert s.bells() == 0u64
+        let _ = try { s.write("printf '\\033]2;PORT-TITLE\\007\\007'\n")? } catch { _ => {} }
+        let _ = port.term_core.session_test_helpers.pump_until_quiet(mut s, 15, 1000)
+        assert s.vt_title() == "PORT-TITLE"
+        assert s.bells() >= 1u64
+        let _ = s.kill_and_close()
+    }
+}

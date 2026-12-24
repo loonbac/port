@@ -33,6 +33,9 @@ pub struct Session {
     last_history: u64
     dirty: bool
     mouse_policy: port.term_core.session_mouse.MousePolicy
+    // VT title and bell count forwarded from the pump (OSC 0/2 Title, BEL Bell).
+    vt_title: str
+    bells: u64
 }
 
 pub const SESSION_PUMP_BUDGET_BYTES: u64 = 1024 * 1024
@@ -57,6 +60,8 @@ pub fn Session.spawn(
         last_history: 0u64,
         dirty: true,
         mouse_policy: port.term_core.session_mouse.MousePolicy.default(),
+        vt_title: "",
+        bells: 0u64,
     }
 }
 
@@ -375,8 +380,13 @@ pub fn Session.pump(
     let evs: Vec<vt.Event> = []
     s.term.drain_events(mut evs)
     for i in 0..evs.len() {
-        if evs[i] is .Reply(bytes_out) {
-            let _ = try { s.pty.write(bytes_out.view_of())? } catch { _ => {} }
+        match evs[i] {
+            .Reply(bytes_out) => {
+                let _ = try { s.pty.write(bytes_out.view_of())? } catch { _ => {} }
+            }
+            .Title(t) => { s.vt_title = t.clone() }
+            .Bell => { s.bells += 1u64 }
+            _ => {}
         }
     }
 
@@ -545,11 +555,27 @@ pub fn Session.debug_flags(s: Session) -> port.term_core.overlay.Flags {
     s.program_scanner.overlay()
 }
 
-/// Events accumulated by the grid since the last call.
+/// Events accumulated by the grid since the last call. Title/Bell events also
+/// update the stored title/bell counter so callers that drain directly see
+/// the same session state as the pump.
 pub fn Session.drain_events(mut s: Session) -> Vec<vt.Event> {
     let out: Vec<vt.Event> = []
     s.term.drain_events(mut out)
+    for i in 0..out.len() {
+        if out[i] is .Title(t) { s.vt_title = t.clone() }
+        else if out[i] is .Bell { s.bells += 1u64 }
+    }
     out
+}
+
+/// Window title forwarded by the VT (OSC 0 / OSC 2), empty until set.
+pub fn Session.vt_title(s: Session) -> str {
+    s.vt_title.clone()
+}
+
+/// Number of BEL events received by the VT.
+pub fn Session.bells(s: Session) -> u64 {
+    s.bells
 }
 
 /// Anchor a selection at viewport cell `pos` with the given granularity.
@@ -839,6 +865,26 @@ pub fn SessionManager.has_running_app(
 
 pub fn SessionManager.size(m: SessionManager) -> GridSize {
     m.size
+}
+
+/// Window title of the active session (VT OSC 0/2 Title event).
+pub fn SessionManager.title(m: SessionManager) -> str {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.vt_title()
+        }
+    }
+    ""
+}
+
+/// Number of BEL events received by the active session.
+pub fn SessionManager.bells(m: SessionManager) -> u64 {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.bells()
+        }
+    }
+    0u64
 }
 
 pub fn SessionManager.cursor_key_mode(m: SessionManager) -> port.term_core.input.KeyMode {

@@ -25,12 +25,79 @@ pub fn rgb_to_ui(rgb: port.term_core.frame.Rgb) -> ui.Color {
 /// Map a PORT frame style to a pkg/ui text style (foreground, background, the
 /// given font face). The face is the app-registered family slot when the
 /// configured family bound (see `main.blood run_window`), else the system mono.
+///
+/// Bold is selected at the face level (`face_for_style`): `run_window` binds the
+/// configured family's bold weight to `FACE_BOLD_USER` when pkg/ui's
+/// fontconfig lookup finds one, and a bold run draws with that face slot.
+/// Italic has NO pkg/ui surface: `Window.font` only passes family + weight
+/// to `ui_text_register_face` (linux/text_linux.c has no FC_SLANT lookup and
+/// `ui.Style`/`ui.Font` carry no slant/italic field), so an italic run draws
+/// with the upright face — documented limitation, not a silent fake.
+/// Underline is not a `ui.Style` decoration (no underline field in
+/// `ui.Style`/`ui.Font`): `draw` paints it as a proportional rect per
+/// underlined segment using `underline_geometry` below.
 pub fn style_to_ui(style: port.term_core.frame.Style, face: u8) -> ui.Style {
     ui.Style {
         color: .Some(rgb_to_ui(style.fg)),
         bg: .Some(rgb_to_ui(style.bg)),
         font: ui.Font.sized(FONT_SIZE_PT, face),
     }
+}
+
+/// App-registered slot carrying the configured family's bold weight (the base
+/// family binds to `ui.FACE_USER` == 16 and the Nerd fallback to slot 255).
+pub const FACE_BOLD_USER: u8 = 17u8
+
+/// Face slot for a run: the bold face when the run is bold and a distinct bold
+/// face was bound, otherwise the base face. Italic falls back to the base face
+/// (see `style_to_ui` for the pkg/ui API limitation).
+pub fn face_for_style(style: port.term_core.frame.Style, base_face: u8, bold_face: u8) -> u8 {
+    if style.bold && bold_face != base_face {
+        return bold_face
+    }
+    base_face
+}
+
+/// Proportional underline geometry for a row of height `cell_height` logical
+/// points: thickness is ~1/16 of the row (at least 1 pt, like the vendored
+/// `terminal/cell_art.ca_light_t` stroke), and the line sits at 88% of the
+/// row height, clamped so it never extends below the row.
+@derive(Eq, Copy)
+pub struct UnderlineGeometry {
+    pub y: f32
+    pub thickness: f32
+}
+
+pub fn underline_geometry(cell_height: f32) -> UnderlineGeometry {
+    let ch = if std.f32.is_finite(cell_height) && cell_height > 0.0 { cell_height } else { 20.0 }
+    let t = (ch / 16.0).floor()
+    if t < 1.0 { t = 1.0 }
+    if t > ch { t = ch }
+    let y = ch * 0.88
+    let max_y = ch - t
+    if y > max_y { y = max_y }
+    if y < 0.0 { y = 0.0 }
+    UnderlineGeometry { y: y, thickness: t }
+}
+
+/// Number of terminal cells a UTF-8 string occupies (one per scalar, matching
+/// the ASCII/multi-byte advance convention of `byte_offset_for_column`).
+pub fn cell_count(text: str) -> u64 {
+    let bytes = text.len()
+    let i = 0u64
+    let cells = 0u64
+    while i < bytes {
+        let b0 = text.byte(i)
+        let width: u64 = if (b0 & 0x80u8) == 0u8 { 1u64 }
+            else if (b0 & 0xE0u8) == 0xC0u8 { 2u64 }
+            else if (b0 & 0xF0u8) == 0xE0u8 { 3u64 }
+            else if (b0 & 0xF8u8) == 0xF0u8 { 4u64 }
+            else { 1u64 }
+        let step = if i + width > bytes { bytes - i } else { width }
+        i += step
+        cells += 1u64
+    }
+    cells
 }
 
 /// Join a row's runs into one string (in cell order).
