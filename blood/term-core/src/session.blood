@@ -567,8 +567,13 @@ priv fn build_snapshot(mut s: Session) -> port.term_core.frame.GridSnapshot {
 /// Build a `Frame` snapshot for the UI.
 pub fn Session.frame(mut s: Session) -> port.term_core.frame.Frame needs { std.sys.Fs } {
     let history = s.term.scrollback_len()
-    if history > s.last_history {
+    // Signed delta: growing the window pulls lines back from scrollback
+    // into the viewport (history shrinks) and the origin must follow, or
+    // anchored placements drift rows away from the text they belong to.
+    if history >= s.last_history {
         s.line_origin += (history - s.last_history).to_i64()
+    } else {
+        s.line_origin -= (s.last_history - history).to_i64()
     }
     s.last_history = history
     let snap = build_snapshot(mut s)
@@ -613,8 +618,10 @@ pub fn Session.frame(mut s: Session) -> port.term_core.frame.Frame needs { std.s
 /// same pump chunk.
 priv fn Session.graphics_origin(mut s: Session) -> port.term_core.graphics_store.Origin {
     let sb = s.term.scrollback_len()
-    if sb > s.last_history {
+    if sb >= s.last_history {
         s.line_origin += (sb - s.last_history).to_i64()
+    } else {
+        s.line_origin -= (s.last_history - sb).to_i64()
     }
     s.last_history = sb
     let cursor = s.term.cursor()
