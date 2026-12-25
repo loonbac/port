@@ -1,8 +1,17 @@
-//! The PORT configuration file, based on codeblocks.
+//! The PORT configuration file (TOML subset).
 //!
-//! The PORT config file is a clean, readable text format where each plugin
-//! owns a block delimited by ```<plugin-id> ... ```. It stays easy to edit by
-//! hand, without heavy dependencies, with syntax any editor highlights.
+//! One section per plugin (`[font]`, `[transparency]`, ...), `key = value`
+//! lines, `#` comments anywhere. The patcher rewrites only the target
+//! section and preserves every other byte (comments, order, other
+//! sections), so hand edits are never clobbered. Values stay strings at
+//! this layer (getters parse bool/number), exactly as the legacy Markdown
+//! codeblock format worked; that format is still readable for one-time
+//! migration to `config.toml` (see `migrate_md_sibling`).
+//!
+//! Supported subset: section headers `[id]` (bare or quoted), bare or
+//! quoted keys, basic strings with \" \\ \n \t escapes, bare tokens,
+//! inline `#` comments. No arrays, dotted keys or multiline strings —
+//! the shipped config needs none of them.
 
 namespace port.plugin_api.config
 
@@ -143,14 +152,23 @@ priv fn fence_tag(trimmed: str) -> str {
 /// Manager of the PORT configuration file with codeblock support.
 pub struct ConfigFile {}
 
-/// Default config file location: `$XDG_CONFIG_HOME/port/config.md`
-/// or `~/.config/port/config.md`. Also honors the `PORT_CONFIG` variable.
+/// Default config file location: `$XDG_CONFIG_HOME/port/config.toml`
+/// or `~/.config/port/config.toml`. Also honors the `PORT_CONFIG`
+/// variable; a `.md` pin maps to its `.toml` sibling (the legacy file
+/// is migrated on load, see `migrate_md_sibling`).
 pub fn ConfigFile.default_path() -> str needs { std.sys.Env } {
     let custom = std.sys.Env.var("PORT_CONFIG")
     if custom.is_some() {
         let custom = custom ?? ""
         if custom.trim().len() > 0 {
-            return custom
+            let trimmed = custom.trim()
+            if trimmed.ends_with(".md") {
+                let stem: view str = trimmed[0..trimmed.len() - 3]
+                let out = stem.to_owned()
+                out.push(".toml")
+                return out
+            }
+            return trimmed.clone()
         }
     }
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
@@ -161,7 +179,64 @@ pub fn ConfigFile.default_path() -> str needs { std.sys.Env } {
             std.path.join(home, ".config")
         },
     }
-    std.path.join(std.path.join(base, "port"), "config.md")
+    std.path.join(std.path.join(base, "port"), "config.toml")
+}
+
+/// Parses config file content in either format: legacy Markdown
+/// codeblocks when a fence line is present, TOML subset otherwise.
+pub fn ConfigFile.parse(content: str) -> Map<str, PluginConfig> {
+    if content_has_fence(content) {
+        return ConfigFile.parse_md(content)
+    }
+    ConfigFile.parse_toml(content)
+}
+
+priv fn content_has_fence(content: str) -> bool {
+    for line in content.lines() {
+        if line.trim().starts_with("```") {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses the TOML subset (see module doc). Junk lines and keys before
+/// any section header are ignored, like text outside legacy blocks was.
+pub fn ConfigFile.parse_toml(content: str) -> Map<str, PluginConfig> {
+    let result: Map<str, PluginConfig> = Map.new()
+    let open = false
+    let section = ""
+    let current_cfg = PluginConfig.new()
+    for line in content.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") {
+            continue
+        }
+        let sid = section_header_id(trimmed)
+        if sid is .Some(id) {
+            if open {
+                result.insert(section.clone(), current_cfg)
+                current_cfg = PluginConfig.new()
+            }
+            section = id
+            open = true
+            continue
+        }
+        if !open {
+            continue
+        }
+        let eq_opt = find_unquoted_eq(trimmed)
+        let .Some(eq) = eq_opt else { continue }
+        let k = unquote_key(trimmed[0..eq].trim())
+        let v = toml_value(trimmed[eq + 1..trimmed.len()].trim())
+        if k.len() > 0 {
+            current_cfg.set(k, v)
+        }
+    }
+    if open {
+        result.insert(section.clone(), current_cfg)
+    }
+    result
 }
 
 /// Parses the content of a text file with codeblocks.
@@ -176,7 +251,7 @@ pub fn ConfigFile.default_path() -> str needs { std.sys.Env } {
 ///
 /// is attached to that plugin's configuration. Any text outside blocks is
 /// safely ignored.
-pub fn ConfigFile.parse(content: str) -> Map<str, PluginConfig> {
+pub fn ConfigFile.parse_md(content: str) -> Map<str, PluginConfig> {
     let result: Map<str, PluginConfig> = Map.new()
     // The open block: its plugin id and the config accumulated so far. Any
     // fence line flushes the previous block, like Rust's `take()` did.
@@ -218,25 +293,264 @@ pub fn ConfigFile.parse(content: str) -> Map<str, PluginConfig> {
     result
 }
 
+priv fn bytes_slice_str(s: str, a: u64, b: u64) -> str {
+    let v: Vec<u8> = []
+    for i in a..b {
+        v.push(s.byte(i))
+    }
+    let t: str = try { std.text.from_utf8(v)? } catch { _ => "" }
+    t
+}
+
+/// The id of a TOML section header line (`[id]` or `["quoted id"]`), if it
+/// is one. Anything after the closing bracket is ignored.
+priv fn section_header_id(trimmed: str) -> Option<str> {
+    if trimmed.len() < 3 || trimmed.byte(0) != '[' {
+        return .None
+    }
+    let close = loop (i: u64 = 1, in_str: bool = false, esc: bool = false) {
+        if i >= trimmed.len() {
+            break 0u64
+        }
+        let c = trimmed.byte(i)
+        if esc {
+            continue(i + 1, in_str, false)
+        }
+        if in_str && c == '\\' {
+            continue(i + 1, in_str, true)
+        }
+        if c == '"' {
+            continue(i + 1, !in_str, false)
+        }
+        if c == ']' && !in_str {
+            break i
+        }
+        continue(i + 1, in_str, false)
+    }
+    if close == 0u64 {
+        return .None
+    }
+    let inner = trimmed[1..close].trim()
+    let id = unquote_key(inner)
+    if id.len() == 0 {
+        return .None
+    }
+    .Some(id)
+}
+
+/// Index of the first `=` outside a quoted string, if any.
+priv fn find_unquoted_eq(s: str) -> Option<u64> {
+    let found = loop (i: u64 = 0, in_str: bool = false, esc: bool = false) {
+        if i >= s.len() {
+            break 0u64
+        }
+        let c = s.byte(i)
+        if esc {
+            continue(i + 1, in_str, false)
+        }
+        if in_str && c == '\\' {
+            continue(i + 1, in_str, true)
+        }
+        if c == '"' {
+            continue(i + 1, !in_str, false)
+        }
+        if c == '=' && !in_str {
+            break i + 1
+        }
+        continue(i + 1, in_str, false)
+    }
+    if found == 0u64 {
+        return .None
+    }
+    .Some(found - 1)
+}
+
+/// Cuts an inline `#` comment that sits outside a quoted string.
+priv fn strip_inline_comment(s: str) -> str {
+    let cut = loop (i: u64 = 0, in_str: bool = false, esc: bool = false) {
+        if i >= s.len() {
+            break s.len()
+        }
+        let c = s.byte(i)
+        if esc {
+            continue(i + 1, in_str, false)
+        }
+        if in_str && c == '\\' {
+            continue(i + 1, in_str, true)
+        }
+        if c == '"' {
+            continue(i + 1, !in_str, false)
+        }
+        if c == '#' && !in_str {
+            break i
+        }
+        continue(i + 1, in_str, false)
+    }
+    bytes_slice_str(s, 0, cut)
+}
+
+/// Unescapes the inside of a basic string (subset: \n \t \r \" \\).
+priv fn unescape_basic(s: str) -> str {
+    let v: Vec<u8> = []
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            if n == 'n' {
+                v.push('\n')
+            } else if n == 't' {
+                v.push('\t')
+            } else if n == 'r' {
+                v.push('\r')
+            } else {
+                v.push(n)
+            }
+            i += 2
+        } else {
+            v.push(c)
+            i += 1
+        }
+    }
+    let t: str = try { std.text.from_utf8(v)? } catch { _ => "" }
+    t
+}
+
+/// A key trimmed and unquoted when it is a basic string.
+priv fn unquote_key(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        return unescape_basic(bytes_slice_str(t, 1, t.len() - 1))
+    }
+    t.clone()
+}
+
+/// A TOML value as a plain string: quoted basic strings unescape (trailing
+/// junk after the closing quote makes the whole token raw), anything else
+/// is the bare token with its inline comment cut.
+priv fn toml_value(raw: str) -> str {
+    let t = strip_inline_comment(raw).trim()
+    if t.len() >= 2 && t.byte(0) == '"' {
+        let close = loop (i: u64 = 1, esc: bool = false) {
+            if i >= t.len() {
+                break 0u64
+            }
+            let c = t.byte(i)
+            if esc {
+                continue(i + 1, false)
+            }
+            if c == '\\' {
+                continue(i + 1, true)
+            }
+            if c == '"' {
+                break i + 1
+            }
+            continue(i + 1, false)
+        }
+        if close > 0u64 && t[close..t.len()].trim().len() == 0 {
+            return unescape_basic(bytes_slice_str(t, 1, close - 1))
+        }
+    }
+    t.clone()
+}
+
+priv fn bare_key_ok(k: str) -> bool {
+    if k.len() == 0 {
+        return false
+    }
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn escape_basic(v: str) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c == '\\' || c == '"' {
+            bytes.push('\\')
+            bytes.push(c)
+        } else if c == '\n' {
+            bytes.push('\\')
+            bytes.push('n')
+        } else if c == '\r' {
+            bytes.push('\\')
+            bytes.push('r')
+        } else if c == '\t' {
+            bytes.push('\\')
+            bytes.push('t')
+        } else {
+            bytes.push(c)
+        }
+    }
+    let t: str = try { std.text.from_utf8(bytes)? } catch { _ => "" }
+    t
+}
+
+priv fn render_key(k: str) -> str {
+    if bare_key_ok(k) {
+        return k.clone()
+    }
+    let out = ""
+    out.push_byte('"')
+    out.push(escape_basic(k))
+    out.push_byte('"')
+    out
+}
+
+priv fn render_value(v: str) -> str {
+    let bare = v.len() > 0
+    if bare && (v.byte(0) == ' ' || v.byte(0) == '\t' || v.byte(v.len() - 1) == ' ' || v.byte(v.len() - 1) == '\t') {
+        bare = false
+    }
+    if bare {
+        for i in 0..v.len() {
+            let c = v.byte(i)
+            if c == ' ' || c == '\t' || c == '#' || c == '"' || c == '\'' || c == '=' || c == '[' || c == ']' || c == '{' || c == '}' || c == ',' || c == '\n' || c == '\r' {
+                bare = false
+                break
+            }
+        }
+    }
+    if bare {
+        return v.clone()
+    }
+    let out = ""
+    out.push_byte('"')
+    out.push(escape_basic(v))
+    out.push_byte('"')
+    out
+}
+
+priv fn render_section_into(move out: str, plugin_id: str, cfg: PluginConfig) -> str {
+    out.push("[")
+    out.push(render_key(plugin_id))
+    out.push("]\n")
+    for pair in sorted_pairs(cfg) {
+        out.push(render_key(pair.0))
+        out.push(" = ")
+        out.push(render_value(pair.1))
+        out.push("\n")
+    }
+    out
+}
+
 /// Builds a brand-new file with the given header and config sections.
 pub fn ConfigFile.render_new(configs: Map<str, PluginConfig>) -> str {
     let out = ""
     out.push("# Configuración de PORT\n\n")
-    out.push("<!-- Cada sección delimitada por un codeblock pertenece a un plugin -->\n\n")
+    out.push("# Cada sección [id] pertenece a un plugin\n\n")
     let mut_ids = configs.keys()
     mut_ids.sort()
     for plugin_id in mut_ids {
-        out.push("```")
-        out.push(plugin_id)
-        out.push("\n")
         let cfg = configs.lookup_str(plugin_id) ?? PluginConfig.new()
-        for pair in sorted_pairs(cfg) {
-            out.push(pair.0)
-            out.push(" = ")
-            out.push(pair.1)
-            out.push("\n")
-        }
-        out.push("```\n\n")
+        out = render_section_into(move out, plugin_id, cfg)
+        out.push("\n")
     }
     out
 }
@@ -252,60 +566,186 @@ pub fn sorted_pairs(cfg: PluginConfig) -> Vec<(str, str)> {
     pairs
 }
 
-/// Updates an existing block in the file content, or appends a new one at the
-/// end, keeping comments and other blocks intact.
+/// Updates an existing section in the file content, or appends a new one at
+/// the end, keeping comments and other sections intact. Only the target
+/// section's lines are rewritten; everything else passes through verbatim.
 pub fn ConfigFile.update_or_append(content: str, plugin_id: str, config: PluginConfig) -> str {
     let lines: Vec<str> = content.lines()
-    let closed = loop (i: u64 = 0, out: str = "", found: bool = false, inside: bool = false) {
-        if i >= lines.len() {
-            break (out, found)
-        }
-        let line = lines[i]
-        let trimmed = line.trim()
-        if trimmed.starts_with("```") {
-            let tag = fence_tag(trimmed)
-            if tag == plugin_id {
-                // Start of the target block: replace it with the new values.
-                out.push("```")
-                out.push(plugin_id)
-                out.push("\n")
-                for pair in sorted_pairs(config) {
-                    out.push(pair.0)
-                    out.push(" = ")
-                    out.push(pair.1)
-                    out.push("\n")
-                }
-                continue(i + 1, out, true, true)
+    let out = ""
+    let found = false
+    let inside = false
+    for line in lines {
+        let sid = section_header_id(line.trim())
+        if sid is .Some(id) {
+            if id == plugin_id && !found {
+                out = render_section_into(move out, plugin_id, config)
+                found = true
+                inside = true
+                continue
             }
-            if inside && tag.len() == 0 {
-                // Closing fence of the replaced block.
-                out.push("```\n")
-                continue(i + 1, out, found, false)
-            }
+            inside = false
         }
-        if !inside {
-            out.push(line)
-            out.push("\n")
+        if inside {
+            continue
         }
-        continue(i + 1, out, found, inside)
+        out.push(line)
+        out.push("\n")
     }
-    let (out, found) = closed
     if !found {
         if out.len() > 0 && !out.ends_with("\n\n") {
             out.push("\n")
         }
-        out.push("```")
-        out.push(plugin_id)
-        out.push("\n")
-        for pair in sorted_pairs(config) {
-            out.push(pair.0)
-            out.push(" = ")
-            out.push(pair.1)
-            out.push("\n")
-        }
-        out.push("```\n")
+        out = render_section_into(move out, plugin_id, config)
     }
     out
+}
+
+/// Converts legacy Markdown-codeblock config content to the TOML subset,
+/// preserving section order and carrying preamble comments over as `#`
+/// lines. Used once by `migrate_md_sibling`.
+pub fn ConfigFile.migrate_md_to_toml(content: str) -> str {
+    let configs = ConfigFile.parse_md(content)
+    let out = ""
+    for line in content.lines() {
+        let t = line.trim()
+        if t.starts_with("```") {
+            break
+        }
+        if t.len() == 0 {
+            continue
+        }
+        if t.starts_with("<!--") {
+            let inner = t[4..t.len()]
+            let inner = if inner.trim().ends_with("-->") {
+                let cut = inner.len() - 3
+                bytes_slice_str(inner, 0, cut)
+            } else {
+                inner.clone()
+            }
+            out.push("# ")
+            out.push(inner.trim())
+            out.push("\n")
+        } else if t.starts_with("#") {
+            out.push(t)
+            out.push("\n")
+        } else if t.starts_with("//") {
+            out.push("#")
+            out.push(bytes_slice_str(t, 1, t.len()))
+            out.push("\n")
+        } else {
+            out.push("# ")
+            out.push(t)
+            out.push("\n")
+        }
+    }
+    if out.len() > 0 {
+        out.push("\n")
+    }
+    let order: Vec<str> = []
+    for line in content.lines() {
+        let t = line.trim()
+        if t.starts_with("```") {
+            let tag = fence_tag(t)
+            if tag.len() > 0 && !contains_str(order[0..order.len()], tag.clone()) {
+                order.push(tag)
+            }
+        }
+    }
+    for id in order.clone() {
+        let cfg = configs.lookup_str(id.clone()) ?? PluginConfig.new()
+        out = render_section_into(move out, id, cfg)
+        out.push("\n")
+    }
+    let rest: Vec<str> = configs.keys()
+    rest.sort()
+    for id in rest {
+        if !contains_str(order[0..order.len()], id.clone()) {
+            let cfg = configs.lookup_str(id.clone()) ?? PluginConfig.new()
+            out = render_section_into(move out, id, cfg)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn contains_str(ids: [str], id: str) -> bool {
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn maps_equal(a: Map<str, PluginConfig>, b: Map<str, PluginConfig>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for id in a.keys() {
+        let ca = a.lookup_str(id.clone())
+        let cb = b.lookup_str(id.clone())
+        let .Some(ca) = ca else { return false }
+        let .Some(cb) = cb else { return false }
+        let pa = sorted_pairs(ca)
+        let pb = sorted_pairs(cb)
+        if pa.len() != pb.len() {
+            return false
+        }
+        let i = 0u64
+        while i < pa.len() {
+            if pa[i].0 != pb[i].0 || pa[i].1 != pb[i].1 {
+                return false
+            }
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// The legacy `.md` sibling of a `.toml` config path (or `path + ".md"`).
+priv fn md_sibling_of(path: str) -> str {
+    if path.ends_with(".toml") {
+        let stem: view str = path[0..path.len() - 5]
+        let out = stem.to_owned()
+        out.push(".md")
+        return out
+    }
+    let out = path.clone()
+    out.push(".md")
+    out
+}
+
+/// One-time migration: when `path` (the TOML config) is missing but its
+/// legacy `.md` sibling exists, convert it, verify the parsed map is
+/// identical, and only then remove the `.md`. Any failure leaves the
+/// legacy file untouched and returns false (callers fall back to the
+/// legacy auto-detecting parse for this run).
+priv fn migrate_md_sibling(path: str) -> bool needs { std.sys.Fs } {
+    let done: bool = try {
+        if std.sys.Fs.exists(path)? {
+            return false
+        }
+        let md_path = md_sibling_of(path)
+        if !std.sys.Fs.exists(md_path)? {
+            return false
+        }
+        let content = std.sys.Fs.read_text(md_path)?
+        let toml = ConfigFile.migrate_md_to_toml(content)
+        std.sys.write_text(path, toml)?
+        let before = ConfigFile.parse_md(content)
+        let after = ConfigFile.parse_toml(toml)
+        if !maps_equal(before, after) {
+            let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+            return false
+        }
+        let _ = try { std.sys.Fs.remove(md_path)?; true } catch { _ => false }
+        true
+    } catch {
+        _ => false,
+    }
+    done
 }
 
 /// Loads the file at the given path, or creates it with the provided default
@@ -313,6 +753,7 @@ pub fn ConfigFile.update_or_append(content: str, plugin_id: str, config: PluginC
 /// plugin blocks, their default sections are appended automatically while the
 /// rest of the file is preserved.
 pub fn ConfigFile.load_or_create(path: str, defaults: Map<str, PluginConfig>) -> Map<str, PluginConfig> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let _ = migrate_md_sibling(path)
     let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
     if exists {
         let content = std.sys.Fs.read_text(path)?
@@ -351,6 +792,7 @@ pub fn ConfigFile.load_or_create(path: str, defaults: Map<str, PluginConfig>) ->
 
 /// Saves or updates a specific plugin's configuration in the file.
 pub fn ConfigFile.save_plugin(path: str, plugin_id: str, config: PluginConfig) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let _ = migrate_md_sibling(path)
     let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
     if exists {
         let content = std.sys.Fs.read_text(path)?
@@ -381,6 +823,7 @@ pub fn ConfigFile.is_enabled(configs: Map<str, PluginConfig>, plugin_id: str) ->
 /// Writing a brand-new single-key block would drop `opacity`, `family` and the
 /// plugin's other settings, so the block is read, edited and saved back.
 pub fn ConfigFile.set_enabled(path: str, plugin_id: str, enabled: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let _ = migrate_md_sibling(path)
     let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
     let content = if exists {
         std.sys.Fs.read_text(path)?
@@ -399,6 +842,7 @@ pub fn ConfigFile.set_enabled(path: str, plugin_id: str, enabled: bool) needs { 
 /// came back, but the other settings (opacity, family...) must survive. When
 /// the file, the block or the key is missing, nothing happens.
 pub fn ConfigFile.unset(path: str, plugin_id: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let _ = migrate_md_sibling(path)
     let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
     if !exists {
         return

@@ -2,8 +2,8 @@
 
 namespace port.plugin_api.config_tests
 
-test "parse_codeblocks_correctly" {
-    let content = "\n# Configuración general\n\nNotas del usuario aquí.\n\n```font-zoom\ndefault_size = 18\nstep = 2.0\n```\n\nTexto intermedio que debe ignorarse.\n\n```transparency\nopacity = 0.80\n# Comentario interno\nactive = true\n```\n"
+test "parse_toml_correctly" {
+    let content = "# Configuración general\ntop_level = 1\n\n[font-zoom]\ndefault_size = 18\nstep = 2.0\n\n[transparency]\nopacity = 0.80\n# Comentario interno\nactive = true\n"
     let parsed = port.plugin_api.config.ConfigFile.parse(content)
     assert parsed.len() == 2
     let font_zoom = parsed.lookup_str("font-zoom") ?? port.plugin_api.config.PluginConfig.new()
@@ -15,22 +15,22 @@ test "parse_codeblocks_correctly" {
 }
 
 test "update_existing_codeblock_in_place" {
-    let initial = "# Encabezado\n\n```font-zoom\ndefault_size = 14\n```\n\n```transparency\nopacity = 0.85\n```\n"
+    let initial = "# Encabezado\n\n[font-zoom]\ndefault_size = 14\n\n[transparency]\nopacity = 0.85\n"
     let updated_zoom = port.plugin_api.config.PluginConfig.new()
     updated_zoom.set("default_size", "20")
     let result = port.plugin_api.config.ConfigFile.update_or_append(initial, "font-zoom", updated_zoom)
     assert result.contains("default_size = 20")
-    assert result.contains("```transparency\nopacity = 0.85\n```")
+    assert result.contains("[transparency]\nopacity = 0.85")
     assert !result.contains("default_size = 14")
 }
 
 test "append_new_codeblock_if_not_present" {
-    let initial = "# Encabezado\n\n```font-zoom\ndefault_size = 14\n```\n"
+    let initial = "# Encabezado\n\n[font-zoom]\ndefault_size = 14\n"
     let font_cfg = port.plugin_api.config.PluginConfig.new()
     font_cfg.set("family", "JetBrainsMono")
     let result = port.plugin_api.config.ConfigFile.update_or_append(initial, "font", font_cfg)
-    assert result.contains("```font-zoom\ndefault_size = 14\n```")
-    assert result.contains("```font\nfamily = JetBrainsMono\n```")
+    assert result.contains("[font-zoom]\ndefault_size = 14")
+    assert result.contains("[font]\nfamily = JetBrainsMono")
 }
 
 test "un_bloque_ausente_se_considera_habilitado" {
@@ -42,8 +42,8 @@ test "un_bloque_ausente_se_considera_habilitado" {
 // exit path, and returning (content after disable, content after enable).
 priv fn scenario_set_enabled(move dir: std.r#test.TempDir) -> Option<(str, str)> needs { std.sys.Fs } {
     let out: Option<(str, str)> = try {
-        let path = dir.join("config.md")?
-        std.sys.write_text(path, "```font\nfamily = JetBrainsMono\nsize = 16\n```\n")?
+        let path = dir.join("config.toml")?
+        std.sys.write_text(path, "[font]\nfamily = JetBrainsMono\nsize = 16\n")?
         port.plugin_api.config.ConfigFile.set_enabled(path, "font", false)?
         let after_disable = std.sys.Fs.read_text(path)?
         port.plugin_api.config.ConfigFile.set_enabled(path, "font", true)?
@@ -76,8 +76,8 @@ test "el_estado_enabled_se_guarda_sin_perder_otras_claves" {
 // absent plugin id).
 priv fn scenario_unset(move dir: std.r#test.TempDir) -> Option<(str, str)> needs { std.sys.Fs } {
     let out: Option<(str, str)> = try {
-        let path = dir.join("config.md")?
-        std.sys.write_text(path, "```font\nenabled = false\nfamily = JetBrainsMono\n```\n")?
+        let path = dir.join("config.toml")?
+        std.sys.write_text(path, "[font]\nenabled = false\nfamily = JetBrainsMono\n")?
         port.plugin_api.config.ConfigFile.unset(path, "font", "enabled")?
         let after_unset = std.sys.Fs.read_text(path)?
         port.plugin_api.config.ConfigFile.unset(path, "no-existe", "enabled")?
@@ -105,5 +105,68 @@ test "borrar_enabled_deja_la_configuracion_valida" {
         assert port.plugin_api.config.ConfigFile.is_enabled(parsed, "font")
         // Unsetting on an absent id must not invent an empty block.
         assert !after_absent.contains("no-existe")
+    }
+}
+
+test "parse_toml_subset_edges" {
+    let content = "[font]\nfamily = \"JetBrainsMono Nerd\" # fuente principal\nsize = 16 # pt\n\"quoted key\" = \"a\\\"b\"\nsize = 18\nbasura_sin_igual\n"
+    let parsed = port.plugin_api.config.ConfigFile.parse(content)
+    let font = parsed.lookup_str("font") ?? port.plugin_api.config.PluginConfig.new()
+    assert font.get("family") == .Some("JetBrainsMono Nerd")
+    assert font.get_f32("size") == .Some(18.0)
+    assert font.get("quoted key") == .Some("a\"b")
+}
+
+test "patcher_preserva_el_resto_byte_a_byte" {
+    let initial = "# Encabezado del usuario\n\n[font-zoom]\ndefault_size = 14\n# nota interna\n\n[transparency]\nopacity = 0.85\n"
+    let updated = port.plugin_api.config.PluginConfig.new()
+    updated.set("default_size", "20")
+    let result = port.plugin_api.config.ConfigFile.update_or_append(initial, "font-zoom", updated)
+    assert result.contains("# Encabezado del usuario")
+    assert result.contains("[transparency]\nopacity = 0.85\n")
+    assert result.contains("[font-zoom]\ndefault_size = 20\n")
+    assert !result.contains("nota interna")
+}
+
+test "migracion_md_a_toml_roundtrip" {
+    let md = "# Configuración de PORT\n\n<!-- Cada sección delimitada por un codeblock pertenece a un plugin -->\n\n```font-zoom\ndefault_size = 18\n```\n\n```appearance\npadding_left = 246\n```\n"
+    let toml = port.plugin_api.config.ConfigFile.migrate_md_to_toml(md)
+    assert toml.contains("# Configuración de PORT")
+    assert toml.contains("[font-zoom]\ndefault_size = 18\n")
+    assert toml.contains("[appearance]\npadding_left = 246\n")
+    let before = port.plugin_api.config.ConfigFile.parse_md(md)
+    let after = port.plugin_api.config.ConfigFile.parse_toml(toml)
+    assert before.len() == after.len()
+    assert after.contains_str("appearance")
+    let ap = after.lookup_str("appearance") ?? port.plugin_api.config.PluginConfig.new()
+    assert ap.get_f32("padding_left") == .Some(246.0)
+}
+
+priv fn scenario_migrate(move dir: std.r#test.TempDir) -> Option<bool> needs { std.sys.Fs } {
+    let out: Option<bool> = try {
+        let md_path = dir.join("config.md")?
+        std.sys.write_text(md_path, "```font\nfamily = JetBrainsMono\nsize = 16\n```\n")?
+        let toml_path = dir.join("config.toml")?
+        let defaults: Map<str, port.plugin_api.config.PluginConfig> = Map.new()
+        let configs = port.plugin_api.config.ConfigFile.load_or_create(toml_path, defaults)?
+        let font = configs.lookup_str("font") ?? port.plugin_api.config.PluginConfig.new()
+        let ok = font.get("family") == .Some("JetBrainsMono")
+            && std.sys.Fs.exists(toml_path)?
+            && !std.sys.Fs.exists(md_path)?
+        .Some(ok)
+    } catch {
+        _ => .None
+    }
+    let _ = try { dir.close()? } catch { _ => {} }
+    out
+}
+
+test "migracion_en_disco_crea_toml_y_borra_md" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-config-migrate-")?
+        let .Some(ok) = scenario_migrate(dir) else {
+            assert false
+        }
+        assert ok
     }
 }
