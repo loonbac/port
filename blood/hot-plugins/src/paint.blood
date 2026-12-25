@@ -17,6 +17,8 @@ namespace port.hot_plugins.paint
 pub enum PaintCmd {
     Rect { x: f32, y: f32, w: f32, h: f32, color: u32 }
     Text { x: f32, y: f32, text: str, color: u32 }
+    RoundedRect { x: f32, y: f32, w: f32, h: f32, color: u32, radius: f32, border_w: f32, border_color: u32 }
+    StyledText { x: f32, y: f32, w: f32, h: f32, text: str, color: u32, font_size: f32 }
 }
 
 /// Frame context the host publishes into a hot box before each tick so
@@ -37,6 +39,18 @@ pub struct FrameInfo {
     // Logical cell size in points (raw frame geometry, like cols/rows).
     pub cell_width: f32
     pub cell_height: f32
+    // Window size in logical points (raw frame geometry).
+    pub window_width: f32
+    pub window_height: f32
+    // Effective terminal background/foreground, packed 0xFFRRGGBB
+    // (raw appearance facts the host already resolved).
+    pub bg_color: u32
+    pub fg_color: u32
+    // Effective window opacity (1.0 = opaque; < 1.0 when a transparency
+    // plugin is active). Raw appearance fact.
+    pub bg_opacity: f32
+    // Effective font size in points.
+    pub font_size: f32
 }
 
 /// Per-tick context shared through ONE hot box (the tick `arg`): the
@@ -54,6 +68,11 @@ pub struct TickCtx {
     // by the host before every tick round; a plugin that wants the
     // native cursor suppressed sets it during its tick.
     pub hide_cursor: bool
+    // Second persistent paint layer in FULL-WINDOW coordinates
+    // (0,0)..(window_width, window_height): same lifecycle as `cmds`
+    // (cleared at publish, read without consuming in draw), painted
+    // above the terminal layer without padding or root opacity.
+    pub chrome_cmds: Vec<PaintCmd>
 }
 
 pub fn color(a: u8, r: u8, g: u8, b: u8) -> u32 {
