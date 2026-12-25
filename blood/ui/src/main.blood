@@ -395,7 +395,8 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                     std.text.push_u64(mut key, placed.image.to_u64())
                     key.push("-")
                     std.text.push_u64(mut key, placed.placement.to_u64())
-                    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                        v.spacer("padtop", .Fixed { pt: 0.0 }, .Fixed { pt: r.y })
                         let ik = "im"
                         std.text.push_u64(mut ik, placed.image.to_u64())
                         v.image(ik, ui.Size { w: r.w, h: r.h }, ui_id)
@@ -549,7 +550,8 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                     std.text.push_u64(mut key, placed.image.to_u64())
                     key.push("-")
                     std.text.push_u64(mut key, placed.placement.to_u64())
-                    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r2.x, top: r2.y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r2.x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                        v.spacer("padtop", .Fixed { pt: 0.0 }, .Fixed { pt: r2.y })
                         let ik = "im"
                         std.text.push_u64(mut ik, placed.image.to_u64())
                         v.image(ik, ui.Size { w: r2.w, h: r2.h }, ui_id)
