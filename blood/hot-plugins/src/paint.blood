@@ -90,6 +90,15 @@ pub struct TickCtx {
     pub want_spawn: bool
     pub want_focus: i64
     pub want_close: i64
+    // Dynamic reserve (points): space the plugin is currently
+    // painting over (e.g. a sidebar/topbar chrome). Reset to 0.0 by
+    // the host before every tick round; a plugin raises them (max)
+    // while its chrome is visible. The host adds them to the
+    // configured padding for grid sizing, layout, images, pointer
+    // mapping and the paint layer — clamped so at least ~100pt of
+    // terminal remains usable. 0.0 = no reserve (default behavior).
+    pub inset_left: f32
+    pub inset_top: f32
 }
 
 pub fn color(a: u8, r: u8, g: u8, b: u8) -> u32 {

@@ -75,7 +75,7 @@ test "paint command box round-trips through std.hot" {
 
 /// The host-side TickCtx box itself must mint and round-trip.
 test "tickctx box mints and round-trips" {
-    let ctx = port.hot_plugins.paint.TickCtx { cmds: [], info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 45u64, cursor_col: 7u64, cursor_visible: true, display_offset: 0u64, cell_width: 9.6, cell_height: 21.0, window_width: 1280.0, window_height: 720.0, bg_color: 0xFF000000u32, fg_color: 0xFFC9D1D9u32, bg_opacity: 0.85, font_size: 13.0, active_session_id: 3u64, session_ids: [0u64, 3u64], session_titles: ["one".clone(), "two".clone()], exited_sessions: [9u64] }, hide_cursor: true, chrome_cmds: [], want_spawn: true, want_focus: 3, want_close: -1 }
+    let ctx = port.hot_plugins.paint.TickCtx { cmds: [], info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 45u64, cursor_col: 7u64, cursor_visible: true, display_offset: 0u64, cell_width: 9.6, cell_height: 21.0, window_width: 1280.0, window_height: 720.0, bg_color: 0xFF000000u32, fg_color: 0xFFC9D1D9u32, bg_opacity: 0.85, font_size: 13.0, active_session_id: 3u64, session_ids: [0u64, 3u64], session_titles: ["one".clone(), "two".clone()], exited_sessions: [9u64] }, hide_cursor: true, chrome_cmds: [], want_spawn: true, want_focus: 3, want_close: -1, inset_left: 236.0, inset_top: 40.0 }
     let box = std.hot.box_new<port.hot_plugins.paint.TickCtx>(move ctx)
     defer std.hot.box_drop<port.hot_plugins.paint.TickCtx>(box)
     let got = std.hot.box_take<port.hot_plugins.paint.TickCtx>(box)
@@ -93,6 +93,8 @@ test "tickctx box mints and round-trips" {
     assert got.want_spawn == true
     assert got.want_focus == 3
     assert got.want_close == -1
+    assert got.inset_left == 236.0
+    assert got.inset_top == 40.0
     got.cmds.push(port.hot_plugins.paint.PaintCmd.Text { x: 1.0, y: 2.0, text: "x".clone(), color: 0u32 })
     got.chrome_cmds.push(port.hot_plugins.paint.PaintCmd.RoundedRect { x: 0.0, y: 0.0, w: 10.0, h: 10.0, color: 0u32, radius: 2.0, border_w: 1.0, border_color: 0xFFFFFFFFu32 })
     got.chrome_cmds.push(port.hot_plugins.paint.PaintCmd.StyledText { x: 0.0, y: 0.0, w: 10.0, h: 10.0, text: "y".clone(), color: 0u32, font_size: 11.0 })
