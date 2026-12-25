@@ -108,3 +108,30 @@ test "session_overlay_osc_556_toggles_hud_and_grid" {
         let _ = sess.kill_and_close()
     }
 }
+
+test "manager_lists_session_ids_titles_and_selects" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = plain_shell()
+        cfg.args = ["-c", "sleep 30"]
+        let mgr = port.term_core.session.SessionManager.new(
+            cfg,
+            port.term_core.session.GridSize.new(80, 24),
+        )?
+        let first = mgr.session_ids()
+        assert first.len() == 1u64 && first[0] == 0u64
+        assert mgr.active_id() == 0u64
+        let second = try { mgr.spawn_session()? } catch { _ => 999u64 }
+        assert second == 1u64
+        // Spawn activates the new session (plugin spawn+focus in one).
+        assert mgr.active_id() == 1u64
+        let ids = mgr.session_ids()
+        assert ids.len() == 2u64 && ids[0] == 0u64 && ids[1] == 1u64
+        let titles = mgr.session_titles()
+        assert titles.len() == 2u64
+        assert mgr.select(0)
+        assert mgr.active_id() == 0u64
+        let _ = mgr.close(1)
+        assert mgr.session_ids().len() == 1u64
+        mgr.close_all()
+    }
+}

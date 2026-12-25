@@ -1232,6 +1232,24 @@ pub fn SessionManager.default_style(m: SessionManager) -> port.term_core.frame.S
     port.term_core.frame.Style.plain()
 }
 
+/// Every live session id, in spawn order.
+pub fn SessionManager.session_ids(m: SessionManager) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..m.entries.len() {
+        out.push(m.entries[i].id)
+    }
+    out
+}
+
+/// Window titles parallel to `session_ids` (VT OSC 0/2 per session).
+pub fn SessionManager.session_titles(m: SessionManager) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..m.entries.len() {
+        out.push(m.entries[i].session.vt_title())
+    }
+    out
+}
+
 pub fn SessionManager.active_id(m: SessionManager) -> u64 {
     m.active_id
 }

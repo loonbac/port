@@ -51,6 +51,15 @@ pub struct FrameInfo {
     pub bg_opacity: f32
     // Effective font size in points.
     pub font_size: f32
+    // Session topics (generic multi-session surface): the active
+    // session id, every live session id in spawn order with parallel
+    // window titles, and the sessions reaped since the previous
+    // publish (empty when none exited). Session id 0 is the first
+    // session — it is a valid id, not a sentinel.
+    pub active_session_id: u64
+    pub session_ids: Vec<u64>
+    pub session_titles: Vec<str>
+    pub exited_sessions: Vec<u64>
 }
 
 /// Per-tick context shared through ONE hot box (the tick `arg`): the
@@ -73,6 +82,14 @@ pub struct TickCtx {
     // (cleared at publish, read without consuming in draw), painted
     // above the terminal layer without padding or root opacity.
     pub chrome_cmds: Vec<PaintCmd>
+    // Session requests for this tick round (reset by the host before
+    // every tick; a plugin sets them during its tick and the host
+    // applies them right after, in this order: spawn (which also
+    // activates the new session), focus, close. `want_focus` and
+    // `want_close` are session ids, or -1 for none.
+    pub want_spawn: bool
+    pub want_focus: i64
+    pub want_close: i64
 }
 
 pub fn color(a: u8, r: u8, g: u8, b: u8) -> u32 {

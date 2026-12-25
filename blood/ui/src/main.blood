@@ -158,6 +158,9 @@ pub struct AppState {
     // Last known window size in logical points (resize events + initial).
     win_w: f32
     win_h: f32
+    // Session ids reaped since the last publish, handed to plugins via
+    // FrameInfo.exited_sessions for tab/workspace bookkeeping.
+    exited_pending: Vec<u64>
     // Plugin menu (both shifts): modal list of discovered hot images.
     menu_open: bool
     menu_sel: u64
@@ -953,11 +956,14 @@ priv fn session_title(session: u64) -> str {
 
 /// Reap exited sessions; true when no live session remains (Rust
 /// `spawn_poller` closes the window when the manager is empty).
-priv fn reap_sessions(session: u64) -> bool needs { pty.PtySys, std.os.Libc } {
-    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
-    let _ = mgr.reap_exited()
+priv fn reap_sessions(mut s: AppState) -> bool needs { pty.PtySys, std.os.Libc } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
+    let removed = mgr.reap_exited()
+    for id in removed {
+        s.exited_pending.push(id)
+    }
     let empty = mgr.is_empty()
-    std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)
+    std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
     empty
 }
 
@@ -1238,7 +1244,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
     let host_hash = port.ui.hot_plugins.self_state_abi_hash()
     let hot = port.ui.hot_plugins.load_all(hot_dir.clone(), loaded.configs, host_hash)
     let paint_entries: Vec<port.hot_plugins.paint.PaintCmd> = []
-    let paint_ctx = port.hot_plugins.paint.TickCtx { cmds: paint_entries, info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 0u64, cursor_col: 0u64, cursor_visible: false, display_offset: 0u64, cell_width: 0.0, cell_height: 0.0, window_width: 0.0, window_height: 0.0, bg_color: 0u32, fg_color: 0u32, bg_opacity: 1.0, font_size: 0.0 }, hide_cursor: false, chrome_cmds: [] }
+    let paint_ctx = port.hot_plugins.paint.TickCtx { cmds: paint_entries, info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 0u64, cursor_col: 0u64, cursor_visible: false, display_offset: 0u64, cell_width: 0.0, cell_height: 0.0, window_width: 0.0, window_height: 0.0, bg_color: 0u32, fg_color: 0u32, bg_opacity: 1.0, font_size: 0.0, active_session_id: 0u64, session_ids: [], session_titles: [], exited_sessions: [] }, hide_cursor: false, chrome_cmds: [], want_spawn: false, want_focus: -1, want_close: -1 }
     let paint_box = match std.hot.try_box_new<port.hot_plugins.paint.TickCtx>(move paint_ctx) {
         .Ok(handle) => handle,
         .Err(_) => 0u64,
@@ -1248,7 +1254,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
         .Ok(handle) => handle,
         .Err(_) => 0u64,
     }
-    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size, loaded.appearance.pad_left, loaded.appearance.pad_top, loaded.appearance.pad_right, loaded.appearance.pad_bottom), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, paint_box: paint_box, win_w: port.ui.term_view.INITIAL_W, win_h: port.ui.term_view.INITIAL_H, menu_open: false, menu_sel: 0u64, menu_items: [], menu_input: false, menu_input_text: "" }
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size, loaded.appearance.pad_left, loaded.appearance.pad_top, loaded.appearance.pad_right, loaded.appearance.pad_bottom), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, paint_box: paint_box, win_w: port.ui.term_view.INITIAL_W, win_h: port.ui.term_view.INITIAL_H, exited_pending: [], menu_open: false, menu_sel: 0u64, menu_items: [], menu_input: false, menu_input_text: "" }
     let code = run_window(mut state)
     // Unload every hot image now that the window closed (before the process
     // may continue on other paths).
@@ -1644,6 +1650,18 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             // Hot plugin ticks after the pump+frame rebuild, so plugins
             // publish paint against the frame being presented this
             // iteration and see fresh cursor/image state.
+            let sess_ids: Vec<u64> = []
+            let sess_titles: Vec<str> = []
+            let active_sid = 0u64
+            {
+                let mgr = std.hot.box_take<port.term_core.session.SessionManager>(state.session)
+                active_sid = mgr.active_id()
+                sess_ids = mgr.session_ids()
+                sess_titles = mgr.session_titles()
+                std.hot.box_put<port.term_core.session.SessionManager>(state.session, move mgr)
+            }
+            let exited_now = move state.exited_pending
+            state.exited_pending = []
             if state.paint_box != 0u64 {
                 let ctx = std.hot.box_take<port.hot_plugins.paint.TickCtx>(state.paint_box)
                 ctx.info = port.hot_plugins.paint.FrameInfo {
@@ -1661,10 +1679,17 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                     fg_color: port.hot_plugins.paint.color_rgb(port.term_core.frame.RGB_DEFAULT_FG.r, port.term_core.frame.RGB_DEFAULT_FG.g, port.term_core.frame.RGB_DEFAULT_FG.b),
                     bg_opacity: state.appearance.opacity,
                     font_size: state.appearance.font_size,
+                    active_session_id: active_sid,
+                    session_ids: sess_ids,
+                    session_titles: sess_titles,
+                    exited_sessions: exited_now,
                 }
                 ctx.hide_cursor = false
                 ctx.cmds = []
                 ctx.chrome_cmds = []
+                ctx.want_spawn = false
+                ctx.want_focus = -1
+                ctx.want_close = -1
                 std.hot.box_put<port.hot_plugins.paint.TickCtx>(state.paint_box, move ctx)
             }
             let hot = port.ui.hot_plugins.tick_all(move state.hot, state.paint_box)
@@ -1672,12 +1697,32 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             if state.paint_box != 0u64 {
                 scene.invalidate()
             }
+            // Generic session requests a plugin queued during its tick
+            // (TickCtx.want_*): spawn (activates the new session), then
+            // focus, then close. Applied here so the very next frame
+            // already draws the resulting active session.
+            let wants = std.hot.try_with_box<port.hot_plugins.paint.TickCtx, (bool, i64, i64)>(state.paint_box, |c: port.hot_plugins.paint.TickCtx| -> (bool, i64, i64) { (c.want_spawn, c.want_focus, c.want_close) }) ?? (false, -1, -1)
+            if wants.0 || wants.1 >= 0 || wants.2 >= 0 {
+                let mgr = std.hot.box_take<port.term_core.session.SessionManager>(state.session)
+                if wants.0 {
+                    let _ = try { mgr.spawn_session()?; true } catch { _ => false }
+                }
+                if wants.1 >= 0 {
+                    let _ = mgr.select(wants.1.to_u64())
+                }
+                if wants.2 >= 0 {
+                    let _ = mgr.close(wants.2.to_u64())
+                }
+                std.hot.box_put<port.term_core.session.SessionManager>(state.session, move mgr)
+                state.frame = frame_only(state.session)
+                sync_title(mut state, mut sh)
+            }
 
             // Shell exit: reap exited sessions on the housekeeping
             // cadence; when the last session is gone (typing `exit`),
             // close the window through the same quit path as EV_QUIT
             // (hot plugins unload after the loop).
-            if reap_sessions(state.session) {
+            if reap_sessions(mut state) {
                 if port.ui.registry_wire.close_window(state.registry) {
                     running = false
                 }
