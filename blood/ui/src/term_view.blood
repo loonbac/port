@@ -13,7 +13,7 @@ pub const INITIAL_H: f32 = 600.0
 
 /// Grid size for a window of `width` by `height` logical points.
 pub fn grid_for_window(width: f32, height: f32) -> port.term_core.session.GridSize {
-    let metrics = port.app.metrics.Metrics.new(FONT_SIZE_PT, PAD_PT)
+    let metrics = port.app.metrics.Metrics.new(FONT_SIZE_PT, PAD_PT, PAD_PT, PAD_PT, PAD_PT)
     metrics.grid_for(width, height)
 }
 
@@ -611,11 +611,11 @@ pub fn wheel_lines(dy: f32) -> i64 {
 
 /// One-based terminal cell under a pointer at logical point `(x, y)` relative
 /// to the terminal node's origin (padding included at `pad_pt`).
-pub fn pointer_cell(x: f32, y: f32, pad_pt: f32, cell_width: f32, cell_height: f32) -> port.term_core.session_selection.CellPos {
+pub fn pointer_cell(x: f32, y: f32, pad_x: f32, pad_y: f32, cell_width: f32, cell_height: f32) -> port.term_core.session_selection.CellPos {
     let cw = if cell_width > 0.0 { cell_width } else { 1.0 }
     let ch = if cell_height > 0.0 { cell_height } else { 1.0 }
-    let col = ((x - pad_pt) / cw).floor().to_i32() + 1
-    let row = ((y - pad_pt) / ch).floor().to_i32() + 1
+    let col = ((x - pad_x) / cw).floor().to_i32() + 1
+    let row = ((y - pad_y) / ch).floor().to_i32() + 1
     port.term_core.session_selection.CellPos.new(col, row)
 }
 
@@ -853,9 +853,9 @@ pub fn image_is_behind(z: i32) -> bool {
 /// Logical-point rectangle for a placed image, anchored at the grid origin
 /// (padding + column/row * cell metrics). Negative rows are preserved so the
 /// view can clip them.
-pub fn image_rect(column: u64, row: i32, columns: u64, rows: u64, pad_pt: f32, cell_w: f32, cell_h: f32) -> port.ui.term_view.ImageRect {
-    let x = pad_pt + (column.to_f32() * cell_w)
-    let y = pad_pt + (row.to_f32() * cell_h)
+pub fn image_rect(column: u64, row: i32, columns: u64, rows: u64, pad_x: f32, pad_y: f32, cell_w: f32, cell_h: f32) -> port.ui.term_view.ImageRect {
+    let x = pad_x + (column.to_f32() * cell_w)
+    let y = pad_y + (row.to_f32() * cell_h)
     let w = columns.to_f32() * cell_w
     let h = rows.to_f32() * cell_h
     port.ui.term_view.ImageRect { x, y, w, h }

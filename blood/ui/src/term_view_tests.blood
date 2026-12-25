@@ -27,7 +27,7 @@ test "rgb_to_ui_preserves_byte_values" (seed: u64, mut t: std.Tape) {
 test "grid_for_window_matches_metrics_for_initial_size" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t
-    let metrics = port.app.metrics.Metrics.new(13.0, 10.0)
+    let metrics = port.app.metrics.Metrics.new(13.0, 10.0, 10.0, 10.0, 10.0)
     let want = metrics.grid_for(900.0, 600.0)
     let got = port.ui.term_view.grid_for_window(900.0, 600.0)
     assert got.columns == want.columns
@@ -144,7 +144,7 @@ test "image_rect_c40_does_not_reach_text_col_42" (seed: u64, mut t: std.Tape) {
     // must leave two empty cells before col 42.
     let cw = port.ui.term_view.measured_cell_width(77.96875, 10u64)
     let pad = 10.0
-    let img = port.ui.term_view.image_rect(0u64, 0, 40u64, 18u64, pad, cw, 17.0)
+    let img = port.ui.term_view.image_rect(0u64, 0, 40u64, 18u64, pad, pad, cw, 17.0)
     let text_x = pad + 42.0 * cw
     assert img.x == pad
     assert img.w == 40.0 * cw
@@ -336,9 +336,9 @@ test "wheel_lines_sign_follows_terminal_scroll" (seed: u64, mut t: std.Tape) {
 test "pointer_cell_maps_points_to_one_based_cell" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t
-    let c = port.ui.term_view.pointer_cell(10.0, 10.0, 10.0, 7.8, 17.55)
+    let c = port.ui.term_view.pointer_cell(10.0, 10.0, 10.0, 10.0, 7.8, 17.55)
     assert c.column == 1u16 && c.row == 1u16
-    let c2 = port.ui.term_view.pointer_cell(10.0 + 7.8 + 1.0, 10.0 + 17.55 + 1.0, 10.0, 7.8, 17.55)
+    let c2 = port.ui.term_view.pointer_cell(10.0 + 7.8 + 1.0, 10.0 + 17.55 + 1.0, 10.0, 10.0, 7.8, 17.55)
     assert c2.column == 2u16 && c2.row == 2u16
 }
 
@@ -373,7 +373,7 @@ test "resolve_family_name_prefers_configured" (seed: u64, mut t: std.Tape) {
 test "image_rect_maps_cell_to_logical_points" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t
-    let r = port.ui.term_view.image_rect(2u64, 3, 4u64, 2u64, 10.0, 8.0, 16.0)
+    let r = port.ui.term_view.image_rect(2u64, 3, 4u64, 2u64, 10.0, 10.0, 8.0, 16.0)
     assert r.x == 26.0
     assert r.y == 58.0
     assert r.w == 32.0
@@ -383,7 +383,7 @@ test "image_rect_maps_cell_to_logical_points" (seed: u64, mut t: std.Tape) {
 test "image_rect_preserves_negative_row_origin" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t
-    let r = port.ui.term_view.image_rect(0u64, -2, 1u64, 1u64, 10.0, 8.0, 16.0)
+    let r = port.ui.term_view.image_rect(0u64, -2, 1u64, 1u64, 10.0, 10.0, 8.0, 16.0)
     assert r.x == 10.0
     assert r.y == -22.0
 }

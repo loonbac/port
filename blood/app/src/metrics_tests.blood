@@ -3,14 +3,14 @@
 namespace port.app.metrics_tests
 
 test "cell_width_follows_the_font_advance" {
-    let metrics = port.app.metrics.Metrics.new(14.0, 0.0)
+    let metrics = port.app.metrics.Metrics.new(14.0, 0.0, 0.0, 0.0, 0.0)
     let diff = metrics.cell_width - 8.4
     assert diff < 0.001 && diff > -0.001
     assert metrics.cell_height == 19.0
 }
 
 test "grid_counts_whole_cells_and_ignores_the_remainder" {
-    let metrics = port.app.metrics.Metrics.new(14.0, 0.0)
+    let metrics = port.app.metrics.Metrics.new(14.0, 0.0, 0.0, 0.0, 0.0)
     // 8.4 px de ancho y 19 px de alto por celda.
     let grid = metrics.grid_for(8.4 * 80.0 + 3.0, 19.0 * 24.0 + 5.0)
     assert grid.columns == 80
@@ -18,8 +18,8 @@ test "grid_counts_whole_cells_and_ignores_the_remainder" {
 }
 
 test "padding_takes_space_away_from_the_grid" {
-    let without = port.app.metrics.Metrics.new(14.0, 0.0)
-    let with = port.app.metrics.Metrics.new(14.0, 10.0)
+    let without = port.app.metrics.Metrics.new(14.0, 0.0, 0.0, 0.0, 0.0)
+    let with = port.app.metrics.Metrics.new(14.0, 10.0, 10.0, 10.0, 10.0)
     let width = 8.4 * 100.0
     let height = 19.0 * 40.0
 
@@ -31,7 +31,7 @@ test "padding_takes_space_away_from_the_grid" {
 }
 
 test "content_size_never_goes_below_one_cell" {
-    let metrics = port.app.metrics.Metrics.new(14.0, 10.0)
+    let metrics = port.app.metrics.Metrics.new(14.0, 10.0, 10.0, 10.0, 10.0)
     let (width, height) = metrics.content_size(4.0, 4.0)
     assert width == metrics.cell_width
     assert height == metrics.cell_height
@@ -39,8 +39,19 @@ test "content_size_never_goes_below_one_cell" {
 }
 
 test "a_window_too_small_still_gets_a_usable_grid" {
-    let metrics = port.app.metrics.Metrics.new(14.0, 0.0)
+    let metrics = port.app.metrics.Metrics.new(14.0, 0.0, 0.0, 0.0, 0.0)
     let grid = metrics.grid_for(1.0, 1.0)
     assert grid.columns == 1
     assert grid.rows == 1
+}
+
+test "padding_is_per_side" {
+    let metrics = port.app.metrics.Metrics.new(14.0, 100.0, 0.0, 0.0, 0.0)
+    let (width, height) = metrics.content_size(400.0, 200.0)
+    assert width == 300.0
+    assert height == 200.0
+    let tall = port.app.metrics.Metrics.new(14.0, 0.0, 50.0, 0.0, 10.0)
+    let (width2, height2) = tall.content_size(400.0, 200.0)
+    assert width2 == 400.0
+    assert height2 == 140.0
 }

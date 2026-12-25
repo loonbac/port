@@ -67,6 +67,7 @@ pub struct PluginRegistry<P: port.plugin_api.hooks.Plugin<S> + std.Discard, S: p
     /// an installed external replaces it, and with nobody speaking this is
     /// what rules.
     pub native_font: port.plugin_api.native.Font
+    pub native_padding: port.plugin_api.native.Padding
     /// Factory mouse policy, with the same precedence as the font.
     pub native_mouse_policy: port.term_core.session_mouse.MousePolicy
     /// The last thing handed to each plugin, by id.
@@ -83,6 +84,7 @@ pub fn PluginRegistry.new<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin_api
     PluginRegistry {
         services: port.plugin_api.services.Services.new(),
         native_font: port.plugin_api.native.Font.default(),
+        native_padding: port.plugin_api.native.Padding.default(),
         native_mouse_policy: port.term_core.session_mouse.MousePolicy.default(),
     }
 }
@@ -123,6 +125,12 @@ priv fn apply_native_sections<P: port.plugin_api.hooks.Plugin<S>, S: port.plugin
     match configs.lookup_str(port.plugin_api.native.FONT_SECTION) {
         .Some(cfg) => {
             r.native_font = port.plugin_api.native.font_from_config(cfg)
+        }
+        .None => {},
+    }
+    match configs.lookup_str(port.plugin_api.native.APPEARANCE_SECTION) {
+        .Some(cfg) => {
+            r.native_padding = port.plugin_api.native.padding_from_config(cfg)
         }
         .None => {},
     }

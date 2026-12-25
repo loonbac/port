@@ -18,6 +18,12 @@ pub const FONT_SECTION: str = "font"
 /// Block describing the mouse and selection policy.
 pub const SELECTION_SECTION: str = "selection"
 
+/// Block describing the window padding (per-side margins in points).
+/// Host capability for any user layout (e.g. reserving a strip for a
+/// sidebar drawn by a plugin) — the plugin paints into the reserved
+/// area; it never controls the layout itself.
+pub const APPEARANCE_SECTION: str = "appearance"
+
 /// Typographic family PORT uses without configuration.
 pub const DEFAULT_FAMILY: str = "FiraCode Nerd Font Mono"
 
@@ -107,6 +113,59 @@ pub fn font_default_config(font: Font) -> port.plugin_api.config.PluginConfig {
     }
     cfg.set_bool("enabled", true)
     cfg
+}
+
+/// Per-side window padding in points, already resolved from the file.
+///
+/// All fields optional on purpose: `None` means "the file said nothing"
+/// and the caller decides (the UI applies its default margin).
+@derive(Eq)
+pub struct Padding {
+    pub left: Option<f32> = .None
+    pub top: Option<f32> = .None
+    pub right: Option<f32> = .None
+    pub bottom: Option<f32> = .None
+}
+
+pub fn Padding.default() -> Padding {
+    Padding {}
+}
+
+/// Reads the appearance (padding) section.
+///
+/// A negative or unparsable value is ignored with a warning, like the
+/// other sections; `enabled = false` ignores the section whole.
+pub fn padding_from_config(config: port.plugin_api.config.PluginConfig) -> Padding needs { std.sys.Stdio } {
+    let padding = Padding.default()
+    if !is_enabled(config) {
+        return padding
+    }
+    let section = APPEARANCE_SECTION
+    if read_padding(config, section, "padding_left") is .Some(v) {
+        padding.left = .Some(v)
+    }
+    if read_padding(config, section, "padding_top") is .Some(v) {
+        padding.top = .Some(v)
+    }
+    if read_padding(config, section, "padding_right") is .Some(v) {
+        padding.right = .Some(v)
+    }
+    if read_padding(config, section, "padding_bottom") is .Some(v) {
+        padding.bottom = .Some(v)
+    }
+    padding
+}
+
+priv fn read_padding(config: port.plugin_api.config.PluginConfig, section: str, key: str) -> Option<f32> needs { std.sys.Stdio } {
+    let raw = config.get(key)
+    let .Some(raw) = raw else { return .None }
+    match parse_positive_f32_loosely(raw) {
+        .Some(value) => .Some(clamp_f32(value, 0.0, 10000.0)),
+        .None => {
+            warn(section, key, raw, "se esperaba un número no negativo")
+            .None
+        }
+    }
 }
 
 /// Reads the mouse and selection section.

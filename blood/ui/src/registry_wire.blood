@@ -88,6 +88,12 @@ pub struct AppliedAppearance {
     pub font_family: str
     pub font_size: f32
     pub font_fallbacks: Vec<str>
+    /// Resolved per-side window padding in points (native section wins,
+    /// else the default margin), already clamped non-negative.
+    pub pad_left: f32
+    pub pad_top: f32
+    pub pad_right: f32
+    pub pad_bottom: f32
 }
 
 /// Clamps a hook- or external-reported opacity to 0.0..=1.0. The registry
@@ -131,13 +137,17 @@ pub fn apply_appearance(
         font_family: family.clone(),
         font_size: size,
         font_fallbacks: fallbacks,
+        pad_left: port.ui.term_view.PAD_PT,
+        pad_top: port.ui.term_view.PAD_PT,
+        pad_right: port.ui.term_view.PAD_PT,
+        pad_bottom: port.ui.term_view.PAD_PT,
     }
 }
 
 /// The metrics the window draws with and maps pointers through, derived
 /// from the effective font size so the two can never disagree.
-pub fn applied_metrics(font_size: f32) -> port.app.metrics.Metrics {
-    port.app.metrics.Metrics.new(font_size, port.ui.term_view.PAD_PT)
+pub fn applied_metrics(font_size: f32, pad_left: f32, pad_top: f32, pad_right: f32, pad_bottom: f32) -> port.app.metrics.Metrics {
+    port.app.metrics.Metrics.new(font_size, pad_left, pad_top, pad_right, pad_bottom)
 }
 
 /// First configured fallback to bind to the Nerd-fallback slot 255, if any.
@@ -185,7 +195,15 @@ pub fn appearance_of(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, Ui
     let family = port.plugin_api.registry_hooks.PluginRegistry.effective_font_family(mut r, port.plugin_api.native.DEFAULT_FAMILY.clone())
     let size = port.plugin_api.registry_hooks.PluginRegistry.effective_font_size(mut r, port.ui.term_view.FONT_SIZE_PT)
     let fallbacks = port.plugin_api.registry_hooks.PluginRegistry.effective_font_fallbacks(mut r)
-    apply_appearance(bg, opacity, family, size, fallbacks)
+    let ap = apply_appearance(bg, opacity, family, size, fallbacks)
+    // Native section padding wins per side; absent keys keep the
+    // default margin the UI already painted with.
+    let np = r.native_padding.clone()
+    ap.pad_left = np.left ?? port.ui.term_view.PAD_PT
+    ap.pad_top = np.top ?? port.ui.term_view.PAD_PT
+    ap.pad_right = np.right ?? port.ui.term_view.PAD_PT
+    ap.pad_bottom = np.bottom ?? port.ui.term_view.PAD_PT
+    ap
 }
 
 /// The composed mouse policy (first plugin with a mouse hook wins, else the

@@ -50,13 +50,13 @@ test "applied_appearance_clamps_out_of_range_opacity" (seed: u64, mut t: std.Tap
 test "applied_metrics_follow_effective_font_size" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t
-    let m = port.ui.registry_wire.applied_metrics(15.0)
-    let want = port.app.metrics.Metrics.new(15.0, port.ui.term_view.PAD_PT)
+    let m = port.ui.registry_wire.applied_metrics(15.0, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT)
+    let want = port.app.metrics.Metrics.new(15.0, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT)
     assert m.cell_width == want.cell_width
     assert m.cell_height == want.cell_height
     // A plugin font size must actually move the metrics (draw and the
     // pointer mapping share this one source).
-    let default_m = port.ui.registry_wire.applied_metrics(port.ui.term_view.FONT_SIZE_PT)
+    let default_m = port.ui.registry_wire.applied_metrics(port.ui.term_view.FONT_SIZE_PT, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT)
     assert m.cell_width != default_m.cell_width
 }
 
@@ -70,14 +70,14 @@ test "effective_font_size_is_one_source_for_metrics_and_text" (seed: u64, mut t:
     let bg = port.term_core.frame.Style.plain().bg
     let plain = port.term_core.frame.Style.plain()
     let ap16 = port.ui.registry_wire.apply_appearance(bg, 1.0, "Fira Code", 16.0, [])
-    let m16 = port.ui.registry_wire.applied_metrics(ap16.font_size)
+    let m16 = port.ui.registry_wire.applied_metrics(ap16.font_size, ap16.pad_left, ap16.pad_top, ap16.pad_right, ap16.pad_bottom)
     let text16 = port.ui.term_view.style_to_ui_sized(plain, ui.FACE_USER, ap16.font_size)
     assert ap16.font_size == 16.0
     assert text16.font.size_pt == 16.0
     assert m16.font_size == 16.0
-    assert m16.cell_width == port.app.metrics.Metrics.new(16.0, port.ui.term_view.PAD_PT).cell_width
+    assert m16.cell_width == port.app.metrics.Metrics.new(16.0, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT).cell_width
     let ap13 = port.ui.registry_wire.apply_appearance(bg, 1.0, "Fira Code", 13.0, [])
-    let m13 = port.ui.registry_wire.applied_metrics(ap13.font_size)
+    let m13 = port.ui.registry_wire.applied_metrics(ap13.font_size, ap13.pad_left, ap13.pad_top, ap13.pad_right, ap13.pad_bottom)
     let text13 = port.ui.term_view.style_to_ui_sized(plain, ui.FACE_USER, ap13.font_size)
     assert ap13.font_size == 13.0
     assert text13.font.size_pt == 13.0

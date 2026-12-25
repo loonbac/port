@@ -26,33 +26,43 @@ pub struct Metrics {
     pub cell_width: f32
     /// Height of a cell in logical pixels.
     pub cell_height: f32
-    /// Window inner margin, in logical pixels.
+    /// Window inner margins per side, in logical pixels.
     ///
-    /// Text does not stick to the edge: without this margin the first
+    /// Text does not stick to the edge: without these margins the first
     /// character touches the window chrome and the grid looks wider than it
-    /// is.
-    pub padding: f32
+    /// is. Asymmetric values reserve a strip on that side (host config,
+    /// e.g. for a sidebar a plugin may paint into).
+    pub pad_left: f32
+    pub pad_top: f32
+    pub pad_right: f32
+    pub pad_bottom: f32
 }
 
-pub fn Metrics.new(font_size: f32, padding: f32) -> Metrics {
+pub fn Metrics.new(font_size: f32, pad_left: f32, pad_top: f32, pad_right: f32, pad_bottom: f32) -> Metrics {
     Metrics {
         font_family: FONT_FAMILY,
         font_size: font_size,
         cell_width: font_size * ADVANCE,
         cell_height: std.f32.round(font_size * LINE_HEIGHT),
-        padding: padding,
+        pad_left: pad_left,
+        pad_top: pad_top,
+        pad_right: pad_right,
+        pad_bottom: pad_bottom,
     }
 }
 
 /// Metrics with an explicitly measured cell size (from the host font
 /// metrics at runtime), keeping the default family.
-pub fn Metrics.with_cell(font_size: f32, padding: f32, cell_width: f32, cell_height: f32) -> Metrics {
+pub fn Metrics.with_cell(font_size: f32, pad_left: f32, pad_top: f32, pad_right: f32, pad_bottom: f32, cell_width: f32, cell_height: f32) -> Metrics {
     Metrics {
         font_family: FONT_FAMILY,
         font_size: font_size,
         cell_width: cell_width,
         cell_height: cell_height,
-        padding: padding,
+        pad_left: pad_left,
+        pad_top: pad_top,
+        pad_right: pad_right,
+        pad_bottom: pad_bottom,
     }
 }
 
@@ -61,9 +71,9 @@ pub fn Metrics.with_cell(font_size: f32, padding: f32, cell_width: f32, cell_hei
 /// Never below one cell: a window smaller than its own margin must still
 /// show text, not an empty area.
 pub fn Metrics.content_size(m: Metrics, width: f32, height: f32) -> (f32, f32) {
-    let raw_width = width - 2.0 * m.padding
+    let raw_width = width - m.pad_left - m.pad_right
     let usable_width = std.f32.max(raw_width, m.cell_width)
-    let raw_height = height - 2.0 * m.padding
+    let raw_height = height - m.pad_top - m.pad_bottom
     let usable_height = std.f32.max(raw_height, m.cell_height)
     (usable_width, usable_height)
 }

@@ -35,3 +35,22 @@ test "los_colores_admiten_las_dos_formas" {
         assert port.plugin_api.native.parse_hex_color("#zzzzzz") == .None
     }
 }
+
+test "la_seccion_appearance_lee_el_padding_por_lado" {
+    provide { std.sys.Host } {
+        let cfg = port.plugin_api.config.PluginConfig.new()
+        cfg.set("padding_left", "246")
+        cfg.set("padding_top", "50.5")
+        cfg.set("padding_right", "-3")
+        let p = port.plugin_api.native.padding_from_config(cfg)
+        assert p.left == .Some(246.0)
+        assert p.top == .Some(50.5)
+        assert p.right == .Some(0.0)
+        assert p.bottom == .None
+        let off = port.plugin_api.config.PluginConfig.new()
+        off.set("padding_left", "246")
+        off.set_bool("enabled", false)
+        let p2 = port.plugin_api.native.padding_from_config(off)
+        assert p2.left == .None
+    }
+}

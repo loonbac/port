@@ -173,21 +173,21 @@ priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
 /// Terminal cell under a logical point, using the effective metrics and
 /// padding (the same source `draw` uses, so they can never disagree).
 priv fn cell_at_xy_m(x: f32, y: f32, m: port.app.metrics.Metrics) -> port.term_core.session_selection.CellPos {
-    port.ui.term_view.pointer_cell(x, y, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+    port.ui.term_view.pointer_cell(x, y, m.pad_left, m.pad_top, m.cell_width, m.cell_height)
 }
 
 /// Terminal cell under a scene input event, from the caller's measured cell
 /// size (the same logical-point `Metrics` that `draw` sizes images and
 /// underline rects with, so pointer, image and text geometry share one unit).
-priv fn cell_at_dims(e: ui.InputEvent, cell_w: f32, cell_h: f32) -> port.term_core.session_selection.CellPos {
-    port.ui.term_view.pointer_cell(e.x, e.y, port.ui.term_view.PAD_PT, cell_w, cell_h)
+priv fn cell_at_dims(e: ui.InputEvent, cell_w: f32, cell_h: f32, pad_x: f32, pad_y: f32) -> port.term_core.session_selection.CellPos {
+    port.ui.term_view.pointer_cell(e.x, e.y, pad_x, pad_y, cell_w, cell_h)
 }
 
 /// Root `View.on_input` handler: turns focused key/text events into `Msg.Key`,
 /// wheel into `Msg.Wheel`, and pointer press/move/release into selection messages.
 /// Scene-routed fallback path (the direct loop decodes raw host events); the
 /// measured cell dimensions ride along so cell mapping matches `draw`.
-priv fn on_term_input(move e: ui.InputEvent, cell_w: f32, cell_h: f32) -> ui.Reply<Msg> {
+priv fn on_term_input(move e: ui.InputEvent, cell_w: f32, cell_h: f32, pad_x: f32, pad_y: f32) -> ui.Reply<Msg> {
     if e.kind is .Key { key, repeat: _ } {
         let packed = port.ui.term_view.pack_keyin(key, e.mods, false)
         if packed == 0u32 {
@@ -212,13 +212,13 @@ priv fn on_term_input(move e: ui.InputEvent, cell_w: f32, cell_h: f32) -> ui.Rep
         // Left press captures the pointer (focus + drag selection); other
         // buttons are ignored so key/text events keep routing here.
         if button is .Left {
-            let cell = port.ui.main.cell_at_dims(e, cell_w, cell_h)
+            let cell = port.ui.main.cell_at_dims(e, cell_w, cell_h, pad_x, pad_y)
             return .Send(Msg.SelectStart(cell.column, cell.row, clicks.to_u64(), e.mods.shift))
         }
         return .Take
     }
     if e.kind is .Move {
-        let cell = port.ui.main.cell_at_dims(e, cell_w, cell_h)
+        let cell = port.ui.main.cell_at_dims(e, cell_w, cell_h, pad_x, pad_y)
         return .Send(Msg.SelectUpdate(cell.column, cell.row))
     }
     if e.kind is .Up { button } {
@@ -366,7 +366,7 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
     let root_style = v.style(ui.Style {
         bg: .Some(bg),
         color: .Some(fg),
-        pad: ui.Insets.all(port.ui.term_view.PAD_PT),
+        pad: ui.Insets { left: ap.pad_left, top: ap.pad_top, right: ap.pad_right, bottom: ap.pad_bottom },
         font: ui.Font.sized(ap.font_size, s.face),
         opacity: ap.opacity,
     })
@@ -390,7 +390,7 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
                 if cached is .Some(ui_id) {
-                    let r = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+                    let r = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, ap.pad_left, ap.pad_top, m.cell_width, m.cell_height)
                     let key = "imgb"
                     std.text.push_u64(mut key, placed.image.to_u64())
                     key.push("-")
@@ -528,7 +528,7 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         let cw = s.metrics.cell_width
         let ch = s.metrics.cell_height
         v.on_click(Msg.Tick)
-        v.on_input(|move e| on_term_input(move e, cw, ch))
+        v.on_input(|move e| on_term_input(move e, cw, ch, m.pad_left, m.pad_top))
         // Above-text images (z >= 0), drawn after the text layer.
         let j = 0u64
         while j < s.frame.images.len() {
@@ -545,7 +545,7 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
                 if cached is .Some(ui_id) {
-                    let r2 = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, port.ui.term_view.PAD_PT, m.cell_width, m.cell_height)
+                    let r2 = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, ap.pad_left, ap.pad_top, m.cell_width, m.cell_height)
                     let key = "imgf"
                     std.text.push_u64(mut key, placed.image.to_u64())
                     key.push("-")
@@ -613,8 +613,8 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
                 let grid_h = m.cell_height * s.frame.rows.len().to_f32()
                 // Stack extends one PAD beyond right/bottom: cmds are
                 // offset by PAD, so the far content edge must not clip.
-                v.stack("plugpaint", ui.Box { w: .Fixed { pt: row_w + port.ui.term_view.PAD_PT }, h: .Fixed { pt: grid_h + port.ui.term_view.PAD_PT }, gap: 0.0, style: clip_st }) { mut v =>
-                    paint_plugin_cmds(mut v, cmds, port.ui.term_view.PAD_PT, port.ui.term_view.PAD_PT, s.face, ap.font_size, m.cell_width, m.cell_height)
+                v.stack("plugpaint", ui.Box { w: .Fixed { pt: row_w + ap.pad_left + ap.pad_right }, h: .Fixed { pt: grid_h + ap.pad_top + ap.pad_bottom }, gap: 0.0, style: clip_st }) { mut v =>
+                    paint_plugin_cmds(mut v, cmds, ap.pad_left, ap.pad_top, s.face, ap.font_size, m.cell_width, m.cell_height)
                 }
             }
         }
@@ -1191,7 +1191,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
     let cfg = default_cfg()
     // El tamaño de fuente inicial se deriva de los plugins (ej. font-zoom);
     // sin nadie hablando es el tamaño de fábrica.
-    let m = port.ui.registry_wire.applied_metrics(loaded.appearance.font_size)
+    let m = port.ui.registry_wire.applied_metrics(loaded.appearance.font_size, loaded.appearance.pad_left, loaded.appearance.pad_top, loaded.appearance.pad_right, loaded.appearance.pad_bottom)
     let grid = m.grid_for(
         port.ui.term_view.INITIAL_W,
         port.ui.term_view.INITIAL_H,
@@ -1240,7 +1240,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
         .Ok(handle) => handle,
         .Err(_) => 0u64,
     }
-    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, paint_box: paint_box, win_w: port.ui.term_view.INITIAL_W, win_h: port.ui.term_view.INITIAL_H, menu_open: false, menu_sel: 0u64, menu_items: [], menu_input: false, menu_input_text: "" }
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size, loaded.appearance.pad_left, loaded.appearance.pad_top, loaded.appearance.pad_right, loaded.appearance.pad_bottom), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, paint_box: paint_box, win_w: port.ui.term_view.INITIAL_W, win_h: port.ui.term_view.INITIAL_H, menu_open: false, menu_sel: 0u64, menu_items: [], menu_input: false, menu_input_text: "" }
     let code = run_window(mut state)
     // Unload every hot image now that the window closed (before the process
     // may continue on other paths).
@@ -1451,8 +1451,8 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
 /// effective scale), so the advance must not be divided by the host scale a
 /// second time. Falls back to the analytic metric per axis when a host reply
 /// is missing or non-positive.
-priv fn measured_metrics(sh: ui.Window, face: u8, font_size: f32) -> port.app.metrics.Metrics needs { ui.WindowHost } {
-    let fallback_metrics = port.ui.registry_wire.applied_metrics(font_size)
+priv fn measured_metrics(sh: ui.Window, face: u8, font_size: f32, pad_left: f32, pad_top: f32, pad_right: f32, pad_bottom: f32) -> port.app.metrics.Metrics needs { ui.WindowHost } {
+    let fallback_metrics = port.ui.registry_wire.applied_metrics(font_size, pad_left, pad_top, pad_right, pad_bottom)
     let measured_w = sh.measure_text("MMMMMMMMMM", font_size, face, "")
     let cell_w_meas = port.ui.term_view.measured_cell_width(measured_w, 10u64)
     let cell_h_meas = match sh.font_metrics(font_size, face) {
@@ -1469,7 +1469,10 @@ priv fn measured_metrics(sh: ui.Window, face: u8, font_size: f32) -> port.app.me
     if cell_w_meas > 0.0 || cell_h_meas > 0.0 {
         return port.app.metrics.Metrics.with_cell(
             font_size,
-            port.ui.term_view.PAD_PT,
+            pad_left,
+            pad_top,
+            pad_right,
+            pad_bottom,
             if cell_w_meas > 0.0 { cell_w_meas } else { fallback_metrics.cell_width },
             if cell_h_meas > 0.0 { cell_h_meas } else { fallback_metrics.cell_height },
         )
@@ -1537,7 +1540,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
     // Measured cell size from the bound face at the effective font size, so
     // the grid, image rects, underline geometry and pointer mapping all share
     // the logical-point advance pkg/ui actually lays glyphs out at.
-    state.metrics = measured_metrics(sh, state.face, state.appearance.font_size)
+    state.metrics = measured_metrics(sh, state.face, state.appearance.font_size, state.appearance.pad_left, state.appearance.pad_top, state.appearance.pad_right, state.appearance.pad_bottom)
     resize_grid(mut sh, mut state, port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H)
     let scene = ui.Scene.open<Msg>(512u64, port.ui.term_view.INITIAL_W, port.ui.term_view.INITIAL_H)
     defer scene.close()
@@ -1602,7 +1605,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                 state.mouse_policy = rl.policy
                 // Effective font size may have changed: re-derive the measured
                 // metrics so text, image rects and pointer mapping stay one unit.
-                state.metrics = measured_metrics(sh, state.face, state.appearance.font_size)
+                state.metrics = measured_metrics(sh, state.face, state.appearance.font_size, state.appearance.pad_left, state.appearance.pad_top, state.appearance.pad_right, state.appearance.pad_bottom)
                 // rl.externals is the reconciled registry tier (newly enabled
                 // started, disabled stopped+deregistered before the appearance
                 // above was composed); the hot tier below re-gates on the same
