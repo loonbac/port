@@ -1614,6 +1614,10 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                 // Effective font size may have changed: re-derive the measured
                 // metrics so text, image rects and pointer mapping stay one unit.
                 state.metrics = measured_metrics(sh, state.face, state.appearance.font_size, state.appearance.pad_left, state.appearance.pad_top, state.appearance.pad_right, state.appearance.pad_bottom)
+                // Metrics changed (font size and/or padding): resize the
+                // session grid now so the new geometry applies live, not
+                // at the next window resize event.
+                resize_grid(mut sh, mut state, state.win_w, state.win_h)
                 // rl.externals is the reconciled registry tier (newly enabled
                 // started, disabled stopped+deregistered before the appearance
                 // above was composed); the hot tier below re-gates on the same
