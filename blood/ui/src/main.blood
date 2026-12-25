@@ -355,6 +355,71 @@ priv fn paint_plugin_cmds(mut v: ui.View<Msg>, cmds: Vec<port.hot_plugins.paint.
     }
 }
 
+/// One image layer (behind or above text), clipped to the terminal
+/// viewport rect (inside the configured padding). Placements whose row
+/// scrolled negative (startup greeting taller than the initial grid)
+/// draw shifted up inside the clip via a justify-End col, so the
+/// visible part starts exactly at pad_top with correct cell alignment
+/// instead of invading the padding strip at full height.
+priv fn paint_image_layer(mut v: ui.View<Msg>, images: [port.term_core.graphics_store.PlacedImage], cached_images: [CachedImage], behind: bool, prefix: str, pad_l: f32, pad_t: f32, usable_w: f32, usable_h: f32, cell_w: f32, cell_h: f32) {
+    if usable_w <= 0.0 || usable_h <= 0.0 {
+        return
+    }
+    let clip_st = v.style(ui.Style { clip_children: true })
+    let vp_key = prefix.clone()
+    vp_key.push("vp")
+    let wrap_key = prefix.clone()
+    wrap_key.push("wrap")
+    v.col(wrap_key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: pad_l, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.spacer("vptop", .Fixed { pt: 0.0 }, .Fixed { pt: pad_t })
+        v.stack(vp_key, ui.Box { w: .Fixed { pt: usable_w }, h: .Fixed { pt: usable_h }, style: clip_st }) { mut v =>
+        for placed in images {
+            if port.ui.term_view.image_is_behind(placed.z) != behind {
+                continue
+            }
+            let cached: Option<ui.ImageId> = .None
+            if placed.pixels is .Rgba { width, height, data } {
+                let hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
+                cached = cached_ui_image(cached_images, placed.image, hash, width, height)
+            } else if placed.pixels is .Encoded { format, bytes } {
+                if format is .Png {
+                    let hash = port.ui.term_view.encoded_cache_hash(placed.image, bytes[0..bytes.len()])
+                    cached = cached_ui_image_encoded(cached_images, placed.image, hash)
+                }
+            }
+            let .Some(ui_id) = cached else { continue }
+            let r = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, pad_l, pad_t, cell_w, cell_h)
+            let key = prefix.clone()
+            std.text.push_u64(mut key, placed.image.to_u64())
+            key.push("-")
+            std.text.push_u64(mut key, placed.placement.to_u64())
+            let ik = "im"
+            std.text.push_u64(mut ik, placed.image.to_u64())
+            let rel_x = r.x - pad_l
+            let rel_y = r.y - pad_t
+            if rel_y >= 0.0 {
+                v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: rel_x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    v.spacer("padtop", .Fixed { pt: 0.0 }, .Fixed { pt: rel_y })
+                    v.image(ik, ui.Size { w: r.w, h: r.h }, ui_id)
+                }
+            } else {
+                let excess = usable_h - r.h - rel_y
+                if excess >= 0.0 {
+                    v.col(key, ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.End, pad: ui.Insets { left: rel_x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                        v.image(ik, ui.Size { w: r.w, h: r.h }, ui_id)
+                        v.spacer("padbot", .Fixed { pt: 0.0 }, .Fixed { pt: excess })
+                    }
+                } else {
+                    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: rel_x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                        v.image(ik, ui.Size { w: r.w, h: r.h }, ui_id)
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
 priv fn draw(s: AppState, mut v: ui.View<Msg>) {
     let default_style = port.term_core.frame.Style.plain()
     let _ = default_style
@@ -375,36 +440,8 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
     let m = s.metrics
     v.zstack { mut v =>
         // Behind-text images (z < 0), drawn before the text layer.
-        let i = 0u64
-        while i < s.frame.images.len() {
-            let placed = s.frame.images[i]
-            if port.ui.term_view.image_is_behind(placed.z) {
-                let cached: Option<ui.ImageId> = .None
-                if placed.pixels is .Rgba { width, height, data } {
-                    let hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
-                    cached = cached_ui_image(s.images[0..s.images.len()], placed.image, hash, width, height)
-                } else if placed.pixels is .Encoded { format, bytes } {
-                    if format is .Png {
-                        let hash = port.ui.term_view.encoded_cache_hash(placed.image, bytes[0..bytes.len()])
-                        cached = cached_ui_image_encoded(s.images[0..s.images.len()], placed.image, hash)
-                    }
-                }
-                if cached is .Some(ui_id) {
-                    let r = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, ap.pad_left, ap.pad_top, m.cell_width, m.cell_height)
-                    let key = "imgb"
-                    std.text.push_u64(mut key, placed.image.to_u64())
-                    key.push("-")
-                    std.text.push_u64(mut key, placed.placement.to_u64())
-                    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-                        v.spacer("padtop", .Fixed { pt: 0.0 }, .Fixed { pt: r.y })
-                        let ik = "im"
-                        std.text.push_u64(mut ik, placed.image.to_u64())
-                        v.image(ik, ui.Size { w: r.w, h: r.h }, ui_id)
-                    }
-                }
-            }
-            i += 1u64
-        }
+        let (usable_w, usable_h) = m.content_size(s.win_w, s.win_h)
+        paint_image_layer(mut v, s.frame.images[0..s.frame.images.len()], s.images[0..s.images.len()], true, "imgb", ap.pad_left, ap.pad_top, usable_w, usable_h, m.cell_width, m.cell_height)
         // Text layer: cell-grid painting (upstream pkg/ui/terminal/render.blood
         // rn_emit_row model). Each row is a fixed-size clipped group; every
         // segment paints with `paint_rect` (bg, underline) and `paint_text`
@@ -530,36 +567,7 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         v.on_click(Msg.Tick)
         v.on_input(|move e| on_term_input(move e, cw, ch, m.pad_left, m.pad_top))
         // Above-text images (z >= 0), drawn after the text layer.
-        let j = 0u64
-        while j < s.frame.images.len() {
-            let placed = s.frame.images[j]
-            if !port.ui.term_view.image_is_behind(placed.z) {
-                let cached: Option<ui.ImageId> = .None
-                if placed.pixels is .Rgba { width, height, data } {
-                    let hash = port.ui.term_view.rgba_cache_hash(placed.image, width, height, data[0..data.len()])
-                    cached = cached_ui_image(s.images[0..s.images.len()], placed.image, hash, width, height)
-                } else if placed.pixels is .Encoded { format, bytes } {
-                    if format is .Png {
-                        let hash = port.ui.term_view.encoded_cache_hash(placed.image, bytes[0..bytes.len()])
-                        cached = cached_ui_image_encoded(s.images[0..s.images.len()], placed.image, hash)
-                    }
-                }
-                if cached is .Some(ui_id) {
-                    let r2 = port.ui.term_view.image_rect(placed.column, placed.row, placed.columns, placed.rows, ap.pad_left, ap.pad_top, m.cell_width, m.cell_height)
-                    let key = "imgf"
-                    std.text.push_u64(mut key, placed.image.to_u64())
-                    key.push("-")
-                    std.text.push_u64(mut key, placed.placement.to_u64())
-                    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r2.x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-                        v.spacer("padtop", .Fixed { pt: 0.0 }, .Fixed { pt: r2.y })
-                        let ik = "im"
-                        std.text.push_u64(mut ik, placed.image.to_u64())
-                        v.image(ik, ui.Size { w: r2.w, h: r2.h }, ui_id)
-                    }
-                }
-            }
-            j += 1u64
-        }
+        paint_image_layer(mut v, s.frame.images[0..s.frame.images.len()], s.images[0..s.images.len()], false, "imgf", ap.pad_left, ap.pad_top, usable_w, usable_h, m.cell_width, m.cell_height)
         // Debug overlay (OSC 556): grid lines + HUD, painted last.
         if s.frame.debug.flags.any() {
             let dbg = s.frame.debug
