@@ -1,5 +1,13 @@
 namespace port.term_core.session_tests
 
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
 priv fn plain_shell() -> port.term_core.pty.PtyConfig {
     port.term_core.pty.PtyConfig {
         command: "/bin/sh",
@@ -149,5 +157,48 @@ test "manager_reports_live_session_cwds" {
         assert cwds.len() == 1u64
         assert cwds[0] == "/tmp"
         mgr.close_all()
+    }
+}
+
+test "kitty_push_enables_csi_u_encoding_and_replies" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        // `head -c 9 | tee /dev/stderr` echoes the handshake back to the VT
+        // model; `head -c 6 | od -An -tx1` exposes the `CSI ? u` reply the
+        // session forwards to the PTY as visible hex bytes.
+        let cfg = port.term_core.pty.PtyConfig {
+            command: "/bin/sh",
+            args: ["-c", "stty -icanon -echo 2>/dev/null; head -c 9 | tee /dev/stderr; head -c 6 | od -An -tx1"],
+            cwd: .None,
+            env: [],
+        }
+        let sess = port.term_core.session.Session.spawn(
+            cfg,
+            port.term_core.session.GridSize.new(40, 10),
+        )?
+        std.time.sleep(std.time.millis(200))
+        let _ = sess.pump()
+        // Before any Kitty push: Alt+a is legacy ESC a.
+        assert sess.encode_key(port.term_core.input.Key.new("a").with_alt()) == .Some(bytes_of("\x1ba"))
+        // pi handshake: push flags=1 (disambiguate) and query the state.
+        let seq = "\x1b[>1u\x1b[?u"
+        let fed: Vec<u8> = []
+        for i in 0..seq.len() {
+            fed.push(seq.byte(i))
+        }
+        let _ = try { sess.write(fed)?; true } catch { _ => false }
+        // The reply `ESC[?1u` must be forwarded to the PTY and echoed by od.
+        let found_reply = false
+        for _ in 0..100 {
+            let _ = sess.pump()
+            if frame_text(sess.frame()).contains("1b 5b 3f 31 75") {
+                found_reply = true
+                break
+            }
+            std.time.sleep(std.time.millis(20))
+        }
+        assert found_reply
+        // With Kitty disambiguate active: Alt+a is CSI u.
+        assert sess.encode_key(port.term_core.input.Key.new("a").with_alt()) == .Some(bytes_of("\x1b[97;3u"))
+        let _ = sess.kill_and_close()
     }
 }

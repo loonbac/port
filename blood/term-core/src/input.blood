@@ -189,3 +189,135 @@ pub fn encode(key: Key, mode: KeyMode) -> Option<Vec<u8>> {
     }
     .Some(payload)
 }
+
+/// Character key identity for `vt_key_event`: the typed text when it is a
+/// single scalar (the UI produces `key == text` for text events), else the
+/// single-scalar key name. Multi-scalar names without text have no terminal
+/// encoding and return `.None` (CapsLock, Meta, ...).
+priv fn char_scalar(key: Key) -> Option<u32> {
+    if key.text is .Some(t) {
+        if t.len() > 0 {
+            let .Some(cp) = single_scalar(t) else {
+                return .None
+            }
+            return .Some(cp)
+        }
+    }
+    single_scalar(key.key)
+}
+
+/// Decode the one UTF-8 scalar in `s`, or `.None` unless `s` is exactly one
+/// scalar.
+priv fn single_scalar(s: str) -> Option<u32> {
+    if utf8_char_count(s) != 1 {
+        return .None
+    }
+    let b0: u8 = s.byte(0)
+    if b0 < 0x80u8 {
+        return .Some(b0.to_u32())
+    }
+    let cp: u32 = 0u32
+    if b0 >= 0xc0u8 && b0 < 0xe0u8 && s.len() >= 2 {
+        cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (s.byte(1) & 0x3fu8).to_u32()
+    } else if b0 >= 0xe0u8 && b0 < 0xf0u8 && s.len() >= 3 {
+        cp = ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((s.byte(1) & 0x3fu8).to_u32() << 6u32)
+            | (s.byte(2) & 0x3fu8).to_u32()
+    } else if b0 >= 0xf0u8 && s.len() >= 4 {
+        cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((s.byte(1) & 0x3fu8).to_u32() << 12u32)
+            | ((s.byte(2) & 0x3fu8).to_u32() << 6u32)
+            | (s.byte(3) & 0x3fu8).to_u32()
+    } else {
+        return .None
+    }
+    .Some(cp)
+}
+
+/// Map a normalized core key to the `vt.Key` identity the wire encoders
+/// expect, or `.None` when the key has no terminal encoding.
+priv fn vt_key_identity(key: Key) -> Option<vt.Key> {
+    match key.key {
+        "Enter" | "Return" => return .Some(vt.Key.Enter),
+        "Backspace" => return .Some(vt.Key.Backspace),
+        "Tab" => return .Some(vt.Key.Tab),
+        "Escape" | "Esc" => return .Some(vt.Key.Escape),
+        "Up" => return .Some(vt.Key.Up),
+        "Down" => return .Some(vt.Key.Down),
+        "Right" => return .Some(vt.Key.Right),
+        "Left" => return .Some(vt.Key.Left),
+        "Home" => return .Some(vt.Key.Home),
+        "End" => return .Some(vt.Key.End),
+        "Delete" => return .Some(vt.Key.Delete),
+        "Insert" => return .Some(vt.Key.Insert),
+        "PageUp" => return .Some(vt.Key.PageUp),
+        "PageDown" => return .Some(vt.Key.PageDown),
+        "F1" => return .Some(vt.Key.F(1u8)),
+        "F2" => return .Some(vt.Key.F(2u8)),
+        "F3" => return .Some(vt.Key.F(3u8)),
+        "F4" => return .Some(vt.Key.F(4u8)),
+        "F5" => return .Some(vt.Key.F(5u8)),
+        "F6" => return .Some(vt.Key.F(6u8)),
+        "F7" => return .Some(vt.Key.F(7u8)),
+        "F8" => return .Some(vt.Key.F(8u8)),
+        "F9" => return .Some(vt.Key.F(9u8)),
+        "F10" => return .Some(vt.Key.F(10u8)),
+        "F11" => return .Some(vt.Key.F(11u8)),
+        "F12" => return .Some(vt.Key.F(12u8)),
+        _ => {},
+    }
+    if char_scalar(key) is .Some(cp) {
+        return .Some(vt.Key.Char(cp))
+    }
+    .None
+}
+
+/// Convert a normalized core key into the `vt.KeyEvent` the wire encoders
+/// expect, or `.None` for keys with no terminal encoding (CapsLock, Meta, ...).
+pub fn vt_key_event(key: Key) -> Option<vt.KeyEvent> {
+    let .Some(vkey) = vt_key_identity(key) else {
+        return .None
+    }
+    let text: str = if key.text is .Some(t) { t.clone() } else { "" }
+    .Some(vt.KeyEvent {
+        key: vkey,
+        mods: vt.KeyMods {
+            shift: key.shift,
+            alt: key.alt,
+            ctrl: key.ctrl,
+            super_key: false,
+            caps_lock: false,
+            num_lock: false,
+            alt_side: .Either,
+        },
+        text: text,
+    })
+}
+
+/// Encode `key` with the live VT model state (`modes` and the Kitty keyboard
+/// protocol flags the program pushed), the same way the vendored `pkg/vt`
+/// encodes events decoded from the wire. `option_as_alt = .Both` keeps the
+/// historic `ESC <key>` for Alt+printable when no Kitty flags are active while
+/// making Kitty-encoded `Alt+key` unambiguous CSI-u (`\x1b[97;3u`).
+/// Returns the bytes to write to the PTY, or `.None` if the key is unhandled.
+pub fn encode_with_vt(key: Key, modes: vt.Modes, kitty: vt.KittyFlags) -> Option<Vec<u8>> {
+    let .Some(ev) = vt_key_event(key) else {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cfg: vt.KeyEncodeConfig = vt.KeyEncodeConfig {
+        modes: modes,
+        kitty: kitty,
+        option_as_alt: .Both,
+    }
+    vt.encode_key_into(ev, cfg, mut out)
+    if out.len() == 0 {
+        return .None
+    }
+    let view = out.view_of()
+    let bytes: Vec<u8> = []
+    for i in 0..view.len() {
+        bytes.push(view[i])
+    }
+    .Some(bytes)
+}
