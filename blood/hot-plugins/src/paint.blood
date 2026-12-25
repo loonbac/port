@@ -60,6 +60,10 @@ pub struct FrameInfo {
     pub session_ids: Vec<u64>
     pub session_titles: Vec<str>
     pub exited_sessions: Vec<u64>
+    // Live working directory of each session's shell, parallel to
+    // `session_ids` (empty string while unknown). Refreshed by the
+    // host at most every ~400ms per session via /proc/<pid>/cwd.
+    pub session_cwds: Vec<str>
 }
 
 /// Per-tick context shared through ONE hot box (the tick `arg`): the

@@ -1076,6 +1076,10 @@ pub fn Session.current_folder_name(
 pub struct SessionEntry {
     pub id: u64
     pub session: Session
+    // Cached shell cwd (refreshed at most every ~400ms by
+    // SessionManager.session_cwds) and its refresh timestamp (Clock ns).
+    pub cwd: str
+    pub cwd_ms: u64
 }
 
 /// Manages multiple isolated terminal sessions and focus.
@@ -1093,7 +1097,7 @@ pub fn SessionManager.new(
     size: GridSize,
 ) -> SessionManager needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
     let first = Session.spawn(default_config.clone(), size)?
-    let entries: Vec<SessionEntry> = [SessionEntry { id: 0, session: first }]
+    let entries: Vec<SessionEntry> = [SessionEntry { id: 0, session: first, cwd: "".clone(), cwd_ms: 0u64 }]
     SessionManager {
         default_config: default_config.clone(),
         size: size,
@@ -1112,7 +1116,7 @@ pub fn SessionManager.spawn_session_with(
     m.next_id += 1
     let sess = Session.spawn(config, m.size)?
     sess.set_mouse_policy(m.mouse_policy)
-    m.entries.push(SessionEntry { id: id, session: sess })
+    m.entries.push(SessionEntry { id: id, session: sess, cwd: "".clone(), cwd_ms: 0u64 })
     m.active_id = id
     id
 }
@@ -1207,6 +1211,24 @@ pub fn SessionManager.title(m: SessionManager) -> str {
         }
     }
     ""
+}
+
+/// Live shell cwds parallel to `session_ids`, refreshed at most every
+/// ~400ms per session (readlink of /proc/<pid>/cwd is a syscall the
+/// publish path must not pay per tick). Empty string while unknown
+/// (child too young to have a cwd yet, or gone).
+pub fn SessionManager.session_cwds(mut m: SessionManager) -> Vec<str> needs { port.term_core.sysinfo.PosixSysinfo, std.mem.Arena, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let out: Vec<str> = []
+    for i in 0..m.entries.len() {
+        if now - m.entries[i].cwd_ms >= 400_000_000u64 {
+            let cwd = m.entries[i].session.current_working_directory() ?? ""
+            m.entries[i].cwd = cwd
+            m.entries[i].cwd_ms = now
+        }
+        out.push(m.entries[i].cwd.clone())
+    }
+    out
 }
 
 /// Number of BEL events received by the active session.

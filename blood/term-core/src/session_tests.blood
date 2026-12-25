@@ -135,3 +135,19 @@ test "manager_lists_session_ids_titles_and_selects" {
         mgr.close_all()
     }
 }
+
+test "manager_reports_live_session_cwds" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo, std.mem.Arena } {
+        let cfg = plain_shell()
+        cfg.args = ["-c", "sleep 30"]
+        cfg.cwd = .Some("/tmp".clone())
+        let mgr = port.term_core.session.SessionManager.new(
+            cfg,
+            port.term_core.session.GridSize.new(80, 24),
+        )?
+        let cwds = mgr.session_cwds()
+        assert cwds.len() == 1u64
+        assert cwds[0] == "/tmp"
+        mgr.close_all()
+    }
+}

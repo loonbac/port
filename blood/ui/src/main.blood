@@ -1248,7 +1248,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
     let host_hash = port.ui.hot_plugins.self_state_abi_hash()
     let hot = port.ui.hot_plugins.load_all(hot_dir.clone(), loaded.configs, host_hash)
     let paint_entries: Vec<port.hot_plugins.paint.PaintCmd> = []
-    let paint_ctx = port.hot_plugins.paint.TickCtx { cmds: paint_entries, info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 0u64, cursor_col: 0u64, cursor_visible: false, display_offset: 0u64, cell_width: 0.0, cell_height: 0.0, window_width: 0.0, window_height: 0.0, bg_color: 0u32, fg_color: 0u32, bg_opacity: 1.0, font_size: 0.0, active_session_id: 0u64, session_ids: [], session_titles: [], exited_sessions: [] }, hide_cursor: false, chrome_cmds: [], want_spawn: false, want_focus: -1, want_close: -1, inset_left: 0.0, inset_top: 0.0 }
+    let paint_ctx = port.hot_plugins.paint.TickCtx { cmds: paint_entries, info: port.hot_plugins.paint.FrameInfo { cols: 0u64, rows: 0u64, cursor_row: 0u64, cursor_col: 0u64, cursor_visible: false, display_offset: 0u64, cell_width: 0.0, cell_height: 0.0, window_width: 0.0, window_height: 0.0, bg_color: 0u32, fg_color: 0u32, bg_opacity: 1.0, font_size: 0.0, active_session_id: 0u64, session_ids: [], session_titles: [], exited_sessions: [], session_cwds: [] }, hide_cursor: false, chrome_cmds: [], want_spawn: false, want_focus: -1, want_close: -1, inset_left: 0.0, inset_top: 0.0 }
     let paint_box = match std.hot.try_box_new<port.hot_plugins.paint.TickCtx>(move paint_ctx) {
         .Ok(handle) => handle,
         .Err(_) => 0u64,
@@ -1523,7 +1523,7 @@ priv fn resize_grid(mut sh: ui.Window, mut s: AppState, width: f32, height: f32)
 /// system mono face) and the first effective fallback to the Nerd-fallback
 /// slot 255 (see the vendored `linux/text_linux.c` patch). Quit consults the
 /// registry's close decision.
-priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost } {
+priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, std.sys.Host, ui.WindowHost, port.term_core.sysinfo.PosixSysinfo } {
     // The registry already resolved the family (native section, then the
     // appearance hooks, then the externals, then the factory default).
     let family = state.appearance.font_family.clone()
@@ -1656,12 +1656,14 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
             // iteration and see fresh cursor/image state.
             let sess_ids: Vec<u64> = []
             let sess_titles: Vec<str> = []
+            let sess_cwds: Vec<str> = []
             let active_sid = 0u64
             {
                 let mgr = std.hot.box_take<port.term_core.session.SessionManager>(state.session)
                 active_sid = mgr.active_id()
                 sess_ids = mgr.session_ids()
                 sess_titles = mgr.session_titles()
+                sess_cwds = mgr.session_cwds()
                 std.hot.box_put<port.term_core.session.SessionManager>(state.session, move mgr)
             }
             let exited_now = move state.exited_pending
@@ -1687,6 +1689,7 @@ priv fn run_window(mut state: AppState) -> u8 needs { port.hot_plugins.loader.Dl
                     session_ids: sess_ids,
                     session_titles: sess_titles,
                     exited_sessions: exited_now,
+                    session_cwds: sess_cwds,
                 }
                 ctx.hide_cursor = false
                 ctx.cmds = []
