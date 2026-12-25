@@ -984,8 +984,7 @@ priv fn sync_title(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
 
 priv fn send_key(session: u64, core_key: port.term_core.input.Key) needs { pty.PtySys, std.os.Libc } {
     let mgr = std.hot.box_take<port.term_core.session.SessionManager>(session)
-    let mode = mgr.cursor_key_mode()
-    if port.term_core.input.encode(core_key, mode) is .Some(bytes) {
+    if mgr.encode_key(core_key) is .Some(bytes) {
         let _ = try { mgr.write(bytes)?; true } catch { _ => false }
     }
     std.hot.box_put<port.term_core.session.SessionManager>(session, move mgr)

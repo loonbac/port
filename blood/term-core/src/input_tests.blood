@@ -91,3 +91,118 @@ test "unhandled_key_sends_nothing" {
     assert port.term_core.input.encode(port.term_core.input.Key.new("CapsLock"), mode) == .None
     assert port.term_core.input.encode(port.term_core.input.Key.new("Meta"), mode) == .None
 }
+
+// ── vt-mode encoding (Kitty protocol / CSI-u) ────────────────────────────────
+
+priv fn vt_flags(bits: u8) -> vt.KittyFlags {
+    vt.KittyFlags.from_bits(bits)
+}
+
+priv fn vt_app_cursor_modes() -> vt.Modes {
+    let m = vt.Modes.default()
+    m.app_cursor = true
+    m
+}
+
+priv fn vt_enc(key: port.term_core.input.Key, modes: vt.Modes, kitty: vt.KittyFlags) -> Option<Vec<u8>> {
+    port.term_core.input.encode_with_vt(key, modes, kitty)
+}
+
+priv fn vt_plain(key: str) -> Vec<u8> {
+    let .Some(b) = vt_enc(port.term_core.input.Key.new(key), vt.Modes.default(), vt.KittyFlags.empty()) else {
+        assert false
+        return []
+    }
+    b
+}
+
+priv fn vt_kitty(key: port.term_core.input.Key, bits: u8) -> Option<Vec<u8>> {
+    vt_enc(key, vt.Modes.default(), vt_flags(bits))
+}
+
+test "vt_legacy_alt_a_matches_encode" {
+    let k = port.term_core.input.Key.new("a").with_text("a").with_alt()
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some(bytes_of("\x1ba"))
+}
+
+test "vt_kitty_alt_a_disambiguates_as_csi_u" {
+    let k = port.term_core.input.Key.new("a").with_text("a").with_alt()
+    assert vt_kitty(k, 1u8) == .Some(bytes_of("\x1b[97;3u"))
+}
+
+test "vt_kitty_ctrl_alt_a_and_legacy_escape_ctrl_code" {
+    let k = port.term_core.input.Key.new("a").with_ctrl().with_alt()
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some(bytes_of("\x1b\x01"))
+    assert vt_kitty(k, 1u8) == .Some(bytes_of("\x1b[97;7u"))
+}
+
+test "vt_kitty_ctrl_shift_k_and_legacy_control_code" {
+    let k = port.term_core.input.Key.new("k").with_ctrl().with_shift()
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some([0x0bu8])
+    assert vt_kitty(k, 1u8) == .Some(bytes_of("\x1b[107;6u"))
+}
+
+test "vt_ctrl_c_legacy_and_kitty" {
+    let k = port.term_core.input.Key.new("c").with_ctrl()
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some([0x03u8])
+    assert vt_kitty(k, 1u8) == .Some(bytes_of("\x1b[99;5u"))
+}
+
+test "vt_ctrl_space_legacy_and_kitty" {
+    let k = port.term_core.input.Key.new(" ").with_ctrl()
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some([0x00u8])
+    assert vt_kitty(k, 1u8) == .Some(bytes_of("\x1b[32;5u"))
+}
+
+test "vt_shift_tab_legacy_and_kitty" {
+    let k = port.term_core.input.Key.new("Tab").with_shift()
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some(bytes_of("\x1b[Z"))
+    assert vt_kitty(k, 1u8) == .Some(bytes_of("\x1b[9;2u"))
+}
+
+test "vt_enter_plain_and_ctrl" {
+    let k = port.term_core.input.Key.new("Enter")
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some(bytes_of("\r"))
+    assert vt_kitty(k, 1u8) == .Some(bytes_of("\r"))
+    assert vt_kitty(k.with_ctrl(), 1u8) == .Some(bytes_of("\x1b[13;5u"))
+}
+
+test "vt_backspace_plain_and_ctrl" {
+    let k = port.term_core.input.Key.new("Backspace")
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some([0x7fu8])
+    assert vt_kitty(k.with_ctrl(), 1u8) == .Some(bytes_of("\x1b[127;5u"))
+}
+
+test "vt_escape_plain_and_kitty" {
+    let k = port.term_core.input.Key.new("Escape")
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some([0x1bu8])
+    assert vt_kitty(k, 1u8) == .Some(bytes_of("\x1b[27u"))
+}
+
+test "vt_up_normal_and_application_mode" {
+    let k = port.term_core.input.Key.new("Up")
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some(bytes_of("\x1b[A"))
+    assert vt_enc(k, vt_app_cursor_modes(), vt.KittyFlags.empty()) == .Some(bytes_of("\x1bOA"))
+    assert vt_enc(k, vt.Modes.default(), vt_flags(1u8)) == .Some(bytes_of("\x1b[A"))
+    assert vt_enc(k, vt_app_cursor_modes(), vt_flags(1u8)) == .Some(bytes_of("\x1bOA"))
+}
+
+test "vt_f1_legacy_and_kitty" {
+    let k = port.term_core.input.Key.new("F1")
+    assert vt_enc(k, vt.Modes.default(), vt.KittyFlags.empty()) == .Some(bytes_of("\x1bOP"))
+    assert vt_kitty(k, 1u8) == .Some(bytes_of("\x1b[P"))
+}
+
+test "vt_plain_and_shifted_text" {
+    assert vt_plain("b") == bytes_of("b")
+    // Shifted text keys stay legacy text even with Kitty disambiguate on.
+    let upper = port.term_core.input.Key.new("A").with_text("A").with_shift()
+    assert vt_enc(upper, vt.Modes.default(), vt.KittyFlags.empty()) == .Some(bytes_of("A"))
+    assert vt_kitty(upper, 1u8) == .Some(bytes_of("A"))
+}
+
+test "vt_unhandled_keys_encode_to_none" {
+    assert vt_enc(port.term_core.input.Key.new("CapsLock"), vt.Modes.default(), vt.KittyFlags.empty()) == .None
+    assert vt_enc(port.term_core.input.Key.new("Meta"), vt.Modes.default(), vt.KittyFlags.empty()) == .None
+    assert vt_enc(port.term_core.input.Key.new(""), vt.Modes.default(), vt.KittyFlags.empty()) == .None
+}

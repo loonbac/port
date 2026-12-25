@@ -976,6 +976,13 @@ pub fn Session.cursor_key_mode(s: Session) -> port.term_core.input.KeyMode {
     }
 }
 
+/// Encode a key for this terminal's live state (DECCKM, `modifyOtherKeys`,
+/// and the Kitty keyboard protocol flags pushed by the program). Returns the
+/// bytes to write to the PTY, or `.None` when the key is unhandled.
+pub fn Session.encode_key(s: Session, key: port.term_core.input.Key) -> Option<Vec<u8>> {
+    port.term_core.input.encode_with_vt(key, s.term.modes(), s.term.kitty_flags())
+}
+
 /// Default style for the UI.
 pub fn Session.default_style(s: Session) -> port.term_core.frame.Style {
     port.term_core.frame.Style.plain()
@@ -1248,6 +1255,17 @@ pub fn SessionManager.cursor_key_mode(m: SessionManager) -> port.term_core.input
         }
     }
     port.term_core.input.KEY_MODE_NORMAL
+}
+
+/// Encode a key for the active session's terminal state (Kitty protocol
+/// flags included); `.None` when no session is live or the key is unhandled.
+pub fn SessionManager.encode_key(m: SessionManager, key: port.term_core.input.Key) -> Option<Vec<u8>> {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.encode_key(key)
+        }
+    }
+    .None
 }
 
 pub fn SessionManager.default_style(m: SessionManager) -> port.term_core.frame.Style {
