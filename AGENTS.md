@@ -1,136 +1,107 @@
 # PORT — instrucciones del repositorio
 
 Este archivo contiene solo conocimiento de este repositorio. La primera parte es lo
-específico de PORT; la segunda es la plantilla de modularidad de
+específico de PORT (fuera de los marcadores de `agents-template`, para que la
+propagación de la plantilla la preserve); la segunda es la plantilla de modularidad de
 `~/manifesto-modularidad.md` con la sección 0 rellenada para este repo (al cambiar el
-canon, se recopia y se vuelven a rellenar esos datos). Las reglas de máquina (entrega
-tras commit, ramas y worktrees, no cerrar ventanas de PORT) están en
-`~/.pi/agent/AGENTS.md`.
+canon, se recopia y se vuelven a rellenar esos datos). Las reglas de máquina están en
+el `AGENTS.md` global y no se repiten aquí.
 
 ## PORT es el daily driver del usuario
 
 - La terminal que el usuario está usando **no** es el binario del repo: normalmente corre
-  la versión instalada por NixOS (`/run/current-system/sw/bin/port`), que puede ser de
-  semanas antes que `HEAD`. Un cambio commiteado no está a la vista hasta que se compila
-  y se instala o se ejecuta el binario del repo.
-- Nunca afirmar "esto ya se ve distinto" ni "no se puede ver el resultado" por lo que
-  muestre la terminal activa: comprobar qué binario corre (`readlink -f $(which port)`,
-  `ls -la target/release/port`) antes de atribuir un comportamiento al código actual.
-- Esta máquina **tiene display**: sesión Wayland (`WAYLAND_DISPLAY=wayland-1`) con XWayland
-  (`DISPLAY=:0`). El resultado visual de PORT —texto, colores, sixel, kitty graphics— sí se
-  puede verificar; comprobar `$WAYLAND_DISPLAY` y `$DISPLAY` antes de declarar imposible
-  una comprobación de píxel.
+  la versión instalada por NixOS (`/run/current-system/sw/bin/port` o el store de
+  `port-blood`), que puede ser de semanas antes que `HEAD`. Un cambio commiteado no está
+  a la vista hasta que se compila y se instala o se ejecuta el binario del repo.
+- Nunca afirmar «esto ya se ve distinto» ni «no se puede ver el resultado» por lo que
+  muestre la terminal activa: comprobar qué binario corre (`readlink -f "$(command -v port)"`
+  y, por cada proceso, `readlink -f /proc/<pid>/exe` junto con `ps -o lstart=`) antes de
+  atribuir un comportamiento al código actual.
+- Comprobar `$WAYLAND_DISPLAY` y `$DISPLAY` antes de declarar imposible una verificación
+  de píxel: en una máquina con sesión gráfica el resultado visual sí se puede medir; en
+  una VPS headless el probe gráfico va al host con pantalla (regla global de `dev-pool`).
 
-## Verificar visualmente PORT: el procedimiento que funciona
+## Verificar visualmente PORT (Blood)
 
-Reglas aprendidas a golpes; cada una corrige un error real cometido en una sesión.
-
-1. **El binario que el usuario ve no es el del repo.** Antes de medir nada:
-   `readlink -f "$(command -v port)"` y, por cada proceso, `readlink -f /proc/<pid>/exe`
-   junto con `ps -o lstart=`. Si apunta al store de NixOS, el usuario está viendo el
-   paquete instalado y ningún cambio en `~/Proyectos/port` aparecerá hasta
-   `scripts/bump-port-plugins.sh` + `sudo nixos-rebuild switch --update-input port`.
-   Si dice «reinicié y sigue igual», lo primero es identificar **qué** binario
-   reinició, no volver a tocar el código.
-2. **Compila dentro del devShell**: `cd ~/Proyectos/port && nix develop --command
-   cargo build --release -p port`. Fuera del devShell el enlazado falla con
-   `cannot find -lxcb / -lxkbcommon / -lxkbcommon-x11`.
-3. **Config aparte, nunca la del usuario**: `PORT_CONFIG=/tmp/<algo>/config.md`, con su
-   propia sección `herdr` y al menos dos espacios (`spaces = a:master,b:main`) para que
-   la barra lateral aparezca.
-4. **Captura por id de ventana, no por foco**: lista con `niri msg --json windows`,
-   elige la entrada cuyo `pid` sea el de tu instancia y usa
-   `niri msg action screenshot-window --id <id>`. La captura por foco toma la ventana
-   del usuario y toda la medición termina midiendo otra aplicación.
-5. **Comprueba el tamaño del PNG antes de muestrear** (`magick identify`) y calcula las
-   coordenadas desde `w`/`h`: panel en `100,h/2`, rejilla en `w-200,h/2`, barra
-   superior en `w/2,12`. Fuera de rango, ImageMagick devuelve `(0,0,0,0)` y parece
+1. **El binario que el usuario ve no es el del repo.** Identificar el ejecutable como
+   arriba; si apunta al store de NixOS, ningún cambio en `~/Proyectos/port` aparecerá
+   ahí hasta reconstruir e instalar el paquete.
+2. **Compila el binario Blood:** `scripts/build-blood.sh [salida]` (por defecto
+   `dist/port-blood`; toolchain Blood 0.0.22 en `$HOME/.local/blood/blood` o `$BLOOD`,
+   clang/lld vía `nix shell`) o `nix build .#port-blood` (`result/bin/port`). El entorno
+   de runtime (LD_LIBRARY_PATH con libs vendorizadas y de nix, ICD de Vulkan, display)
+   está documentado en la cabecera de `scripts/build-blood.sh`.
+3. **Config aparte, nunca la del usuario:** verificar primero cómo resuelve la config la
+   capa Blood correspondiente y usar HOME/config temporal propia. No asumir `PORT_CONFIG`:
+   era de la versión Rust y ya no aparece en `blood/app`, `blood/ui` ni `blood/term-core`.
+4. **Captura por id de ventana, no por foco:** listar con `niri msg -j windows`, elegir la
+   entrada cuyo `pid` sea el de tu instancia y usar
+   `niri msg action screenshot-window --id <id>` (sin `focus-window` ni cambiar de
+   workspace).
+5. **Comprobar el tamaño del PNG antes de muestrear** (`magick identify`) y calcular las
+   coordenadas desde `w`/`h`; fuera de rango, ImageMagick devuelve `(0,0,0,0)` y parece
    «transparente»: es un falso positivo silencioso.
-6. **El banco headless no sirve para alfa.** Con `WLR_RENDERER=pixman` la ventana de
-   PORT se compone opaca: un píxel que nadie pintó sale con el color del tema y las
-   capturas antes/después salen idénticas. Sirve para geometría, no para
-   transparencia. Para saber si el compositor compone alfa, `foot
-   --override=colors.alpha=0.5` y comprobar que el fondo se mezcla.
-7. **Cierra sólo tu instancia**: `readlink -f /proc/<pid>/exe` debe coincidir con el
-   binario lanzado. Nunca tocar la ventana donde corre la sesión del agente.
-8. **Una prueba unitaria del color no prueba que el elemento tenga área.** Un
-   envoltorio con `bg()` y ancho 0 pinta cero columnas y la prueba pasa igual: es el
-   defecto que se coló en `port` PR #11. Cuando un `bg()` no aparece, pon un color
-   imposible (`gpui::red()`) y vuelve a capturar: distingue «no pinta» de «pinta mal».
-9. **Declara qué queda sin probar.** Si el arreglo no se midió en el compositor real,
-   dilo en el PR y al usuario; no lo llames verificado por pruebas que no tocan píxeles.
+6. **Sin display o sin ICD de Vulkan el binario no abre ventana real** (error de entorno,
+   no del código). No perseguir ese fallo en local: repetir el probe en el host gráfico.
+7. **Cerrar sólo tu instancia:** `readlink -f /proc/<pid>/exe` debe coincidir con el
+   binario lanzado. Nunca tocar la ventana donde corre la sesión del agente ni matar
+   ventanas existentes del usuario.
+8. **Una prueba unitaria no prueba que el elemento tenga área:** un fondo con ancho 0
+   pinta cero columnas y la prueba pasa igual. Si un elemento no aparece, poner un color
+   imposible temporal y recapturar: distingue «no pinta» de «pinta mal».
+9. **Declarar qué queda sin probar** visualmente; no llamar verificado lo que no se midió
+   en el compositor real.
 
----
-
+<!-- agents-template:begin id="intro" -->
 # Arquitectura modular para edición localizada
 
 Objetivo único: encontrar el archivo exacto, cambiar solo eso y **no romper otra funcionalidad**.
 Este archivo contiene solo las convenciones propias de estos proyectos. Las reglas de git,
 revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí.
 
-## 0. Mapa de este repositorio
+<!-- agents-template:end id="intro" -->
+## 0. Mapa de este repositorio (rellenar por repo)
 
-- **Stack:** Rust 2021, workspace Cargo de 4 crates. La UI es GPUI `=0.2.2`
-  (fijado exacto en el `Cargo.toml` raíz: es pre-1.0 y cambia entre versiones);
-  `port-term-core` usa `alacritty_terminal` y `portable-pty` y no depende de
-  ninguna interfaz gráfica. Empaquetado y entorno con Nix (`flake.nix`):
-  fuera del devShell el enlazado falla con
-  `cannot find -lxcb / -lxkbcommon / -lxkbcommon-x11`.
-- **Comandos:** desde la raíz del repo, y los de cargo dentro del devShell
-  (`nix develop --command ...`):
-  - Prueba de un archivo: `nix develop --command cargo test -p port-term-core <nombre_del_test> --locked`
-    (sustituir el crate; las pruebas de integración viven en `crates/<crate>/tests/`)
-  - Pruebas completas: `nix develop --command cargo test --workspace --locked`
-  - Lint / tipos: `nix develop --command cargo fmt --all -- --check` y
-    `nix develop --command cargo clippy --workspace --all-targets --locked -- -D warnings`
-  - Build: `nix develop --command cargo build --release -p port`
-    (binario en `target/release/port`); también `nix build .#port`
-- **Checks:** `rustfmt` y `clippy -D warnings`, en `ci/checks` corridos por `ci/ci-local` (sin job `lint` en `ci.yml`); sin `clippy.toml` ni `rustfmt.toml` propios en
-  la raíz: valen los valores por defecto. Toda acción de CI va fijada a un SHA
-  completo y solo se usan `actions/*`: leer la cabecera de ese workflow antes
-  de tocarlo.
-- **CI local:** `ci/ci-local` (sección 9): `ci/checks` corre en nixos-laptop
-  —fmt, clippy `-D warnings`, tests y build release, dentro de
-  `nix develop`— y firma la atestación del árbol exacto; el hook `pre-push`
-  no deja publicar una rama sin atestación válida de su árbol; si el laptop no
-  responde, cae solo a esta PC (`host local:<hostname>` en la atestación) y
-  ahí los checks corren en un sandbox bubblewrap sin home ni clave
-  (aislamiento de firma, R1-003; adentro no hay fish en PATH y su test
-  de prompt de tema interactivo se salta por diseño en ambos caminos —solo
-  corre en corridas manuales sin sandbox, con el tema del operador—).
-  Las corridas reusan el `target/` de la copia de checks, así que tras la
-  primera salen en minutos. CI remoto no re-corre esos checks: el job
-  `attestation` verifica la firma en segundos y es check requerido. La
-  única puerta remota que además compila es `linux-nix` (build hermético
-  con Cachix). En `push` (nunca en PRs) `macos`, `windows` y el job de
-  tests del `release` repiten tests/build como señal multiplataforma y de
-  empaquetado: la puerta de un PR sigue siendo la atestación de
-  `ci/checks`. `macos` y `windows` no corren en PRs (solo `push` a master
-  y dispatch manual) porque no pueden correr acá; `cache.yml`,
-  `packages.yml` y `release.yml` quedan como empaquetado/publicación,
-  nunca como puerta de PR.
-- **Módulos:**
+- **Stack:** Blood 0.0.22 (toolchain fijado en `flake.nix` y en `blood/package.lock`,
+  `refs/tags/v0.0.22`) sobre el workspace `blood/`; ventana con `pkg/ui` vendoreada
+  (shell Linux Wayland/X11 + wgpu vendorizado); empaquetado Nix en `flake.nix`
+  (`packages.<system>.port-blood`, versión PORT 0.1.13). La versión Rust anterior quedó
+  preservada en la rama `rust`; no mezclar ambos stacks.
+- **Comandos:** desde la raíz del repo; los de `blood` dentro de `blood/` y con la
+  toolchain 0.0.22 disponible (`blood` en PATH, `$HOME/.local/blood/blood` o `$BLOOD`):
+  - Prueba de un archivo: `blood test` desde `blood/` (las pruebas viven al lado de la
+    fuente como `*_tests.blood`; el filtro por nombre no está documentado, no asumirlo)
+  - Pruebas completas: `blood test` desde `blood/`
+  - Lint / tipos: `blood check` desde `blood/` (no hay linter separado en la era Blood)
+  - Build: `scripts/build-blood.sh [salida]` (defecto `dist/port-blood`, entry
+    `port.ui.main.main`) o `nix build .#port-blood` (binario en `result/bin/port`)
+- **Checks:** `blood pkg lock`, `blood pkg fetch`, `blood check` y `blood test` sobre el
+  workspace `blood/`; puerta actual: el workflow remoto
+  `.github/workflows/ci-blood.yml` (ubuntu-24.04, instala Blood 0.0.22 verificado por
+  sha256, corre esos checks y compila el binario de humo con `--version`).
+- **CI local:** sin `ci/ci-local` todavía en la era Blood (ver sección 9 para adoptarlo);
+  no quedan `ci/checks` ni atestación firmada de la etapa Rust.
+- **Módulos:** (miembros declarados en `blood/workspace.blood`)
 
   | Ruta | Responsabilidad | API pública |
   | :--- | :--- | :--- |
-  | `crates/term-core/` (`port-term-core`) | La terminal sin UI: sesión y PTY, frame y gráficos (sixel/kitty), input, overlay y estado del programa | `src/lib.rs` |
-  | `crates/plugin-api/` (`port-plugin-api`) | Contrato de los plugins in-process: capacidades, registro, hooks, configuración y servicios del host | `src/lib.rs` |
-  | `crates/plugin-sdk/` (`port-plugin-sdk`) | SDK ligero (solo `serde`) para plugins externos, que son procesos aparte; comparte `protocol` con el núcleo | `src/lib.rs` (`protocol`, `runtime`) |
-  | `crates/port-app/` (paquete `port`) | La aplicación GPUI: arranque y composición en `main.rs`, vista, menú, agentes y métricas | binario `port` (`src/main.rs`) |
+  | `blood/app/` | Lógica de aplicación: CLI, detección de agentes, métricas y estado de menú | `port.app.*` (`package.blood`) |
+  | `blood/term-core/` | Terminal sin UI: sesión y PTY, frame, gráficos sixel/kitty, input y overlay | `port.term_core.*` (`package.blood`) |
+  | `blood/plugin-api/` | Contrato in-process: registro, hooks, servicios del host e instalación | `port.plugin_api.*` (`package.blood`) |
+  | `blood/plugin-sdk/` | SDK y protocolo para plugins externos (procesos aparte) | `port.plugin_sdk.*` (`package.blood`) |
+  | `blood/ui/` | Ventana `pkg/ui`: composición, vista de terminal e input | `port.ui.main.main` (entry de build) |
+  | `blood/hot-plugins/` | Carga de plugins hot (dylibs `--export-rt`/`std.hot`) | `port.hot_plugins.*` (`package.blood`) |
+  | `blood/vendor/pty/`, `blood/vendor/ui/pkg/**` | Paquetes upstream vendoreados desde anomalyco/blood v0.0.22, con parches locales documentados en `odd/tasks/blood-rewrite.md` | Los `package.blood` de cada paquete vendoreado |
 
-- **No editar a mano:**
-  - `Cargo.lock`: se regenera con cargo; `--locked` en CI detecta desajustes.
-  - Los `[patch]` a `../port-plugins/...` del `Cargo.toml` raíz: desarrollo
-    local, no commitear; `scripts/disable-local-patch.sh` los retira en CI y
-    en el empaquetado.
-  - Los `cargoHash`/`outputHashes` de `flake.nix`: se copian del valor que
-    reporta el build al mover la revisión fijada de un plugin git; no se
-    inventan.
-  - `examples/external-plugin/`: excluido del workspace, con su propio
-    `Cargo.lock`.
+- **No editar a mano:** `blood/package.lock` (se regenera con `blood pkg lock` desde
+  `blood/`); `blood/vendor/**` salvo el parche puntual y documentado al re-vendorizar una
+  versión nueva (manifiestos sin `batches:`, headers/libs Linux vendorizados y el parche
+  de `text_linux.c` están registrados en `odd/tasks/blood-rewrite.md`); el propio log
+  `odd/tasks/blood-rewrite.md` (se añaden entradas, no se reescribe la historia).
 
 Si el mapa está incompleto o es incorrecto, corregirlo en el mismo cambio que lo descubre.
 
+<!-- agents-template:begin id="rules" -->
 ## 1. Dónde está cada cosa
 
 - Un módulo por capacidad del producto: `src/modules/<modulo>/`. Arranque, rutas y registro
@@ -262,7 +233,9 @@ en `if` por todo el repo. Es la fuente más común de «arreglé una cosa y romp
 1. `git diff --stat` contra la lista del paso 2.1. Cada archivo extra se justifica o se revierte.
    En el diff, ninguna bandera, opcional-como-fase o chequeo de archivo nuevo sin justificar
    (sección 1, «Estados explícitos»).
-2. Ejecutar con `ci/ci-local` (sección 9); si el repo todavía no lo tiene, en esta PC:
+2. Ejecutar con `ci/ci-local` (sección 9); si el repo todavía no lo tiene, correr en el host
+   elegible del pool (`nixos-pc` libre → `nixos-laptop` → fallback acotado; desde la VPS con
+   `dev-pool build -- <cmd>`):
    - las pruebas de los archivos tocados;
    - las pruebas de los consumidores encontrados en el paso 2.2;
    - lint y tipos del repo completo (los tipos detectan consumidores rotos).
@@ -332,18 +305,21 @@ Reglas de aplicación:
   sirven.
 - Si una regla de la sección 8 pasa a estar cubierta por un check, se borra de la sección 8.
 
+<!-- agents-template:end id="rules" -->
 ## 8. Reglas aprendidas (paso 4 del árbol)
 
 Una línea por regla: `- <regla> — <incidente que la originó>`.
 
 <!-- vacío hasta que una corrección no pueda resolverse con los pasos 1–3 -->
 
+<!-- agents-template:begin id="ci-local" -->
 ## 9. CI local con atestación firmada
 
-**Las comprobaciones corren antes del commit y antes del PR, en nixos-laptop o en esta PC.
-CI no las vuelve a ejecutar: solo verifica, en segundos, una atestación firmada de que
-corrieron y pasaron sobre ese árbol exacto.** Nunca mandar trabajo a un runner remoto que
-tarda decenas de minutos para «ver si pasa»: es lento y casi imposible de depurar.
+**Las comprobaciones corren antes del commit y antes del PR, en el pool de runners (`nixos-pc`,
+`nixos-laptop` o fallback local acotado). CI no las vuelve a ejecutar: solo verifica, en
+segundos, una atestación firmada de que corrieron y pasaron sobre ese árbol exacto.** Nunca
+mandar trabajo a un runner remoto que tarda decenas de minutos para «ver si pasa»: es lento y
+casi imposible de depurar.
 
 **Montar o cambiar CI, o cuando el proyecto pasa a ser serio** (usuarios reales, despliegue, datos
 o dinero ajenos, varias personas o agentes): cargar antes la skill `ci-rapido`
@@ -353,12 +329,18 @@ más lento, un PR por mejora con números de antes y después.
 
 ### Dónde corren
 
-1. **nixos-laptop**, por Tailscale: `loonbac@100.81.168.104` (sin contraseña). Es el valor
-   por defecto de `ci/ci-local`; otro host con `CI_LOCAL_HOST`.
-2. **Si no funciona** (no conecta o no puede preparar el árbol), `ci/ci-local` cae solo a
-   esta PC y lo deja escrito en la atestación (`host local:<nombre>`). Decirlo en el reporte.
-- **Sudo en el laptop:** nunca `sudo -S` ni contraseñas en comandos. Si un check necesita
-  sudo allí, detenerse y pedírselo al usuario.
+1. **`nixos-pc`** (`loonbac@100.73.247.39` por Tailscale), prioridad #1 si `host-health` lo
+   reporta elegible (online, sin juego activo, RAM ≥ 2 GiB, disco ≥ 15 GB). Si se ejecuta
+   desde el propio `nixos-pc`, corre en local sin SSH.
+2. **`nixos-laptop`** (`loonbac@100.81.168.104` por Tailscale), prioridad #2 cuando `nixos-pc`
+   está ocupado (`gaming: true`) u offline y el laptop es elegible según `host-health`.
+3. **Fallback local:** si ninguno está disponible o elegible, `ci/ci-local` cae a la máquina
+   actual (`host local:<nombre>`, pasando por `vps-safe-build` si existe en la VPS) y lo deja
+   escrito en la atestación. Decirlo en el reporte.
+- Se puede forzar un host concreto con `CI_LOCAL_HOST=<user@ip>` o forzar ejecución local con
+  `--local`.
+- **Sudo en hosts remotos:** nunca `sudo -S` ni contraseñas en comandos. Si un check necesita
+  sudo en otro host, detenerse y pedírselo al usuario.
 
 ### Flujo, en este orden
 
@@ -396,3 +378,5 @@ más lento, un PR por mejora con números de antes y después.
 4. `git config core.hooksPath ci/hooks` (revisar antes si el repo ya usa otros hooks).
 5. Correr el flujo completo una vez, con evidencia. Después, quitar de los workflows viejos
    los jobs que ya están en `ci/checks` y marcar `attestation` como check requerido.
+
+<!-- agents-template:end id="ci-local" -->
