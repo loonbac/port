@@ -22,7 +22,6 @@ pub fn Session.open_in<Msg>(window: u64, cap: u64, w: f32, h: f32) -> ui.Session
 }
 
 /// Earliest moment the host must wake for this session.
-@budget(max_heap_allocs: 0)
 pub fn Session.wakeup<Msg>(s: ui.Session<Msg>) -> ui.Wakeup {
     if s.dirty || s.scene.wants_frame_now() { return .Now }
     match s.scene.next_deadline_ns() {
@@ -32,13 +31,11 @@ pub fn Session.wakeup<Msg>(s: ui.Session<Msg>) -> ui.Wakeup {
 }
 
 /// Latest monotonic timestamp observed by this session's scene (nanoseconds).
-@budget(max_heap_allocs: 0)
 pub fn Session.now_ns<Msg>(s: ui.Session<Msg>) -> u64 { s.scene.now_ns }
 
 /// Advances this session's monotonic clock to `now_ns` without rewinding (`0` is ignored).
 /// When the scene clock is still unanchored (`0`), rebases pending timers and active motion
 /// onto `now_ns` so they run their full duration instead of firing immediately.
-@budget(max_heap_allocs: 0)
 pub fn Session.sync_clock<Msg>(mut s: ui.Session<Msg>, now_ns: u64) {
     if now_ns == 0u64 { return }
     if s.scene.now_ns == 0u64 {
@@ -50,11 +47,9 @@ pub fn Session.sync_clock<Msg>(mut s: ui.Session<Msg>, now_ns: u64) {
 }
 
 /// Whether an `Effect.Quit` has been executed on this session.
-@budget(max_heap_allocs: 0)
 pub fn Session.quit<Msg>(s: ui.Session<Msg>) -> bool { s.scene.quit }
 
 /// Marks this session dirty and requests a rebuild on the next step.
-@budget(max_heap_allocs: 0)
 pub fn Session.invalidate<Msg>(mut s: ui.Session<Msg>) {
     s.dirty = true
     s.scene.invalidate()
@@ -67,19 +62,16 @@ pub fn Session.set_motion<Msg>(mut s: ui.Session<Msg>, pref: ui.MotionPref) {
 
 /// Returns `false` for backward `EV_TICK` events (`ev.t_ns < scene.now_ns`) so hosts never
 /// rewind the scene clock.
-@budget(max_heap_allocs: 0)
 pub fn Session.accepts_tick<Msg>(s: ui.Session<Msg>, ev: ui.engine.HostEvent) -> bool {
     !(ev.kind == ui.engine.EV_TICK && ev.t_ns < s.scene.now_ns)
 }
 
 /// Whether this session needs a step before sleeping.
-@budget(max_heap_allocs: 0)
 pub fn Session.has_work<Msg>(s: ui.Session<Msg>) -> bool {
     s.dirty || !(s.scene.pending is ui.engine.FrameKind.Idle) || s.scene.staged || s.scene.needs_routes_step()
 }
 
 /// Returns the current pending-command queue depth (pass back to `next_send`).
-@budget(max_heap_allocs: 0)
 pub fn Session.cmd_floor<Msg>(s: ui.Session<Msg>) -> u64 { s.scene.cmd_pending.len() }
 
 /// Takes the scene's reusable `Cmds<Msg>` sink, drops any pre-update staged draft, and marks

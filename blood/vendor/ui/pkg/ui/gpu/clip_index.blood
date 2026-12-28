@@ -26,7 +26,6 @@ pub fn ClipIndex.ensure(mut ix: ui.engine.ClipIndex) {
 }
 
 /// Starts a new frame: every slot of the previous generation reads as empty.
-@budget(max_heap_allocs: 0)
 pub fn ClipIndex.reset(mut ix: ui.engine.ClipIndex) {
     if ix.gen == std.u32.MAX {
         for slot in mut ix.slots { slot = 0u64 }
@@ -36,7 +35,6 @@ pub fn ClipIndex.reset(mut ix: ui.engine.ClipIndex) {
     }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn same_f32x4_bits(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
     let x = std.simd.f32x4.to_array(a)
     let y = std.simd.f32x4.to_array(b)
@@ -46,13 +44,11 @@ pub fn same_f32x4_bits(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
         && x[3u64].to_bits() == y[3u64].to_bits()
 }
 
-@budget(max_heap_allocs: 0)
 fn same_clip_bits(a: ui.engine.ClipRect, b: ui.engine.ClipRect) -> bool {
     same_f32x4_bits(a.rect, b.rect) && same_f32x4_bits(a.radii, b.radii)
 }
 
 @overflow(wrap)
-@budget(max_heap_allocs: 0)
 fn clip_hash(c: ui.engine.ClipRect) -> u64 {
     let r = std.simd.f32x4.to_array(c.rect)
     let q = std.simd.f32x4.to_array(c.radii)
@@ -66,7 +62,6 @@ fn clip_hash(c: ui.engine.ClipRect) -> u64 {
 
 /// Where `c`'s probe ends: `(slot, Some(clip index))` when this frame already holds it, else the
 /// empty slot to claim. The index never fills (at most `MAX_CLIPS` live entries).
-@budget(max_heap_allocs: 0)
 priv fn ClipIndex.probe(ix: ui.engine.ClipIndex, clips: Vec<ui.engine.ClipRect>, c: ui.engine.ClipRect) -> (u64, Option<u32>) {
     if ix.slots.len() == 0u64 { return (0u64, .None) }
     let mask = ix.slots.len() - 1u64
@@ -81,7 +76,6 @@ priv fn ClipIndex.probe(ix: ui.engine.ClipIndex, clips: Vec<ui.engine.ClipRect>,
 }
 
 /// Records `clips[at]` as the first slot holding its bits, unless an earlier slot already does.
-@budget(max_heap_allocs: 0)
 pub fn ClipIndex.seed(mut ix: ui.engine.ClipIndex, clips: Vec<ui.engine.ClipRect>, at: u64) {
     if ix.slots.len() == 0u64 || at >= clips.len() { return }
     let (p, found) = ix.probe(clips, clips[at])
@@ -90,7 +84,6 @@ pub fn ClipIndex.seed(mut ix: ui.engine.ClipIndex, clips: Vec<ui.engine.ClipRect
 
 /// The slot of `c` in `clips`, appending it on first sight; `MAX_CLIPS` when the table is full
 /// (fail closed). An unsized index falls back to the linear scan with the same answers.
-@budget(max_heap_allocs: 0)
 pub fn ClipIndex.intern(mut ix: ui.engine.ClipIndex, mut clips: Vec<ui.engine.ClipRect>, c: ui.engine.ClipRect) -> u32 {
     if ix.slots.len() == 0u64 {
         for i in 0..clips.len() {

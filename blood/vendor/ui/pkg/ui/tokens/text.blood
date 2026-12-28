@@ -47,6 +47,34 @@ priv fn is_fitzpatrick(c: u32) -> bool {
     c >= 0x1F3FBu32 && c <= 0x1F3FFu32
 }
 
+/// Whether `codepoint` is a control, line/paragraph separator, bidirectional formatter, or
+/// invisible format scalar that should be filtered from untrusted single-line labels and URL
+/// previews.
+///
+/// Returns `true` for `ZWNJ`/`ZWJ` (`U+200C`/`U+200D`) and `LS`/`PS` (`U+2028`/`U+2029`), so do
+/// not use it for general prose or emoji rendering. Does not reject UTF-16 surrogates
+/// (`0xD800..=0xDFFF`) or values above `0x10_FFFF`; callers validating raw integers must check
+/// scalar-value bounds separately.
+@inline
+pub fn is_hidden_or_control(codepoint: u32) -> bool {
+    codepoint <= 0x1F
+        || codepoint == 0x7F
+        || (codepoint >= 0x80 && codepoint <= 0x9F)
+        || codepoint == 0x00AD
+        || codepoint == 0x061C
+        || codepoint == 0x180E
+        || (codepoint >= 0x200B && codepoint <= 0x200F)
+        || codepoint == 0x2028
+        || codepoint == 0x2029
+        || (codepoint >= 0x202A && codepoint <= 0x202E)
+        || (codepoint >= 0x2060 && codepoint <= 0x2064)
+        || bidi_is_isolate_formatter(codepoint)
+        || (codepoint >= 0x206A && codepoint <= 0x206F)
+        || codepoint == 0xFEFF
+        || (codepoint >= 0xFFF9 && codepoint <= 0xFFFB)
+        || (codepoint >= 0xE0000 && codepoint <= 0xE007F)
+}
+
 /// Standalone code-point width for terminal layout, preserving Hangul conjoining jamo fillers
 /// (`U+115F` and `U+1160`) as width 2/1 and lone regional indicators (`U+1F1E6..=U+1F1FF`)
 /// as width 1 per OpenTUI's width map.

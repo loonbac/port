@@ -142,6 +142,7 @@ struct UiGpu {
     bool                surface_ok;
     bool                surface_configured;
     bool                headless;
+    bool                theme_light;
     uint32_t            width_pt, height_pt;
     uint32_t            px_w, px_h;
     float               scale;
@@ -864,6 +865,11 @@ void ui_gpu_enable_transparency(UiGpu *g) {
     }
 }
 
+void ui_gpu_set_theme(UiGpu *g, bool light) {
+    if (!g) return;
+    g->theme_light = light;
+}
+
 uint32_t ui_gpu_max_dim(const UiGpu *g) {
     return g ? g->max_dim : UI_MAX_IMAGE_DIM;
 }
@@ -1465,7 +1471,9 @@ uint64_t ui_gpu_render_scene(
     ca.loadOp = WGPULoadOp_Clear;
     ca.storeOp = WGPUStoreOp_Store;
     ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
-        : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
+        : g->theme_light
+            ? (WGPUColor){ srgb_to_lin(236), srgb_to_lin(236), srgb_to_lin(236), 1.0 }
+            : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &ca;
@@ -1988,6 +1996,8 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
 }
 
 void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
+
+void ui_gpu_set_theme(UiGpu *g, bool light) { (void)g; (void)light; }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)g; (void)width_pt; (void)height_pt; (void)scale;

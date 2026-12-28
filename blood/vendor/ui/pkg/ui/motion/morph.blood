@@ -56,9 +56,10 @@ fn inherited(t: Tracks, e: Ephemera, d: Decl, row: u64, now: u64) -> [f32; 4] {
         let i = parent.to_u64()
         let x = t.at(d.id[i], .X, now)
         let y = t.at(d.id[i], .Y, now)
-        offset[0] += x.x
+        let dir = d.style_of(i).direction
+        offset[0] += dir.horizontal(x.x)
         offset[1] += y.x
-        offset[2] += x.v
+        offset[2] += dir.horizontal(x.v)
         offset[3] += y.v
         if d.kind[i] is .Scroll {
             let scroll = e.scroll_at(d.id[i], now)
@@ -80,7 +81,7 @@ fn sample_owner(t: Tracks, eph: Ephemera, d: Decl, drawn: Shown, i: u64, window:
     let y = t.at(id, .Y, now)
     let before = inherited(t, eph, d, i, last)
     let parent = inherited(t, eph, d, i, now)
-    let dx = x.x - t.at(id, .X, last).x + (parent[0] - before[0])
+    let dx = d.style_of(i).direction.horizontal(x.x - t.at(id, .X, last).x) + (parent[0] - before[0])
     let dy = y.x - t.at(id, .Y, last).x + (parent[1] - before[1])
     let width = t.value(id, .Width, r.w, now)
     let height = t.value(id, .Height, r.h, now)
@@ -100,7 +101,7 @@ fn sample_owner(t: Tracks, eph: Ephemera, d: Decl, drawn: Shown, i: u64, window:
     ui.handoff.MorphSnapshot {
         key, sampled_ns: now
         bounds: [r.x + dx, r.y + dy, w, h]
-        bounds_velocity: [x.v + parent[2], y.v + parent[3], width.v + dw.v, height.v + dh.v]
+        bounds_velocity: [style.direction.horizontal(x.v) + parent[2], y.v + parent[3], width.v + dw.v, height.v + dh.v]
         style: style_target(style), style_velocity: velocity
     }
 }
@@ -201,7 +202,7 @@ fn Tracks.resume_row(mut t: Tracks, d: Decl, eph: Ephemera, i: u64,
     let parent = inherited(t, eph, d, i, now)
     let style = d.style_of(i)
     let transition = style.transition
-    t.toward(id, .X, s.bounds[0] - (r.x + dx), s.bounds_velocity[0] - parent[2], 0.0, now, transition)
+    t.toward(id, .X, style.direction.horizontal(s.bounds[0] - (r.x + dx)), style.direction.horizontal(s.bounds_velocity[0] - parent[2]), 0.0, now, transition)
     t.toward(id, .Y, s.bounds[1] - (r.y + dy), s.bounds_velocity[1] - parent[3], 0.0, now, transition)
     // Fixed lengths were already sampled before placement. Intrinsic boxes
     // retain their layout constraints and interpolate their visual extent.

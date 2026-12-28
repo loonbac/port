@@ -132,8 +132,6 @@ float shadow_rounded_box(vec2 p, vec2 half_size, float r, float sigma, bool shar
     return clamp(mix(base, arc, corner_w), 0.0, 1.0);
 }
 
-// Color attachment is always an sRGB format (native or via VK_KHR_swapchain_mutable_format),
-// so outputs stay in linear premultiplied space for hardware sRGB encoding and blending.
 vec4 finalize_color(vec4 premul, float cov) {
     return vec4(max(premul.rgb, vec3(0.0)), clamp(premul.a, 0.0, 1.0)) * cov;
 }
@@ -144,11 +142,13 @@ const uint STROKE = 102u;
 
 layout(set = 0, binding = 0, std430) readonly buffer Pixels { uint pixels[]; };
 
-// Decode before filtering, as with a linear sampler on a straight-alpha sRGB texture.
+// Only the linear target needs the image decoded before filtering.
 vec4 texel(ivec2 pos) {
     ivec2 size = ivec2(v_border.xy);
     pos = clamp(pos, ivec2(0), size - 1);
     vec4 c = unpackUnorm4x8(pixels[v_meta.y + uint(pos.y * size.x + pos.x)]);
+    // Android filters premultiplied bitmap pixels, so transparent texels cannot leak RGB.
+    if ((pc.flags & 4u) != 0u) return vec4(c.rgb * c.a, c.a);
     c.rgb = mix(c.rgb / 12.92, pow((c.rgb + 0.055) / 1.055, vec3(2.4)), greaterThan(c.rgb, vec3(0.04045)));
     return c;
 }
@@ -161,7 +161,8 @@ vec4 image_color() {
     vec4 top = mix(texel(at), texel(at + ivec2(1, 0)), t.x);
     vec4 bottom = mix(texel(at + ivec2(0, 1)), texel(at + ivec2(1)), t.x);
     vec4 c = mix(top, bottom, t.y);
-    return vec4(c.rgb * c.a, c.a) * v_fill;
+    if ((pc.flags & 4u) == 0u) c.rgb *= c.a;
+    return c * v_fill;
 }
 
 // Match the stroke distance, caps and arc-length windows in linux/shaders.wgsl.inc.
@@ -254,6 +255,11 @@ vec4 stroke(float clip_cov) {
             rel = rel - 6.2831853;
         }
         t = sweep == 0.0 ? 0.0 : rel / sweep;
+    } else if (v_shadow.y == 0.0) {
+        vec2 ab = v_radii.xy - v_rect.xy;
+        float l2 = dot(ab, ab);
+        t = l2 > 1e-10 ? clamp(dot(p - v_rect.xy, ab) / l2, 0.0, 1.0) : 0.5;
+        d = length(p - (v_rect.xy + ab * t));
     } else {
         t = bezier_t(p, v_rect.xy, v_rect.zw, v_radii.xy);
         d = length(p - bezier_at(v_rect.xy, v_rect.zw, v_radii.xy, t));

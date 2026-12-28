@@ -44,6 +44,9 @@ typedef enum DWRITE_FONT_STYLE {
     DWRITE_FONT_STYLE_ITALIC = 2
 } DWRITE_FONT_STYLE;
 
+// Matches Windows SDK <dwrite.h> DWRITE_INFORMATIONAL_STRING_ID.
+#define DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME 17u
+
 typedef enum DWRITE_MEASURING_MODE {
     DWRITE_MEASURING_MODE_NATURAL = 0,
     DWRITE_MEASURING_MODE_GDI_CLASSIC = 1,
@@ -226,13 +229,15 @@ typedef struct IDWriteFontVtbl {
     DWRITE_FONT_STYLE (STDMETHODCALLTYPE *GetStyle)(IDWriteFont *This);                                // 6
     BOOL    (STDMETHODCALLTYPE *IsSymbolFont)(IDWriteFont *This);                                      // 7
     void   *GetFaceNames_reserved;                                                                     // 8
-    void   *GetInformationalStrings_reserved;                                                          // 9
+    HRESULT (STDMETHODCALLTYPE *GetInformationalStrings)(IDWriteFont *This, UINT32 id, IDWriteLocalizedStrings **strings, BOOL *exists); // 9
     UINT32  (STDMETHODCALLTYPE *GetSimulations)(IDWriteFont *This);                                    // 10
     void    (STDMETHODCALLTYPE *GetMetrics)(IDWriteFont *This, DWRITE_FONT_METRICS *m);                // 11
     HRESULT (STDMETHODCALLTYPE *HasCharacter)(IDWriteFont *This, UINT32 cp, BOOL *exists);             // 12
     HRESULT (STDMETHODCALLTYPE *CreateFontFace)(IDWriteFont *This, IDWriteFontFace **out);             // 13
 } IDWriteFontVtbl;
 struct IDWriteFont { const IDWriteFontVtbl *lpVtbl; };
+_Static_assert(offsetof(IDWriteFontVtbl, GetInformationalStrings) == 9u * sizeof(void *), "IDWriteFont::GetInformationalStrings slot");
+_Static_assert(offsetof(IDWriteFontVtbl, CreateFontFace) == 13u * sizeof(void *), "IDWriteFont::CreateFontFace slot");
 
 // IDWriteLocalizedStrings (GetCount=3, FindLocaleName=4, GetStringLength=7, GetString=8).
 typedef struct IDWriteLocalizedStringsVtbl {

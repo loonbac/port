@@ -288,9 +288,14 @@ priv fn ws_reattach_tab(tab: DetachedTab, now_ns: u64) -> PaneState {
 }
 
 priv fn ws_pane_is_detachable(pane: PaneState) -> bool {
+    let saved_shift_only = match pane.term.primary.saved {
+        .Some(sv) => (sv.single_shift is .Some) && !pane.term.primary.has_single_shift(),
+        .None => false,
+    }
     !(pane.term.modes().screen is vt.ActiveScreen.Alternate)
         && (pane.term.parser.state is vt.ParserState.Ground)
         && pane.term.parser.utf8_need == 0u8
+        && !saved_shift_only
         && pane.term.primary.kitty.len() <= 1
         && pane.term.kitty_image_count() == 0u64
         && !pane.term.kitty_has_pending()

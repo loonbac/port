@@ -156,6 +156,7 @@ typedef struct LinuxShell {
     int32_t               out_w_px[MAX_OUTPUTS];
     int32_t               out_h_px[MAX_OUTPUTS];
     int32_t               out_scale[MAX_OUTPUTS];
+    int32_t               out_transform[MAX_OUTPUTS];
     uint32_t              out_name[MAX_OUTPUTS];
     bool                  out_shows[MAX_OUTPUTS]; // the window is on this output
     uint32_t              out_n;
@@ -191,8 +192,6 @@ typedef struct LinuxShell {
     struct xkb_state     *xkb_st;
     struct xkb_compose_state *compose; // NULL without a Compose table: keys then type as they are
     bool                  compose_held; // the last key went into a sequence, so its repeats type nothing
-    bool                  shift_l_seen; // PORT patch: left shift pressed since last intervening key
-    bool                  shift_r_seen; // PORT patch: right shift pressed since last intervening key
     int32_t               rep_rate;
     int32_t               rep_delay_ms;
     bool                  rep_active;
@@ -239,6 +238,9 @@ typedef struct LinuxShell {
     uint64_t          x11_mod_kc_bits[4];
     char             *x11_xkb_names;
     uint16_t          x11_xkb_names_len;
+    xcb_font_t        x11_cursor_font;
+    bool              x11_cursor_font_failed;
+    xcb_cursor_t      x11_cursors[UI_CURSOR_RESIZE_NS + 1u];
 
     pthread_mutex_t mu;
     bool            mu_init;
@@ -308,7 +310,6 @@ UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
-UI_LINUX_INTERNAL void     key_up_sym(LinuxShell *s, xkb_keysym_t sym);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts);
 #endif
@@ -344,6 +345,7 @@ UI_LINUX_INTERNAL void     x11_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     x11_set_title(LinuxShell *s);
+UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind);
 UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out);
 
 #endif // UI_LINUX_HAS_SHELL

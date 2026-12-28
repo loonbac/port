@@ -1,6 +1,7 @@
 package org.bloodlang.ui;
 
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.MotionEvent;
 import android.view.View;
@@ -23,10 +24,14 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         "ViewGroup", "GridView", "ScrollView", "ListView", "TextView", "TextView",
         "TextView", "Button", "EditText", "Switch", "ViewGroup", "View"
     };
-    private static final int CUSTOM = 0x01000001;
+    // TalkBack treats ids in the Android framework range as system actions.
+    private static final int CUSTOM = 0x7f010000;
     private static final class Node {
         long key;
         int id, role, flags;
+        Node parent;
+        int scrollY, maxScrollY;
+        ArrayList<Integer> children = new ArrayList<>();
         Rect bounds;
         String label, value, hold;
         ArrayList<String> actions = new ArrayList<>();
@@ -88,6 +93,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         LinkedHashMap<Long, Integer> previous = new LinkedHashMap<>();
         for (Node n : nodes.values()) previous.put(n.key, n.id);
         LinkedHashMap<Integer, Node> current = new LinkedHashMap<>();
+        LinkedHashMap<Long, Node> byKey = new LinkedHashMap<>();
         int oldInput = input;
         input = 0;
         while (data.hasRemaining()) {
@@ -97,6 +103,13 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             n.id = old == null ? next++ : old;
             n.role = data.getInt();
             n.flags = data.getInt();
+            n.parent = byKey.get(data.getLong());
+            if (n.parent != null) n.parent.children.add(n.id);
+            byKey.put(n.key, n);
+            if (n.role == 2 || n.role == 3) {
+                n.scrollY = Math.round(data.getFloat() * scale);
+                n.maxScrollY = Math.round(data.getFloat() * scale);
+            }
             float x = data.getFloat(), y = data.getFloat();
             n.bounds = new Rect(Math.round(x * scale), Math.round(y * scale),
                     Math.round((x + data.getFloat()) * scale), Math.round((y + data.getFloat()) * scale));
@@ -112,7 +125,16 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         }
         if (!current.containsKey(focused)) clearFocus();
         if (!current.containsKey(hovered)) hovered = 0;
+        LinkedHashMap<Integer, Node> before = nodes;
         nodes = current;
+        for (Node n : nodes.values()) {
+            Node old = before.get(n.id);
+            if (Build.VERSION.SDK_INT >= 30 && n.id == focused && n.role != 8
+                    && old != null && !old.value.equals(n.value))
+                emit(n.id, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+            if (old != null && old.scrollY != n.scrollY)
+                emit(n.id, AccessibilityEvent.TYPE_VIEW_SCROLLED);
+        }
         host.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         if (input != oldInput && input != 0) emit(input, AccessibilityEvent.TYPE_VIEW_FOCUSED);
         if (restore != 0) {
@@ -129,17 +151,21 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         if (id == HOST_VIEW_ID) {
             AccessibilityNodeInfo root = AccessibilityNodeInfo.obtain(host);
             host.onInitializeAccessibilityNodeInfo(root);
-            for (Node n : nodes.values()) root.addChild(host, n.id);
+            for (Node n : nodes.values()) if (n.parent == null) root.addChild(host, n.id);
             return root;
         }
         Node n = nodes.get(id);
         if (n == null) return null;
         AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
         info.setSource(host, id);
-        info.setParent(host);
+        if (n.parent == null) info.setParent(host);
+        else info.setParent(host, n.parent.id);
+        for (int child : n.children) info.addChild(host, child);
         info.setPackageName(host.getContext().getPackageName());
         info.setClassName((n.role == 0 || n.role >= 10 ? "android.view." : "android.widget.") + CLASSES[n.role]);
-        info.setBoundsInParent(n.bounds);
+        Rect relative = new Rect(n.bounds);
+        if (n.parent != null) relative.offset(-n.parent.bounds.left, -n.parent.bounds.top);
+        info.setBoundsInParent(relative);
         Rect screen = new Rect(n.bounds);
         int[] xy = new int[2];
         host.getLocationOnScreen(xy);
@@ -158,11 +184,15 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             }
             info.setHintText(n.label);
             info.setShowingHintText(value.isEmpty());
-            if (value.isEmpty()) info.setText(n.label);
-        } else {
+            info.setText(value.isEmpty() ? n.label : value);
+        } else if (value.isEmpty()) {
             info.setContentDescription(n.label);
+        } else if (Build.VERSION.SDK_INT >= 30) {
+            info.setText(n.label);
+            info.setStateDescription(value);
+        } else {
+            info.setContentDescription(n.label + ", " + value);
         }
-        if (!value.isEmpty()) info.setText(value);
         info.setEnabled((n.flags & 8) == 0);
         info.setHeading(n.role == 5);
         info.setSelected((n.flags & 4) != 0);
@@ -184,8 +214,8 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         }
         if (n.role == 2 || n.role == 3) {
             info.setScrollable(true);
-            info.addAction(ACTION_SCROLL_FORWARD);
-            info.addAction(ACTION_SCROLL_BACKWARD);
+            if (n.scrollY < n.maxScrollY) info.addAction(ACTION_SCROLL_FORWARD);
+            if (n.scrollY > 0) info.addAction(ACTION_SCROLL_BACKWARD);
         }
         if (n.hold != null) {
             info.setLongClickable(true);
@@ -205,7 +235,18 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         AccessibilityEvent e = AccessibilityEvent.obtain(event);
         e.setSource(host, id);
         e.setPackageName(host.getContext().getPackageName());
-        e.setContentDescription(nodes.get(id).label);
+        Node n = nodes.get(id);
+        if (event == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && Build.VERSION.SDK_INT >= 30) {
+            e.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_STATE_DESCRIPTION);
+        } else {
+            e.setContentDescription(n.label);
+        }
+        if (event == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            e.setClassName("android.widget." + CLASSES[n.role]);
+            e.setScrollable(true);
+            e.setScrollY(n.scrollY);
+            e.setMaxScrollY(n.maxScrollY);
+        }
         host.getParent().requestSendAccessibilityEvent(host, e);
     }
 

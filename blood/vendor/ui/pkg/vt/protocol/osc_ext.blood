@@ -1,10 +1,13 @@
-/// Extended OSC sequence parsers and reply formatters (OSC 17/19/21/50/66/99/117/119,
-/// 1337, 3008, 5522, 7501, and optional OSC 133 metadata) matching `libghostty-vt` 1.1.0.
+/// Extended OSC sequence parsers and reply formatters: OSC 17/19/21/50/66/99/117/119,
+/// 1337, 3008, 5522, 7501, and optional OSC 133 metadata (matching `libghostty-vt` 1.1.0),
+/// plus bounded, validated parsers for OSC 22, 52, 777, and OSC 9 (`9;4` progress and
+/// `9;<body>` notifications).
 ///
 /// Pure, zero-FFI, zero-`unsafe`, and allocation-free when idle/empty. OSC numbers
-/// dispatched directly by `ops.blood` (0/1/2/4/7/8/9;9/10/11/12/104/110/111/112/133)
-/// are excluded from the extended dispatcher here; optional OSC 133 metadata parsing is
-/// exposed separately via the standalone `osc_ext_parse_133_meta` helper in this file.
+/// dispatched directly by `ops.blood` (0/1/2/4/7/8/9/10/11/12/104/110/111/112/133)
+/// are excluded from `osc_ext_handles_cmd` / `osc_ext_parse`: `ops.blood` keeps `OSC 9;9`
+/// as `Event.Cwd` and delegates remaining `OSC 9` payloads to `parse_osc9` in this file,
+/// and optional OSC 133 metadata parsing is exposed via `osc_ext_parse_133_meta`.
 namespace vt
 
 /// Maximum number of operations accepted in a single OSC 21 sequence (`(255 + 8) * 2`,
@@ -32,6 +35,12 @@ priv const OX_PS_MAX_ID_DEPTH: u64 = 8u64
 
 /// Maximum context identifier length for OSC 3008 (UAPI hierarchical context signalling).
 priv const OX_CTX_MAX_ID_BYTES: u64 = 64u64
+
+/// Maximum byte length of an OSC 52 `Pc` selection target list (`c`, `p`, `q`, `s`, `0`..`7`).
+priv const OSC52_MAX_SELECTION_BYTES: u64 = 12
+
+/// Maximum byte length of an OSC 22 ASCII pointer-shape identifier (`[a-zA-Z0-9_-]`).
+priv const OSC22_MAX_NAME_BYTES: u64 = 64
 
 /// OSC 7501 support-query response body matching `program_status.zig`.
 priv const OX_PS_QUERY_REPLY: str = "?:states=idle,working,done,blocked,error:kinds=permission,question,auth"
@@ -270,7 +279,22 @@ pub struct Osc133Meta {
     pub exit_code: Option<i32>,
 }
 
-/// Unified event returned by `osc_ext_parse` for extended OSC commands.
+/// ConEmu / Windows Terminal / Ghostty `OSC 9;4` progress bar state.
+///
+/// Variant names match `terminal.ProgressState`; `progress` stays a separate `Option<u8>` on
+/// `OscExtEvent.Progress` because `OSC 9;4` lets senders omit the percentage on `Normal`,
+/// `Error`, and `Paused`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProgressState {
+    Hidden,
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
+}
+
+/// Unified event returned by `osc_ext_parse` (and by `Terminal` dispatch for `OSC 9;4` /
+/// `OSC 9;<body>`) for extended OSC commands.
 pub enum OscExtEvent {
     KittyColor { ops: Vec<KittyColorOp>, term: OscTerminator },
     TextSizing(TextSizing),
@@ -281,6 +305,22 @@ pub enum OscExtEvent {
     KittyClipboard { clipboard: KittyClipboard, term: OscTerminator },
     SelectionColor { op: SelectionColorOp, term: OscTerminator },
     Font { op: FontOp, term: OscTerminator },
+    /// `OSC 52 ; Pc ; Pd` clipboard write or query. `selection` is empty (default) or up to
+    /// 12 xterm selection bytes (`c`, `p`, `q`, `s`, `0`..`7`). `data` is `.None` for a `?`
+    /// query, or `.Some(raw)` containing validated strict RFC 4648 standard base64 bytes
+    /// (empty `.Some` represents an explicit `OSC 52;Pc;` clear; bounded by `MAX_OSC_BYTES`).
+    Clipboard { selection: str, data: Option<std.bytes.Bytes>, term: OscTerminator },
+    /// `OSC 9 ; 4 ; state [; progress]` progress indicator (emitted via `Terminal` dispatch).
+    /// `progress` is clamped to `0..=100`, `.None` when omitted or empty (`9;4;st` / `9;4;st;`),
+    /// and normalized to `.None` for `Hidden` and `Indeterminate` after validating any digits.
+    Progress { state: ProgressState, progress: Option<u8> },
+    /// `OSC 9 ; <body>` (via `Terminal` dispatch, excluding ConEmu numeric subcommands) or
+    /// `OSC 777 ; notify ; <title> ; <body>`. Each field is control-free UTF-8 up to 2048 bytes,
+    /// and all-empty notifications are ignored.
+    Notification { title: str, body: str },
+    /// `OSC 22 ; <name>` requested mouse pointer shape: `.None` resets to the host default
+    /// (empty `OSC 22;`), and `.Some(name)` is 1..=64 ASCII `[a-zA-Z0-9_-]` bytes.
+    PointerShape(Option<str>),
 }
 
 impl std.Eq for OscExtEvent {
@@ -319,6 +359,24 @@ impl std.Eq for OscExtEvent {
             .Font { op: oa, term: ta } => {
                 if b is .Font { op: ob, term: tb } { oa == ob && ta == tb } else { false }
             },
+            .Clipboard { selection: sa, data: da, term: ta } => {
+                if b is .Clipboard { selection: sb, data: db, term: tb } {
+                    let data_eq = match da {
+                        .None => db is .None,
+                        .Some(ba) => if db is .Some(bb) { std.bytes.eq(ba.view_of(), bb.view_of()) } else { false },
+                    }
+                    sa == sb && data_eq && ta == tb
+                } else {
+                    false
+                }
+            },
+            .Progress { state: sa, progress: pa } => {
+                if b is .Progress { state: sb, progress: pb } { sa == sb && pa == pb } else { false }
+            },
+            .Notification { title: ta, body: ba } => {
+                if b is .Notification { title: tb, body: bb } { ta == tb && ba == bb } else { false }
+            },
+            .PointerShape(pa) => if b is .PointerShape(pb) { pa == pb } else { false },
         }
     }
 }
@@ -383,6 +441,41 @@ impl std.Show for OscExtEvent {
                 std.Show.show(term, mut s)
                 s.push(" }")
             },
+            .Clipboard { selection, data, term } => {
+                s.push("Clipboard { selection: ")
+                std.Show.show(selection, mut s)
+                s.push(", data: ")
+                match data {
+                    .None => { s.push("None") },
+                    .Some(bytes) => {
+                        s.push("Some(len=")
+                        std.Show.show(bytes.len(), mut s)
+                        s.push(")")
+                    },
+                }
+                s.push(", term: ")
+                std.Show.show(term, mut s)
+                s.push(" }")
+            },
+            .Progress { state, progress } => {
+                s.push("Progress { state: ")
+                std.Show.show(state, mut s)
+                s.push(", progress: ")
+                std.Show.show(progress, mut s)
+                s.push(" }")
+            },
+            .Notification { title, body } => {
+                s.push("Notification { title: ")
+                std.Show.show(title, mut s)
+                s.push(", body: ")
+                std.Show.show(body, mut s)
+                s.push(" }")
+            },
+            .PointerShape(name) => {
+                s.push("PointerShape(")
+                std.Show.show(name, mut s)
+                s.push(")")
+            },
         }
     }
 }
@@ -390,17 +483,6 @@ impl std.Show for OscExtEvent {
 // ============================================================================
 // Private byte & text helpers (all prefixed `ox_`)
 // ============================================================================
-
-@inline(always)
-priv fn ox_find_byte(bs: [u8], start: u64, needle: u8) -> u64 {
-    let i: u64 = start
-    let n: u64 = bs.len()
-    while i < n {
-        if bs[i] == needle { return i }
-        i += 1u64
-    }
-    n
-}
 
 @inline(always)
 priv fn ox_trim_ascii_lo(bs: [u8], lo: u64, hi: u64) -> u64 {
@@ -425,19 +507,8 @@ priv fn ox_ascii_lower(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
 
-priv fn ox_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
-    let n: u64 = a.len()
-    if n != b.len() { return false }
-    let i: u64 = 0u64
-    while i < n {
-        if ox_ascii_lower(a[i]) != ox_ascii_lower(b[i]) { return false }
-        i += 1u64
-    }
-    true
-}
-
-priv fn ox_to_str_opt(bs: [u8]) -> Option<str> {
-    if bs.len() == 0u64 { return .Some("") }
+priv fn ox_to_str(bs: [u8]) -> Option<str> {
+    if bs.is_empty() { return .Some("") }
     try {
         .Some(std.bytes.to_str(bs)?)
     } catch {
@@ -567,8 +638,8 @@ priv fn ox_parse_bit_bool(bs: [u8]) -> Option<bool> {
 }
 
 priv fn ox_kv_upsert(mut fields: Vec<KittyKv>, key_b: [u8], val_b: [u8]) {
-    let .Some(key) = ox_to_str_opt(key_b) else { return }
-    let .Some(value) = ox_to_str_opt(val_b) else { return }
+    let .Some(key) = ox_to_str(key_b) else { return }
+    let .Some(value) = ox_to_str(val_b) else { return }
     let i: u64 = 0u64
     let n: u64 = fields.len()
     while i < n {
@@ -635,14 +706,14 @@ priv fn ox_cmp_ascii_lower(bs: [u8], lower: str) -> i32 {
 }
 
 priv fn ox_lookup_x11_color(raw: [u8]) -> Option<Rgb> {
-    if raw.len() == 0u64 || raw.len() > OX_X11_MAX_NAME_LEN { return .None }
-    let lo: u64 = 0u64
-    let hi: u64 = OX_X11_COUNT
+    if raw.is_empty() || raw.len() > X11_MAX_NAME_LEN { return .None }
+    let lo: u64 = 0
+    let hi = X11_COLORS.len()
     while lo < hi {
-        let mid: u64 = lo + ((hi - lo) >> 1u64)
-        let cmp: i32 = ox_cmp_ascii_lower(raw, OX_X11_NAMES[mid])
-        if cmp == 0i32 {
-            let hex: u32 = OX_X11_RGB[mid]
+        let mid = lo + ((hi - lo) >> 1)
+        let cmp = ox_cmp_ascii_lower(raw, X11_COLORS[mid].name)
+        if cmp == 0 {
+            let hex = X11_COLORS[mid].rgb
             return .Some(Rgb.new(
                 ((hex >> 16u32) & 0xFFu32).to_u8(),
                 ((hex >> 8u32) & 0xFFu32).to_u8(),
@@ -731,9 +802,9 @@ pub fn osc_ext_parse_color(raw: [u8]) -> Option<Rgb> {
     }
     if n >= 10u64 && std.bytes.starts_with(input, b"rgbi:") {
         let body: [u8] = input[5u64..n]
-        let s1: u64 = ox_find_byte(body, 0u64, '/')
+        let s1 = find_byte(body, 0, '/')
         if s1 >= body.len() { return .None }
-        let s2: u64 = ox_find_byte(body, s1 + 1u64, '/')
+        let s2 = find_byte(body, s1 + 1, '/')
         if s2 >= body.len() { return .None }
         let .Some(r) = ox_parse_intensity_u8(body[0u64..s1]) else { return .None }
         let .Some(g) = ox_parse_intensity_u8(body[s1 + 1u64..s2]) else { return .None }
@@ -778,17 +849,6 @@ priv fn ox_push_kitty_color_key(mut b: std.bytes.Bytes, key: KittyColorKey) {
     }
 }
 
-@inline(always)
-priv fn ox_kitty_color_target(key: KittyColorKey) -> Option<ColorTarget> {
-    match key {
-        .Palette(idx) => .Some(.Palette(idx)),
-        .Special(.Foreground) => .Some(.Foreground),
-        .Special(.Background) => .Some(.Background),
-        .Special(.Cursor) => .Some(.Cursor),
-        _ => .None,
-    }
-}
-
 /// Parse the body of OSC 21 (everything after `21;`).
 ///
 /// Unknown keys and invalid color values are skipped; exceeding `526` entries
@@ -800,11 +860,11 @@ pub fn osc_ext_parse_kitty_color(rest: [u8]) -> Option<Vec<KittyColorOp>> {
     let done: bool = false
     while !done {
         if ops.len() >= OX_KITTY_COLOR_MAX_OPS { return .None }
-        let end: u64 = ox_find_byte(rest, pos, ';')
+        let end = find_byte(rest, pos, ';')
         done = end >= n
         let kv: [u8] = rest[pos..end]
         pos = if done { n } else { end + 1u64 }
-        let eq: u64 = ox_find_byte(kv, 0u64, '=')
+        let eq = find_byte(kv, 0, '=')
         if eq == 0u64 { continue }
         let .Some(key) = ox_parse_kitty_color_key(kv[0u64..eq]) else { continue }
         if eq >= kv.len() {
@@ -887,20 +947,20 @@ pub fn osc_ext_apply_kitty_color(
         let op: KittyColorOp = ops[i]
         match op {
             .Query(key) => {
-                if ox_kitty_color_target(key) is .Some(target) {
+                if op_kitty_color_target(key) is .Some(target) {
                     replies.push(.Set { key, color: pal.get(target) })
                 } else {
                     forwarded.push(op)
                 }
             },
             .Set { key, color } => {
-                if ox_kitty_color_target(key) is .Some(target) {
+                if op_kitty_color_target(key) is .Some(target) {
                     pal.set(target, color)
                 }
                 forwarded.push(op)
             },
             .Reset(key) => {
-                if ox_kitty_color_target(key) is .Some(target) {
+                if op_kitty_color_target(key) is .Some(target) {
                     pal.reset(target)
                 }
                 forwarded.push(op)
@@ -926,7 +986,7 @@ pub fn osc_ext_apply_kitty_color(
 /// Out-of-range or unknown numeric parameters are ignored, leaving defaults intact.
 pub fn osc_ext_parse_text_sizing(rest: [u8]) -> Option<TextSizing> {
     let n: u64 = rest.len()
-    let semi: u64 = ox_find_byte(rest, 0u64, ';')
+    let semi = find_byte(rest, 0, ';')
     if semi >= n { return .None }
     let payload: [u8] = rest[semi + 1u64..n]
     if payload.len() > OX_TEXT_SIZING_MAX_BYTES { return .None }
@@ -942,10 +1002,10 @@ pub fn osc_ext_parse_text_sizing(rest: [u8]) -> Option<TextSizing> {
     let params: [u8] = rest[0u64..semi]
     let pos: u64 = 0u64
     while pos < params.len() {
-        let end: u64 = ox_find_byte(params, pos, ':')
+        let end = find_byte(params, pos, ':')
         let kv: [u8] = params[pos..end]
         pos = if end >= params.len() { params.len() } else { end + 1u64 }
-        let eq: u64 = ox_find_byte(kv, 0u64, '=')
+        let eq = find_byte(kv, 0, '=')
         if eq != 1u64 || eq >= kv.len() { continue }
         let .Some(v) = ox_parse_u4_dec(kv[eq + 1u64..kv.len()]) else { continue }
         match kv[0u64] {
@@ -973,7 +1033,7 @@ pub fn osc_ext_parse_text_sizing(rest: [u8]) -> Option<TextSizing> {
         }
     }
 
-    let .Some(text) = ox_to_str_opt(payload) else { return .None }
+    let .Some(text) = ox_to_str(payload) else { return .None }
     .Some(TextSizing {
         scale,
         width,
@@ -1008,7 +1068,7 @@ priv fn ox_notif_payload_type(val: [u8]) -> str {
 /// limits (2048 B plain, 4096 B base64-encoded).
 pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
     let n: u64 = rest.len()
-    let semi: u64 = ox_find_byte(rest, 0u64, ';')
+    let semi = find_byte(rest, 0, ';')
     if semi >= n { return .None }
     let meta: [u8] = rest[0u64..semi]
     let payload_raw: [u8] = rest[semi + 1u64..n]
@@ -1032,8 +1092,8 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
     let pos: u64 = 0u64
     let mlen: u64 = meta.len()
     while pos < mlen {
-        let end: u64 = ox_find_byte(meta, pos, ':')
-        let eq: u64 = ox_find_byte(meta, pos, '=')
+        let end = std.bytes.find_byte(meta, pos, mlen, ':')
+        let eq = std.bytes.find_byte(meta, pos, end, '=')
         let next_pos: u64 = if end >= mlen { mlen } else { end + 1u64 }
         let cur: u64 = pos
         pos = next_pos
@@ -1051,7 +1111,7 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
             if k == 'a' {
                 if (seen & 1u32) == 0u32 {
                     seen = seen | 1u32
-                    actions = ox_to_str_opt(val) ?? ""
+                    actions = ox_to_str(val) ?? ""
                 }
             } else if k == 'c' {
                 if (seen & 2u32) == 0u32 {
@@ -1071,24 +1131,24 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
             } else if k == 'f' {
                 if (seen & 16u32) == 0u32 {
                     seen = seen | 16u32
-                    app_name = ox_to_str_opt(val) ?? ""
+                    app_name = ox_to_str(val) ?? ""
                 }
             } else if k == 'g' {
                 if (seen & 32u32) == 0u32 {
                     seen = seen | 32u32
-                    if ox_is_kitty_ident(val) { group = ox_to_str_opt(val) ?? "" }
+                    if ox_is_kitty_ident(val) { group = ox_to_str(val) ?? "" }
                 }
             } else if k == 'i' {
                 if (seen & 64u32) == 0u32 {
                     seen = seen | 64u32
-                    if ox_is_kitty_ident(val) { id = ox_to_str_opt(val) ?? "" }
+                    if ox_is_kitty_ident(val) { id = ox_to_str(val) ?? "" }
                 }
             } else if k == 'n' {
                 if (seen & 128u32) == 0u32 {
                     seen = seen | 128u32
-                    icon_name = ox_to_str_opt(val) ?? ""
+                    icon_name = ox_to_str(val) ?? ""
                 } else {
-                    extras.push(KittyKv { key: "n", value: ox_to_str_opt(val) ?? "" })
+                    extras.push(KittyKv { key: "n", value: ox_to_str(val) ?? "" })
                 }
             } else if k == 'o' {
                 if (seen & 256u32) == 0u32 {
@@ -1097,7 +1157,7 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
                         || std.bytes.eq(val, b"invisible")
                         || std.bytes.eq(val, b"unfocused")
                     {
-                        occasion = ox_to_str_opt(val) ?? "always"
+                        occasion = ox_to_str(val) ?? "always"
                     }
                 }
             } else if k == 'p' {
@@ -1108,7 +1168,7 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
             } else if k == 's' {
                 if (seen & 1024u32) == 0u32 {
                     seen = seen | 1024u32
-                    sound = ox_to_str_opt(val) ?? "system"
+                    sound = ox_to_str(val) ?? "system"
                 }
             } else if k == 'u' {
                 if (seen & 2048u32) == 0u32 {
@@ -1125,18 +1185,18 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
             } else if k == 'w' {
                 if (seen & 4096u32) == 0u32 {
                     seen = seen | 4096u32
-                    if op_parse_i32(val) is .Some(ms) {
+                    if parse_ascii_i32(val) is .Some(ms) {
                         if ms >= -1i32 { timeout_ms = ms }
                     }
                 }
             } else {
-                let .Some(ks) = ox_to_str_opt(key) else { continue }
-                let .Some(vs) = ox_to_str_opt(val) else { continue }
+                let .Some(ks) = ox_to_str(key) else { continue }
+                let .Some(vs) = ox_to_str(val) else { continue }
                 extras.push(KittyKv { key: move ks, value: move vs })
             }
         } else {
-            let .Some(ks) = ox_to_str_opt(key) else { continue }
-            let .Some(vs) = ox_to_str_opt(val) else { continue }
+            let .Some(ks) = ox_to_str(key) else { continue }
+            let .Some(vs) = ox_to_str(val) else { continue }
             extras.push(KittyKv { key: move ks, value: move vs })
         }
     }
@@ -1148,7 +1208,7 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
     }
     if payload_raw.len() > max_payload { return .None }
     if !ox_is_safe_utf8(payload_raw) { return .None }
-    let .Some(payload) = ox_to_str_opt(payload_raw) else { return .None }
+    let .Some(payload) = ox_to_str(payload_raw) else { return .None }
 
     .Some(KittyNotification {
         done,
@@ -1181,21 +1241,21 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
 pub fn osc_ext_parse_iterm2(rest: [u8]) -> Option<Iterm2Command> {
     let n: u64 = rest.len()
     if n == 0u64 { return .None }
-    let eq: u64 = ox_find_byte(rest, 0u64, '=')
+    let eq = find_byte(rest, 0, '=')
     if eq >= n { return .None }
     let key: [u8] = rest[0u64..eq]
     let val: [u8] = rest[eq + 1u64..n]
     if val.len() == 0u64 { return .None }
 
-    if ox_eq_ascii_ci(key, b"Copy") {
+    if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "Copy") {
         if val[0u64] != ':' { return .None }
         let payload: [u8] = val[1u64..val.len()]
         if payload.len() == 0u64 || ox_is_query_mark(payload) { return .None }
-        let .Some(s) = ox_to_str_opt(payload) else { return .None }
+        let .Some(s) = ox_to_str(payload) else { return .None }
         return .Some(.Copy(move s))
     }
-    if ox_eq_ascii_ci(key, b"CurrentDir") {
-        let .Some(s) = ox_to_str_opt(val) else { return .None }
+    if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "CurrentDir") {
+        let .Some(s) = ox_to_str(val) else { return .None }
         return .Some(.CurrentDir(move s))
     }
     .None
@@ -1244,7 +1304,7 @@ priv fn ox_is_valid_ps_id(val: [u8]) -> bool {
     let pos: u64 = 0u64
     let depth: u64 = 0u64
     loop {
-        let end: u64 = ox_find_byte(val, pos, '/')
+        let end = find_byte(val, pos, '/')
         depth += 1u64
         if depth > OX_PS_MAX_ID_DEPTH { return false }
         let seg: [u8] = val[pos..end]
@@ -1299,8 +1359,8 @@ pub fn osc_ext_parse_program_status(rest: [u8]) -> Option<ProgramStatus> {
 
     let pos: u64 = 0u64
     while pos < n {
-        let end: u64 = ox_find_byte(rest, pos, ':')
-        let eq: u64 = ox_find_byte(rest, pos, '=')
+        let end = std.bytes.find_byte(rest, pos, n, ':')
+        let eq = std.bytes.find_byte(rest, pos, end, '=')
         let cur: u64 = pos
         pos = if end >= n { n } else { end + 1u64 }
         if eq >= end { continue }
@@ -1409,7 +1469,7 @@ pub fn osc_ext_format_program_status_reply(term: OscTerminator) -> std.bytes.Byt
 pub fn osc_ext_unescape_3008(raw: [u8]) -> str {
     let n: u64 = raw.len()
     if n == 0u64 { return "" }
-    if ox_find_byte(raw, 0u64, '\\') >= n && std.bytes.is_valid_utf8(raw) {
+    if find_byte(raw, 0, '\\') >= n && std.bytes.is_valid_utf8(raw) {
         return std.bytes.to_str(raw) ?? ""
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
@@ -1443,7 +1503,7 @@ pub fn osc_ext_parse_context(rest: [u8]) -> Option<ContextSignal> {
     if !is_start && !std.bytes.starts_with(rest, b"end=") { return .None }
     let prefix_len: u64 = if is_start { 6u64 } else { 4u64 }
     if prefix_len >= n { return .None }
-    let id_end: u64 = ox_find_byte(rest, prefix_len, ';')
+    let id_end = find_byte(rest, prefix_len, ';')
     let id_bytes: [u8] = rest[prefix_len..id_end]
     if id_bytes.len() == 0u64 || id_bytes.len() > OX_CTX_MAX_ID_BYTES { return .None }
     let ci: u64 = 0u64
@@ -1452,19 +1512,19 @@ pub fn osc_ext_parse_context(rest: [u8]) -> Option<ContextSignal> {
         if c < 0x20u8 || c > 0x7Eu8 { return .None }
         ci += 1u64
     }
-    let .Some(id) = ox_to_str_opt(id_bytes) else { return .None }
+    let .Some(id) = ox_to_str(id_bytes) else { return .None }
     let fields: Vec<KittyKv> = Vec.new<KittyKv>()
     let action_val: str = if is_start { "start" } else { "end" }
     fields.push(KittyKv { key: "action", value: move action_val })
 
     let pos: u64 = if id_end >= n { n } else { id_end + 1u64 }
     while pos < n {
-        let end: u64 = ox_find_byte(rest, pos, ';')
+        let end = find_byte(rest, pos, ';')
         let seg: [u8] = rest[pos..end]
         pos = if end >= n { n } else { end + 1u64 }
-        let eq: u64 = ox_find_byte(seg, 0u64, '=')
+        let eq = find_byte(seg, 0, '=')
         if eq == 0u64 || eq >= seg.len() { continue }
-        let .Some(k) = ox_to_str_opt(seg[0u64..eq]) else { continue }
+        let .Some(k) = ox_to_str(seg[0..eq]) else { continue }
         let v: str = osc_ext_unescape_3008(seg[eq + 1u64..seg.len()])
         fields.push(KittyKv { key: move k, value: move v })
     }
@@ -1482,7 +1542,7 @@ pub fn osc_ext_parse_context(rest: [u8]) -> Option<ContextSignal> {
 /// The first `type=...` pair populates `kind`; remaining `k=v` pairs populate `metadata`.
 pub fn osc_ext_parse_kitty_clipboard(rest: [u8]) -> Option<KittyClipboard> {
     let n: u64 = rest.len()
-    let semi: u64 = ox_find_byte(rest, 0u64, ';')
+    let semi = find_byte(rest, 0, ';')
     let meta: [u8] = rest[0u64..semi]
     let payload: Option<std.bytes.Bytes> = if semi < n {
         let payload_raw: [u8] = rest[semi + 1u64..n]
@@ -1503,8 +1563,8 @@ pub fn osc_ext_parse_kitty_clipboard(rest: [u8]) -> Option<KittyClipboard> {
     let mlen: u64 = meta.len()
     let pos: u64 = 0u64
     while pos < mlen {
-        let end: u64 = ox_find_byte(meta, pos, ':')
-        let eq: u64 = ox_find_byte(meta, pos, '=')
+        let end = std.bytes.find_byte(meta, pos, mlen, ':')
+        let eq = std.bytes.find_byte(meta, pos, end, '=')
         let cur: u64 = pos
         pos = if end >= mlen { mlen } else { end + 1u64 }
         if eq >= end { continue }
@@ -1515,14 +1575,14 @@ pub fn osc_ext_parse_kitty_clipboard(rest: [u8]) -> Option<KittyClipboard> {
         let vhi: u64 = ox_trim_ascii_hi(meta, vlo, end)
         let key: [u8] = meta[klo..khi]
         let val: [u8] = meta[vlo..vhi]
-        let .Some(vs) = ox_to_str_opt(val) else { continue }
+        let .Some(vs) = ox_to_str(val) else { continue }
         if std.bytes.eq(key, b"type") {
             if !has_kind {
                 has_kind = true
                 kind = move vs
             }
         } else {
-            let .Some(ks) = ox_to_str_opt(key) else { continue }
+            let .Some(ks) = ox_to_str(key) else { continue }
             metadata.push(KittyKv { key: move ks, value: move vs })
         }
     }
@@ -1552,7 +1612,7 @@ priv fn ox_parse_font(rest: [u8], term: OscTerminator) -> Option<OscExtEvent> {
     if ox_is_query_mark(rest) {
         return .Some(.Font { op: .Query, term })
     }
-    let .Some(name) = ox_to_str_opt(rest) else { return .None }
+    let .Some(name) = ox_to_str(rest) else { return .None }
     .Some(.Font { op: .Set(move name), term })
 }
 
@@ -1617,23 +1677,23 @@ pub fn osc_ext_parse_133_meta(rest: [u8]) -> Osc133Meta {
 
     let pos: u64 = 2u64
     while pos < n {
-        let end: u64 = ox_find_byte(rest, pos, ';')
+        let end = find_byte(rest, pos, ';')
         let tok: [u8] = rest[pos..end]
         pos = if end >= n { n } else { end + 1u64 }
         if first {
             first = false
             if cmd_byte == 'D' {
-                exit_code = op_parse_i32(tok)
+                exit_code = parse_ascii_i32(tok)
             }
         }
-        let eq: u64 = ox_find_byte(tok, 0u64, '=')
+        let eq = find_byte(tok, 0, '=')
         if eq >= tok.len() { continue }
         let k: [u8] = tok[0u64..eq]
         let v: [u8] = tok[eq + 1u64..tok.len()]
         if std.bytes.eq(k, b"aid") {
             if (seen & 1u32) == 0u32 {
                 seen = seen | 1u32
-                aid = ox_to_str_opt(v) ?? ""
+                aid = ox_to_str(v) ?? ""
             }
         } else if std.bytes.eq(k, b"cl") {
             if (seen & 2u32) == 0u32 {
@@ -1643,7 +1703,7 @@ pub fn osc_ext_parse_133_meta(rest: [u8]) -> Osc133Meta {
                     || std.bytes.eq(v, b"v")
                     || std.bytes.eq(v, b"w")
                 {
-                    cl = ox_to_str_opt(v) ?? ""
+                    cl = ox_to_str(v) ?? ""
                 }
             }
         } else if std.bytes.eq(k, b"k") {
@@ -1662,7 +1722,7 @@ pub fn osc_ext_parse_133_meta(rest: [u8]) -> Osc133Meta {
         } else if std.bytes.eq(k, b"err") {
             if (seen & 8u32) == 0u32 {
                 seen = seen | 8u32
-                err = ox_to_str_opt(v) ?? ""
+                err = ox_to_str(v) ?? ""
             }
         } else if std.bytes.eq(k, b"redraw") {
             if (seen & 16u32) == 0u32 {
@@ -1682,12 +1742,12 @@ pub fn osc_ext_parse_133_meta(rest: [u8]) -> Osc133Meta {
         } else if std.bytes.eq(k, b"cmdline") {
             if (seen & 128u32) == 0u32 {
                 seen = seen | 128u32
-                cmdline = ox_to_str_opt(v) ?? ""
+                cmdline = ox_to_str(v) ?? ""
             }
         } else if std.bytes.eq(k, b"cmdline_url") {
             if (seen & 256u32) == 0u32 {
                 seen = seen | 256u32
-                cmdline_url = ox_to_str_opt(v) ?? ""
+                cmdline_url = ox_to_str(v) ?? ""
             }
         }
     }
@@ -1710,18 +1770,175 @@ pub fn osc_ext_parse_133_meta(rest: [u8]) -> Osc133Meta {
 // 9. Unified dispatcher
 // ============================================================================
 
+priv fn ProgressState.from_byte(b: u8) -> Option<ProgressState> {
+    match b {
+        '0' => .Some(.Hidden),
+        '1' => .Some(.Normal),
+        '2' => .Some(.Error),
+        '3' => .Some(.Indeterminate),
+        '4' => .Some(.Paused),
+        _ => .None,
+    }
+}
+
+priv fn is_ascii_digits(bytes: [u8]) -> bool {
+    if bytes.len() == 0 { return false }
+    for b in bytes {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn parse_progress_value(src: [u8]) -> Option<u8> {
+    if src.len() == 0 { return .None }
+    let value: u64 = 0
+    for b in src {
+        if b < '0' || b > '9' { return .None }
+        if value < 100 { value = value * 10 + (b - '0').to_u64() }
+    }
+    .Some(if value > 100 { 100 } else { value.to_u8() })
+}
+
+priv fn parse_osc9_progress(tail: [u8]) -> Option<OscExtEvent> {
+    let semi = find_byte(tail, 0, ';')
+    if semi != 1 { return .None }
+    let .Some(state) = ProgressState.from_byte(tail[0]) else { return .None }
+    let parsed: Option<u8> = if semi + 1 < tail.len() {
+        let .Some(pct) = parse_progress_value(tail[semi + 1..]) else { return .None }
+        .Some(pct)
+    } else {
+        .None
+    }
+    let progress: Option<u8> = match state {
+        .Hidden | .Indeterminate => .None,
+        .Normal | .Error | .Paused => parsed,
+    }
+    .Some(.Progress { state, progress })
+}
+
+/// Parses `OSC 9` payloads other than `9;9;<path>` (which `ops.blood` turns into `Event.Cwd`).
+/// Any other ConEmu numeric subcommand (`9;<digits>` or `9;<digits>;...`) is ignored rather
+/// than treated as a desktop notification (matching `pkg/terminal/encode.blood`).
+priv fn parse_osc9(rest: [u8]) -> Option<OscExtEvent> {
+    if rest.len() == 0 || rest.len() > MAX_OSC_BYTES { return .None }
+    let semi = find_byte(rest, 0, ';')
+    if is_ascii_digits(rest[..semi]) {
+        if semi == 1 && rest[0] == '4' && semi < rest.len() {
+            return parse_osc9_progress(rest[semi + 1..])
+        }
+        return .None
+    }
+    if rest.len() > OX_NOTIF_MAX_PLAIN_BYTES || !ox_is_safe_utf8(rest) { return .None }
+    let .Some(body) = ox_to_str(rest) else { return .None }
+    .Some(.Notification { title: "", body })
+}
+
+priv fn is_osc52_selection(bytes: [u8]) -> bool {
+    if bytes.len() > OSC52_MAX_SELECTION_BYTES { return false }
+    for b in bytes {
+        let ok = b == 'c' || b == 'p' || b == 'q' || b == 's' || (b >= '0' && b <= '7')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates strict RFC 4648 standard base64 (including `=` padding and zero unused padding
+/// bits) without heap allocation by streaming 256-byte blocks through `std.enc.base64_decode_into`.
+priv fn is_strict_base64(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n == 0 { return true }
+    if (n & 3) != 0 { return false }
+    let scratch: [u8; 192] = [0u8; 192]
+    let off: u64 = 0
+    while off < n {
+        let end = std.num.min<u64>(off + 256, n)
+        // Padding is only legal in the final 4-byte quantum of the whole payload.
+        if end < n && bytes[end - 1] == '=' { return false }
+        let ok = try {
+            let _ = std.enc.base64_decode_into(bytes[off..end], .Standard, mut scratch)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        if !ok { return false }
+        off = end
+    }
+    true
+}
+
+priv fn parse_osc52(rest: [u8], term: OscTerminator) -> Option<OscExtEvent> {
+    if rest.len() > MAX_OSC_BYTES { return .None }
+    let semi = find_byte(rest, 0, ';')
+    if semi >= rest.len() { return .None }
+    let sel_bytes = rest[..semi]
+    if !is_osc52_selection(sel_bytes) { return .None }
+    let payload = rest[semi + 1..]
+    let data: Option<std.bytes.Bytes> = if ox_is_query_mark(payload) {
+        .None
+    } else if payload.len() == 0 {
+        .Some(std.bytes.Bytes.new())
+    } else {
+        if !is_strict_base64(payload) { return .None }
+        let out = std.bytes.Bytes.with_capacity(payload.len())
+        out.push_bytes(payload)
+        .Some(move out)
+    }
+    let .Some(selection) = ox_to_str(sel_bytes) else { return .None }
+    .Some(.Clipboard { selection, data: move data, term })
+}
+
+priv fn is_pointer_shape_name(bytes: [u8]) -> bool {
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_osc22(rest: [u8]) -> Option<OscExtEvent> {
+    if rest.len() == 0 { return .Some(.PointerShape(.None)) }
+    if rest.len() > OSC22_MAX_NAME_BYTES || !is_pointer_shape_name(rest) { return .None }
+    let .Some(name) = ox_to_str(rest) else { return .None }
+    .Some(.PointerShape(.Some(name)))
+}
+
+priv fn parse_osc777(rest: [u8]) -> Option<OscExtEvent> {
+    let first_semi = find_byte(rest, 0, ';')
+    if first_semi >= rest.len() { return .None }
+    if !std.bytes.eq(rest[..first_semi], b"notify") { return .None }
+    let second_semi = find_byte(rest, first_semi + 1, ';')
+    if second_semi >= rest.len() { return .None }
+    let title_bytes = rest[first_semi + 1..second_semi]
+    let body_bytes = rest[second_semi + 1..]
+    if title_bytes.len() == 0 && body_bytes.len() == 0 { return .None }
+    if title_bytes.len() > OX_NOTIF_MAX_PLAIN_BYTES || body_bytes.len() > OX_NOTIF_MAX_PLAIN_BYTES {
+        return .None
+    }
+    if !ox_is_safe_utf8(title_bytes) || !ox_is_safe_utf8(body_bytes) { return .None }
+    let .Some(title) = ox_to_str(title_bytes) else { return .None }
+    let .Some(body) = ox_to_str(body_bytes) else { return .None }
+    .Some(.Notification { title, body })
+}
+
 /// Fast predicate reporting whether `osc_ext_parse` handles OSC number `cmd`.
 @inline(always)
 pub fn osc_ext_handles_cmd(cmd: u64) -> bool {
     match cmd {
-        17u64 | 19u64 | 21u64 | 50u64 | 66u64 | 99u64
-        | 117u64 | 119u64 | 1337u64 | 3008u64 | 5522u64 | 7501u64 => true,
+        17u64 | 19u64 | 21u64 | 22u64 | 50u64 | 52u64 | 66u64 | 99u64
+        | 117u64 | 119u64 | 777u64 | 1337u64 | 3008u64 | 5522u64 | 7501u64 => true,
         _ => false,
     }
 }
 
 /// Dispatch an extended OSC command (`rest` is the slice after the leading `cmd;`).
+/// Rejects `rest` longer than `MAX_OSC_BYTES` before allocating so direct callers share
+/// the `Terminal` parser's ceiling.
 pub fn osc_ext_parse(cmd: u64, rest: [u8], term: OscTerminator) -> Option<OscExtEvent> {
+    if rest.len() > MAX_OSC_BYTES { return .None }
     match cmd {
         17u64 => ox_parse_sel_color(.Background, rest, term),
         19u64 => ox_parse_sel_color(.Foreground, rest, term),
@@ -1729,7 +1946,9 @@ pub fn osc_ext_parse(cmd: u64, rest: [u8], term: OscTerminator) -> Option<OscExt
             let .Some(ops) = osc_ext_parse_kitty_color(rest) else { return .None }
             .Some(.KittyColor { ops: move ops, term })
         },
+        22u64 => parse_osc22(rest),
         50u64 => ox_parse_font(rest, term),
+        52u64 => parse_osc52(rest, term),
         66u64 => {
             let .Some(ts) = osc_ext_parse_text_sizing(rest) else { return .None }
             .Some(.TextSizing(move ts))
@@ -1740,6 +1959,7 @@ pub fn osc_ext_parse(cmd: u64, rest: [u8], term: OscTerminator) -> Option<OscExt
         },
         117u64 => .Some(.SelectionColor { op: .Reset(.Background), term }),
         119u64 => .Some(.SelectionColor { op: .Reset(.Foreground), term }),
+        777u64 => parse_osc777(rest),
         1337u64 => {
             let .Some(ic) = osc_ext_parse_iterm2(rest) else { return .None }
             .Some(.Iterm2(move ic))
@@ -1764,237 +1984,406 @@ pub fn osc_ext_parse(cmd: u64, rest: [u8], term: OscTerminator) -> Option<OscExt
 // 10. X11 Named Color Table
 // ============================================================================
 
-/// Number of entries and maximum byte length in `OX_X11_NAMES` (from Ghostty `res/rgb.txt`).
-priv const OX_X11_COUNT: u64 = 782u64
-priv const OX_X11_MAX_NAME_LEN: u64 = 22u64
+/// One lowercase X11 color entry from `terminal/res/rgb.txt`, packed as `0xRRGGBB`.
+priv struct X11Color {
+    priv name: str,
+    priv rgb: u32,
+}
 
-/// Lowercase X11 color names from `terminal/res/rgb.txt`, sorted by ASCII byte order.
-priv const OX_X11_NAMES: [str; 782] = [
-    "alice blue", "aliceblue", "antique white", "antiquewhite", "antiquewhite1", "antiquewhite2",
-    "antiquewhite3", "antiquewhite4", "aqua", "aquamarine", "aquamarine1", "aquamarine2",
-    "aquamarine3", "aquamarine4", "azure", "azure1", "azure2", "azure3", "azure4", "beige",
-    "bisque", "bisque1", "bisque2", "bisque3", "bisque4", "black", "blanched almond",
-    "blanchedalmond", "blue", "blue violet", "blue1", "blue2", "blue3", "blue4", "blueviolet",
-    "brown", "brown1", "brown2", "brown3", "brown4", "burlywood", "burlywood1", "burlywood2",
-    "burlywood3", "burlywood4", "cadet blue", "cadetblue", "cadetblue1", "cadetblue2", "cadetblue3",
-    "cadetblue4", "chartreuse", "chartreuse1", "chartreuse2", "chartreuse3", "chartreuse4",
-    "chocolate", "chocolate1", "chocolate2", "chocolate3", "chocolate4", "coral", "coral1",
-    "coral2", "coral3", "coral4", "cornflower blue", "cornflowerblue", "cornsilk", "cornsilk1",
-    "cornsilk2", "cornsilk3", "cornsilk4", "crimson", "cyan", "cyan1", "cyan2", "cyan3", "cyan4",
-    "dark blue", "dark cyan", "dark goldenrod", "dark gray", "dark green", "dark grey",
-    "dark khaki", "dark magenta", "dark olive green", "dark orange", "dark orchid", "dark red",
-    "dark salmon", "dark sea green", "dark slate blue", "dark slate gray", "dark slate grey",
-    "dark turquoise", "dark violet", "darkblue", "darkcyan", "darkgoldenrod", "darkgoldenrod1",
-    "darkgoldenrod2", "darkgoldenrod3", "darkgoldenrod4", "darkgray", "darkgreen", "darkgrey",
-    "darkkhaki", "darkmagenta", "darkolivegreen", "darkolivegreen1", "darkolivegreen2",
-    "darkolivegreen3", "darkolivegreen4", "darkorange", "darkorange1", "darkorange2", "darkorange3",
-    "darkorange4", "darkorchid", "darkorchid1", "darkorchid2", "darkorchid3", "darkorchid4",
-    "darkred", "darksalmon", "darkseagreen", "darkseagreen1", "darkseagreen2", "darkseagreen3",
-    "darkseagreen4", "darkslateblue", "darkslategray", "darkslategray1", "darkslategray2",
-    "darkslategray3", "darkslategray4", "darkslategrey", "darkturquoise", "darkviolet", "deep pink",
-    "deep sky blue", "deeppink", "deeppink1", "deeppink2", "deeppink3", "deeppink4", "deepskyblue",
-    "deepskyblue1", "deepskyblue2", "deepskyblue3", "deepskyblue4", "dim gray", "dim grey",
-    "dimgray", "dimgrey", "dodger blue", "dodgerblue", "dodgerblue1", "dodgerblue2", "dodgerblue3",
-    "dodgerblue4", "firebrick", "firebrick1", "firebrick2", "firebrick3", "firebrick4",
-    "floral white", "floralwhite", "forest green", "forestgreen", "fuchsia", "gainsboro",
-    "ghost white", "ghostwhite", "gold", "gold1", "gold2", "gold3", "gold4", "goldenrod",
-    "goldenrod1", "goldenrod2", "goldenrod3", "goldenrod4", "gray", "gray0", "gray1", "gray10",
-    "gray100", "gray11", "gray12", "gray13", "gray14", "gray15", "gray16", "gray17", "gray18",
-    "gray19", "gray2", "gray20", "gray21", "gray22", "gray23", "gray24", "gray25", "gray26",
-    "gray27", "gray28", "gray29", "gray3", "gray30", "gray31", "gray32", "gray33", "gray34",
-    "gray35", "gray36", "gray37", "gray38", "gray39", "gray4", "gray40", "gray41", "gray42",
-    "gray43", "gray44", "gray45", "gray46", "gray47", "gray48", "gray49", "gray5", "gray50",
-    "gray51", "gray52", "gray53", "gray54", "gray55", "gray56", "gray57", "gray58", "gray59",
-    "gray6", "gray60", "gray61", "gray62", "gray63", "gray64", "gray65", "gray66", "gray67",
-    "gray68", "gray69", "gray7", "gray70", "gray71", "gray72", "gray73", "gray74", "gray75",
-    "gray76", "gray77", "gray78", "gray79", "gray8", "gray80", "gray81", "gray82", "gray83",
-    "gray84", "gray85", "gray86", "gray87", "gray88", "gray89", "gray9", "gray90", "gray91",
-    "gray92", "gray93", "gray94", "gray95", "gray96", "gray97", "gray98", "gray99", "green",
-    "green yellow", "green1", "green2", "green3", "green4", "greenyellow", "grey", "grey0", "grey1",
-    "grey10", "grey100", "grey11", "grey12", "grey13", "grey14", "grey15", "grey16", "grey17",
-    "grey18", "grey19", "grey2", "grey20", "grey21", "grey22", "grey23", "grey24", "grey25",
-    "grey26", "grey27", "grey28", "grey29", "grey3", "grey30", "grey31", "grey32", "grey33",
-    "grey34", "grey35", "grey36", "grey37", "grey38", "grey39", "grey4", "grey40", "grey41",
-    "grey42", "grey43", "grey44", "grey45", "grey46", "grey47", "grey48", "grey49", "grey5",
-    "grey50", "grey51", "grey52", "grey53", "grey54", "grey55", "grey56", "grey57", "grey58",
-    "grey59", "grey6", "grey60", "grey61", "grey62", "grey63", "grey64", "grey65", "grey66",
-    "grey67", "grey68", "grey69", "grey7", "grey70", "grey71", "grey72", "grey73", "grey74",
-    "grey75", "grey76", "grey77", "grey78", "grey79", "grey8", "grey80", "grey81", "grey82",
-    "grey83", "grey84", "grey85", "grey86", "grey87", "grey88", "grey89", "grey9", "grey90",
-    "grey91", "grey92", "grey93", "grey94", "grey95", "grey96", "grey97", "grey98", "grey99",
-    "honeydew", "honeydew1", "honeydew2", "honeydew3", "honeydew4", "hot pink", "hotpink",
-    "hotpink1", "hotpink2", "hotpink3", "hotpink4", "indian red", "indianred", "indianred1",
-    "indianred2", "indianred3", "indianred4", "indigo", "ivory", "ivory1", "ivory2", "ivory3",
-    "ivory4", "khaki", "khaki1", "khaki2", "khaki3", "khaki4", "lavender", "lavender blush",
-    "lavenderblush", "lavenderblush1", "lavenderblush2", "lavenderblush3", "lavenderblush4",
-    "lawn green", "lawngreen", "lemon chiffon", "lemonchiffon", "lemonchiffon1", "lemonchiffon2",
-    "lemonchiffon3", "lemonchiffon4", "light blue", "light coral", "light cyan", "light goldenrod",
-    "light goldenrod yellow", "light gray", "light green", "light grey", "light pink",
-    "light salmon", "light sea green", "light sky blue", "light slate blue", "light slate gray",
-    "light slate grey", "light steel blue", "light yellow", "lightblue", "lightblue1", "lightblue2",
-    "lightblue3", "lightblue4", "lightcoral", "lightcyan", "lightcyan1", "lightcyan2", "lightcyan3",
-    "lightcyan4", "lightgoldenrod", "lightgoldenrod1", "lightgoldenrod2", "lightgoldenrod3",
-    "lightgoldenrod4", "lightgoldenrodyellow", "lightgray", "lightgreen", "lightgrey", "lightpink",
-    "lightpink1", "lightpink2", "lightpink3", "lightpink4", "lightsalmon", "lightsalmon1",
-    "lightsalmon2", "lightsalmon3", "lightsalmon4", "lightseagreen", "lightskyblue",
-    "lightskyblue1", "lightskyblue2", "lightskyblue3", "lightskyblue4", "lightslateblue",
-    "lightslategray", "lightslategrey", "lightsteelblue", "lightsteelblue1", "lightsteelblue2",
-    "lightsteelblue3", "lightsteelblue4", "lightyellow", "lightyellow1", "lightyellow2",
-    "lightyellow3", "lightyellow4", "lime", "lime green", "limegreen", "linen", "magenta",
-    "magenta1", "magenta2", "magenta3", "magenta4", "maroon", "maroon1", "maroon2", "maroon3",
-    "maroon4", "medium aquamarine", "medium blue", "medium orchid", "medium purple",
-    "medium sea green", "medium slate blue", "medium spring green", "medium turquoise",
-    "medium violet red", "mediumaquamarine", "mediumblue", "mediumorchid", "mediumorchid1",
-    "mediumorchid2", "mediumorchid3", "mediumorchid4", "mediumpurple", "mediumpurple1",
-    "mediumpurple2", "mediumpurple3", "mediumpurple4", "mediumseagreen", "mediumslateblue",
-    "mediumspringgreen", "mediumturquoise", "mediumvioletred", "midnight blue", "midnightblue",
-    "mint cream", "mintcream", "misty rose", "mistyrose", "mistyrose1", "mistyrose2", "mistyrose3",
-    "mistyrose4", "moccasin", "navajo white", "navajowhite", "navajowhite1", "navajowhite2",
-    "navajowhite3", "navajowhite4", "navy", "navy blue", "navyblue", "old lace", "oldlace", "olive",
-    "olive drab", "olivedrab", "olivedrab1", "olivedrab2", "olivedrab3", "olivedrab4", "orange",
-    "orange red", "orange1", "orange2", "orange3", "orange4", "orangered", "orangered1",
-    "orangered2", "orangered3", "orangered4", "orchid", "orchid1", "orchid2", "orchid3", "orchid4",
-    "pale goldenrod", "pale green", "pale turquoise", "pale violet red", "palegoldenrod",
-    "palegreen", "palegreen1", "palegreen2", "palegreen3", "palegreen4", "paleturquoise",
-    "paleturquoise1", "paleturquoise2", "paleturquoise3", "paleturquoise4", "palevioletred",
-    "palevioletred1", "palevioletred2", "palevioletred3", "palevioletred4", "papaya whip",
-    "papayawhip", "peach puff", "peachpuff", "peachpuff1", "peachpuff2", "peachpuff3", "peachpuff4",
-    "peru", "pink", "pink1", "pink2", "pink3", "pink4", "plum", "plum1", "plum2", "plum3", "plum4",
-    "powder blue", "powderblue", "purple", "purple1", "purple2", "purple3", "purple4",
-    "rebecca purple", "rebeccapurple", "red", "red1", "red2", "red3", "red4", "rosy brown",
-    "rosybrown", "rosybrown1", "rosybrown2", "rosybrown3", "rosybrown4", "royal blue", "royalblue",
-    "royalblue1", "royalblue2", "royalblue3", "royalblue4", "saddle brown", "saddlebrown", "salmon",
-    "salmon1", "salmon2", "salmon3", "salmon4", "sandy brown", "sandybrown", "sea green",
-    "seagreen", "seagreen1", "seagreen2", "seagreen3", "seagreen4", "seashell", "seashell1",
-    "seashell2", "seashell3", "seashell4", "sienna", "sienna1", "sienna2", "sienna3", "sienna4",
-    "silver", "sky blue", "skyblue", "skyblue1", "skyblue2", "skyblue3", "skyblue4", "slate blue",
-    "slate gray", "slate grey", "slateblue", "slateblue1", "slateblue2", "slateblue3", "slateblue4",
-    "slategray", "slategray1", "slategray2", "slategray3", "slategray4", "slategrey", "snow",
-    "snow1", "snow2", "snow3", "snow4", "spring green", "springgreen", "springgreen1",
-    "springgreen2", "springgreen3", "springgreen4", "steel blue", "steelblue", "steelblue1",
-    "steelblue2", "steelblue3", "steelblue4", "tan", "tan1", "tan2", "tan3", "tan4", "teal",
-    "thistle", "thistle1", "thistle2", "thistle3", "thistle4", "tomato", "tomato1", "tomato2",
-    "tomato3", "tomato4", "turquoise", "turquoise1", "turquoise2", "turquoise3", "turquoise4",
-    "violet", "violet red", "violetred", "violetred1", "violetred2", "violetred3", "violetred4",
-    "web gray", "web green", "web grey", "web maroon", "web purple", "webgray", "webgreen",
-    "webgrey", "webmaroon", "webpurple", "wheat", "wheat1", "wheat2", "wheat3", "wheat4", "white",
-    "white smoke", "whitesmoke", "x11 gray", "x11 green", "x11 grey", "x11 maroon", "x11 purple",
-    "x11gray", "x11green", "x11grey", "x11maroon", "x11purple", "yellow", "yellow green", "yellow1",
-    "yellow2", "yellow3", "yellow4", "yellowgreen",
-]
+/// Maximum byte length of any `name` in `X11_COLORS`.
+priv const X11_MAX_NAME_LEN: u64 = 22
 
-/// Packed `0xRRGGBB` values parallel to `OX_X11_NAMES`.
-priv const OX_X11_RGB: [u32; 782] = [
-    0xF0F8FFu32, 0xF0F8FFu32, 0xFAEBD7u32, 0xFAEBD7u32, 0xFFEFDBu32, 0xEEDFCCu32, 0xCDC0B0u32,
-    0x8B8378u32, 0x00FFFFu32, 0x7FFFD4u32, 0x7FFFD4u32, 0x76EEC6u32, 0x66CDAAu32, 0x458B74u32,
-    0xF0FFFFu32, 0xF0FFFFu32, 0xE0EEEEu32, 0xC1CDCDu32, 0x838B8Bu32, 0xF5F5DCu32, 0xFFE4C4u32,
-    0xFFE4C4u32, 0xEED5B7u32, 0xCDB79Eu32, 0x8B7D6Bu32, 0x000000u32, 0xFFEBCDu32, 0xFFEBCDu32,
-    0x0000FFu32, 0x8A2BE2u32, 0x0000FFu32, 0x0000EEu32, 0x0000CDu32, 0x00008Bu32, 0x8A2BE2u32,
-    0xA52A2Au32, 0xFF4040u32, 0xEE3B3Bu32, 0xCD3333u32, 0x8B2323u32, 0xDEB887u32, 0xFFD39Bu32,
-    0xEEC591u32, 0xCDAA7Du32, 0x8B7355u32, 0x5F9EA0u32, 0x5F9EA0u32, 0x98F5FFu32, 0x8EE5EEu32,
-    0x7AC5CDu32, 0x53868Bu32, 0x7FFF00u32, 0x7FFF00u32, 0x76EE00u32, 0x66CD00u32, 0x458B00u32,
-    0xD2691Eu32, 0xFF7F24u32, 0xEE7621u32, 0xCD661Du32, 0x8B4513u32, 0xFF7F50u32, 0xFF7256u32,
-    0xEE6A50u32, 0xCD5B45u32, 0x8B3E2Fu32, 0x6495EDu32, 0x6495EDu32, 0xFFF8DCu32, 0xFFF8DCu32,
-    0xEEE8CDu32, 0xCDC8B1u32, 0x8B8878u32, 0xDC143Cu32, 0x00FFFFu32, 0x00FFFFu32, 0x00EEEEu32,
-    0x00CDCDu32, 0x008B8Bu32, 0x00008Bu32, 0x008B8Bu32, 0xB8860Bu32, 0xA9A9A9u32, 0x006400u32,
-    0xA9A9A9u32, 0xBDB76Bu32, 0x8B008Bu32, 0x556B2Fu32, 0xFF8C00u32, 0x9932CCu32, 0x8B0000u32,
-    0xE9967Au32, 0x8FBC8Fu32, 0x483D8Bu32, 0x2F4F4Fu32, 0x2F4F4Fu32, 0x00CED1u32, 0x9400D3u32,
-    0x00008Bu32, 0x008B8Bu32, 0xB8860Bu32, 0xFFB90Fu32, 0xEEAD0Eu32, 0xCD950Cu32, 0x8B6508u32,
-    0xA9A9A9u32, 0x006400u32, 0xA9A9A9u32, 0xBDB76Bu32, 0x8B008Bu32, 0x556B2Fu32, 0xCAFF70u32,
-    0xBCEE68u32, 0xA2CD5Au32, 0x6E8B3Du32, 0xFF8C00u32, 0xFF7F00u32, 0xEE7600u32, 0xCD6600u32,
-    0x8B4500u32, 0x9932CCu32, 0xBF3EFFu32, 0xB23AEEu32, 0x9A32CDu32, 0x68228Bu32, 0x8B0000u32,
-    0xE9967Au32, 0x8FBC8Fu32, 0xC1FFC1u32, 0xB4EEB4u32, 0x9BCD9Bu32, 0x698B69u32, 0x483D8Bu32,
-    0x2F4F4Fu32, 0x97FFFFu32, 0x8DEEEEu32, 0x79CDCDu32, 0x528B8Bu32, 0x2F4F4Fu32, 0x00CED1u32,
-    0x9400D3u32, 0xFF1493u32, 0x00BFFFu32, 0xFF1493u32, 0xFF1493u32, 0xEE1289u32, 0xCD1076u32,
-    0x8B0A50u32, 0x00BFFFu32, 0x00BFFFu32, 0x00B2EEu32, 0x009ACDu32, 0x00688Bu32, 0x696969u32,
-    0x696969u32, 0x696969u32, 0x696969u32, 0x1E90FFu32, 0x1E90FFu32, 0x1E90FFu32, 0x1C86EEu32,
-    0x1874CDu32, 0x104E8Bu32, 0xB22222u32, 0xFF3030u32, 0xEE2C2Cu32, 0xCD2626u32, 0x8B1A1Au32,
-    0xFFFAF0u32, 0xFFFAF0u32, 0x228B22u32, 0x228B22u32, 0xFF00FFu32, 0xDCDCDCu32, 0xF8F8FFu32,
-    0xF8F8FFu32, 0xFFD700u32, 0xFFD700u32, 0xEEC900u32, 0xCDAD00u32, 0x8B7500u32, 0xDAA520u32,
-    0xFFC125u32, 0xEEB422u32, 0xCD9B1Du32, 0x8B6914u32, 0xBEBEBEu32, 0x000000u32, 0x030303u32,
-    0x1A1A1Au32, 0xFFFFFFu32, 0x1C1C1Cu32, 0x1F1F1Fu32, 0x212121u32, 0x242424u32, 0x262626u32,
-    0x292929u32, 0x2B2B2Bu32, 0x2E2E2Eu32, 0x303030u32, 0x050505u32, 0x333333u32, 0x363636u32,
-    0x383838u32, 0x3B3B3Bu32, 0x3D3D3Du32, 0x404040u32, 0x424242u32, 0x454545u32, 0x474747u32,
-    0x4A4A4Au32, 0x080808u32, 0x4D4D4Du32, 0x4F4F4Fu32, 0x525252u32, 0x545454u32, 0x575757u32,
-    0x595959u32, 0x5C5C5Cu32, 0x5E5E5Eu32, 0x616161u32, 0x636363u32, 0x0A0A0Au32, 0x666666u32,
-    0x696969u32, 0x6B6B6Bu32, 0x6E6E6Eu32, 0x707070u32, 0x737373u32, 0x757575u32, 0x787878u32,
-    0x7A7A7Au32, 0x7D7D7Du32, 0x0D0D0Du32, 0x7F7F7Fu32, 0x828282u32, 0x858585u32, 0x878787u32,
-    0x8A8A8Au32, 0x8C8C8Cu32, 0x8F8F8Fu32, 0x919191u32, 0x949494u32, 0x969696u32, 0x0F0F0Fu32,
-    0x999999u32, 0x9C9C9Cu32, 0x9E9E9Eu32, 0xA1A1A1u32, 0xA3A3A3u32, 0xA6A6A6u32, 0xA8A8A8u32,
-    0xABABABu32, 0xADADADu32, 0xB0B0B0u32, 0x121212u32, 0xB3B3B3u32, 0xB5B5B5u32, 0xB8B8B8u32,
-    0xBABABAu32, 0xBDBDBDu32, 0xBFBFBFu32, 0xC2C2C2u32, 0xC4C4C4u32, 0xC7C7C7u32, 0xC9C9C9u32,
-    0x141414u32, 0xCCCCCCu32, 0xCFCFCFu32, 0xD1D1D1u32, 0xD4D4D4u32, 0xD6D6D6u32, 0xD9D9D9u32,
-    0xDBDBDBu32, 0xDEDEDEu32, 0xE0E0E0u32, 0xE3E3E3u32, 0x171717u32, 0xE5E5E5u32, 0xE8E8E8u32,
-    0xEBEBEBu32, 0xEDEDEDu32, 0xF0F0F0u32, 0xF2F2F2u32, 0xF5F5F5u32, 0xF7F7F7u32, 0xFAFAFAu32,
-    0xFCFCFCu32, 0x00FF00u32, 0xADFF2Fu32, 0x00FF00u32, 0x00EE00u32, 0x00CD00u32, 0x008B00u32,
-    0xADFF2Fu32, 0xBEBEBEu32, 0x000000u32, 0x030303u32, 0x1A1A1Au32, 0xFFFFFFu32, 0x1C1C1Cu32,
-    0x1F1F1Fu32, 0x212121u32, 0x242424u32, 0x262626u32, 0x292929u32, 0x2B2B2Bu32, 0x2E2E2Eu32,
-    0x303030u32, 0x050505u32, 0x333333u32, 0x363636u32, 0x383838u32, 0x3B3B3Bu32, 0x3D3D3Du32,
-    0x404040u32, 0x424242u32, 0x454545u32, 0x474747u32, 0x4A4A4Au32, 0x080808u32, 0x4D4D4Du32,
-    0x4F4F4Fu32, 0x525252u32, 0x545454u32, 0x575757u32, 0x595959u32, 0x5C5C5Cu32, 0x5E5E5Eu32,
-    0x616161u32, 0x636363u32, 0x0A0A0Au32, 0x666666u32, 0x696969u32, 0x6B6B6Bu32, 0x6E6E6Eu32,
-    0x707070u32, 0x737373u32, 0x757575u32, 0x787878u32, 0x7A7A7Au32, 0x7D7D7Du32, 0x0D0D0Du32,
-    0x7F7F7Fu32, 0x828282u32, 0x858585u32, 0x878787u32, 0x8A8A8Au32, 0x8C8C8Cu32, 0x8F8F8Fu32,
-    0x919191u32, 0x949494u32, 0x969696u32, 0x0F0F0Fu32, 0x999999u32, 0x9C9C9Cu32, 0x9E9E9Eu32,
-    0xA1A1A1u32, 0xA3A3A3u32, 0xA6A6A6u32, 0xA8A8A8u32, 0xABABABu32, 0xADADADu32, 0xB0B0B0u32,
-    0x121212u32, 0xB3B3B3u32, 0xB5B5B5u32, 0xB8B8B8u32, 0xBABABAu32, 0xBDBDBDu32, 0xBFBFBFu32,
-    0xC2C2C2u32, 0xC4C4C4u32, 0xC7C7C7u32, 0xC9C9C9u32, 0x141414u32, 0xCCCCCCu32, 0xCFCFCFu32,
-    0xD1D1D1u32, 0xD4D4D4u32, 0xD6D6D6u32, 0xD9D9D9u32, 0xDBDBDBu32, 0xDEDEDEu32, 0xE0E0E0u32,
-    0xE3E3E3u32, 0x171717u32, 0xE5E5E5u32, 0xE8E8E8u32, 0xEBEBEBu32, 0xEDEDEDu32, 0xF0F0F0u32,
-    0xF2F2F2u32, 0xF5F5F5u32, 0xF7F7F7u32, 0xFAFAFAu32, 0xFCFCFCu32, 0xF0FFF0u32, 0xF0FFF0u32,
-    0xE0EEE0u32, 0xC1CDC1u32, 0x838B83u32, 0xFF69B4u32, 0xFF69B4u32, 0xFF6EB4u32, 0xEE6AA7u32,
-    0xCD6090u32, 0x8B3A62u32, 0xCD5C5Cu32, 0xCD5C5Cu32, 0xFF6A6Au32, 0xEE6363u32, 0xCD5555u32,
-    0x8B3A3Au32, 0x4B0082u32, 0xFFFFF0u32, 0xFFFFF0u32, 0xEEEEE0u32, 0xCDCDC1u32, 0x8B8B83u32,
-    0xF0E68Cu32, 0xFFF68Fu32, 0xEEE685u32, 0xCDC673u32, 0x8B864Eu32, 0xE6E6FAu32, 0xFFF0F5u32,
-    0xFFF0F5u32, 0xFFF0F5u32, 0xEEE0E5u32, 0xCDC1C5u32, 0x8B8386u32, 0x7CFC00u32, 0x7CFC00u32,
-    0xFFFACDu32, 0xFFFACDu32, 0xFFFACDu32, 0xEEE9BFu32, 0xCDC9A5u32, 0x8B8970u32, 0xADD8E6u32,
-    0xF08080u32, 0xE0FFFFu32, 0xEEDD82u32, 0xFAFAD2u32, 0xD3D3D3u32, 0x90EE90u32, 0xD3D3D3u32,
-    0xFFB6C1u32, 0xFFA07Au32, 0x20B2AAu32, 0x87CEFAu32, 0x8470FFu32, 0x778899u32, 0x778899u32,
-    0xB0C4DEu32, 0xFFFFE0u32, 0xADD8E6u32, 0xBFEFFFu32, 0xB2DFEEu32, 0x9AC0CDu32, 0x68838Bu32,
-    0xF08080u32, 0xE0FFFFu32, 0xE0FFFFu32, 0xD1EEEEu32, 0xB4CDCDu32, 0x7A8B8Bu32, 0xEEDD82u32,
-    0xFFEC8Bu32, 0xEEDC82u32, 0xCDBE70u32, 0x8B814Cu32, 0xFAFAD2u32, 0xD3D3D3u32, 0x90EE90u32,
-    0xD3D3D3u32, 0xFFB6C1u32, 0xFFAEB9u32, 0xEEA2ADu32, 0xCD8C95u32, 0x8B5F65u32, 0xFFA07Au32,
-    0xFFA07Au32, 0xEE9572u32, 0xCD8162u32, 0x8B5742u32, 0x20B2AAu32, 0x87CEFAu32, 0xB0E2FFu32,
-    0xA4D3EEu32, 0x8DB6CDu32, 0x607B8Bu32, 0x8470FFu32, 0x778899u32, 0x778899u32, 0xB0C4DEu32,
-    0xCAE1FFu32, 0xBCD2EEu32, 0xA2B5CDu32, 0x6E7B8Bu32, 0xFFFFE0u32, 0xFFFFE0u32, 0xEEEED1u32,
-    0xCDCDB4u32, 0x8B8B7Au32, 0x00FF00u32, 0x32CD32u32, 0x32CD32u32, 0xFAF0E6u32, 0xFF00FFu32,
-    0xFF00FFu32, 0xEE00EEu32, 0xCD00CDu32, 0x8B008Bu32, 0xB03060u32, 0xFF34B3u32, 0xEE30A7u32,
-    0xCD2990u32, 0x8B1C62u32, 0x66CDAAu32, 0x0000CDu32, 0xBA55D3u32, 0x9370DBu32, 0x3CB371u32,
-    0x7B68EEu32, 0x00FA9Au32, 0x48D1CCu32, 0xC71585u32, 0x66CDAAu32, 0x0000CDu32, 0xBA55D3u32,
-    0xE066FFu32, 0xD15FEEu32, 0xB452CDu32, 0x7A378Bu32, 0x9370DBu32, 0xAB82FFu32, 0x9F79EEu32,
-    0x8968CDu32, 0x5D478Bu32, 0x3CB371u32, 0x7B68EEu32, 0x00FA9Au32, 0x48D1CCu32, 0xC71585u32,
-    0x191970u32, 0x191970u32, 0xF5FFFAu32, 0xF5FFFAu32, 0xFFE4E1u32, 0xFFE4E1u32, 0xFFE4E1u32,
-    0xEED5D2u32, 0xCDB7B5u32, 0x8B7D7Bu32, 0xFFE4B5u32, 0xFFDEADu32, 0xFFDEADu32, 0xFFDEADu32,
-    0xEECFA1u32, 0xCDB38Bu32, 0x8B795Eu32, 0x000080u32, 0x000080u32, 0x000080u32, 0xFDF5E6u32,
-    0xFDF5E6u32, 0x808000u32, 0x6B8E23u32, 0x6B8E23u32, 0xC0FF3Eu32, 0xB3EE3Au32, 0x9ACD32u32,
-    0x698B22u32, 0xFFA500u32, 0xFF4500u32, 0xFFA500u32, 0xEE9A00u32, 0xCD8500u32, 0x8B5A00u32,
-    0xFF4500u32, 0xFF4500u32, 0xEE4000u32, 0xCD3700u32, 0x8B2500u32, 0xDA70D6u32, 0xFF83FAu32,
-    0xEE7AE9u32, 0xCD69C9u32, 0x8B4789u32, 0xEEE8AAu32, 0x98FB98u32, 0xAFEEEEu32, 0xDB7093u32,
-    0xEEE8AAu32, 0x98FB98u32, 0x9AFF9Au32, 0x90EE90u32, 0x7CCD7Cu32, 0x548B54u32, 0xAFEEEEu32,
-    0xBBFFFFu32, 0xAEEEEEu32, 0x96CDCDu32, 0x668B8Bu32, 0xDB7093u32, 0xFF82ABu32, 0xEE799Fu32,
-    0xCD6889u32, 0x8B475Du32, 0xFFEFD5u32, 0xFFEFD5u32, 0xFFDAB9u32, 0xFFDAB9u32, 0xFFDAB9u32,
-    0xEECBADu32, 0xCDAF95u32, 0x8B7765u32, 0xCD853Fu32, 0xFFC0CBu32, 0xFFB5C5u32, 0xEEA9B8u32,
-    0xCD919Eu32, 0x8B636Cu32, 0xDDA0DDu32, 0xFFBBFFu32, 0xEEAEEEu32, 0xCD96CDu32, 0x8B668Bu32,
-    0xB0E0E6u32, 0xB0E0E6u32, 0xA020F0u32, 0x9B30FFu32, 0x912CEEu32, 0x7D26CDu32, 0x551A8Bu32,
-    0x663399u32, 0x663399u32, 0xFF0000u32, 0xFF0000u32, 0xEE0000u32, 0xCD0000u32, 0x8B0000u32,
-    0xBC8F8Fu32, 0xBC8F8Fu32, 0xFFC1C1u32, 0xEEB4B4u32, 0xCD9B9Bu32, 0x8B6969u32, 0x4169E1u32,
-    0x4169E1u32, 0x4876FFu32, 0x436EEEu32, 0x3A5FCDu32, 0x27408Bu32, 0x8B4513u32, 0x8B4513u32,
-    0xFA8072u32, 0xFF8C69u32, 0xEE8262u32, 0xCD7054u32, 0x8B4C39u32, 0xF4A460u32, 0xF4A460u32,
-    0x2E8B57u32, 0x2E8B57u32, 0x54FF9Fu32, 0x4EEE94u32, 0x43CD80u32, 0x2E8B57u32, 0xFFF5EEu32,
-    0xFFF5EEu32, 0xEEE5DEu32, 0xCDC5BFu32, 0x8B8682u32, 0xA0522Du32, 0xFF8247u32, 0xEE7942u32,
-    0xCD6839u32, 0x8B4726u32, 0xC0C0C0u32, 0x87CEEBu32, 0x87CEEBu32, 0x87CEFFu32, 0x7EC0EEu32,
-    0x6CA6CDu32, 0x4A708Bu32, 0x6A5ACDu32, 0x708090u32, 0x708090u32, 0x6A5ACDu32, 0x836FFFu32,
-    0x7A67EEu32, 0x6959CDu32, 0x473C8Bu32, 0x708090u32, 0xC6E2FFu32, 0xB9D3EEu32, 0x9FB6CDu32,
-    0x6C7B8Bu32, 0x708090u32, 0xFFFAFAu32, 0xFFFAFAu32, 0xEEE9E9u32, 0xCDC9C9u32, 0x8B8989u32,
-    0x00FF7Fu32, 0x00FF7Fu32, 0x00FF7Fu32, 0x00EE76u32, 0x00CD66u32, 0x008B45u32, 0x4682B4u32,
-    0x4682B4u32, 0x63B8FFu32, 0x5CACEEu32, 0x4F94CDu32, 0x36648Bu32, 0xD2B48Cu32, 0xFFA54Fu32,
-    0xEE9A49u32, 0xCD853Fu32, 0x8B5A2Bu32, 0x008080u32, 0xD8BFD8u32, 0xFFE1FFu32, 0xEED2EEu32,
-    0xCDB5CDu32, 0x8B7B8Bu32, 0xFF6347u32, 0xFF6347u32, 0xEE5C42u32, 0xCD4F39u32, 0x8B3626u32,
-    0x40E0D0u32, 0x00F5FFu32, 0x00E5EEu32, 0x00C5CDu32, 0x00868Bu32, 0xEE82EEu32, 0xD02090u32,
-    0xD02090u32, 0xFF3E96u32, 0xEE3A8Cu32, 0xCD3278u32, 0x8B2252u32, 0x808080u32, 0x008000u32,
-    0x808080u32, 0x800000u32, 0x800080u32, 0x808080u32, 0x008000u32, 0x808080u32, 0x800000u32,
-    0x800080u32, 0xF5DEB3u32, 0xFFE7BAu32, 0xEED8AEu32, 0xCDBA96u32, 0x8B7E66u32, 0xFFFFFFu32,
-    0xF5F5F5u32, 0xF5F5F5u32, 0xBEBEBEu32, 0x00FF00u32, 0xBEBEBEu32, 0xB03060u32, 0xA020F0u32,
-    0xBEBEBEu32, 0x00FF00u32, 0xBEBEBEu32, 0xB03060u32, 0xA020F0u32, 0xFFFF00u32, 0x9ACD32u32,
-    0xFFFF00u32, 0xEEEE00u32, 0xCDCD00u32, 0x8B8B00u32, 0x9ACD32u32,
+/// Lowercase X11 color table from `terminal/res/rgb.txt`, sorted by ASCII byte order.
+priv const X11_COLORS: [X11Color; 782] = [
+    X11Color { name: "alice blue", rgb: 0xF0F8FF }, X11Color { name: "aliceblue", rgb: 0xF0F8FF },
+    X11Color { name: "antique white", rgb: 0xFAEBD7 }, X11Color { name: "antiquewhite", rgb: 0xFAEBD7 },
+    X11Color { name: "antiquewhite1", rgb: 0xFFEFDB }, X11Color { name: "antiquewhite2", rgb: 0xEEDFCC },
+    X11Color { name: "antiquewhite3", rgb: 0xCDC0B0 }, X11Color { name: "antiquewhite4", rgb: 0x8B8378 },
+    X11Color { name: "aqua", rgb: 0x00FFFF }, X11Color { name: "aquamarine", rgb: 0x7FFFD4 },
+    X11Color { name: "aquamarine1", rgb: 0x7FFFD4 }, X11Color { name: "aquamarine2", rgb: 0x76EEC6 },
+    X11Color { name: "aquamarine3", rgb: 0x66CDAA }, X11Color { name: "aquamarine4", rgb: 0x458B74 },
+    X11Color { name: "azure", rgb: 0xF0FFFF }, X11Color { name: "azure1", rgb: 0xF0FFFF },
+    X11Color { name: "azure2", rgb: 0xE0EEEE }, X11Color { name: "azure3", rgb: 0xC1CDCD },
+    X11Color { name: "azure4", rgb: 0x838B8B }, X11Color { name: "beige", rgb: 0xF5F5DC },
+    X11Color { name: "bisque", rgb: 0xFFE4C4 }, X11Color { name: "bisque1", rgb: 0xFFE4C4 },
+    X11Color { name: "bisque2", rgb: 0xEED5B7 }, X11Color { name: "bisque3", rgb: 0xCDB79E },
+    X11Color { name: "bisque4", rgb: 0x8B7D6B }, X11Color { name: "black", rgb: 0x000000 },
+    X11Color { name: "blanched almond", rgb: 0xFFEBCD }, X11Color { name: "blanchedalmond", rgb: 0xFFEBCD },
+    X11Color { name: "blue", rgb: 0x0000FF }, X11Color { name: "blue violet", rgb: 0x8A2BE2 },
+    X11Color { name: "blue1", rgb: 0x0000FF }, X11Color { name: "blue2", rgb: 0x0000EE },
+    X11Color { name: "blue3", rgb: 0x0000CD }, X11Color { name: "blue4", rgb: 0x00008B },
+    X11Color { name: "blueviolet", rgb: 0x8A2BE2 }, X11Color { name: "brown", rgb: 0xA52A2A },
+    X11Color { name: "brown1", rgb: 0xFF4040 }, X11Color { name: "brown2", rgb: 0xEE3B3B },
+    X11Color { name: "brown3", rgb: 0xCD3333 }, X11Color { name: "brown4", rgb: 0x8B2323 },
+    X11Color { name: "burlywood", rgb: 0xDEB887 }, X11Color { name: "burlywood1", rgb: 0xFFD39B },
+    X11Color { name: "burlywood2", rgb: 0xEEC591 }, X11Color { name: "burlywood3", rgb: 0xCDAA7D },
+    X11Color { name: "burlywood4", rgb: 0x8B7355 }, X11Color { name: "cadet blue", rgb: 0x5F9EA0 },
+    X11Color { name: "cadetblue", rgb: 0x5F9EA0 }, X11Color { name: "cadetblue1", rgb: 0x98F5FF },
+    X11Color { name: "cadetblue2", rgb: 0x8EE5EE }, X11Color { name: "cadetblue3", rgb: 0x7AC5CD },
+    X11Color { name: "cadetblue4", rgb: 0x53868B }, X11Color { name: "chartreuse", rgb: 0x7FFF00 },
+    X11Color { name: "chartreuse1", rgb: 0x7FFF00 }, X11Color { name: "chartreuse2", rgb: 0x76EE00 },
+    X11Color { name: "chartreuse3", rgb: 0x66CD00 }, X11Color { name: "chartreuse4", rgb: 0x458B00 },
+    X11Color { name: "chocolate", rgb: 0xD2691E }, X11Color { name: "chocolate1", rgb: 0xFF7F24 },
+    X11Color { name: "chocolate2", rgb: 0xEE7621 }, X11Color { name: "chocolate3", rgb: 0xCD661D },
+    X11Color { name: "chocolate4", rgb: 0x8B4513 }, X11Color { name: "coral", rgb: 0xFF7F50 },
+    X11Color { name: "coral1", rgb: 0xFF7256 }, X11Color { name: "coral2", rgb: 0xEE6A50 },
+    X11Color { name: "coral3", rgb: 0xCD5B45 }, X11Color { name: "coral4", rgb: 0x8B3E2F },
+    X11Color { name: "cornflower blue", rgb: 0x6495ED }, X11Color { name: "cornflowerblue", rgb: 0x6495ED },
+    X11Color { name: "cornsilk", rgb: 0xFFF8DC }, X11Color { name: "cornsilk1", rgb: 0xFFF8DC },
+    X11Color { name: "cornsilk2", rgb: 0xEEE8CD }, X11Color { name: "cornsilk3", rgb: 0xCDC8B1 },
+    X11Color { name: "cornsilk4", rgb: 0x8B8878 }, X11Color { name: "crimson", rgb: 0xDC143C },
+    X11Color { name: "cyan", rgb: 0x00FFFF }, X11Color { name: "cyan1", rgb: 0x00FFFF },
+    X11Color { name: "cyan2", rgb: 0x00EEEE }, X11Color { name: "cyan3", rgb: 0x00CDCD },
+    X11Color { name: "cyan4", rgb: 0x008B8B }, X11Color { name: "dark blue", rgb: 0x00008B },
+    X11Color { name: "dark cyan", rgb: 0x008B8B }, X11Color { name: "dark goldenrod", rgb: 0xB8860B },
+    X11Color { name: "dark gray", rgb: 0xA9A9A9 }, X11Color { name: "dark green", rgb: 0x006400 },
+    X11Color { name: "dark grey", rgb: 0xA9A9A9 }, X11Color { name: "dark khaki", rgb: 0xBDB76B },
+    X11Color { name: "dark magenta", rgb: 0x8B008B }, X11Color { name: "dark olive green", rgb: 0x556B2F },
+    X11Color { name: "dark orange", rgb: 0xFF8C00 }, X11Color { name: "dark orchid", rgb: 0x9932CC },
+    X11Color { name: "dark red", rgb: 0x8B0000 }, X11Color { name: "dark salmon", rgb: 0xE9967A },
+    X11Color { name: "dark sea green", rgb: 0x8FBC8F }, X11Color { name: "dark slate blue", rgb: 0x483D8B },
+    X11Color { name: "dark slate gray", rgb: 0x2F4F4F }, X11Color { name: "dark slate grey", rgb: 0x2F4F4F },
+    X11Color { name: "dark turquoise", rgb: 0x00CED1 }, X11Color { name: "dark violet", rgb: 0x9400D3 },
+    X11Color { name: "darkblue", rgb: 0x00008B }, X11Color { name: "darkcyan", rgb: 0x008B8B },
+    X11Color { name: "darkgoldenrod", rgb: 0xB8860B }, X11Color { name: "darkgoldenrod1", rgb: 0xFFB90F },
+    X11Color { name: "darkgoldenrod2", rgb: 0xEEAD0E }, X11Color { name: "darkgoldenrod3", rgb: 0xCD950C },
+    X11Color { name: "darkgoldenrod4", rgb: 0x8B6508 }, X11Color { name: "darkgray", rgb: 0xA9A9A9 },
+    X11Color { name: "darkgreen", rgb: 0x006400 }, X11Color { name: "darkgrey", rgb: 0xA9A9A9 },
+    X11Color { name: "darkkhaki", rgb: 0xBDB76B }, X11Color { name: "darkmagenta", rgb: 0x8B008B },
+    X11Color { name: "darkolivegreen", rgb: 0x556B2F }, X11Color { name: "darkolivegreen1", rgb: 0xCAFF70 },
+    X11Color { name: "darkolivegreen2", rgb: 0xBCEE68 }, X11Color { name: "darkolivegreen3", rgb: 0xA2CD5A },
+    X11Color { name: "darkolivegreen4", rgb: 0x6E8B3D }, X11Color { name: "darkorange", rgb: 0xFF8C00 },
+    X11Color { name: "darkorange1", rgb: 0xFF7F00 }, X11Color { name: "darkorange2", rgb: 0xEE7600 },
+    X11Color { name: "darkorange3", rgb: 0xCD6600 }, X11Color { name: "darkorange4", rgb: 0x8B4500 },
+    X11Color { name: "darkorchid", rgb: 0x9932CC }, X11Color { name: "darkorchid1", rgb: 0xBF3EFF },
+    X11Color { name: "darkorchid2", rgb: 0xB23AEE }, X11Color { name: "darkorchid3", rgb: 0x9A32CD },
+    X11Color { name: "darkorchid4", rgb: 0x68228B }, X11Color { name: "darkred", rgb: 0x8B0000 },
+    X11Color { name: "darksalmon", rgb: 0xE9967A }, X11Color { name: "darkseagreen", rgb: 0x8FBC8F },
+    X11Color { name: "darkseagreen1", rgb: 0xC1FFC1 }, X11Color { name: "darkseagreen2", rgb: 0xB4EEB4 },
+    X11Color { name: "darkseagreen3", rgb: 0x9BCD9B }, X11Color { name: "darkseagreen4", rgb: 0x698B69 },
+    X11Color { name: "darkslateblue", rgb: 0x483D8B }, X11Color { name: "darkslategray", rgb: 0x2F4F4F },
+    X11Color { name: "darkslategray1", rgb: 0x97FFFF }, X11Color { name: "darkslategray2", rgb: 0x8DEEEE },
+    X11Color { name: "darkslategray3", rgb: 0x79CDCD }, X11Color { name: "darkslategray4", rgb: 0x528B8B },
+    X11Color { name: "darkslategrey", rgb: 0x2F4F4F }, X11Color { name: "darkturquoise", rgb: 0x00CED1 },
+    X11Color { name: "darkviolet", rgb: 0x9400D3 }, X11Color { name: "deep pink", rgb: 0xFF1493 },
+    X11Color { name: "deep sky blue", rgb: 0x00BFFF }, X11Color { name: "deeppink", rgb: 0xFF1493 },
+    X11Color { name: "deeppink1", rgb: 0xFF1493 }, X11Color { name: "deeppink2", rgb: 0xEE1289 },
+    X11Color { name: "deeppink3", rgb: 0xCD1076 }, X11Color { name: "deeppink4", rgb: 0x8B0A50 },
+    X11Color { name: "deepskyblue", rgb: 0x00BFFF }, X11Color { name: "deepskyblue1", rgb: 0x00BFFF },
+    X11Color { name: "deepskyblue2", rgb: 0x00B2EE }, X11Color { name: "deepskyblue3", rgb: 0x009ACD },
+    X11Color { name: "deepskyblue4", rgb: 0x00688B }, X11Color { name: "dim gray", rgb: 0x696969 },
+    X11Color { name: "dim grey", rgb: 0x696969 }, X11Color { name: "dimgray", rgb: 0x696969 },
+    X11Color { name: "dimgrey", rgb: 0x696969 }, X11Color { name: "dodger blue", rgb: 0x1E90FF },
+    X11Color { name: "dodgerblue", rgb: 0x1E90FF }, X11Color { name: "dodgerblue1", rgb: 0x1E90FF },
+    X11Color { name: "dodgerblue2", rgb: 0x1C86EE }, X11Color { name: "dodgerblue3", rgb: 0x1874CD },
+    X11Color { name: "dodgerblue4", rgb: 0x104E8B }, X11Color { name: "firebrick", rgb: 0xB22222 },
+    X11Color { name: "firebrick1", rgb: 0xFF3030 }, X11Color { name: "firebrick2", rgb: 0xEE2C2C },
+    X11Color { name: "firebrick3", rgb: 0xCD2626 }, X11Color { name: "firebrick4", rgb: 0x8B1A1A },
+    X11Color { name: "floral white", rgb: 0xFFFAF0 }, X11Color { name: "floralwhite", rgb: 0xFFFAF0 },
+    X11Color { name: "forest green", rgb: 0x228B22 }, X11Color { name: "forestgreen", rgb: 0x228B22 },
+    X11Color { name: "fuchsia", rgb: 0xFF00FF }, X11Color { name: "gainsboro", rgb: 0xDCDCDC },
+    X11Color { name: "ghost white", rgb: 0xF8F8FF }, X11Color { name: "ghostwhite", rgb: 0xF8F8FF },
+    X11Color { name: "gold", rgb: 0xFFD700 }, X11Color { name: "gold1", rgb: 0xFFD700 },
+    X11Color { name: "gold2", rgb: 0xEEC900 }, X11Color { name: "gold3", rgb: 0xCDAD00 },
+    X11Color { name: "gold4", rgb: 0x8B7500 }, X11Color { name: "goldenrod", rgb: 0xDAA520 },
+    X11Color { name: "goldenrod1", rgb: 0xFFC125 }, X11Color { name: "goldenrod2", rgb: 0xEEB422 },
+    X11Color { name: "goldenrod3", rgb: 0xCD9B1D }, X11Color { name: "goldenrod4", rgb: 0x8B6914 },
+    X11Color { name: "gray", rgb: 0xBEBEBE }, X11Color { name: "gray0", rgb: 0x000000 },
+    X11Color { name: "gray1", rgb: 0x030303 }, X11Color { name: "gray10", rgb: 0x1A1A1A },
+    X11Color { name: "gray100", rgb: 0xFFFFFF }, X11Color { name: "gray11", rgb: 0x1C1C1C },
+    X11Color { name: "gray12", rgb: 0x1F1F1F }, X11Color { name: "gray13", rgb: 0x212121 },
+    X11Color { name: "gray14", rgb: 0x242424 }, X11Color { name: "gray15", rgb: 0x262626 },
+    X11Color { name: "gray16", rgb: 0x292929 }, X11Color { name: "gray17", rgb: 0x2B2B2B },
+    X11Color { name: "gray18", rgb: 0x2E2E2E }, X11Color { name: "gray19", rgb: 0x303030 },
+    X11Color { name: "gray2", rgb: 0x050505 }, X11Color { name: "gray20", rgb: 0x333333 },
+    X11Color { name: "gray21", rgb: 0x363636 }, X11Color { name: "gray22", rgb: 0x383838 },
+    X11Color { name: "gray23", rgb: 0x3B3B3B }, X11Color { name: "gray24", rgb: 0x3D3D3D },
+    X11Color { name: "gray25", rgb: 0x404040 }, X11Color { name: "gray26", rgb: 0x424242 },
+    X11Color { name: "gray27", rgb: 0x454545 }, X11Color { name: "gray28", rgb: 0x474747 },
+    X11Color { name: "gray29", rgb: 0x4A4A4A }, X11Color { name: "gray3", rgb: 0x080808 },
+    X11Color { name: "gray30", rgb: 0x4D4D4D }, X11Color { name: "gray31", rgb: 0x4F4F4F },
+    X11Color { name: "gray32", rgb: 0x525252 }, X11Color { name: "gray33", rgb: 0x545454 },
+    X11Color { name: "gray34", rgb: 0x575757 }, X11Color { name: "gray35", rgb: 0x595959 },
+    X11Color { name: "gray36", rgb: 0x5C5C5C }, X11Color { name: "gray37", rgb: 0x5E5E5E },
+    X11Color { name: "gray38", rgb: 0x616161 }, X11Color { name: "gray39", rgb: 0x636363 },
+    X11Color { name: "gray4", rgb: 0x0A0A0A }, X11Color { name: "gray40", rgb: 0x666666 },
+    X11Color { name: "gray41", rgb: 0x696969 }, X11Color { name: "gray42", rgb: 0x6B6B6B },
+    X11Color { name: "gray43", rgb: 0x6E6E6E }, X11Color { name: "gray44", rgb: 0x707070 },
+    X11Color { name: "gray45", rgb: 0x737373 }, X11Color { name: "gray46", rgb: 0x757575 },
+    X11Color { name: "gray47", rgb: 0x787878 }, X11Color { name: "gray48", rgb: 0x7A7A7A },
+    X11Color { name: "gray49", rgb: 0x7D7D7D }, X11Color { name: "gray5", rgb: 0x0D0D0D },
+    X11Color { name: "gray50", rgb: 0x7F7F7F }, X11Color { name: "gray51", rgb: 0x828282 },
+    X11Color { name: "gray52", rgb: 0x858585 }, X11Color { name: "gray53", rgb: 0x878787 },
+    X11Color { name: "gray54", rgb: 0x8A8A8A }, X11Color { name: "gray55", rgb: 0x8C8C8C },
+    X11Color { name: "gray56", rgb: 0x8F8F8F }, X11Color { name: "gray57", rgb: 0x919191 },
+    X11Color { name: "gray58", rgb: 0x949494 }, X11Color { name: "gray59", rgb: 0x969696 },
+    X11Color { name: "gray6", rgb: 0x0F0F0F }, X11Color { name: "gray60", rgb: 0x999999 },
+    X11Color { name: "gray61", rgb: 0x9C9C9C }, X11Color { name: "gray62", rgb: 0x9E9E9E },
+    X11Color { name: "gray63", rgb: 0xA1A1A1 }, X11Color { name: "gray64", rgb: 0xA3A3A3 },
+    X11Color { name: "gray65", rgb: 0xA6A6A6 }, X11Color { name: "gray66", rgb: 0xA8A8A8 },
+    X11Color { name: "gray67", rgb: 0xABABAB }, X11Color { name: "gray68", rgb: 0xADADAD },
+    X11Color { name: "gray69", rgb: 0xB0B0B0 }, X11Color { name: "gray7", rgb: 0x121212 },
+    X11Color { name: "gray70", rgb: 0xB3B3B3 }, X11Color { name: "gray71", rgb: 0xB5B5B5 },
+    X11Color { name: "gray72", rgb: 0xB8B8B8 }, X11Color { name: "gray73", rgb: 0xBABABA },
+    X11Color { name: "gray74", rgb: 0xBDBDBD }, X11Color { name: "gray75", rgb: 0xBFBFBF },
+    X11Color { name: "gray76", rgb: 0xC2C2C2 }, X11Color { name: "gray77", rgb: 0xC4C4C4 },
+    X11Color { name: "gray78", rgb: 0xC7C7C7 }, X11Color { name: "gray79", rgb: 0xC9C9C9 },
+    X11Color { name: "gray8", rgb: 0x141414 }, X11Color { name: "gray80", rgb: 0xCCCCCC },
+    X11Color { name: "gray81", rgb: 0xCFCFCF }, X11Color { name: "gray82", rgb: 0xD1D1D1 },
+    X11Color { name: "gray83", rgb: 0xD4D4D4 }, X11Color { name: "gray84", rgb: 0xD6D6D6 },
+    X11Color { name: "gray85", rgb: 0xD9D9D9 }, X11Color { name: "gray86", rgb: 0xDBDBDB },
+    X11Color { name: "gray87", rgb: 0xDEDEDE }, X11Color { name: "gray88", rgb: 0xE0E0E0 },
+    X11Color { name: "gray89", rgb: 0xE3E3E3 }, X11Color { name: "gray9", rgb: 0x171717 },
+    X11Color { name: "gray90", rgb: 0xE5E5E5 }, X11Color { name: "gray91", rgb: 0xE8E8E8 },
+    X11Color { name: "gray92", rgb: 0xEBEBEB }, X11Color { name: "gray93", rgb: 0xEDEDED },
+    X11Color { name: "gray94", rgb: 0xF0F0F0 }, X11Color { name: "gray95", rgb: 0xF2F2F2 },
+    X11Color { name: "gray96", rgb: 0xF5F5F5 }, X11Color { name: "gray97", rgb: 0xF7F7F7 },
+    X11Color { name: "gray98", rgb: 0xFAFAFA }, X11Color { name: "gray99", rgb: 0xFCFCFC },
+    X11Color { name: "green", rgb: 0x00FF00 }, X11Color { name: "green yellow", rgb: 0xADFF2F },
+    X11Color { name: "green1", rgb: 0x00FF00 }, X11Color { name: "green2", rgb: 0x00EE00 },
+    X11Color { name: "green3", rgb: 0x00CD00 }, X11Color { name: "green4", rgb: 0x008B00 },
+    X11Color { name: "greenyellow", rgb: 0xADFF2F }, X11Color { name: "grey", rgb: 0xBEBEBE },
+    X11Color { name: "grey0", rgb: 0x000000 }, X11Color { name: "grey1", rgb: 0x030303 },
+    X11Color { name: "grey10", rgb: 0x1A1A1A }, X11Color { name: "grey100", rgb: 0xFFFFFF },
+    X11Color { name: "grey11", rgb: 0x1C1C1C }, X11Color { name: "grey12", rgb: 0x1F1F1F },
+    X11Color { name: "grey13", rgb: 0x212121 }, X11Color { name: "grey14", rgb: 0x242424 },
+    X11Color { name: "grey15", rgb: 0x262626 }, X11Color { name: "grey16", rgb: 0x292929 },
+    X11Color { name: "grey17", rgb: 0x2B2B2B }, X11Color { name: "grey18", rgb: 0x2E2E2E },
+    X11Color { name: "grey19", rgb: 0x303030 }, X11Color { name: "grey2", rgb: 0x050505 },
+    X11Color { name: "grey20", rgb: 0x333333 }, X11Color { name: "grey21", rgb: 0x363636 },
+    X11Color { name: "grey22", rgb: 0x383838 }, X11Color { name: "grey23", rgb: 0x3B3B3B },
+    X11Color { name: "grey24", rgb: 0x3D3D3D }, X11Color { name: "grey25", rgb: 0x404040 },
+    X11Color { name: "grey26", rgb: 0x424242 }, X11Color { name: "grey27", rgb: 0x454545 },
+    X11Color { name: "grey28", rgb: 0x474747 }, X11Color { name: "grey29", rgb: 0x4A4A4A },
+    X11Color { name: "grey3", rgb: 0x080808 }, X11Color { name: "grey30", rgb: 0x4D4D4D },
+    X11Color { name: "grey31", rgb: 0x4F4F4F }, X11Color { name: "grey32", rgb: 0x525252 },
+    X11Color { name: "grey33", rgb: 0x545454 }, X11Color { name: "grey34", rgb: 0x575757 },
+    X11Color { name: "grey35", rgb: 0x595959 }, X11Color { name: "grey36", rgb: 0x5C5C5C },
+    X11Color { name: "grey37", rgb: 0x5E5E5E }, X11Color { name: "grey38", rgb: 0x616161 },
+    X11Color { name: "grey39", rgb: 0x636363 }, X11Color { name: "grey4", rgb: 0x0A0A0A },
+    X11Color { name: "grey40", rgb: 0x666666 }, X11Color { name: "grey41", rgb: 0x696969 },
+    X11Color { name: "grey42", rgb: 0x6B6B6B }, X11Color { name: "grey43", rgb: 0x6E6E6E },
+    X11Color { name: "grey44", rgb: 0x707070 }, X11Color { name: "grey45", rgb: 0x737373 },
+    X11Color { name: "grey46", rgb: 0x757575 }, X11Color { name: "grey47", rgb: 0x787878 },
+    X11Color { name: "grey48", rgb: 0x7A7A7A }, X11Color { name: "grey49", rgb: 0x7D7D7D },
+    X11Color { name: "grey5", rgb: 0x0D0D0D }, X11Color { name: "grey50", rgb: 0x7F7F7F },
+    X11Color { name: "grey51", rgb: 0x828282 }, X11Color { name: "grey52", rgb: 0x858585 },
+    X11Color { name: "grey53", rgb: 0x878787 }, X11Color { name: "grey54", rgb: 0x8A8A8A },
+    X11Color { name: "grey55", rgb: 0x8C8C8C }, X11Color { name: "grey56", rgb: 0x8F8F8F },
+    X11Color { name: "grey57", rgb: 0x919191 }, X11Color { name: "grey58", rgb: 0x949494 },
+    X11Color { name: "grey59", rgb: 0x969696 }, X11Color { name: "grey6", rgb: 0x0F0F0F },
+    X11Color { name: "grey60", rgb: 0x999999 }, X11Color { name: "grey61", rgb: 0x9C9C9C },
+    X11Color { name: "grey62", rgb: 0x9E9E9E }, X11Color { name: "grey63", rgb: 0xA1A1A1 },
+    X11Color { name: "grey64", rgb: 0xA3A3A3 }, X11Color { name: "grey65", rgb: 0xA6A6A6 },
+    X11Color { name: "grey66", rgb: 0xA8A8A8 }, X11Color { name: "grey67", rgb: 0xABABAB },
+    X11Color { name: "grey68", rgb: 0xADADAD }, X11Color { name: "grey69", rgb: 0xB0B0B0 },
+    X11Color { name: "grey7", rgb: 0x121212 }, X11Color { name: "grey70", rgb: 0xB3B3B3 },
+    X11Color { name: "grey71", rgb: 0xB5B5B5 }, X11Color { name: "grey72", rgb: 0xB8B8B8 },
+    X11Color { name: "grey73", rgb: 0xBABABA }, X11Color { name: "grey74", rgb: 0xBDBDBD },
+    X11Color { name: "grey75", rgb: 0xBFBFBF }, X11Color { name: "grey76", rgb: 0xC2C2C2 },
+    X11Color { name: "grey77", rgb: 0xC4C4C4 }, X11Color { name: "grey78", rgb: 0xC7C7C7 },
+    X11Color { name: "grey79", rgb: 0xC9C9C9 }, X11Color { name: "grey8", rgb: 0x141414 },
+    X11Color { name: "grey80", rgb: 0xCCCCCC }, X11Color { name: "grey81", rgb: 0xCFCFCF },
+    X11Color { name: "grey82", rgb: 0xD1D1D1 }, X11Color { name: "grey83", rgb: 0xD4D4D4 },
+    X11Color { name: "grey84", rgb: 0xD6D6D6 }, X11Color { name: "grey85", rgb: 0xD9D9D9 },
+    X11Color { name: "grey86", rgb: 0xDBDBDB }, X11Color { name: "grey87", rgb: 0xDEDEDE },
+    X11Color { name: "grey88", rgb: 0xE0E0E0 }, X11Color { name: "grey89", rgb: 0xE3E3E3 },
+    X11Color { name: "grey9", rgb: 0x171717 }, X11Color { name: "grey90", rgb: 0xE5E5E5 },
+    X11Color { name: "grey91", rgb: 0xE8E8E8 }, X11Color { name: "grey92", rgb: 0xEBEBEB },
+    X11Color { name: "grey93", rgb: 0xEDEDED }, X11Color { name: "grey94", rgb: 0xF0F0F0 },
+    X11Color { name: "grey95", rgb: 0xF2F2F2 }, X11Color { name: "grey96", rgb: 0xF5F5F5 },
+    X11Color { name: "grey97", rgb: 0xF7F7F7 }, X11Color { name: "grey98", rgb: 0xFAFAFA },
+    X11Color { name: "grey99", rgb: 0xFCFCFC }, X11Color { name: "honeydew", rgb: 0xF0FFF0 },
+    X11Color { name: "honeydew1", rgb: 0xF0FFF0 }, X11Color { name: "honeydew2", rgb: 0xE0EEE0 },
+    X11Color { name: "honeydew3", rgb: 0xC1CDC1 }, X11Color { name: "honeydew4", rgb: 0x838B83 },
+    X11Color { name: "hot pink", rgb: 0xFF69B4 }, X11Color { name: "hotpink", rgb: 0xFF69B4 },
+    X11Color { name: "hotpink1", rgb: 0xFF6EB4 }, X11Color { name: "hotpink2", rgb: 0xEE6AA7 },
+    X11Color { name: "hotpink3", rgb: 0xCD6090 }, X11Color { name: "hotpink4", rgb: 0x8B3A62 },
+    X11Color { name: "indian red", rgb: 0xCD5C5C }, X11Color { name: "indianred", rgb: 0xCD5C5C },
+    X11Color { name: "indianred1", rgb: 0xFF6A6A }, X11Color { name: "indianred2", rgb: 0xEE6363 },
+    X11Color { name: "indianred3", rgb: 0xCD5555 }, X11Color { name: "indianred4", rgb: 0x8B3A3A },
+    X11Color { name: "indigo", rgb: 0x4B0082 }, X11Color { name: "ivory", rgb: 0xFFFFF0 },
+    X11Color { name: "ivory1", rgb: 0xFFFFF0 }, X11Color { name: "ivory2", rgb: 0xEEEEE0 },
+    X11Color { name: "ivory3", rgb: 0xCDCDC1 }, X11Color { name: "ivory4", rgb: 0x8B8B83 },
+    X11Color { name: "khaki", rgb: 0xF0E68C }, X11Color { name: "khaki1", rgb: 0xFFF68F },
+    X11Color { name: "khaki2", rgb: 0xEEE685 }, X11Color { name: "khaki3", rgb: 0xCDC673 },
+    X11Color { name: "khaki4", rgb: 0x8B864E }, X11Color { name: "lavender", rgb: 0xE6E6FA },
+    X11Color { name: "lavender blush", rgb: 0xFFF0F5 }, X11Color { name: "lavenderblush", rgb: 0xFFF0F5 },
+    X11Color { name: "lavenderblush1", rgb: 0xFFF0F5 }, X11Color { name: "lavenderblush2", rgb: 0xEEE0E5 },
+    X11Color { name: "lavenderblush3", rgb: 0xCDC1C5 }, X11Color { name: "lavenderblush4", rgb: 0x8B8386 },
+    X11Color { name: "lawn green", rgb: 0x7CFC00 }, X11Color { name: "lawngreen", rgb: 0x7CFC00 },
+    X11Color { name: "lemon chiffon", rgb: 0xFFFACD }, X11Color { name: "lemonchiffon", rgb: 0xFFFACD },
+    X11Color { name: "lemonchiffon1", rgb: 0xFFFACD }, X11Color { name: "lemonchiffon2", rgb: 0xEEE9BF },
+    X11Color { name: "lemonchiffon3", rgb: 0xCDC9A5 }, X11Color { name: "lemonchiffon4", rgb: 0x8B8970 },
+    X11Color { name: "light blue", rgb: 0xADD8E6 }, X11Color { name: "light coral", rgb: 0xF08080 },
+    X11Color { name: "light cyan", rgb: 0xE0FFFF }, X11Color { name: "light goldenrod", rgb: 0xEEDD82 },
+    X11Color { name: "light goldenrod yellow", rgb: 0xFAFAD2 }, X11Color { name: "light gray", rgb: 0xD3D3D3 },
+    X11Color { name: "light green", rgb: 0x90EE90 }, X11Color { name: "light grey", rgb: 0xD3D3D3 },
+    X11Color { name: "light pink", rgb: 0xFFB6C1 }, X11Color { name: "light salmon", rgb: 0xFFA07A },
+    X11Color { name: "light sea green", rgb: 0x20B2AA }, X11Color { name: "light sky blue", rgb: 0x87CEFA },
+    X11Color { name: "light slate blue", rgb: 0x8470FF }, X11Color { name: "light slate gray", rgb: 0x778899 },
+    X11Color { name: "light slate grey", rgb: 0x778899 }, X11Color { name: "light steel blue", rgb: 0xB0C4DE },
+    X11Color { name: "light yellow", rgb: 0xFFFFE0 }, X11Color { name: "lightblue", rgb: 0xADD8E6 },
+    X11Color { name: "lightblue1", rgb: 0xBFEFFF }, X11Color { name: "lightblue2", rgb: 0xB2DFEE },
+    X11Color { name: "lightblue3", rgb: 0x9AC0CD }, X11Color { name: "lightblue4", rgb: 0x68838B },
+    X11Color { name: "lightcoral", rgb: 0xF08080 }, X11Color { name: "lightcyan", rgb: 0xE0FFFF },
+    X11Color { name: "lightcyan1", rgb: 0xE0FFFF }, X11Color { name: "lightcyan2", rgb: 0xD1EEEE },
+    X11Color { name: "lightcyan3", rgb: 0xB4CDCD }, X11Color { name: "lightcyan4", rgb: 0x7A8B8B },
+    X11Color { name: "lightgoldenrod", rgb: 0xEEDD82 }, X11Color { name: "lightgoldenrod1", rgb: 0xFFEC8B },
+    X11Color { name: "lightgoldenrod2", rgb: 0xEEDC82 }, X11Color { name: "lightgoldenrod3", rgb: 0xCDBE70 },
+    X11Color { name: "lightgoldenrod4", rgb: 0x8B814C }, X11Color { name: "lightgoldenrodyellow", rgb: 0xFAFAD2 },
+    X11Color { name: "lightgray", rgb: 0xD3D3D3 }, X11Color { name: "lightgreen", rgb: 0x90EE90 },
+    X11Color { name: "lightgrey", rgb: 0xD3D3D3 }, X11Color { name: "lightpink", rgb: 0xFFB6C1 },
+    X11Color { name: "lightpink1", rgb: 0xFFAEB9 }, X11Color { name: "lightpink2", rgb: 0xEEA2AD },
+    X11Color { name: "lightpink3", rgb: 0xCD8C95 }, X11Color { name: "lightpink4", rgb: 0x8B5F65 },
+    X11Color { name: "lightsalmon", rgb: 0xFFA07A }, X11Color { name: "lightsalmon1", rgb: 0xFFA07A },
+    X11Color { name: "lightsalmon2", rgb: 0xEE9572 }, X11Color { name: "lightsalmon3", rgb: 0xCD8162 },
+    X11Color { name: "lightsalmon4", rgb: 0x8B5742 }, X11Color { name: "lightseagreen", rgb: 0x20B2AA },
+    X11Color { name: "lightskyblue", rgb: 0x87CEFA }, X11Color { name: "lightskyblue1", rgb: 0xB0E2FF },
+    X11Color { name: "lightskyblue2", rgb: 0xA4D3EE }, X11Color { name: "lightskyblue3", rgb: 0x8DB6CD },
+    X11Color { name: "lightskyblue4", rgb: 0x607B8B }, X11Color { name: "lightslateblue", rgb: 0x8470FF },
+    X11Color { name: "lightslategray", rgb: 0x778899 }, X11Color { name: "lightslategrey", rgb: 0x778899 },
+    X11Color { name: "lightsteelblue", rgb: 0xB0C4DE }, X11Color { name: "lightsteelblue1", rgb: 0xCAE1FF },
+    X11Color { name: "lightsteelblue2", rgb: 0xBCD2EE }, X11Color { name: "lightsteelblue3", rgb: 0xA2B5CD },
+    X11Color { name: "lightsteelblue4", rgb: 0x6E7B8B }, X11Color { name: "lightyellow", rgb: 0xFFFFE0 },
+    X11Color { name: "lightyellow1", rgb: 0xFFFFE0 }, X11Color { name: "lightyellow2", rgb: 0xEEEED1 },
+    X11Color { name: "lightyellow3", rgb: 0xCDCDB4 }, X11Color { name: "lightyellow4", rgb: 0x8B8B7A },
+    X11Color { name: "lime", rgb: 0x00FF00 }, X11Color { name: "lime green", rgb: 0x32CD32 },
+    X11Color { name: "limegreen", rgb: 0x32CD32 }, X11Color { name: "linen", rgb: 0xFAF0E6 },
+    X11Color { name: "magenta", rgb: 0xFF00FF }, X11Color { name: "magenta1", rgb: 0xFF00FF },
+    X11Color { name: "magenta2", rgb: 0xEE00EE }, X11Color { name: "magenta3", rgb: 0xCD00CD },
+    X11Color { name: "magenta4", rgb: 0x8B008B }, X11Color { name: "maroon", rgb: 0xB03060 },
+    X11Color { name: "maroon1", rgb: 0xFF34B3 }, X11Color { name: "maroon2", rgb: 0xEE30A7 },
+    X11Color { name: "maroon3", rgb: 0xCD2990 }, X11Color { name: "maroon4", rgb: 0x8B1C62 },
+    X11Color { name: "medium aquamarine", rgb: 0x66CDAA }, X11Color { name: "medium blue", rgb: 0x0000CD },
+    X11Color { name: "medium orchid", rgb: 0xBA55D3 }, X11Color { name: "medium purple", rgb: 0x9370DB },
+    X11Color { name: "medium sea green", rgb: 0x3CB371 }, X11Color { name: "medium slate blue", rgb: 0x7B68EE },
+    X11Color { name: "medium spring green", rgb: 0x00FA9A }, X11Color { name: "medium turquoise", rgb: 0x48D1CC },
+    X11Color { name: "medium violet red", rgb: 0xC71585 }, X11Color { name: "mediumaquamarine", rgb: 0x66CDAA },
+    X11Color { name: "mediumblue", rgb: 0x0000CD }, X11Color { name: "mediumorchid", rgb: 0xBA55D3 },
+    X11Color { name: "mediumorchid1", rgb: 0xE066FF }, X11Color { name: "mediumorchid2", rgb: 0xD15FEE },
+    X11Color { name: "mediumorchid3", rgb: 0xB452CD }, X11Color { name: "mediumorchid4", rgb: 0x7A378B },
+    X11Color { name: "mediumpurple", rgb: 0x9370DB }, X11Color { name: "mediumpurple1", rgb: 0xAB82FF },
+    X11Color { name: "mediumpurple2", rgb: 0x9F79EE }, X11Color { name: "mediumpurple3", rgb: 0x8968CD },
+    X11Color { name: "mediumpurple4", rgb: 0x5D478B }, X11Color { name: "mediumseagreen", rgb: 0x3CB371 },
+    X11Color { name: "mediumslateblue", rgb: 0x7B68EE }, X11Color { name: "mediumspringgreen", rgb: 0x00FA9A },
+    X11Color { name: "mediumturquoise", rgb: 0x48D1CC }, X11Color { name: "mediumvioletred", rgb: 0xC71585 },
+    X11Color { name: "midnight blue", rgb: 0x191970 }, X11Color { name: "midnightblue", rgb: 0x191970 },
+    X11Color { name: "mint cream", rgb: 0xF5FFFA }, X11Color { name: "mintcream", rgb: 0xF5FFFA },
+    X11Color { name: "misty rose", rgb: 0xFFE4E1 }, X11Color { name: "mistyrose", rgb: 0xFFE4E1 },
+    X11Color { name: "mistyrose1", rgb: 0xFFE4E1 }, X11Color { name: "mistyrose2", rgb: 0xEED5D2 },
+    X11Color { name: "mistyrose3", rgb: 0xCDB7B5 }, X11Color { name: "mistyrose4", rgb: 0x8B7D7B },
+    X11Color { name: "moccasin", rgb: 0xFFE4B5 }, X11Color { name: "navajo white", rgb: 0xFFDEAD },
+    X11Color { name: "navajowhite", rgb: 0xFFDEAD }, X11Color { name: "navajowhite1", rgb: 0xFFDEAD },
+    X11Color { name: "navajowhite2", rgb: 0xEECFA1 }, X11Color { name: "navajowhite3", rgb: 0xCDB38B },
+    X11Color { name: "navajowhite4", rgb: 0x8B795E }, X11Color { name: "navy", rgb: 0x000080 },
+    X11Color { name: "navy blue", rgb: 0x000080 }, X11Color { name: "navyblue", rgb: 0x000080 },
+    X11Color { name: "old lace", rgb: 0xFDF5E6 }, X11Color { name: "oldlace", rgb: 0xFDF5E6 },
+    X11Color { name: "olive", rgb: 0x808000 }, X11Color { name: "olive drab", rgb: 0x6B8E23 },
+    X11Color { name: "olivedrab", rgb: 0x6B8E23 }, X11Color { name: "olivedrab1", rgb: 0xC0FF3E },
+    X11Color { name: "olivedrab2", rgb: 0xB3EE3A }, X11Color { name: "olivedrab3", rgb: 0x9ACD32 },
+    X11Color { name: "olivedrab4", rgb: 0x698B22 }, X11Color { name: "orange", rgb: 0xFFA500 },
+    X11Color { name: "orange red", rgb: 0xFF4500 }, X11Color { name: "orange1", rgb: 0xFFA500 },
+    X11Color { name: "orange2", rgb: 0xEE9A00 }, X11Color { name: "orange3", rgb: 0xCD8500 },
+    X11Color { name: "orange4", rgb: 0x8B5A00 }, X11Color { name: "orangered", rgb: 0xFF4500 },
+    X11Color { name: "orangered1", rgb: 0xFF4500 }, X11Color { name: "orangered2", rgb: 0xEE4000 },
+    X11Color { name: "orangered3", rgb: 0xCD3700 }, X11Color { name: "orangered4", rgb: 0x8B2500 },
+    X11Color { name: "orchid", rgb: 0xDA70D6 }, X11Color { name: "orchid1", rgb: 0xFF83FA },
+    X11Color { name: "orchid2", rgb: 0xEE7AE9 }, X11Color { name: "orchid3", rgb: 0xCD69C9 },
+    X11Color { name: "orchid4", rgb: 0x8B4789 }, X11Color { name: "pale goldenrod", rgb: 0xEEE8AA },
+    X11Color { name: "pale green", rgb: 0x98FB98 }, X11Color { name: "pale turquoise", rgb: 0xAFEEEE },
+    X11Color { name: "pale violet red", rgb: 0xDB7093 }, X11Color { name: "palegoldenrod", rgb: 0xEEE8AA },
+    X11Color { name: "palegreen", rgb: 0x98FB98 }, X11Color { name: "palegreen1", rgb: 0x9AFF9A },
+    X11Color { name: "palegreen2", rgb: 0x90EE90 }, X11Color { name: "palegreen3", rgb: 0x7CCD7C },
+    X11Color { name: "palegreen4", rgb: 0x548B54 }, X11Color { name: "paleturquoise", rgb: 0xAFEEEE },
+    X11Color { name: "paleturquoise1", rgb: 0xBBFFFF }, X11Color { name: "paleturquoise2", rgb: 0xAEEEEE },
+    X11Color { name: "paleturquoise3", rgb: 0x96CDCD }, X11Color { name: "paleturquoise4", rgb: 0x668B8B },
+    X11Color { name: "palevioletred", rgb: 0xDB7093 }, X11Color { name: "palevioletred1", rgb: 0xFF82AB },
+    X11Color { name: "palevioletred2", rgb: 0xEE799F }, X11Color { name: "palevioletred3", rgb: 0xCD6889 },
+    X11Color { name: "palevioletred4", rgb: 0x8B475D }, X11Color { name: "papaya whip", rgb: 0xFFEFD5 },
+    X11Color { name: "papayawhip", rgb: 0xFFEFD5 }, X11Color { name: "peach puff", rgb: 0xFFDAB9 },
+    X11Color { name: "peachpuff", rgb: 0xFFDAB9 }, X11Color { name: "peachpuff1", rgb: 0xFFDAB9 },
+    X11Color { name: "peachpuff2", rgb: 0xEECBAD }, X11Color { name: "peachpuff3", rgb: 0xCDAF95 },
+    X11Color { name: "peachpuff4", rgb: 0x8B7765 }, X11Color { name: "peru", rgb: 0xCD853F },
+    X11Color { name: "pink", rgb: 0xFFC0CB }, X11Color { name: "pink1", rgb: 0xFFB5C5 },
+    X11Color { name: "pink2", rgb: 0xEEA9B8 }, X11Color { name: "pink3", rgb: 0xCD919E },
+    X11Color { name: "pink4", rgb: 0x8B636C }, X11Color { name: "plum", rgb: 0xDDA0DD },
+    X11Color { name: "plum1", rgb: 0xFFBBFF }, X11Color { name: "plum2", rgb: 0xEEAEEE },
+    X11Color { name: "plum3", rgb: 0xCD96CD }, X11Color { name: "plum4", rgb: 0x8B668B },
+    X11Color { name: "powder blue", rgb: 0xB0E0E6 }, X11Color { name: "powderblue", rgb: 0xB0E0E6 },
+    X11Color { name: "purple", rgb: 0xA020F0 }, X11Color { name: "purple1", rgb: 0x9B30FF },
+    X11Color { name: "purple2", rgb: 0x912CEE }, X11Color { name: "purple3", rgb: 0x7D26CD },
+    X11Color { name: "purple4", rgb: 0x551A8B }, X11Color { name: "rebecca purple", rgb: 0x663399 },
+    X11Color { name: "rebeccapurple", rgb: 0x663399 }, X11Color { name: "red", rgb: 0xFF0000 },
+    X11Color { name: "red1", rgb: 0xFF0000 }, X11Color { name: "red2", rgb: 0xEE0000 },
+    X11Color { name: "red3", rgb: 0xCD0000 }, X11Color { name: "red4", rgb: 0x8B0000 },
+    X11Color { name: "rosy brown", rgb: 0xBC8F8F }, X11Color { name: "rosybrown", rgb: 0xBC8F8F },
+    X11Color { name: "rosybrown1", rgb: 0xFFC1C1 }, X11Color { name: "rosybrown2", rgb: 0xEEB4B4 },
+    X11Color { name: "rosybrown3", rgb: 0xCD9B9B }, X11Color { name: "rosybrown4", rgb: 0x8B6969 },
+    X11Color { name: "royal blue", rgb: 0x4169E1 }, X11Color { name: "royalblue", rgb: 0x4169E1 },
+    X11Color { name: "royalblue1", rgb: 0x4876FF }, X11Color { name: "royalblue2", rgb: 0x436EEE },
+    X11Color { name: "royalblue3", rgb: 0x3A5FCD }, X11Color { name: "royalblue4", rgb: 0x27408B },
+    X11Color { name: "saddle brown", rgb: 0x8B4513 }, X11Color { name: "saddlebrown", rgb: 0x8B4513 },
+    X11Color { name: "salmon", rgb: 0xFA8072 }, X11Color { name: "salmon1", rgb: 0xFF8C69 },
+    X11Color { name: "salmon2", rgb: 0xEE8262 }, X11Color { name: "salmon3", rgb: 0xCD7054 },
+    X11Color { name: "salmon4", rgb: 0x8B4C39 }, X11Color { name: "sandy brown", rgb: 0xF4A460 },
+    X11Color { name: "sandybrown", rgb: 0xF4A460 }, X11Color { name: "sea green", rgb: 0x2E8B57 },
+    X11Color { name: "seagreen", rgb: 0x2E8B57 }, X11Color { name: "seagreen1", rgb: 0x54FF9F },
+    X11Color { name: "seagreen2", rgb: 0x4EEE94 }, X11Color { name: "seagreen3", rgb: 0x43CD80 },
+    X11Color { name: "seagreen4", rgb: 0x2E8B57 }, X11Color { name: "seashell", rgb: 0xFFF5EE },
+    X11Color { name: "seashell1", rgb: 0xFFF5EE }, X11Color { name: "seashell2", rgb: 0xEEE5DE },
+    X11Color { name: "seashell3", rgb: 0xCDC5BF }, X11Color { name: "seashell4", rgb: 0x8B8682 },
+    X11Color { name: "sienna", rgb: 0xA0522D }, X11Color { name: "sienna1", rgb: 0xFF8247 },
+    X11Color { name: "sienna2", rgb: 0xEE7942 }, X11Color { name: "sienna3", rgb: 0xCD6839 },
+    X11Color { name: "sienna4", rgb: 0x8B4726 }, X11Color { name: "silver", rgb: 0xC0C0C0 },
+    X11Color { name: "sky blue", rgb: 0x87CEEB }, X11Color { name: "skyblue", rgb: 0x87CEEB },
+    X11Color { name: "skyblue1", rgb: 0x87CEFF }, X11Color { name: "skyblue2", rgb: 0x7EC0EE },
+    X11Color { name: "skyblue3", rgb: 0x6CA6CD }, X11Color { name: "skyblue4", rgb: 0x4A708B },
+    X11Color { name: "slate blue", rgb: 0x6A5ACD }, X11Color { name: "slate gray", rgb: 0x708090 },
+    X11Color { name: "slate grey", rgb: 0x708090 }, X11Color { name: "slateblue", rgb: 0x6A5ACD },
+    X11Color { name: "slateblue1", rgb: 0x836FFF }, X11Color { name: "slateblue2", rgb: 0x7A67EE },
+    X11Color { name: "slateblue3", rgb: 0x6959CD }, X11Color { name: "slateblue4", rgb: 0x473C8B },
+    X11Color { name: "slategray", rgb: 0x708090 }, X11Color { name: "slategray1", rgb: 0xC6E2FF },
+    X11Color { name: "slategray2", rgb: 0xB9D3EE }, X11Color { name: "slategray3", rgb: 0x9FB6CD },
+    X11Color { name: "slategray4", rgb: 0x6C7B8B }, X11Color { name: "slategrey", rgb: 0x708090 },
+    X11Color { name: "snow", rgb: 0xFFFAFA }, X11Color { name: "snow1", rgb: 0xFFFAFA },
+    X11Color { name: "snow2", rgb: 0xEEE9E9 }, X11Color { name: "snow3", rgb: 0xCDC9C9 },
+    X11Color { name: "snow4", rgb: 0x8B8989 }, X11Color { name: "spring green", rgb: 0x00FF7F },
+    X11Color { name: "springgreen", rgb: 0x00FF7F }, X11Color { name: "springgreen1", rgb: 0x00FF7F },
+    X11Color { name: "springgreen2", rgb: 0x00EE76 }, X11Color { name: "springgreen3", rgb: 0x00CD66 },
+    X11Color { name: "springgreen4", rgb: 0x008B45 }, X11Color { name: "steel blue", rgb: 0x4682B4 },
+    X11Color { name: "steelblue", rgb: 0x4682B4 }, X11Color { name: "steelblue1", rgb: 0x63B8FF },
+    X11Color { name: "steelblue2", rgb: 0x5CACEE }, X11Color { name: "steelblue3", rgb: 0x4F94CD },
+    X11Color { name: "steelblue4", rgb: 0x36648B }, X11Color { name: "tan", rgb: 0xD2B48C },
+    X11Color { name: "tan1", rgb: 0xFFA54F }, X11Color { name: "tan2", rgb: 0xEE9A49 },
+    X11Color { name: "tan3", rgb: 0xCD853F }, X11Color { name: "tan4", rgb: 0x8B5A2B },
+    X11Color { name: "teal", rgb: 0x008080 }, X11Color { name: "thistle", rgb: 0xD8BFD8 },
+    X11Color { name: "thistle1", rgb: 0xFFE1FF }, X11Color { name: "thistle2", rgb: 0xEED2EE },
+    X11Color { name: "thistle3", rgb: 0xCDB5CD }, X11Color { name: "thistle4", rgb: 0x8B7B8B },
+    X11Color { name: "tomato", rgb: 0xFF6347 }, X11Color { name: "tomato1", rgb: 0xFF6347 },
+    X11Color { name: "tomato2", rgb: 0xEE5C42 }, X11Color { name: "tomato3", rgb: 0xCD4F39 },
+    X11Color { name: "tomato4", rgb: 0x8B3626 }, X11Color { name: "turquoise", rgb: 0x40E0D0 },
+    X11Color { name: "turquoise1", rgb: 0x00F5FF }, X11Color { name: "turquoise2", rgb: 0x00E5EE },
+    X11Color { name: "turquoise3", rgb: 0x00C5CD }, X11Color { name: "turquoise4", rgb: 0x00868B },
+    X11Color { name: "violet", rgb: 0xEE82EE }, X11Color { name: "violet red", rgb: 0xD02090 },
+    X11Color { name: "violetred", rgb: 0xD02090 }, X11Color { name: "violetred1", rgb: 0xFF3E96 },
+    X11Color { name: "violetred2", rgb: 0xEE3A8C }, X11Color { name: "violetred3", rgb: 0xCD3278 },
+    X11Color { name: "violetred4", rgb: 0x8B2252 }, X11Color { name: "web gray", rgb: 0x808080 },
+    X11Color { name: "web green", rgb: 0x008000 }, X11Color { name: "web grey", rgb: 0x808080 },
+    X11Color { name: "web maroon", rgb: 0x800000 }, X11Color { name: "web purple", rgb: 0x800080 },
+    X11Color { name: "webgray", rgb: 0x808080 }, X11Color { name: "webgreen", rgb: 0x008000 },
+    X11Color { name: "webgrey", rgb: 0x808080 }, X11Color { name: "webmaroon", rgb: 0x800000 },
+    X11Color { name: "webpurple", rgb: 0x800080 }, X11Color { name: "wheat", rgb: 0xF5DEB3 },
+    X11Color { name: "wheat1", rgb: 0xFFE7BA }, X11Color { name: "wheat2", rgb: 0xEED8AE },
+    X11Color { name: "wheat3", rgb: 0xCDBA96 }, X11Color { name: "wheat4", rgb: 0x8B7E66 },
+    X11Color { name: "white", rgb: 0xFFFFFF }, X11Color { name: "white smoke", rgb: 0xF5F5F5 },
+    X11Color { name: "whitesmoke", rgb: 0xF5F5F5 }, X11Color { name: "x11 gray", rgb: 0xBEBEBE },
+    X11Color { name: "x11 green", rgb: 0x00FF00 }, X11Color { name: "x11 grey", rgb: 0xBEBEBE },
+    X11Color { name: "x11 maroon", rgb: 0xB03060 }, X11Color { name: "x11 purple", rgb: 0xA020F0 },
+    X11Color { name: "x11gray", rgb: 0xBEBEBE }, X11Color { name: "x11green", rgb: 0x00FF00 },
+    X11Color { name: "x11grey", rgb: 0xBEBEBE }, X11Color { name: "x11maroon", rgb: 0xB03060 },
+    X11Color { name: "x11purple", rgb: 0xA020F0 }, X11Color { name: "yellow", rgb: 0xFFFF00 },
+    X11Color { name: "yellow green", rgb: 0x9ACD32 }, X11Color { name: "yellow1", rgb: 0xFFFF00 },
+    X11Color { name: "yellow2", rgb: 0xEEEE00 }, X11Color { name: "yellow3", rgb: 0xCDCD00 },
+    X11Color { name: "yellow4", rgb: 0x8B8B00 }, X11Color { name: "yellowgreen", rgb: 0x9ACD32 },
 ]

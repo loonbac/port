@@ -89,10 +89,8 @@ need "$wgsl" "arrayLength(&clips)"
 need "$hlsl" "clip_count"
 
 # 4b. Verify checked-in macOS metallib matches ui_types.metal.inc + shaders.metal.inc.
-if command -v shasum >/dev/null 2>&1; then
-    if ! sh mac/build-metallib.sh --check; then
-        fail=1
-    fi
+if ! sh mac/build-metallib.sh --check; then
+    fail=1
 fi
 
 # 4c. Verify checked-in Windows DXIL bytecode matches shaders.hlsl and its manifest hash.
@@ -110,19 +108,24 @@ if [ -z "$naga_bin" ]; then
     fi
 fi
 
+naga_note="naga not installed; skipped WGSL parse check"
 if [ -n "$naga_bin" ]; then
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/ui-shaders.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     cp "$wgsl" "$tmp/ui.wgsl"
     if ! "$naga_bin" "$tmp/ui.wgsl" >/dev/null; then
-        printf 'shader-parity: naga validation failed for %s\n' "$wgsl" >&2
+        naga_note="naga validation failed for $wgsl"
         fail=1
     else
         ver=$("$naga_bin" --version 2>/dev/null || echo "unknown")
-        printf 'shader-parity: ok (naga %s validated %s)\n' "$ver" "$wgsl"
+        naga_note="naga $ver validated $wgsl"
     fi
+fi
+
+if [ "$fail" -eq 0 ]; then
+    printf 'shader-parity: ok (%s)\n' "$naga_note"
 else
-    printf 'shader-parity: ok (naga not installed; skipped WGSL parse check)\n'
+    printf 'shader-parity: FAILED (%s)\n' "$naga_note" >&2
 fi
 
 exit "$fail"

@@ -115,8 +115,11 @@ priv fn emit_iovec_prelude(mut pre: Prelude) {
 }
 
 priv fn emit_cnfds_prelude(mut pre: Prelude) {
-    emit_prelude(mut pre, "blood_cnfds_t_defined",
-        "#ifdef __linux__\ntypedef uint64_t blood_cnfds_t;\n#else\ntypedef uint32_t blood_cnfds_t;\n#endif\n")
+    // Bionic defines both __linux__ and __ANDROID__ with a 32-bit nfds_t.
+    let body = "#if defined(__linux__) && !defined(__ANDROID__)\n"
+    body.push("typedef uint64_t blood_cnfds_t;\n")
+    body.push("#else\ntypedef uint32_t blood_cnfds_t;\n#endif\n")
+    emit_prelude(mut pre, "blood_cnfds_t_defined", body)
 }
 
 priv fn emit_coff_prelude(mut pre: Prelude) {

@@ -60,6 +60,7 @@ jobject blood_android_typeface(JNIEnv *env, struct BloodAndroidFonts *fonts, uin
 // Create a text backend bound to `vm` (API 28+). Caches class, method, field, and
 // default typeface references. Returns `NULL` on failure or pending JNI exception.
 BLOOD_ANDROID_EXPORT BloodAndroidText *blood_android_text_create(JavaVM *vm);
+BloodAndroidText *blood_android_text_create_for_target(JavaVM *vm, bool encoded);
 
 // Release all cached JNI global references, synchronization state, and memory for `t`.
 // Must only be called while `vm` is attachable (or from an already-attached thread)
@@ -89,7 +90,8 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_font_metrics(
     uint32_t face,
     float out[4]);
 
-// `ink` is opaque Android Color. Probe with white for a reusable mask.
+// `ink` is opaque Android Color. Use the actual foreground for Android coverage,
+// or probe with white to share a mask across colors in the linear renderer.
 // Rasterize UTF-8 `text` at `size_pt * scale` physical pixels into `out` (zeroed on
 // entry). On success returns `true` and transfers ownership of the pixels to the
 // caller until `blood_android_text_free_bitmap` is called.

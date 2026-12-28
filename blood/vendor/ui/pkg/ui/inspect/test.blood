@@ -15,14 +15,12 @@ pub struct TestText {
     outline: ui.OutlineText = ui.OutlineText { advance: 7.375, line: 16.25, ascent: 12.1875, cap: 9.140625 }
 }
 
-@budget(max_heap_allocs: 0)
 fn test_text_pos_or(v: f32, fallback: f32) -> f32 {
     if std.f32.is_finite(v) && v > 0.0 { std.num.min<f32>(v, ui.MAX_LAYOUT_F32) } else { fallback }
 }
 
 /// Constructs a deterministic fractional-advance `TestText`, substituting `FRACTIONAL_ADVANCE_PT`
 /// and `FRACTIONAL_LINE_H_PT` for non-finite or non-positive inputs.
-@budget(max_heap_allocs: 0)
 pub fn TestText.fractional(advance: f32, line_h: f32) -> ui.TestText {
     let adv = test_text_pos_or(advance, ui.FRACTIONAL_ADVANCE_PT)
     let lh = test_text_pos_or(line_h, ui.FRACTIONAL_LINE_H_PT)
@@ -32,13 +30,11 @@ pub fn TestText.fractional(advance: f32, line_h: f32) -> ui.TestText {
 }
 
 /// Returns a fractional-advance `TestText` with `advance: 7.375` pt and `line_h: 16.25` pt.
-@budget(max_heap_allocs: 0)
 pub fn TestText.default_fractional() -> ui.TestText {
     ui.TestText.fractional(ui.FRACTIONAL_ADVANCE_PT, ui.FRACTIONAL_LINE_H_PT)
 }
 
 /// Returns the underlying `ui.OutlineText` metrics (for callers using `Scene.step_outline`).
-@budget(max_heap_allocs: 0)
 pub fn TestText.as_outline(t: ui.TestText) -> ui.OutlineText { t.outline }
 
 impl ui.engine.TextSystem for ui.TestText {

@@ -5,7 +5,6 @@ namespace ui.terminal
 priv const in_CLICK_WINDOW_NS: u64 = 400_000_000u64
 priv const in_CLICK_RADIUS_SQ: f32 = 16.0
 priv const in_MAX_GRID_DIM: u64 = 10_000u64
-priv const in_HOST_KEY_INSERT: i32 = 63271i32
 priv const in_HOST_MOD_CMD: u32 = 1u32
 priv const in_HOST_MOD_SHIFT: u32 = 2u32
 priv const in_HOST_MOD_OPT: u32 = 4u32
@@ -413,7 +412,7 @@ priv fn in_is_named_key(code: i32) -> bool {
         || code == ui.engine.HOST_KEY_DOWN
         || code == ui.engine.HOST_KEY_LEFT
         || code == ui.engine.HOST_KEY_RIGHT
-        || code == in_HOST_KEY_INSERT
+        || code == ui.engine.HOST_KEY_INSERT
         || code == ui.engine.HOST_KEY_DELETE
         || code == ui.engine.HOST_KEY_HOME
         || code == ui.engine.HOST_KEY_END
@@ -441,7 +440,7 @@ pub fn key_from_host(code: i32, mods: vt.KeyMods) -> Option<vt.Key> {
     if code == ui.engine.HOST_KEY_DOWN { return .Some(vt.Key.Down) }
     if code == ui.engine.HOST_KEY_LEFT { return .Some(vt.Key.Left) }
     if code == ui.engine.HOST_KEY_RIGHT { return .Some(vt.Key.Right) }
-    if code == in_HOST_KEY_INSERT { return .Some(vt.Key.Insert) }
+    if code == ui.engine.HOST_KEY_INSERT { return .Some(vt.Key.Insert) }
     if code == ui.engine.HOST_KEY_DELETE { return .Some(vt.Key.Delete) }
     if code == ui.engine.HOST_KEY_HOME { return .Some(vt.Key.Home) }
     if code == ui.engine.HOST_KEY_END { return .Some(vt.Key.End) }

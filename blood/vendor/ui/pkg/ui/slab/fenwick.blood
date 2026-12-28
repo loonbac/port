@@ -7,20 +7,8 @@ namespace ui.engine
 /// Units in one point of a list's heights.
 pub const UNITS_PER_PT: f32 = 64.0
 
-pub const I64_MAX: i64 = 9223372036854775807
-pub const I64_MIN: i64 = -9223372036854775807 - 1
-
-priv fn sat_add_i64(a: i64, b: i64) -> i64 {
-    if b > 0 && a > I64_MAX - b { I64_MAX }
-    else if b < 0 && a < I64_MIN - b { I64_MIN }
-    else { a + b }
-}
-
-priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
-    if b < 0 && a > I64_MAX + b { I64_MAX }
-    else if b > 0 && a < I64_MIN + b { I64_MIN }
-    else { a - b }
-}
+pub const I64_MAX: i64 = std.i64.MAX
+pub const I64_MIN: i64 = std.i64.MIN
 
 pub fn require_fenwick(ok: bool) requires ok { () }
 
@@ -28,12 +16,7 @@ priv fn clamp_height(h: i64) -> i64 { if h > 0 { h } else { 0 } }
 
 /// `pt` in signed list units, to the nearest unit (saturates large values, `NaN` -> `0`).
 pub fn units(pt: f32) -> i64 {
-    if !(pt == pt) { return 0 }
-    let scaled: f64 = pt.to_f64() * 64.0
-    let d: f64 = if scaled < 0.0 { scaled - 0.5 } else { scaled + 0.5 }
-    if d <= -9.223372036854774e18 { -9223372036854774784 }
-    else if d >= 9.223372036854774e18 { 9223372036854774784 }
-    else { d.to_i64() }
+    ui.tokens.Pt64.from_f32(pt).raw
 }
 
 /// Non-negative finite row/viewport height in list units (`NaN`, `±Inf`, and negative -> `0`).
@@ -70,9 +53,9 @@ pub fn Fenwick.from(cap: u64, front: u64, heights: Vec<i64>) -> ui.engine.Fenwic
     for r in 0..n { each[front + r] = clamp_height(heights[r]) }
     let sum = Vec.filled(cap + 1, zero)
     for k in 1..cap + 1 {
-        sum[k] = sat_add_i64(sum[k], each[k - 1])
+        sum[k] = sum[k].saturating_add(each[k - 1])
         let up = k + low(k)
-        if up <= cap { sum[up] = sat_add_i64(sum[up], sum[k]) }
+        if up <= cap { sum[up] = sum[up].saturating_add(sum[k]) }
     }
     let top_bit: u64 = if cap == 0 { 0 } else { 1u64 << (63 - cap.leading_zeros()) }
     ui.engine.Fenwick { sum, each, lo: front, hi: front + n, top_bit }
@@ -86,7 +69,7 @@ priv fn recompute_node(f: ui.engine.Fenwick, k: u64) -> i64 {
     let acc: i64 = f.each[k - 1]
     loop (b: u64 = 1u64) {
         if b >= span { break acc } else {
-            acc = sat_add_i64(acc, f.sum[k - b])
+            acc = acc.saturating_add(f.sum[k - b])
             continue(b << 1)
         }
     }
@@ -99,7 +82,7 @@ priv fn add(mut f: ui.engine.Fenwick, slot: u64, delta: i64) {
             if f.sum[k] == I64_MAX && delta < 0 {
                 f.sum[k] = recompute_node(f, k)
             } else {
-                f.sum[k] = sat_add_i64(f.sum[k], delta)
+                f.sum[k] = f.sum[k].saturating_add(delta)
             }
             continue(k + low(k))
         }
@@ -111,7 +94,7 @@ priv fn before(f: ui.engine.Fenwick, slot: u64) -> i64 {
     let total: i64 = 0
     loop (k: u64 = slot) {
         if k == 0 { break () } else {
-            total = sat_add_i64(total, f.sum[k])
+            total = total.saturating_add(f.sum[k])
             continue(k - low(k))
         }
     }
@@ -137,7 +120,7 @@ pub fn Fenwick.set(mut f: ui.engine.Fenwick, row: u64, h: i64) -> bool {
     let clamped = clamp_height(h)
     let slot = f.lo + row
     let old = f.each[slot]
-    let delta = sat_sub_i64(clamped, old)
+    let delta = clamped.saturating_sub(old)
     if delta == 0 { false } else {
         f.each[slot] = clamped
         add(mut f, slot, delta)
@@ -174,7 +157,7 @@ priv fn seek_upper(f: ui.engine.Fenwick, y: i64) -> ui.engine.Seek {
         if bit == 0 { break () } else {
             let k = pos + bit
             if k <= cap {
-                let next = sat_add_i64(acc, f.sum[k])
+                let next = acc.saturating_add(f.sum[k])
                 if next <= y {
                     pos = k
                     acc = next
@@ -201,7 +184,7 @@ pub fn Fenwick.seek(f: ui.engine.Fenwick, y: i64) -> ui.engine.Seek {
         if bit == 0 { break () } else {
             let k = pos + bit
             if k <= cap {
-                let next = sat_add_i64(acc, f.sum[k])
+                let next = acc.saturating_add(f.sum[k])
                 if next < y {
                     pos = k
                     acc = next
@@ -213,7 +196,7 @@ pub fn Fenwick.seek(f: ui.engine.Fenwick, y: i64) -> ui.engine.Seek {
     }
     if pos < f.lo { ui.engine.Seek { row: 0, top: 0, steps } }
     else if pos >= f.hi { ui.engine.Seek { row: f.len() - 1, top: f.top(f.len() - 1), steps } }
-    else if sat_add_i64(acc, f.each[pos]) == y {
+    else if acc.saturating_add(f.each[pos]) == y {
         if pos + 1 >= f.hi { ui.engine.Seek { row: f.len() - 1, top: f.top(f.len() - 1), steps } }
         else { ui.engine.Seek { row: pos + 1 - f.lo, top: y, steps } }
     } else { ui.engine.Seek { row: pos - f.lo, top: acc, steps } }
@@ -271,23 +254,23 @@ pub fn VList.len(l: ui.VList) -> u64 { l.rows.len() }
 
 /// How far the content has moved up.
 pub fn VList.offset(l: ui.VList) -> i64 {
-    if l.len() == 0 { 0 } else { ui.engine.sat_add_i64(l.rows.top(l.anchor.row), l.anchor.within) }
+    if l.len() == 0 { 0 } else { l.rows.top(l.anchor.row).saturating_add(l.anchor.within) }
 }
 
 /// Scrolls to `y`, kept within the content; true when it moved.
 pub fn VList.scroll_to(mut l: ui.VList, y: i64) -> bool {
-    let most = ui.engine.sat_sub_i64(l.rows.total(), l.view)
+    let most = l.rows.total().saturating_sub(l.view)
     let to: i64 = if y > most { most } else { y }
     let clamped: i64 = if to < 0 { 0 } else { to }
     let s = l.rows.seek(clamped)
-    let next = ui.Anchor { row: s.row, within: ui.engine.sat_sub_i64(clamped, s.top) }
+    let next = ui.Anchor { row: s.row, within: clamped.saturating_sub(s.top) }
     let moved = next != l.anchor
     l.anchor = next
     moved
 }
 
 pub fn VList.scroll_by(mut l: ui.VList, dy: f32) -> bool {
-    if !std.f32.is_finite(dy) { false } else { l.scroll_to(ui.engine.sat_add_i64(l.offset(), ui.engine.units(dy))) }
+    if !std.f32.is_finite(dy) { false } else { l.scroll_to(l.offset().saturating_add(ui.engine.units(dy))) }
 }
 
 pub fn VList.push(mut l: ui.VList, h: f32, head: bool) -> bool {
@@ -313,7 +296,7 @@ pub fn VList.prepend(mut l: ui.VList, h: f32, head: bool) -> bool {
 pub fn VList.resize(mut l: ui.VList, row: u64, h: f32) -> bool {
     let changed = l.rows.set(row, ui.engine.height_units(h))
     if changed {
-        let max_off: i64 = ui.engine.sat_sub_i64(l.rows.total(), l.view)
+        let max_off: i64 = l.rows.total().saturating_sub(l.view)
         let max_clamped: i64 = if max_off < 0 { 0 } else { max_off }
         if (row == l.anchor.row && l.anchor.within >= l.rows.height(row)) || l.offset() > max_clamped {
             let _ = l.scroll_to(l.offset())
@@ -328,7 +311,7 @@ pub fn VList.sticky(l: ui.VList) -> Option<ui.Sticky> {
     if k == 0 { Option<ui.Sticky>.None } else {
         let head = ui.engine.seek_upper(l.heads, k - 1).row
         let pushed: i64 = if k < l.heads.total() {
-            ui.engine.sat_sub_i64(ui.engine.sat_sub_i64(l.rows.top(ui.engine.seek_upper(l.heads, k).row), l.offset()), l.rows.height(head))
+            l.rows.top(ui.engine.seek_upper(l.heads, k).row).saturating_sub(l.offset()).saturating_sub(l.rows.height(head))
         } else { 0 }
         Option<ui.Sticky>.Some { value: ui.Sticky { row: head, y: ui.engine.points(if pushed < 0 { pushed } else { 0 }) } }
     }
@@ -337,9 +320,9 @@ pub fn VList.sticky(l: ui.VList) -> Option<ui.Sticky> {
 /// The rows to realize this frame (the viewport and `over` beyond each edge) and the header to pin.
 pub fn VList.shown(l: ui.VList) -> ui.ListAt {
     let off = l.offset()
-    let first = l.rows.seek(ui.engine.sat_sub_i64(off, l.over)).row
-    let end = if l.len() == 0 { 0 } else { ui.engine.seek_upper(l.rows, ui.engine.sat_add_i64(ui.engine.sat_add_i64(off, l.view), l.over)).row + 1 }
-    ui.ListAt { first, end, anchor: l.anchor.row, top: ui.engine.points(ui.engine.sat_sub_i64(0, l.anchor.within)), sticky: l.sticky(), count: l.len() }
+    let first = l.rows.seek(off.saturating_sub(l.over)).row
+    let end = if l.len() == 0 { 0 } else { ui.engine.seek_upper(l.rows, off.saturating_add(l.view).saturating_add(l.over)).row + 1 }
+    ui.ListAt { first, end, anchor: l.anchor.row, top: ui.engine.points(0i64.saturating_sub(l.anchor.within)), sticky: l.sticky(), count: l.len() }
 }
 
 /// Takes the heights layout gave list node `node`'s rows as theirs; true when any changed, and

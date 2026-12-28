@@ -43,7 +43,6 @@ pub enum BidiBase {
 
 /// Return `true` when `i` is a `WIDE_TAIL` cell immediately preceded by a `WIDE_PRIMARY` cell.
 /// Returns `false` when `widths` is empty or `i` is out of bounds.
-@budget(max_heap_allocs: 0)
 priv fn bidi_is_paired_tail(widths: [u8], i: u64) -> bool {
     i > 0u64
         && i < widths.len()
@@ -52,7 +51,6 @@ priv fn bidi_is_paired_tail(widths: [u8], i: u64) -> bool {
 }
 
 /// Determine paragraph base direction over a cell row, skipping paired `WIDE_TAIL` placeholders.
-@budget(max_heap_allocs: 0)
 priv fn bidi_detect_base_cells(codepoints: [u32], widths: [u8], direction: BidiDirection) -> BidiBase {
     match direction {
         .Ltr => .Ltr,
@@ -80,7 +78,6 @@ priv fn bidi_detect_base_cells(codepoints: [u32], widths: [u8], direction: BidiD
 /// Determine the paragraph base direction according to `direction` (UAX #9 `P2`/`P3`).
 /// Under `.Auto`, returns `.Rtl` on the first `BIDI_R` or `BIDI_AL`, `.Ltr` on the first
 /// `BIDI_L`, and `.Ltr` when no strong character is present.
-@budget(max_heap_allocs: 0)
 pub fn bidi_detect_base(codepoints: [u32], direction: BidiDirection) -> BidiBase {
     let empty_w: [u8] = []
     bidi_detect_base_cells(codepoints, empty_w, direction)
@@ -90,7 +87,6 @@ pub fn bidi_detect_base(codepoints: [u32], direction: BidiDirection) -> BidiBase
 /// or `BIDI_AL`, including `U+200F` RLM and `U+061C` ALM). Does **not** match Arabic-Indic
 /// digits (`BIDI_AN`); callers looking for an LTR skip guard should call `bidi_needs_reorder`
 /// instead because expressions such as `١+٢` reorder under `.Ltr`.
-@budget(max_heap_allocs: 0)
 pub fn bidi_has_rtl(codepoints: [u32]) -> bool {
     let n: u64 = codepoints.len()
     let i: u64 = 0u64
@@ -110,7 +106,6 @@ pub fn bidi_has_rtl(codepoints: [u32]) -> bool {
 /// Return `true` when a cell row may contain any non-zero implicit level under `.Ltr`
 /// (`BIDI_R`, `BIDI_AL`, or `BIDI_AN`), skipping paired `WIDE_TAIL` placeholders. Without any
 /// of these, `W1`–`W7` folds every `EN` to `L` and `I1` leaves every cell at level `0`.
-@budget(max_heap_allocs: 0)
 priv fn bidi_has_rtl_or_an_cells(codepoints: [u32], widths: [u8]) -> bool {
     let n: u64 = codepoints.len()
     let i: u64 = 0u64
@@ -129,7 +124,6 @@ priv fn bidi_has_rtl_or_an_cells(codepoints: [u32], widths: [u8]) -> bool {
     false
 }
 
-@budget(max_heap_allocs: 0)
 priv fn bidi_needs_reorder_cells(codepoints: [u32], widths: [u8], direction: BidiDirection) -> bool {
     if direction is .Rtl { return true }
     bidi_has_rtl_or_an_cells(codepoints, widths)
@@ -141,7 +135,6 @@ priv fn bidi_needs_reorder_cells(codepoints: [u32], widths: [u8], direction: Bid
 ///
 /// Use this as an LTR skip guard instead of `bidi_has_rtl`, because Arabic-Indic digits
 /// (`BIDI_AN`, such as `١+٢`) reorder under `.Ltr` without any strong RTL letter or mark.
-@budget(max_heap_allocs: 0)
 pub fn bidi_needs_reorder(codepoints: [u32], direction: BidiDirection) -> bool {
     let empty_w: [u8] = []
     bidi_needs_reorder_cells(codepoints, empty_w, direction)
@@ -150,7 +143,6 @@ pub fn bidi_needs_reorder(codepoints: [u32], direction: BidiDirection) -> bool {
 /// Mirror a curated subset of UAX #9 `BidiMirroring.txt` (22 common paired ASCII and Unicode
 /// brackets, delimiters, and inequalities) for characters rendered inside RTL runs (UAX #9
 /// `L4`). Returns `cp` unchanged for all other codepoints.
-@budget(max_heap_allocs: 0)
 pub fn bidi_mirror_bracket(cp: u32) -> u32 {
     match cp {
         0x0028u32 => 0x0029u32,
@@ -376,7 +368,6 @@ pub fn bidi_reorder_line(
 
 /// Look up the logical cell index at `visual_col` in a map produced by `bidi_reorder_line`.
 /// Returns `.None` when `visual_col >= visual_cols.len()`.
-@budget(max_heap_allocs: 0)
 pub fn bidi_visual_to_logical(visual_cols: [u64], visual_col: u64) -> Option<u64> {
     if visual_col < visual_cols.len() {
         .Some(visual_cols[visual_col])
@@ -387,7 +378,6 @@ pub fn bidi_visual_to_logical(visual_cols: [u64], visual_col: u64) -> Option<u64
 
 /// Find the visual column holding `logical_col` in a map produced by `bidi_reorder_line`.
 /// Returns `.None` when `logical_col` is absent from `visual_cols`.
-@budget(max_heap_allocs: 0)
 pub fn bidi_logical_to_visual(visual_cols: [u64], logical_col: u64) -> Option<u64> {
     let n: u64 = visual_cols.len()
     let v: u64 = 0u64

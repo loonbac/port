@@ -45,6 +45,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "../ui_inbox.h"
 #include "ui_win.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -311,7 +312,63 @@ static bool test_offscreen_shell_and_43_symbols(void) {
     bool text_ok = isfinite(w_txt) && w_txt > 50.0f && w_txt < 400.0f;
 
     static const uint8_t font_spec[] = "Segoe UI";
-    bool font_ok = blood_ui_font(host, UI_FACE_USER, font_spec, sizeof(font_spec) - 1u, 0uLL) == 1uLL;
+    static const uint8_t font_reg_spec[] = "Consolas";
+    static const uint8_t font_ps_spec[] = "Consolas-Italic";
+    static const uint8_t font_ps_bi_spec[] = "Consolas-BoldItalic";
+    static const uint8_t font_miss[] = "BloodNoSuchFont-Italic";
+    bool font_ok = (blood_ui_font(host, UI_FACE_USER, font_spec, sizeof(font_spec) - 1u, 0uLL) == 1uLL)
+                && (blood_ui_font(host, UI_FACE_USER + 1u, font_ps_spec, sizeof(font_ps_spec) - 1u, 0uLL) == 1uLL)
+                && (blood_ui_font(host, UI_FACE_USER + 2u, font_miss, sizeof(font_miss) - 1u, 0uLL) == 0uLL);
+    {
+        // Confirm Consolas-Italic resolves to DWRITE_FONT_STYLE_ITALIC (2) and shapes a distinct
+        // italic glyph bitmap (verifying MapCharacters receives slot->style rather than upright).
+        UiText *t_reg = ui_text_create(1.0f);
+        UiText *t_ital = ui_text_create(1.0f);
+        bool italic_ok = false;
+        if (t_reg && t_ital) {
+            bool reg_ok = ui_text_register_face(t_reg, UI_FACE_USER, font_reg_spec, sizeof(font_reg_spec) - 1u, 0u)
+                       && (ui_text_face_style(t_reg, UI_FACE_USER) == 0u)
+                       && ui_text_register_face(t_reg, UI_FACE_USER + 1u, font_ps_bi_spec, sizeof(font_ps_bi_spec) - 1u, 0u)
+                       && (ui_text_face_style(t_reg, UI_FACE_USER + 1u) == 2u)
+                       && !ui_text_register_face(t_reg, UI_FACE_USER + 2u, font_miss, sizeof(font_miss) - 1u, 0u)
+                       && (ui_text_face_style(t_reg, UI_FACE_USER + 2u) == UINT32_MAX);
+            bool it_ok = ui_text_register_face(t_ital, UI_FACE_USER, font_ps_spec, sizeof(font_ps_spec) - 1u, 0u)
+                      && (ui_text_face_style(t_ital, UI_FACE_USER) == 2u);
+            if (reg_ok && it_ok) {
+                ui_text_begin_frame(t_reg);
+                ui_text_begin_frame(t_ital);
+                static const uint8_t probe_ch[] = "f";
+                TextRun tr;
+                memset(&tr, 0, sizeof(tr));
+                tr.rect = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 32.0f };
+                tr.byte_len = 1u;
+                tr.size_milli = (uint16_t)(20u * 16u);
+                tr.face = (uint8_t)UI_FACE_USER;
+                tr.rgba[0] = 255u; tr.rgba[1] = 255u; tr.rgba[2] = 255u; tr.rgba[3] = 255u;
+                GlyphInst g_reg[4], g_ital[4];
+                ClipRect c_reg[4], c_ital[4];
+                memset(c_reg, 0, sizeof(c_reg));
+                memset(c_ital, 0, sizeof(c_ital));
+                uint32_t cn_reg = 0u, cn_ital = 0u;
+                uint32_t n_reg = ui_text_shape(t_reg, &tr, 1u, probe_ch, 1u, false, g_reg, 0u, 4u, c_reg, &cn_reg, 4u, 0u);
+                uint32_t n_ital = ui_text_shape(t_ital, &tr, 1u, probe_ch, 1u, false, g_ital, 0u, 4u, c_ital, &cn_ital, 4u, 0u);
+                const uint8_t *a_reg = ui_text_atlas(t_reg);
+                const uint8_t *a_ital = ui_text_atlas(t_ital);
+                size_t span = (size_t)UI_ATLAS_DIM * 64u;
+                bool ital_nonzero = false;
+                if (a_ital) {
+                    for (size_t bi = 0u; bi < span; bi++) {
+                        if (a_ital[bi] != 0u) { ital_nonzero = true; break; }
+                    }
+                }
+                italic_ok = (n_reg == 1u && n_ital == 1u && a_reg && a_ital && ital_nonzero
+                          && memcmp(a_reg, a_ital, span) != 0);
+            }
+        }
+        if (t_reg) ui_text_destroy(t_reg);
+        if (t_ital) ui_text_destroy(t_ital);
+        font_ok = font_ok && italic_ok;
+    }
 
     uint8_t px4[16] = { 255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u, 0u, 0u, 255u, 255u, 255u, 255u, 255u, 255u };
     uint64_t img_id = blood_ui_image(host, 0uLL, px4, sizeof(px4), 2uLL, 2uLL);
@@ -461,6 +518,7 @@ static bool test_keys_and_surrogates(void) {
               && (ui_win_vk_to_key(VK_DOWN) == UI_KEY_DOWN)
               && (ui_win_vk_to_key(VK_LEFT) == UI_KEY_LEFT)
               && (ui_win_vk_to_key(VK_RIGHT) == UI_KEY_RIGHT)
+              && (ui_win_vk_to_key(VK_INSERT) == UI_KEY_INSERT)
               && (ui_win_vk_to_key(VK_DELETE) == UI_KEY_DELETE)
               && (ui_win_vk_to_key(VK_HOME) == UI_KEY_HOME)
               && (ui_win_vk_to_key(VK_END) == UI_KEY_END)
@@ -506,7 +564,18 @@ static bool test_keys_and_surrogates(void) {
                  && ui_win_should_accept_char(UI_MOD_CMD | UI_MOD_OPT | UI_MOD_SHIFT, true)
                  && !ui_win_should_accept_char(UI_MOD_CMD, false)
                  && !ui_win_should_accept_char(UI_MOD_CTRL, false)
+                 && !ui_win_should_accept_char(UI_MOD_OPT, false)
                  && ui_win_should_accept_char(UI_MOD_SHIFT, false)
+                 && (ui_win_mapvk_char_to_scalar(0x80000027u) == 0)
+                 && (ui_win_mapvk_char_to_scalar(0x8000005Eu) == 0)
+                 && (ui_win_mapvk_char_to_scalar('A') == 'a')
+                 && (ui_win_mapvk_char_to_scalar(';') == ';')
+                 && (ui_win_mapvk_char_to_scalar(0x00E9u) == 0x00E9)
+                 && (ui_win_mapvk_char_to_scalar(0x7Fu) == 0)
+                 && (ui_win_mapvk_char_to_scalar(0xD800u) == 0)
+                 && (ui_win_mapvk_char_to_scalar(0xF700u) == 0)
+                 && (ui_win_mapvk_char_to_scalar(0xF8FFu) == 0)
+                 && (ui_win_mapvk_char_to_scalar(0u) == 0)
                  && (ui_win_decode_wm_char(&hi, '@') == '@')
                  && (ui_win_decode_wm_char(&hi, 0x20ACu) == 0x20ACu)  // €
                  && (ui_win_decode_wm_char(&hi, 0x0142u) == 0x0142u)  // ł
@@ -1067,6 +1136,243 @@ static bool test_clipboard_utf8(void) {
 // -----------------------------------------------------------------------------
 // 5. Real hidden Win32 HWND + DirectComposition + DWM + Display Metrics + Handle Leak Check
 // -----------------------------------------------------------------------------
+static WNDPROC g_kp_prev_wndproc = NULL;
+static int g_kp_sc_keymenu_count = 0;
+static int g_kp_sc_close_count = 0;
+
+static LRESULT CALLBACK kp_syscommand_spy_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SYSCOMMAND && (wp & 0xFFF0u) == SC_KEYMENU) {
+        g_kp_sc_keymenu_count++;
+        return 0; // Avoid entering a blocking modal system-menu loop during smoke tests.
+    }
+    if (msg == WM_SYSCOMMAND && (wp & 0xFFF0u) == SC_CLOSE) {
+        g_kp_sc_close_count++;
+        return 0;
+    }
+    return CallWindowProcW(g_kp_prev_wndproc, hwnd, msg, wp, lp);
+}
+
+static bool test_live_key_parity(void) {
+    static const uint8_t kp_title[] = "Blood Key Parity";
+    uint64_t kh = blood_ui_open(
+        240uLL, 160uLL, kp_title, sizeof(kp_title) - 1u,
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
+    );
+    HWND khw = kh != 0uLL ? (HWND)ui_win_hwnd_for_host(kh) : NULL;
+    if (kh == 0uLL || !khw) {
+        if (kh != 0uLL) (void)blood_ui_close(kh);
+        return false;
+    }
+
+    HostEvent evs[32];
+    (void)blood_ui_poll(kh, 0uLL, evs, 32uLL);
+
+    BYTE saved_kbd[256];
+    memset(saved_kbd, 0, sizeof(saved_kbd));
+    bool had_kbd = GetKeyboardState(saved_kbd) != 0;
+    BYTE kbd[256];
+
+    g_kp_sc_keymenu_count = 0;
+    g_kp_sc_close_count = 0;
+    g_kp_prev_wndproc = (WNDPROC)SetWindowLongPtrW(khw, GWLP_WNDPROC, (LONG_PTR)kp_syscommand_spy_proc);
+
+    // 1. Overlapping Shift+2 ('@') and Shift+3 ('#'), releasing '2' before '3', preserves EV_TEXT.a.
+    memset(kbd, 0, sizeof(kbd));
+    kbd[VK_SHIFT] = 0x80u;
+    kbd[VK_LSHIFT] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)'2', (LPARAM)(uintptr_t)((0x03u << 16) | 1u));
+    (void)SendMessageW(khw, WM_CHAR, (WPARAM)L'@', (LPARAM)(uintptr_t)((0x03u << 16) | 1u));
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)'3', (LPARAM)(uintptr_t)((0x04u << 16) | 1u));
+    (void)SendMessageW(khw, WM_CHAR, (WPARAM)L'#', (LPARAM)(uintptr_t)((0x04u << 16) | 1u));
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)'2', (LPARAM)(uintptr_t)(0xC0000001u | (0x03u << 16)));
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)'3', (LPARAM)(uintptr_t)(0xC0000001u | (0x04u << 16)));
+    uint64_t n = blood_ui_poll(kh, 0uLL, evs, 32uLL);
+    HostEvent seq[16];
+    uint64_t sn = 0uLL;
+    for (uint64_t i = 0uLL; i < n && sn < 16uLL; i++) {
+        if (evs[i].kind == UI_INBOX_EV_KEY || evs[i].kind == UI_INBOX_EV_TEXT || evs[i].kind == UI_EV_KEY_UP) {
+            seq[sn++] = evs[i];
+        }
+    }
+    bool rollover_ok = (sn == 4uLL)
+        && (seq[0].kind == UI_INBOX_EV_TEXT && seq[0].mods == UI_MOD_SHIFT && seq[0].a == '2' && seq[0].b == '@')
+        && (seq[1].kind == UI_INBOX_EV_TEXT && seq[1].mods == UI_MOD_SHIFT && seq[1].a == '3' && seq[1].b == '#')
+        && (seq[2].kind == UI_EV_KEY_UP && seq[2].mods == UI_MOD_SHIFT && seq[2].a == '2' && seq[2].b == 0x03)
+        && (seq[3].kind == UI_EV_KEY_UP && seq[3].mods == UI_MOD_SHIFT && seq[3].a == '3' && seq[3].b == 0x04);
+
+    // 2. Initial F11 decision persists across auto-repeats and modifier changes:
+    // - Shift+F11 -> release Shift -> repeat F11 does NOT toggle fullscreen and keeps UI_EV_KEY_UP.
+    // - Bare F11 -> repeat -> press Shift -> repeat -> release F11 stays fullscreen and emits no key events.
+    LPARAM f11_dn = (LPARAM)(uintptr_t)((0x57u << 16) | 1u);
+    LPARAM f11_rep = (LPARAM)(uintptr_t)((1u << 30) | (0x57u << 16) | 1u);
+    LPARAM f11_up = (LPARAM)(uintptr_t)(0xC0000001u | (0x57u << 16));
+    DWORD style_init = (DWORD)GetWindowLongPtrW(khw, GWL_STYLE) & WS_OVERLAPPEDWINDOW;
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_dn);
+    memset(kbd, 0, sizeof(kbd));
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_rep);
+    DWORD style_after_shift_rep = (DWORD)GetWindowLongPtrW(khw, GWL_STYLE) & WS_OVERLAPPEDWINDOW;
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F11, f11_up);
+
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_dn);
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_rep);
+    DWORD style_after_bare_rep = (DWORD)GetWindowLongPtrW(khw, GWL_STYLE) & WS_OVERLAPPEDWINDOW;
+    kbd[VK_SHIFT] = 0x80u;
+    kbd[VK_LSHIFT] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_rep);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F11, f11_up);
+    memset(kbd, 0, sizeof(kbd));
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_F11, f11_dn);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F11, f11_up);
+    DWORD style_restored = (DWORD)GetWindowLongPtrW(khw, GWL_STYLE) & WS_OVERLAPPEDWINDOW;
+
+    // Plain Numpad2 keeps base key '2' and still emits UI_EV_KEY_UP even if Alt is pressed before
+    // release; KF_UP WM_CHAR leaves EV_TEXT.a == 0 even with a printable scancode (0x12 = 'E').
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_NUMPAD2, (LPARAM)(uintptr_t)((0x50u << 16) | 1u));
+    (void)SendMessageW(khw, WM_CHAR, (WPARAM)L'2', (LPARAM)(uintptr_t)((0x50u << 16) | 1u));
+    (void)SendMessageW(khw, WM_CHAR, (WPARAM)0x00E9u, (LPARAM)(uintptr_t)(0xC0000001u | (0x12u << 16)));
+    kbd[VK_MENU] = 0x80u;
+    kbd[VK_LMENU] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_NUMPAD2, (LPARAM)(uintptr_t)(0xC0000001u | (1u << 29) | (0x50u << 16)));
+    n = blood_ui_poll(kh, 0uLL, evs, 32uLL);
+    sn = 0uLL;
+    for (uint64_t i = 0uLL; i < n && sn < 16uLL; i++) {
+        if (evs[i].kind == UI_INBOX_EV_KEY || evs[i].kind == UI_INBOX_EV_TEXT || evs[i].kind == UI_EV_KEY_UP) {
+            seq[sn++] = evs[i];
+        }
+    }
+    bool f11_shift_ok = (sn == 6uLL)
+        && (style_init != 0u && style_after_shift_rep == style_init && style_after_bare_rep == 0u && style_restored == style_init)
+        && (seq[0].kind == UI_INBOX_EV_KEY && seq[0].mods == UI_MOD_SHIFT && seq[0].a == UI_KEY_F11 && seq[0].b == 0x57)
+        && (seq[1].kind == UI_INBOX_EV_KEY && seq[1].mods == UI_MOD_REPEAT && seq[1].a == UI_KEY_F11 && seq[1].b == 0x57)
+        && (seq[2].kind == UI_EV_KEY_UP && seq[2].mods == 0u && seq[2].a == UI_KEY_F11 && seq[2].b == 0x57)
+        && (seq[3].kind == UI_INBOX_EV_TEXT && seq[3].a == '2' && seq[3].b == '2')
+        && (seq[4].kind == UI_INBOX_EV_TEXT && seq[4].a == 0 && seq[4].b == 0x00E9)
+        && (seq[5].kind == UI_EV_KEY_UP && seq[5].mods == UI_MOD_OPT && seq[5].a == '2' && seq[5].b == 0x50);
+
+    // 3. Alt+F, Alt+Numpad (both release orders + overlapping digits), Alt+F4, Alt+Shift+Space
+    // (including release Shift + repeat), Win+Alt+Space, and bare Alt+Space (both release orders).
+    LPARAM alt_f_lp = (LPARAM)(uintptr_t)((1u << 29) | (0x21u << 16) | 1u);
+    LPARAM alt_f4_dn = (LPARAM)(uintptr_t)((1u << 29) | (0x3Eu << 16) | 1u);
+    LPARAM alt_f4_up = (LPARAM)(uintptr_t)(0xC0000001u | (1u << 29) | (0x3Eu << 16));
+    LPARAM f4_up = (LPARAM)(uintptr_t)(0xC0000001u | (0x3Eu << 16));
+    LPARAM alt_sp_lp = (LPARAM)(uintptr_t)((1u << 29) | (0x39u << 16) | 1u);
+    LPARAM alt_sp_rep = (LPARAM)(uintptr_t)((1u << 30) | (1u << 29) | (0x39u << 16) | 1u);
+    LPARAM alt_sp_up = (LPARAM)(uintptr_t)(0xC0000001u | (1u << 29) | (0x39u << 16));
+    LPARAM sp_up = (LPARAM)(uintptr_t)(0xC0000001u | (0x39u << 16));
+    LPARAM alt_np6_dn = (LPARAM)(uintptr_t)((1u << 29) | (0x4Du << 16) | 1u);
+    LPARAM alt_np6_up = (LPARAM)(uintptr_t)(0xC0000001u | (1u << 29) | (0x4Du << 16));
+    LPARAM alt_np5_dn = (LPARAM)(uintptr_t)((1u << 29) | (0x4Cu << 16) | 1u);
+    LPARAM np5_up = (LPARAM)(uintptr_t)(0xC0000001u | (0x4Cu << 16));
+    memset(kbd, 0, sizeof(kbd));
+    kbd[VK_MENU] = 0x80u;
+    kbd[VK_LMENU] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)'F', alt_f_lp);
+    (void)SendMessageW(khw, WM_SYSCHAR, (WPARAM)L'f', alt_f_lp);
+    // Alt+Numpad6 released while Alt held; Alt+Numpad5 released AFTER Alt is released.
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_NUMPAD6, alt_np6_dn);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_NUMPAD5, alt_np5_dn);
+    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_NUMPAD6, alt_np6_up);
+    // Alt+F4 pressed and released (once with Alt held, once after Alt released): no EV_KEY / KEY_UP.
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_F4, alt_f4_dn);
+    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_F4, alt_f4_up);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_F4, alt_f4_dn);
+    memset(kbd, 0, sizeof(kbd));
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_NUMPAD5, np5_up);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_F4, f4_up);
+    int km_after_alt_f = g_kp_sc_keymenu_count;
+
+    // Alt+Shift+Space -> release Shift -> repeat -> release Space: stays unconsumed (no SC_KEYMENU).
+    kbd[VK_MENU] = 0x80u;
+    kbd[VK_LMENU] = 0x80u;
+    kbd[VK_SHIFT] = 0x80u;
+    kbd[VK_LSHIFT] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_SPACE, alt_sp_lp);
+    (void)SendMessageW(khw, WM_SYSCHAR, (WPARAM)L' ', alt_sp_lp);
+    kbd[VK_SHIFT] = 0u;
+    kbd[VK_LSHIFT] = 0u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_SPACE, alt_sp_rep);
+    (void)SendMessageW(khw, WM_SYSCHAR, (WPARAM)L' ', alt_sp_rep);
+    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_SPACE, alt_sp_up);
+    int km_after_alt_shift_sp = g_kp_sc_keymenu_count;
+
+    // Win+Alt+Space emits EV_KEY and suppresses WM_SYSCHAR (no SC_KEYMENU).
+    kbd[VK_LWIN] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_SPACE, alt_sp_lp);
+    (void)SendMessageW(khw, WM_SYSCHAR, (WPARAM)L' ', alt_sp_lp);
+    int km_after_win_alt_sp = g_kp_sc_keymenu_count;
+
+    // Bare Alt+Space forwards WM_SYSCHAR (SC_KEYMENU) and suppresses EV_KEY + UI_EV_KEY_UP in both
+    // release orders (Alt still held, and Alt released before Space).
+    kbd[VK_LWIN] = 0u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_SPACE, alt_sp_lp);
+    (void)SendMessageW(khw, WM_SYSCHAR, (WPARAM)L' ', alt_sp_lp);
+    (void)SendMessageW(khw, WM_SYSKEYUP, (WPARAM)VK_SPACE, alt_sp_up);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_SPACE, alt_sp_lp);
+    int km_after_bare_alt_sp = g_kp_sc_keymenu_count;
+
+    // Release Space after Alt is up; also verify WM_KILLFOCUS clears consumed_keys and extended
+    // scancode survives on named EV_KEY (VK_DELETE = 0x153).
+    memset(kbd, 0, sizeof(kbd));
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_SPACE, sp_up);
+    // Consumed Alt+Numpad5 cleared by WM_KILLFOCUS does not suppress a later key-up.
+    kbd[VK_MENU] = 0x80u;
+    kbd[VK_LMENU] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_SYSKEYDOWN, (WPARAM)VK_NUMPAD5, alt_np5_dn);
+    memset(kbd, 0, sizeof(kbd));
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KILLFOCUS, 0, 0);
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)VK_NUMPAD5, np5_up);
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)VK_DELETE, (LPARAM)(uintptr_t)((0x153u << 16) | 1u));
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)'A', (LPARAM)(uintptr_t)(0xC0000001u | (0x1Eu << 16)));
+
+    n = blood_ui_poll(kh, 0uLL, evs, 32uLL);
+    sn = 0uLL;
+    for (uint64_t i = 0uLL; i < n && sn < 16uLL; i++) {
+        if (evs[i].kind == UI_INBOX_EV_KEY || evs[i].kind == UI_INBOX_EV_TEXT || evs[i].kind == UI_EV_KEY_UP) {
+            seq[sn++] = evs[i];
+        }
+    }
+    bool alt_ok = (sn == 8uLL)
+        && (seq[0].kind == UI_INBOX_EV_KEY && seq[0].mods == UI_MOD_OPT && seq[0].a == 'f' && seq[0].b == 0x21)
+        && (seq[1].kind == UI_INBOX_EV_KEY && seq[1].mods == (UI_MOD_OPT | UI_MOD_SHIFT) && seq[1].a == UI_KEY_SPACE && seq[1].b == 0x39)
+        && (seq[2].kind == UI_INBOX_EV_KEY && seq[2].mods == (UI_MOD_OPT | UI_MOD_REPEAT) && seq[2].a == UI_KEY_SPACE && seq[2].b == 0x39)
+        && (seq[3].kind == UI_EV_KEY_UP && seq[3].mods == UI_MOD_OPT && seq[3].a == UI_KEY_SPACE && seq[3].b == 0x39)
+        && (seq[4].kind == UI_INBOX_EV_KEY && seq[4].mods == (UI_MOD_OPT | UI_MOD_CTRL) && seq[4].a == UI_KEY_SPACE && seq[4].b == 0x39)
+        && (seq[5].kind == UI_EV_KEY_UP && seq[5].mods == 0u && seq[5].a == '5' && seq[5].b == 0x4C)
+        && (seq[6].kind == UI_INBOX_EV_KEY && seq[6].mods == 0u && seq[6].a == UI_KEY_DELETE && seq[6].b == 0x153)
+        && (seq[7].kind == UI_EV_KEY_UP && seq[7].mods == 0u && seq[7].a == 'a' && seq[7].b == 0x1E)
+        && (km_after_alt_f == 0 && km_after_alt_shift_sp == 0 && km_after_win_alt_sp == 0 && km_after_bare_alt_sp == 1)
+        && (g_kp_sc_close_count == 2);
+
+    if (g_kp_prev_wndproc) {
+        (void)SetWindowLongPtrW(khw, GWLP_WNDPROC, (LONG_PTR)g_kp_prev_wndproc);
+        g_kp_prev_wndproc = NULL;
+    }
+    if (had_kbd) (void)SetKeyboardState(saved_kbd);
+    (void)blood_ui_close(kh);
+
+    bool ok = rollover_ok && f11_shift_ok && alt_ok;
+    if (!ok) {
+        fprintf(stderr, "smoke_shell_win[key_parity]: rollover=%d f11_shift=%d alt=%d (sn=%llu km=%d/%d/%d/%d close=%d)\n",
+                rollover_ok, f11_shift_ok, alt_ok, (unsigned long long)sn,
+                km_after_alt_f, km_after_alt_shift_sp, km_after_win_alt_sp, km_after_bare_alt_sp, g_kp_sc_close_count);
+    }
+    return ok;
+}
+
 static bool test_live_hidden_win32_dcomp_and_leaks(void) {
     static const uint8_t title[] = "Blood Hidden DComp";
     // Warm up one window cycle so one-time OS loader/DXGI/DComp/DWM handles settle.
@@ -1144,7 +1450,8 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
     bool menu_ok = (hw != NULL)
         && (SendMessageW(hw, WM_SYSCOMMAND, SC_KEYMENU, 0) == 0)
         && (SendMessageW(hw, WM_SYSCOMMAND, SC_KEYMENU, (LPARAM)L'f') == 0)
-        && (SendMessageW(hw, WM_MENUCHAR, MAKEWPARAM(L'f', MF_POPUP), 0) == MAKELRESULT(0, MNC_CLOSE));
+        && (SendMessageW(hw, WM_MENUCHAR, MAKEWPARAM(L'f', MF_POPUP), 0) == MAKELRESULT(0, MNC_CLOSE))
+        && (SendMessageW(hw, WM_SYSCHAR, (WPARAM)L'f', 0) == 0);
 
     // Cross-process click-through overlay HUD must carry WS_EX_LAYERED | WS_EX_TRANSPARENT.
     static const uint8_t hud_title[] = "Blood ClickThrough HUD";
@@ -1571,15 +1878,134 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
         }
     }
 
+    bool key_parity_ok = test_live_key_parity();
+
     bool ok = disp_ok && pre_dims_ok && dwm_ok && off_ok && menu_ok && clickthrough_ok && wake_ok
            && wm_borrow_ok && sibling_close_ok && f11_live_close_ok && f11_toggle_ok
            && off_thread_close_ok && off_thread_adopt_ok && headless_xfer_ok
-           && theme_dwm_ok && open_close_ok && anim_pace_ok
+           && theme_dwm_ok && open_close_ok && anim_pace_ok && key_parity_ok
            && leak_ok && (d3d_errs == 0uLL);
-    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d anim_pace=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
+    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d anim_pace=%d key_parity=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
            disp_ok, (double)dm_win.scale, pre_dims_ok, dwm_ok, off_ok, utf8_png_ok, menu_ok, clickthrough_ok, wake_ok, (unsigned long long)elapsed,
-           wm_borrow_ok, sibling_close_ok, f11_live_close_ok, f11_toggle_ok, off_thread_close_ok, off_thread_adopt_ok, headless_xfer_ok, theme_dwm_ok, open_close_ok, anim_pace_ok,
+           wm_borrow_ok, sibling_close_ok, f11_live_close_ok, f11_toggle_ok, off_thread_close_ok, off_thread_adopt_ok, headless_xfer_ok, theme_dwm_ok, open_close_ok, anim_pace_ok, key_parity_ok,
            (long long)h_delta, (unsigned long long)d3d_errs, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+static void drain_smoke_events(uint64_t h) {
+    HostEvent tmp[32];
+    while (blood_ui_poll(h, 0uLL, tmp, 32uLL) > 0uLL) {}
+}
+
+static bool test_pointer_leave_and_wheel(void) {
+    static const uint8_t title[] = "Blood Pointer Leave Wheel";
+    static const wchar_t expected_cls[] = L"BloodUiWindowClass";
+    uint64_t h = blood_ui_open(
+        320uLL, 200uLL, title, sizeof(title) - 1u,
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
+    );
+    HWND hw = h != 0uLL ? (HWND)ui_win_hwnd_for_host(h) : NULL;
+    if (h == 0uLL || !hw) {
+        if (h != 0uLL) (void)blood_ui_close(h);
+        printf("smoke_shell_win[pointer]: open=0 -> FAILED\n");
+        return false;
+    }
+
+    // Resolve the module owning the registered WndProc so this holds for both EXE and DLL builds.
+    ULONG_PTR wndproc_addr = GetClassLongPtrW(hw, GCLP_WNDPROC);
+    HMODULE self_mod = NULL;
+    bool mod_ok = (wndproc_addr != 0u) && GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCWSTR)(uintptr_t)wndproc_addr,
+        &self_mod
+    ) != 0 && self_mod != NULL;
+    wchar_t cls[64] = { 0 };
+    bool cls_ok = mod_ok
+               && (GetClassNameW(hw, cls, 64) > 0)
+               && (wcscmp(cls, expected_cls) == 0)
+               && (GetClassLongPtrW(hw, GCLP_HMODULE) == (ULONG_PTR)self_mod);
+
+    UINT dpi = GetDpiForWindow(hw);
+    double dpi_scale = dpi >= 48u ? (double)dpi / 96.0 : 1.0;
+    HostEvent ev[16];
+
+    // 1. WM_MOUSEWHEEL on a fresh untracked window emits EV_MOVE (client coords) before EV_SCROLL.
+    drain_smoke_events(h);
+    POINT pt = { 64, 96 };
+    (void)ClientToScreen(hw, &pt);
+    (void)SendMessageW(hw, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(pt.x, pt.y));
+    uint64_t n_wh = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    int32_t exp_x = (int32_t)llround((64.0 / dpi_scale) * 16.0);
+    int32_t exp_y = (int32_t)llround((96.0 / dpi_scale) * 16.0);
+    bool wheel_ok = (n_wh >= 2uLL)
+                 && (ev[0].kind == UI_INBOX_EV_MOVE && ev[0].a == exp_x && ev[0].b == exp_y)
+                 && (ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0 && ev[1].b == 24 * 16);
+
+    // 2. WM_MOUSELEAVE emits off-window EV_MOVE(-16, -16) when not captured, skips it during capture.
+    drain_smoke_events(h);
+    (void)SendMessageW(hw, WM_MOUSELEAVE, 0u, 0);
+    uint64_t n_lv = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    bool leave_ok = false;
+    for (uint64_t i = 0uLL; i < n_lv; i++) {
+        if (ev[i].kind == UI_INBOX_EV_MOVE && ev[i].a == -16 && ev[i].b == -16) leave_ok = true;
+    }
+
+    (void)SendMessageW(hw, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 50));
+    bool cap_ok = (GetCapture() == hw);
+    drain_smoke_events(h);
+    (void)SendMessageW(hw, WM_MOUSELEAVE, 0u, 0);
+    uint64_t n_cap = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    bool saw_cap_leave = false;
+    for (uint64_t i = 0uLL; i < n_cap; i++) {
+        if (ev[i].kind == UI_INBOX_EV_MOVE && ev[i].a == -16 && ev[i].b == -16) saw_cap_leave = true;
+    }
+    (void)SendMessageW(hw, WM_LBUTTONUP, 0u, MAKELPARAM(40, 50));
+    drain_smoke_events(h);
+    // Once capture is released, a subsequent WM_MOUSELEAVE resumes emitting off-window EV_MOVE.
+    (void)SendMessageW(hw, WM_MOUSELEAVE, 0u, 0);
+    uint64_t n_after = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    bool leave_after_ok = false;
+    for (uint64_t i = 0uLL; i < n_after; i++) {
+        if (ev[i].kind == UI_INBOX_EV_MOVE && ev[i].a == -16 && ev[i].b == -16) leave_after_ok = true;
+    }
+    bool drag_ok = cap_ok && !saw_cap_leave && (GetCapture() != hw) && leave_after_ok;
+
+    // 3. WM_MOUSEHWHEEL after leave emits EV_MOVE divided by effective_scale (including ui_scale).
+    (void)blood_ui_set_ui_scale(h, 1250uLL);
+    drain_smoke_events(h);
+    POINT pt2 = { 100, 50 };
+    (void)ClientToScreen(hw, &pt2);
+    (void)SendMessageW(hw, WM_MOUSEHWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(pt2.x, pt2.y));
+    uint64_t n_hw = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    double es2 = (double)((float)dpi_scale * 1.25f);
+    int32_t exp_x2 = (int32_t)llround((100.0 / es2) * 16.0);
+    int32_t exp_y2 = (int32_t)llround((50.0 / es2) * 16.0);
+    bool hwheel_ok = (n_hw >= 2uLL)
+                  && (ev[0].kind == UI_INBOX_EV_MOVE && ev[0].a == exp_x2 && ev[0].b == exp_y2)
+                  && (ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == -24 * 16 && ev[1].b == 0);
+
+    // 4. Synchronous wheel after WM_MOUSEMOVE updates pointer to the wheel's client coordinates.
+    (void)blood_ui_set_ui_scale(h, 1000uLL);
+    drain_smoke_events(h);
+    (void)SendMessageW(hw, WM_MOUSEMOVE, 0u, MAKELPARAM(20, 30));
+    POINT pt3 = { 120, 140 };
+    (void)ClientToScreen(hw, &pt3);
+    (void)SendMessageW(hw, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), MAKELPARAM(pt3.x, pt3.y));
+    uint64_t n_tr = blood_ui_poll(h, 0uLL, ev, 16uLL);
+    int32_t wh_x3 = (int32_t)llround((120.0 / dpi_scale) * 16.0);
+    int32_t wh_y3 = (int32_t)llround((140.0 / dpi_scale) * 16.0);
+    bool tracked_ok = (n_tr >= 2uLL)
+                   && (ev[0].kind == UI_INBOX_EV_MOVE && ev[0].a == wh_x3 && ev[0].b == wh_y3)
+                   && (ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].b == -24 * 16);
+
+    (void)blood_ui_close(h);
+    WNDCLASSEXW ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.cbSize = sizeof(ci);
+    bool unreg_ok = mod_ok && (GetClassInfoExW(self_mod, expected_cls, &ci) == 0);
+    bool ok = cls_ok && unreg_ok && wheel_ok && leave_ok && drag_ok && hwheel_ok && tracked_ok;
+    printf("smoke_shell_win[pointer]: cls=%d unreg=%d leave=%d drag=%d wheel=%d hwheel=%d tracked=%d -> %s\n",
+           cls_ok, unreg_ok, leave_ok, drag_ok, wheel_ok, hwheel_ok, tracked_ok, ok ? "ok" : "FAILED");
     return ok;
 }
 
@@ -1592,6 +2018,7 @@ int main(void) {
     ok &= test_clipboard_utf8();
     ok &= test_live_hidden_win32_dcomp_and_leaks();
     ok &= test_set_logical_size_clamp();
+    ok &= test_pointer_leave_and_wheel();
     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }

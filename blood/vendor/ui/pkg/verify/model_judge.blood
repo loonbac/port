@@ -7,13 +7,11 @@ namespace verify
 priv struct ModelJudge<M, S, A> {
     priv suite: str,
     priv m: M,
-    priv s: Option<S>,
-    priv a: Option<A>,
 }
 
 priv fn model_judge_of<M, S, A>(suite: str, move m: M) -> ModelJudge<M, S, A> {
     // Helper borrows `suite`; `ModelJudge` owns its suite name.
-    ModelJudge<M, S, A> { suite: suite.clone(), m, s: Option.None, a: Option.None }
+    ModelJudge { suite: suite.clone(), m }
 }
 
 priv enum ModelWalkEnd {

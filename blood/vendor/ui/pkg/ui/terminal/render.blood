@@ -2112,6 +2112,788 @@ priv fn rn_clamp_alpha(v: f32, hi: f32, fallback: f32) -> f32 {
     }
 }
 
+priv const SCROLLBAR_WIDTH_PT: f32 = 5.0
+priv const SCROLLBAR_ACTIVE_WIDTH_PT: f32 = 7.0
+priv const SCROLLBAR_INSET_PT: f32 = 3.0
+priv const SCROLLBAR_HIT_WIDTH_PT: f32 = 14.0
+priv const MATCH_TICK_HEIGHT_PT: f32 = 2.0
+priv const ACTIVE_MATCH_TICK_HEIGHT_PT: f32 = 3.0
+
+/// Shared overlay-scrollbar track and thumb geometry in pane-local points, used by both
+/// `emit_scrollbar` and `PaneState` pointer hit-testing/dragging.
+@derive(Copy, Eq, Show)
+priv struct ScrollbarGeometry {
+    priv track_top: f32,
+    priv track_height: f32,
+    priv thumb_top: f32,
+    priv thumb_height: f32,
+    priv travel: f32,
+    priv total_rows: u64,
+}
+
+priv fn scrollbar_geometry(scroll: vt.ScrollInfo, padding_y: f32, cell_height: f32) -> Option<ScrollbarGeometry> {
+    let scrollback = scroll.scrollback_len
+    let viewport_rows = scroll.viewport_rows
+    if scrollback == 0 || viewport_rows == 0 {
+        return .None
+    }
+    let total_rows = scrollback.saturating_add(viewport_rows)
+    let total = total_rows.to_f64()
+    let track_height = viewport_rows.to_f32() * cell_height
+    if !(total > 0.0)
+        || !(track_height > 0.0)
+        || !std.f32.is_finite(track_height)
+        || !std.f32.is_finite(padding_y)
+        || !std.f32.is_finite(padding_y + track_height)
+    {
+        return .None
+    }
+    let raw_thumb = track_height * (viewport_rows.to_f64() / total).to_f32()
+    let thumb_height = if raw_thumb < rn_MIN_THUMB_H {
+        if track_height < rn_MIN_THUMB_H { track_height } else { rn_MIN_THUMB_H }
+    } else {
+        raw_thumb
+    }
+    let clamped_offset = if scroll.viewport_offset > scrollback { scrollback } else { scroll.viewport_offset }
+    let position_fraction = ((scrollback - clamped_offset).to_f64() / scrollback.to_f64()).to_f32()
+    let travel = if track_height > thumb_height { track_height - thumb_height } else { 0.0 }
+    let thumb_top = padding_y + position_fraction * travel
+    if !std.f32.is_finite(thumb_top) || !std.f32.is_finite(thumb_top + thumb_height) {
+        return .None
+    }
+    .Some(ScrollbarGeometry {
+        track_top: padding_y,
+        track_height,
+        thumb_top,
+        thumb_height,
+        travel,
+        total_rows,
+    })
+}
+
+priv fn track_tick_offset(abs_row: u64, total_rows: u64, span: f32) -> f32 {
+    if total_rows <= 1 || !(span > 0.0) || !std.f32.is_finite(span) {
+        return 0.0
+    }
+    let clamped = if abs_row >= total_rows { total_rows - 1 } else { abs_row }
+    let fraction = (clamped.to_f64() / (total_rows - 1).to_f64()).to_f32()
+    fraction * span
+}
+
+priv const PROMPT_MARK_WIDTH_PT: f32 = 3.0
+priv const PROMPT_MARK_GAP_PT: f32 = 3.5
+priv const PROMPT_MARK_MIN_PAD_X_PT: f32 = 7.0
+priv const PROMPT_MARK_MIN_HEIGHT_PT: f32 = 3.0
+priv const PROMPT_MARK_MAX_HEIGHT_PT: f32 = 6.0
+priv const PROMPT_TICK_HEIGHT_PT: f32 = 2.0
+
+priv fn prompt_status_rank(status: PromptStatus) -> u8 {
+    match status {
+        .Pending => 0,
+        .Succeeded => 1,
+        .Failed => 2,
+    }
+}
+
+priv fn prompt_status_color(theme: Theme, status: PromptStatus, alpha_scale: f32) -> ui.Color {
+    match status {
+        .Pending => srgb_to_ui(theme.fg, 0.28 * alpha_scale),
+        .Succeeded => srgb_to_ui(theme.ansi[2], 0.50 * alpha_scale),
+        .Failed => srgb_to_ui(theme.ansi[1], 0.90 * alpha_scale),
+    }
+}
+
+/// Draws compact rounded OSC 133 prompt marks inside the left padding gutter for visible rows on
+/// the primary screen. Skipped when `padding_x` is too narrow to keep the mark clear of column 0.
+priv fn emit_prompt_gutter_marks<Msg>(
+    mut v: ui.View<Msg>,
+    state: PaneState,
+    rows: u64,
+    padding_x: f32,
+    padding_y: f32,
+    cell_height: f32,
+) {
+    if !(state.snap.screen is .Primary)
+        || state.snap_prompts.is_empty()
+        || rows == 0
+        || !std.f32.is_finite(padding_x)
+        || !std.f32.is_finite(padding_y)
+        || !std.f32.is_finite(cell_height)
+        || !(padding_x >= PROMPT_MARK_MIN_PAD_X_PT)
+        || !(cell_height >= PROMPT_MARK_MIN_HEIGHT_PT)
+    {
+        return
+    }
+    let top_abs = rn_viewport_abs_row(state.snap, 0)
+    let end_abs = top_abs.saturating_add(rows)
+    let prompts = state.snap_prompts.view_of()
+    let start = std.slice.partition_point(prompts, { entry: PromptEntry => entry.abs_row < top_abs })
+    if start >= prompts.len() || prompts[start].abs_row >= end_abs {
+        return
+    }
+    let raw_height = cell_height * 0.4
+    let mark_height = if raw_height < PROMPT_MARK_MIN_HEIGHT_PT {
+        PROMPT_MARK_MIN_HEIGHT_PT
+    } else if raw_height > PROMPT_MARK_MAX_HEIGHT_PT {
+        PROMPT_MARK_MAX_HEIGHT_PT
+    } else {
+        raw_height
+    }
+    let mark_x = padding_x - PROMPT_MARK_GAP_PT - PROMPT_MARK_WIDTH_PT
+    let y_inset = (cell_height - mark_height) * 0.5
+    let radius = PROMPT_MARK_WIDTH_PT * 0.5
+    v.col("term_prompt_marks", ui.Box.fill()) { v =>
+        v.decorative()
+        let i = start
+        while i < prompts.len() && prompts[i].abs_row < end_abs {
+            let entry = prompts[i]
+            let row = entry.abs_row - top_abs
+            let mark_y = padding_y + row.to_f32() * cell_height + y_inset
+            if std.f32.is_finite(mark_y) && std.f32.is_finite(mark_y + mark_height) {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(mark_x, mark_y, PROMPT_MARK_WIDTH_PT, mark_height),
+                    fill: prompt_status_color(state.snap_theme, entry.status, 1.0),
+                    radius,
+                    pin_x: .Start,
+                    pin_y: .Start,
+                })
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn emit_prompt_tick_rect<Msg>(
+    mut v: ui.View<Msg>,
+    theme: Theme,
+    geometry: ScrollbarGeometry,
+    y_offset: f32,
+    width: f32,
+    tick_height: f32,
+    status: PromptStatus,
+    fade_alpha: f32,
+) {
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(-SCROLLBAR_INSET_PT, geometry.track_top + y_offset, width, tick_height),
+        fill: prompt_status_color(theme, status, fade_alpha),
+        radius: 1.0,
+        pin_x: .End,
+        pin_y: .Start,
+    })
+}
+
+/// Draws bucket-coalesced OSC 133 prompt ticks along the scrollbar track in one pass over the
+/// ascending `prompts` slice. When multiple prompts share a bucket, `Failed` beats `Succeeded`
+/// and `Succeeded` beats `Pending`.
+priv fn emit_prompt_scrollbar_ticks<Msg>(
+    mut v: ui.View<Msg>,
+    prompts: [PromptEntry],
+    theme: Theme,
+    geometry: ScrollbarGeometry,
+    width: f32,
+    fade_alpha: f32,
+) {
+    if prompts.is_empty() {
+        return
+    }
+    let track_height = geometry.track_height
+    let tick_height = if track_height < PROMPT_TICK_HEIGHT_PT { track_height } else { PROMPT_TICK_HEIGHT_PT }
+    let tick_span = track_height - tick_height
+    let pending_bucket: Option<u64> = .None
+    let pending_y: f32 = 0.0
+    let pending_status: PromptStatus = .Pending
+    for entry in prompts {
+        let y_offset = track_tick_offset(entry.abs_row, geometry.total_rows, tick_span)
+        let bucket = (y_offset / PROMPT_TICK_HEIGHT_PT).to_u64()
+        if pending_bucket == .Some(bucket) {
+            if prompt_status_rank(entry.status) > prompt_status_rank(pending_status) {
+                pending_status = entry.status
+                pending_y = y_offset
+            }
+        } else {
+            if pending_bucket is .Some(_) {
+                emit_prompt_tick_rect(mut v, theme, geometry, pending_y, width, tick_height, pending_status, fade_alpha)
+            }
+            pending_bucket = .Some(bucket)
+            pending_y = y_offset
+            pending_status = entry.status
+        }
+    }
+    if pending_bucket is .Some(_) {
+        emit_prompt_tick_rect(mut v, theme, geometry, pending_y, width, tick_height, pending_status, fade_alpha)
+    }
+}
+
+priv fn emit_find_match_ticks<Msg>(
+    mut v: ui.View<Msg>,
+    find_bar: FindBar,
+    theme: Theme,
+    geometry: ScrollbarGeometry,
+    width: f32,
+) {
+    let track_height = geometry.track_height
+    let tick_height = if track_height < MATCH_TICK_HEIGHT_PT { track_height } else { MATCH_TICK_HEIGHT_PT }
+    let tick_span = track_height - tick_height
+    let tick_fill = srgb_to_ui(theme.match_bg, 0.90)
+    let last_bucket: Option<u64> = .None
+    for i in 0..find_bar.matches.len() {
+        if i == find_bar.active {
+            continue
+        }
+        let y_offset = track_tick_offset(find_bar.matches[i].abs_row, geometry.total_rows, tick_span)
+        let bucket = (y_offset / MATCH_TICK_HEIGHT_PT).to_u64()
+        if last_bucket == .Some(bucket) {
+            continue
+        }
+        last_bucket = .Some(bucket)
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(-SCROLLBAR_INSET_PT, geometry.track_top + y_offset, width, tick_height),
+            fill: tick_fill,
+            radius: 1.0,
+            pin_x: .End,
+            pin_y: .Start,
+        })
+    }
+    if find_bar.active < find_bar.matches.len() {
+        let active_height = if track_height < ACTIVE_MATCH_TICK_HEIGHT_PT {
+            track_height
+        } else {
+            ACTIVE_MATCH_TICK_HEIGHT_PT
+        }
+        let active_y = track_tick_offset(find_bar.matches[find_bar.active].abs_row, geometry.total_rows, track_height - active_height)
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(-SCROLLBAR_INSET_PT, geometry.track_top + active_y, width, active_height),
+            fill: srgb_to_ui(theme.active_match_bg, 1.0),
+            radius: 1.0,
+            pin_x: .End,
+            pin_y: .Start,
+        })
+    }
+}
+
+/// Draws the overlay scrollbar thumb (visible while scrolling/fading, hovered, dragged, or while
+/// Find is open), a subtle track when hovered or dragged, bucket-coalesced OSC 133 prompt-status
+/// ticks, and bucket-deduplicated search-match ticks on top when Find has matches.
+priv fn emit_scrollbar<Msg>(mut v: ui.View<Msg>, state: PaneState, padding_y: f32, cell_height: f32) {
+    let find_open = state.overlay is .Find(_)
+    let dragging = state.drag is .Scrollbar
+    let hovered = state.scrollbar is .Hovered
+    let active = dragging || hovered
+    let fade_alpha: f32 = if find_open || active {
+        1.0
+    } else {
+        match state.scrollbar {
+            .Fading { alpha, .. } => alpha,
+            _ => 0.0,
+        }
+    }
+    if !(fade_alpha > 0.0) {
+        return
+    }
+    let .Some(geometry) = scrollbar_geometry(state.snap.scroll, padding_y, cell_height) else {
+        return
+    }
+    let width = if active { SCROLLBAR_ACTIVE_WIDTH_PT } else { SCROLLBAR_WIDTH_PT }
+    let radius = width * 0.5
+    let thumb_alpha: f32 = if dragging {
+        0.58
+    } else if hovered {
+        0.46
+    } else {
+        0.28 * fade_alpha
+    }
+    v.col("term_scrollbar", ui.Box.fill()) { v =>
+        v.decorative()
+        if active {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(-SCROLLBAR_INSET_PT, geometry.track_top, width, geometry.track_height),
+                fill: srgb_to_ui(state.snap_theme.fg, 0.06),
+                radius,
+                pin_x: .End,
+                pin_y: .Start,
+            })
+        }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(-SCROLLBAR_INSET_PT, geometry.thumb_top, width, geometry.thumb_height),
+            fill: srgb_to_ui(state.snap_theme.fg, thumb_alpha),
+            radius,
+            pin_x: .End,
+            pin_y: .Start,
+        })
+        emit_prompt_scrollbar_ticks(mut v, state.snap_prompts.view_of(), state.snap_theme, geometry, width, fade_alpha)
+        if state.overlay is .Find(find_bar) && !find_bar.matches.is_empty() {
+            emit_find_match_ticks(mut v, find_bar, state.snap_theme, geometry, width)
+        }
+    }
+}
+
+/// Fill opacity for overlays with no blur behind them, dense enough to keep terminal text from
+/// reading through.
+priv const OVERLAY_SOLID_ALPHA: f32 = 0.94
+/// Hairline strength around light overlays. Black blends weakly in linear light, so a lower alpha
+/// disappears into the overlay's own shadow.
+priv const OVERLAY_LIGHT_BORDER_ALPHA: f32 = 0.26
+priv const OVERLAY_BORDER_PT: f32 = 0.5
+priv const FIND_PILL_HEIGHT_PT: f32 = 36.0
+priv const FIND_PILL_MARGIN_PT: f32 = 8.0
+priv const FIND_PILL_MIN_WIDTH_PT: f32 = 240.0
+priv const FIND_PILL_MAX_WIDTH_PT: f32 = 440.0
+priv const PASTE_CARD_MAX_WIDTH_PT: f32 = 380.0
+/// Shorter panes never use `PASTE_CARD_REGULAR`, which needs about 186 pt with its margins once the
+/// warning takes three lines. Narrow panes can need more, so `paste_card_spec` checks the fit too.
+priv const PASTE_CARD_REGULAR_MIN_HEIGHT_PT: f32 = 188.0
+/// Glyph width the SafePaste fit check assumes, in ems. Common monospaced faces advance about 0.6,
+/// so the check errs toward tighter spacing.
+priv const PASTE_GLYPH_WIDTH_EM: f32 = 0.65
+priv const PASTE_LINE_HEIGHT_EM: f32 = 1.25
+priv const PASTE_CARD_TITLE: str = "Confirm paste?"
+priv const PASTE_CARD_HINT: str = "Press Enter to paste, Esc to cancel."
+priv const LINK_PREVIEW_FONT_PT: f32 = 11.0
+priv const LINK_PREVIEW_HEIGHT_PT: f32 = 24.0
+priv const LINK_PREVIEW_MARGIN_PT: f32 = 8.0
+priv const LINK_PREVIEW_PADDING_X_PT: f32 = 11.0
+priv const LINK_PREVIEW_MIN_CELLS: u64 = 8
+priv const LINK_PREVIEW_MAX_CELLS: u64 = 96
+
+/// Spacing, radii, and type sizes for the SafePaste card, in points.
+@derive(Copy)
+priv struct PasteCardSpec {
+    priv margin: f32,
+    priv padding_x: f32,
+    priv padding_y: f32,
+    priv gap: f32,
+    priv radius: f32,
+    priv well_padding_x: f32,
+    priv well_padding_y: f32,
+    priv well_radius: f32,
+    priv title_size: f32,
+    priv body_size: f32,
+}
+
+priv const PASTE_CARD_REGULAR: PasteCardSpec = PasteCardSpec {
+    margin: 12.0,
+    padding_x: 20.0,
+    padding_y: 20.0,
+    gap: 12.0,
+    radius: 24.0,
+    well_padding_x: 12.0,
+    well_padding_y: 9.0,
+    well_radius: 10.0,
+    title_size: 16.0,
+    body_size: 12.0,
+}
+
+/// Tight enough to show the title, a two-line warning, and the hint in a three-row split.
+priv const PASTE_CARD_COMPACT: PasteCardSpec = PasteCardSpec {
+    margin: 2.0,
+    padding_x: 10.0,
+    padding_y: 3.0,
+    gap: 1.0,
+    radius: 14.0,
+    well_padding_x: 6.0,
+    well_padding_y: 1.0,
+    well_radius: 5.0,
+    title_size: 13.0,
+    body_size: 11.0,
+}
+
+/// Last resort for splits that are both short and narrow. It still fits a three-line warning in a
+/// pane 240 by 72 pt.
+priv const PASTE_CARD_TIGHT: PasteCardSpec = PasteCardSpec {
+    margin: 2.0,
+    padding_x: 6.0,
+    padding_y: 2.0,
+    gap: 1.0,
+    radius: 10.0,
+    well_padding_x: 4.0,
+    well_padding_y: 1.0,
+    well_radius: 4.0,
+    title_size: 11.0,
+    body_size: 9.0,
+}
+
+/// Estimated lines `text` takes at `size` points when wrapped to `width` points.
+priv fn paste_text_lines(text: str, size: f32, width: f32) -> u64 {
+    let columns = std.f32.max(1.0, width / (size * PASTE_GLYPH_WIDTH_EM)).to_u64()
+    let lines: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        at = ui.tokens.wrap_break(text, at, text.len(), columns).next
+        lines += 1
+    }
+    lines
+}
+
+/// Whether the SafePaste card and its margins fit the pane when laid out with `spec`.
+priv fn paste_card_fits(spec: PasteCardSpec, detail: str, pane_width: f32, pane_height: f32) -> bool {
+    let card_width = std.f32.min(PASTE_CARD_MAX_WIDTH_PT, pane_width - spec.margin * 2.0)
+    let inner_width = card_width - spec.padding_x * 2.0
+    let well_width = inner_width - spec.well_padding_x * 2.0
+    if !(well_width >= spec.body_size * PASTE_GLYPH_WIDTH_EM) {
+        return false
+    }
+    let title_lines = paste_text_lines(PASTE_CARD_TITLE, spec.title_size, inner_width)
+    let body_lines = paste_text_lines(detail, spec.body_size, well_width)
+        + paste_text_lines(PASTE_CARD_HINT, spec.body_size, inner_width)
+    let text_size = title_lines.to_f32() * spec.title_size + body_lines.to_f32() * spec.body_size
+    let spacing = (spec.margin + spec.padding_y + spec.gap + spec.well_padding_y) * 2.0
+    text_size * PASTE_LINE_HEIGHT_EM + spacing <= pane_height
+}
+
+/// The roomiest SafePaste spacing that fits the pane, or `PASTE_CARD_TIGHT` when none does.
+/// `PASTE_CARD_REGULAR` also requires `pane_height >= PASTE_CARD_REGULAR_MIN_HEIGHT_PT`.
+priv fn paste_card_spec(detail: str, pane_width: f32, pane_height: f32) -> PasteCardSpec {
+    if pane_height >= PASTE_CARD_REGULAR_MIN_HEIGHT_PT
+        && paste_card_fits(PASTE_CARD_REGULAR, detail, pane_width, pane_height)
+    {
+        PASTE_CARD_REGULAR
+    } else if paste_card_fits(PASTE_CARD_COMPACT, detail, pane_width, pane_height) {
+        PASTE_CARD_COMPACT
+    } else {
+        PASTE_CARD_TIGHT
+    }
+}
+
+priv fn srgb_appearance(ground: Srgb) -> ThemeKind {
+    if th_luminance(ground) < 0.20 { .Dark } else { .Light }
+}
+
+@derive(Copy, Eq)
+priv enum FrostMode { Frosted, Solid }
+
+/// The Mac host frosts at most 8 overlay quads per frame, so overlays that can stay open in many
+/// splits frost only in the focused pane.
+priv fn pane_frost(state: PaneState) -> FrostMode {
+    if state.focused { .Frosted } else { .Solid }
+}
+
+/// Fill opacity for an overlay. Only the Mac host blurs behind `.Frosted` quads, so every other host
+/// keeps `OVERLAY_SOLID_ALPHA` instead of letting sharp terminal text show through.
+priv fn overlay_fill_alpha(frost: FrostMode, frosted_alpha: f32) -> f32 {
+    if frost is .Frosted && std.os.target() is .MacOs { frosted_alpha } else { OVERLAY_SOLID_ALPHA }
+}
+
+/// Converts a perceived dim strength into the veil alpha that produces it under linear-light
+/// compositing, where a raw alpha barely dims light text on dark grounds and washes out dark text
+/// on light ones. Non-finite strengths return `0.0`.
+priv fn perceptual_dim_alpha(alpha: f32, appearance: ThemeKind) -> f32 {
+    let strength = rn_clamp_alpha(alpha, 1.0, 0.0)
+    match appearance {
+        .Dark => 1.0 - std.f32.pow(1.0 - strength, 2.2),
+        .Light => std.f32.pow(strength, 1.35),
+    }
+}
+
+/// Neutral panel tint shared by the in-pane overlays, pulled slightly toward the theme ground.
+priv fn overlay_panel_fill(ground: Srgb, appearance: ThemeKind, alpha: f32) -> ui.Color {
+    let tint = srgb_to_ui(ground, 1.0)
+    let panel = match appearance {
+        .Dark => ui.Color.over_srgb(ui.Color.from_rgb(0x1A1B20, 1.0), tint, 0.25),
+        .Light => ui.Color.over_srgb(ui.Color.from_rgb(0xFAFAFC, 1.0), tint, 0.15),
+    }
+    panel.with_alpha(alpha)
+}
+
+/// Theme ink mixed `strength` of the way from ground to foreground in encoded sRGB, so secondary
+/// overlay text keeps the same visual weight on dark and light themes.
+priv fn overlay_ink(theme: Theme, strength: f32) -> ui.Color {
+    ui.Color.over_srgb(srgb_to_ui(theme.bg, 1.0), srgb_to_ui(theme.fg, 1.0), strength)
+}
+
+/// Capsule surface for in-pane pills: lit glass on dark themes, a hairline and soft shadow on light
+/// ones. `overlay_fill_alpha` decides when `frosted_alpha` applies.
+priv fn overlay_pill_style<Msg>(
+    mut v: ui.View<Msg>,
+    theme: Theme,
+    padding: ui.Insets,
+    frosted_alpha: f32,
+    frost: FrostMode,
+) -> ui.StyleId {
+    let appearance = srgb_appearance(theme.bg)
+    let base = ui.Style {
+        pad: padding,
+        bg: .Some(overlay_panel_fill(theme.bg, appearance, overlay_fill_alpha(frost, frosted_alpha))),
+        corners: .Capsule,
+        clip_children: true,
+        overlay: true,
+        blocks_input: false,
+        frost: if frost is .Frosted { 1.0 } else { 0.0 },
+    }
+    let pill = if appearance is .Dark {
+        ui.Style {
+            border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14)),
+            glass: .Pill,
+            glass_rim: .Some(ui.GlassRim {
+                width: 0.7, glow_spread: 8.0, glow: 0.024, sheen: 0.0, corner: 0.0, wash: 0.012,
+            }),
+            ..base
+        }
+    } else {
+        ui.Style {
+            border: .Some(ui.Color.srgb(0u8, 0u8, 0u8, OVERLAY_LIGHT_BORDER_ALPHA)),
+            border_w: OVERLAY_BORDER_PT,
+            shadow_blur: 14.0,
+            shadow_dy: 4.0,
+            shadow_alpha: 0.18,
+            ..base
+        }
+    }
+    v.style(pill)
+}
+
+/// Computes the cell budget for the 11 pt mono link-preview pill from the pane's rendered grid
+/// width, returning 0 when the pane is too narrow to show a readable pill without overflowing.
+priv fn link_preview_max_cells(grid_width: f32, cell_width: f32, font_size_pt: f32) -> u64 {
+    let preview_cell_width = cell_width * (LINK_PREVIEW_FONT_PT / font_size_pt)
+    let chrome_width = (LINK_PREVIEW_MARGIN_PT + LINK_PREVIEW_PADDING_X_PT + OVERLAY_BORDER_PT) * 2.0
+    let available_width = grid_width - chrome_width
+    if !std.f32.is_finite(preview_cell_width)
+        || !std.f32.is_finite(available_width)
+        || !(preview_cell_width > 0.0)
+        || !(available_width > 0.0)
+    {
+        return 0
+    }
+    let ratio = available_width / preview_cell_width
+    if !std.f32.is_finite(ratio) {
+        return 0
+    }
+    if ratio >= LINK_PREVIEW_MAX_CELLS.to_f32() {
+        return LINK_PREVIEW_MAX_CELLS
+    }
+    let cells = ratio.to_u64()
+    if cells < LINK_PREVIEW_MIN_CELLS { 0 } else { cells }
+}
+
+/// Draws a non-interactive corner pill showing the sanitized target of the currently hovered link.
+/// Placed at bottom-left, or top-left when hovering the bottom two rows so it stays off the link
+/// itself; on narrow panes it sits beneath and may overlap the top-right Find pill when Find is open.
+priv fn emit_link_preview<Msg>(
+    mut v: ui.View<Msg>,
+    state: PaneState,
+    label: str,
+    vertical: ui.Justify,
+) {
+    v.col("term_link_preview_wrap", ui.Box {
+        style: v.style(ui.Style { pad: ui.Insets.all(LINK_PREVIEW_MARGIN_PT) }),
+        w: .Fill,
+        h: .Fill,
+        align: .Start,
+        justify: vertical,
+    }) { v =>
+        v.decorative()
+        v.row("term_link_preview", ui.Box {
+            style: overlay_pill_style(
+                mut v,
+                state.snap_theme,
+                ui.Insets.xy(LINK_PREVIEW_PADDING_X_PT, 0.0),
+                0.86,
+                pane_frost(state),
+            ),
+            w: .Hug,
+            h: .Fixed { pt: LINK_PREVIEW_HEIGHT_PT },
+            align: .Center,
+        }) { v =>
+            let text_style = v.style(ui.Style {
+                color: .Some(srgb_to_ui(state.snap_theme.fg, 0.88)),
+                font: ui.Font { scale: 1.0, face: state.mono_face, size_pt: LINK_PREVIEW_FONT_PT, explicit_face: true },
+                text_trim: .Cap,
+            })
+            v.text("label", label, text_style)
+        }
+    }
+}
+
+/// Decorative magnifier leading the Find pill, drawn as text on hosts without a symbols atlas.
+priv fn emit_find_icon<Msg>(mut v: ui.View<Msg>, ink: ui.Color) {
+    if std.os.target() is .MacOs {
+        v.icon_styled("icon", "magnifyingglass", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {
+            weight: 1u8, pt_size: 13.0, overlay: true,
+        }, v.style(ui.Style { color: .Some(ink) }))
+    } else {
+        v.text_box("icon", "⌕", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 }, v.style(ui.Style {
+            color: .Some(ink),
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
+            text_trim: .Cap,
+        }))
+    }
+    v.decorative()
+}
+
+/// Draws the top-right Find pill: magnifier, query (or placeholder), and a right-aligned counter.
+/// Long queries truncate at the pill's width cap, and the minimum width yields to narrow panes.
+priv fn emit_find_pill<Msg>(mut v: ui.View<Msg>, state: PaneState, find_bar: FindBar, pane_width: f32) {
+    v.col("term_find_wrap", ui.Box {
+        style: v.style(ui.Style {
+            pad: ui.Insets { left: FIND_PILL_MARGIN_PT, top: FIND_PILL_MARGIN_PT, right: FIND_PILL_MARGIN_PT, bottom: 0.0 },
+        }),
+        w: .Fill,
+        h: .Hug,
+        align: .End,
+    }) { mut v =>
+        let available_width = std.f32.max(0.0, pane_width - FIND_PILL_MARGIN_PT * 2.0)
+        v.row("term_find_pill", ui.Box {
+            style: overlay_pill_style(mut v, state.snap_theme, ui.Insets.xy(14.0, 0.0), 0.84, pane_frost(state)),
+            w: .Hug,
+            h: .Fixed { pt: FIND_PILL_HEIGHT_PT },
+            min_w: std.f32.min(FIND_PILL_MIN_WIDTH_PT, available_width),
+            max_w: FIND_PILL_MAX_WIDTH_PT,
+            gap: 8.0,
+            align: .Center,
+        }) { mut v =>
+            v.describe(0u8, a11y_find_desc(find_bar))
+            let quiet_ink = overlay_ink(state.snap_theme, 0.72)
+            emit_find_icon(mut v, quiet_ink)
+            let query_font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+            if find_bar.query.is_empty() {
+                v.text("q", "Find...", v.style(ui.Style {
+                    color: .Some(overlay_ink(state.snap_theme, 0.58)),
+                    font: query_font,
+                    text_trim: .Cap,
+                }))
+            } else if find_bar.all_selected {
+                let (selection_background, selection_alpha) = rn_selection_paint(state)
+                let chip_fill = ui.Color.over_srgb(
+                    srgb_to_ui(state.snap_theme.bg, 1.0),
+                    srgb_to_ui(selection_background, 1.0),
+                    selection_alpha,
+                )
+                let chip_style = v.style(ui.Style {
+                    bg: .Some(chip_fill),
+                    radius: 5.0,
+                    pad: ui.Insets.xy(4.0, 1.0),
+                    overlay: true,
+                    blocks_input: false,
+                })
+                let chip_text_style = v.style(ui.Style {
+                    color: .Some(srgb_to_ui(state.selection_fg_override ?? state.snap_theme.fg, 1.0)),
+                    font: query_font,
+                    text_trim: .Cap,
+                })
+                v.row("term_find_sel", ui.Box { style: chip_style, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                    v.text("q", find_bar.query, chip_text_style)
+                }
+            } else {
+                v.text("q", find_bar.query, v.style(ui.Style {
+                    color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+                    font: query_font,
+                    text_trim: .Cap,
+                }))
+            }
+            v.spacer("push", .Fill, .Hug)
+            v.text("cnt", rn_format_find_counter(find_bar), v.style(ui.Style {
+                color: .Some(quiet_ink),
+                font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO),
+                text_trim: .Cap,
+            }))
+        }
+    }
+}
+
+/// Draws the modal paste confirmation centered over a scrim. The card fills narrow panes inside its
+/// margin and caps its width on wide ones. Short or narrow panes tighten its spacing and type to keep
+/// the title, warning, and hint on screen. In a pane too small even for `PASTE_CARD_TIGHT`, the card
+/// stops at the margins and clips from the bottom, so the title and warning show first.
+priv fn emit_safe_paste<Msg>(
+    mut v: ui.View<Msg>,
+    state: PaneState,
+    prompt: SafePastePrompt,
+    pane_width: f32,
+    pane_height: f32,
+) {
+    let detail = rn_format_paste_detail(prompt)
+    let spec = paste_card_spec(detail, pane_width, pane_height)
+    let appearance = srgb_appearance(state.snap_theme.bg)
+    let frost = pane_frost(state)
+    v.col("term_paste_backdrop", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if appearance is .Dark { 0.24 } else { 0.14 })),
+            pad: ui.Insets.all(spec.margin),
+            overlay: true,
+        }),
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+    }) { mut v =>
+        let fill_alpha = overlay_fill_alpha(frost, if appearance is .Dark { 0.80 } else { 0.82 })
+        let base = ui.Style {
+            pad: ui.Insets.xy(spec.padding_x, spec.padding_y),
+            bg: .Some(overlay_panel_fill(state.snap_theme.bg, appearance, fill_alpha)),
+            corners: .Squircle,
+            radius: spec.radius,
+            clip_children: true,
+            overlay: true,
+            frost: if frost is .Frosted { 1.0 } else { 0.0 },
+        }
+        let card = if appearance is .Dark {
+            ui.Style {
+                border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.13)),
+                glass: .Surface,
+                glass_rim: .Some(ui.GlassRim {
+                    width: 0.75, glow_spread: 14.0, glow: 0.026, sheen: 0.50, corner: 0.35, wash: 0.010,
+                }),
+                ..base
+            }
+        } else {
+            ui.Style {
+                border: .Some(ui.Color.srgb(0u8, 0u8, 0u8, OVERLAY_LIGHT_BORDER_ALPHA)),
+                border_w: OVERLAY_BORDER_PT,
+                shadow_blur: 32.0,
+                shadow_dy: 12.0,
+                shadow_alpha: 0.20,
+                ..base
+            }
+        }
+        v.col("term_paste_card", ui.Box {
+            style: v.style(card),
+            w: .Fill,
+            max_w: PASTE_CARD_MAX_WIDTH_PT,
+            h: .Hug,
+            // Stays positive because a zero `max_h` means no cap.
+            max_h: std.f32.max(1.0, pane_height - spec.margin * 2.0),
+            gap: spec.gap,
+        }) { mut v =>
+            v.describe_dialog()
+            v.describe(0u8, a11y_paste_desc(prompt))
+            v.text("title", PASTE_CARD_TITLE, v.style(ui.Style {
+                color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+                font: ui.Font.sized(spec.title_size, ui.FACE_SEMIBOLD),
+            }))
+            let recess = ui.Color.over_srgb(
+                srgb_to_ui(state.snap_theme.bg, 1.0),
+                ui.Color.srgb(0u8, 0u8, 0u8, 1.0),
+                if appearance is .Dark { 0.28 } else { 0.06 },
+            )
+            v.col("well", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets.xy(spec.well_padding_x, spec.well_padding_y),
+                    bg: .Some(recess.with_alpha(0.70)),
+                    border: .Some(if appearance is .Dark {
+                        ui.Color.srgb(255u8, 255u8, 255u8, 0.018)
+                    } else {
+                        ui.Color.srgb(0u8, 0u8, 0u8, 0.09)
+                    }),
+                    border_w: OVERLAY_BORDER_PT,
+                    corners: .Squircle,
+                    radius: spec.well_radius,
+                }),
+                w: .Fill,
+                h: .Hug,
+            }) { mut v =>
+                v.text("detail", detail, v.style(ui.Style {
+                    color: .Some(overlay_ink(state.snap_theme, 0.88)),
+                    font: ui.Font.sized(spec.body_size, state.mono_face),
+                }))
+            }
+            v.text("hint", PASTE_CARD_HINT, v.style(ui.Style {
+                color: .Some(overlay_ink(state.snap_theme, 0.72)),
+                font: ui.Font.sized(spec.body_size, ui.FACE_REGULAR),
+            }))
+        }
+    }
+}
+
 /// Renders `state` strictly from its published snapshot (`state.snap` and `state.snap_palette`)
 /// into the open `ui.View<Msg>`.
 pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
@@ -2196,182 +2978,61 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
             }
         }
 
+        emit_prompt_gutter_marks(mut v, state, rows, pad_x, pad_y, ch)
+
+        let link_preview: Option<(str, ui.Justify)> = if state.overlay is .SafePaste(_) {
+            .None
+        } else if state.hover is .Some(hover) {
+            let max_cells = link_preview_max_cells(grid_w, cw, font_size_pt)
+            let label = format_link_preview(hover.target, max_cells, method)
+            if label.is_empty() {
+                .None
+            } else {
+                let vertical: ui.Justify = if rows > 0 && hover.row.saturating_add(2) >= rows {
+                    .Start
+                } else {
+                    .End
+                }
+                .Some((move label, vertical))
+            }
+        } else {
+            .None
+        }
+
         if has_kitty_draws {
-            // Demote foreground Kitty images out of the overlay pass while Find, SafePaste, or the
-            // unfocused-pane dim veil is active so they stay beneath those layers.
-            let allow_fg_overlay: bool = (state.overlay is Overlay.None) && dim_alpha == 0.0
+            // Demote foreground Kitty images out of the overlay pass while Find, SafePaste, the
+            // hovered-link preview, or the unfocused-pane dim veil is active so they stay beneath them.
+            let allow_fg_overlay: bool = (state.overlay is .None) && (link_preview is .None) && dim_alpha == 0.0
             rn_emit_kitty_layer(mut v, state, "term_kitty_fg", true, allow_fg_overlay, pad_x, pad_y, grid_w, grid_h)
         }
 
-        // Scrollbar thumb when scrollback is non-empty.
-        let sb: u64 = state.snap.scroll.scrollback_len
-        let vp_rows: u64 = state.snap.scroll.viewport_rows
-        if sb > 0u64 && vp_rows > 0u64 {
-            let total: f64 = (sb + vp_rows).to_f64()
-            let track_h: f32 = vp_rows.to_f32() * ch
-            if total > 0.0 && track_h > 0.0 {
-                let frac: f32 = (vp_rows.to_f64() / total).to_f32()
-                let raw_thumb: f32 = track_h * frac
-                let thumb_h: f32 = if raw_thumb < rn_MIN_THUMB_H {
-                    if track_h < rn_MIN_THUMB_H { track_h } else { rn_MIN_THUMB_H }
-                } else {
-                    raw_thumb
-                }
-                let clamped_off: u64 = if state.snap.scroll.viewport_offset > sb { sb } else { state.snap.scroll.viewport_offset }
-                let pos_frac: f32 = ((sb - clamped_off).to_f64() / sb.to_f64()).to_f32()
-                let travel: f32 = if track_h > thumb_h { track_h - thumb_h } else { 0.0 }
-                v.col("term_scrollbar", ui.Box.fill()) { mut v =>
-                    v.decorative()
-                    let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(-4.0, pad_y + pos_frac * travel, 6.0, thumb_h),
-                        fill: srgb_to_ui(state.snap_theme.fg, 0.28),
-                        radius: 3.0,
-                        pin_x: ui.Pin.End,
-                        pin_y: ui.Pin.Start,
-                    })
-                }
-            }
-        }
+        emit_scrollbar(mut v, state, pad_y, ch)
 
         // Unfocused-split dim veil (rendered over grid/images/scrollbar, beneath overlays).
         if dim_alpha > 0.0 {
             let dim_st: ui.StyleId = v.style(ui.Style {
-                bg: .Some(srgb_to_ui(base_bg, dim_alpha)),
+                bg: .Some(srgb_to_ui(base_bg, perceptual_dim_alpha(dim_alpha, srgb_appearance(base_bg)))),
             })
             v.col("term_dim", ui.Box.fill().with_style(dim_st)) { mut v =>
                 v.decorative()
             }
         }
 
-        // Overlays.
+        // Overlays (link preview renders before Find so Find stays on top on narrow panes).
+        if link_preview is .Some((label, vertical)) {
+            emit_link_preview(mut v, state, label, vertical)
+        }
+        // The snapshot grid lags the pane while a resize debounces, so size from the live view first.
+        let pane_width = rn_safe_pos(state.view_width_pt, grid_w + pad_x * 2.0)
+        let pane_height = rn_safe_pos(state.view_h_pt, grid_h + pad_y * 2.0)
         match state.overlay {
             .None => {}
-            .Find(fb) => {
-                v.col("term_find_wrap", ui.Box {
-                    style: v.style(ui.Style {
-                        pad: ui.Insets { left: 12.0, top: 10.0, right: 14.0, bottom: 0.0 },
-                    }),
-                    w: .Fill,
-                    h: .Hug,
-                    align: ui.Align.End,
-                }) { mut v =>
-                    let pill_st: ui.StyleId = v.style(ui.Style {
-                        pad: ui.Insets.xy(12.0, 7.0),
-                        bg: .Some(srgb_to_ui(state.snap_theme.bg, 0.94)),
-                        border: .Some(srgb_to_ui(state.snap_theme.fg, 0.22)),
-                        radius: 8.0,
-                        border_w: 1.0,
-                        overlay: true,
-                        blocks_input: false,
-                    })
-                    v.row("term_find_pill", ui.Box {
-                        style: pill_st,
-                        w: .Hug,
-                        h: .Hug,
-                        gap: 10.0,
-                        align: ui.Align.Center,
-                    }) { mut v =>
-                        v.describe(0u8, a11y_find_desc(fb))
-                        let label_font: ui.Font = ui.Font { scale: 1.0, face: state.mono_face, size_pt: 12.0, explicit_face: true }
-                        if fb.query.len() == 0u64 {
-                            let query_st: ui.StyleId = v.style(ui.Style {
-                                color: .Some(srgb_to_ui(state.snap_theme.fg, 0.55)),
-                                font: label_font,
-                            })
-                            v.text("q", "Find...", query_st)
-                        } else if fb.all_selected {
-                            let (sel_bg, sel_alpha): (Srgb, f32) = rn_selection_paint(state)
-                            let chip_bg: ui.Color = ui.Color.over_srgb(
-                                srgb_to_ui(state.snap_theme.bg, 1.0),
-                                srgb_to_ui(sel_bg, 1.0),
-                                sel_alpha,
-                            )
-                            let chip_fg: Srgb = state.selection_fg_override ?? state.snap_theme.fg
-                            let prefix_st: ui.StyleId = v.style(ui.Style {
-                                color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
-                                font: label_font,
-                            })
-                            let chip_box_st: ui.StyleId = v.style(ui.Style {
-                                bg: .Some(chip_bg),
-                                radius: 3.0,
-                                pad: ui.Insets.xy(2.0, 0.0),
-                                overlay: true,
-                                blocks_input: false,
-                            })
-                            let chip_fg_st: ui.StyleId = v.style(ui.Style {
-                                color: .Some(srgb_to_ui(chip_fg, 1.0)),
-                                font: label_font,
-                            })
-                            v.row("q_sel_row", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: ui.Align.Center }) { mut v =>
-                                v.text("q_prefix", "Find: ", prefix_st)
-                                v.row("term_find_sel", ui.Box { style: chip_box_st, w: .Hug, h: .Hug, align: ui.Align.Center }) { mut v =>
-                                    v.text("q", fb.query, chip_fg_st)
-                                }
-                            }
-                        } else {
-                            let query_st: ui.StyleId = v.style(ui.Style {
-                                color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
-                                font: label_font,
-                            })
-                            v.text("q", std.text.concat("Find: ", fb.query), query_st)
-                        }
-                        let cnt_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(srgb_to_ui(state.snap_theme.fg, 0.72)),
-                            font: label_font,
-                        })
-                        v.text("cnt", rn_format_find_counter(fb), cnt_st)
-                    }
-                }
+            .Find(find_bar) => {
+                emit_find_pill(mut v, state, find_bar, pane_width)
             }
             .SafePaste(prompt) => {
-                let backdrop_st: ui.StyleId = v.style(ui.Style {
-                    bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)),
-                    overlay: true,
-                })
-                v.col("term_paste_backdrop", ui.Box {
-                    style: backdrop_st,
-                    w: .Fill,
-                    h: .Fill,
-                    align: ui.Align.Center,
-                    justify: ui.Justify.Center,
-                }) { mut v =>
-                    let card_st: ui.StyleId = v.style(ui.Style {
-                        pad: ui.Insets.all(18.0),
-                        bg: .Some(srgb_to_ui(state.snap_theme.bg, 0.98)),
-                        border: .Some(srgb_to_ui(state.snap_theme.fg, 0.25)),
-                        radius: 12.0,
-                        border_w: 1.0,
-                        overlay: true,
-                    })
-                    v.col("term_paste_card", ui.Box {
-                        style: card_st,
-                        w: .Fixed { pt: 400.0 },
-                        h: .Hug,
-                        gap: 8.0,
-                    }) { mut v =>
-                        v.describe_dialog()
-                        v.describe(0u8, a11y_paste_desc(prompt))
-                        let title_font: ui.Font = ui.Font { scale: 1.0, face: state.bold_face, size_pt: 14.0, explicit_face: true }
-                        let body_font: ui.Font = ui.Font { scale: 1.0, face: state.mono_face, size_pt: 12.0, explicit_face: true }
-                        let title_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
-                            font: title_font,
-                        })
-                        v.text("title", "Confirm paste?", title_st)
-                        let detail_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(srgb_to_ui(state.snap_theme.fg, 0.85)),
-                            font: body_font,
-                        })
-                        v.text("detail", rn_format_paste_detail(prompt), detail_st)
-                        let hint_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(srgb_to_ui(state.snap_theme.fg, 0.65)),
-                            font: body_font,
-                        })
-                        v.text("hint", "Press Enter to paste, Esc to cancel.", hint_st)
-                    }
-                }
+                emit_safe_paste(mut v, state, prompt, pane_width, pane_height)
             }
         }
-
     }
 }

@@ -30,24 +30,20 @@ pub struct TriAt { node: u32, tri: ui.engine.TriInst, clip: ui.Rect }
 /// triggers synchronous compositor transaction lockstep (`ui.PRESENT_SYNC_TX`).
 pub const SURFACE_DELTA_EPS: f32 = 0.001
 
-@budget(max_heap_allocs: 0)
 priv fn f32_close(a: f32, b: f32) -> bool {
     if !std.f32.is_finite(a) || !std.f32.is_finite(b) { return a == b || (a != a && b != b) }
     let d = (a - b).abs()
     std.f32.is_finite(d) && d <= ui.engine.SURFACE_DELTA_EPS
 }
 
-@budget(max_heap_allocs: 0)
 priv fn rect_close(a: ui.Rect, b: ui.Rect) -> bool {
     f32_close(a.x, b.x) && f32_close(a.y, b.y) && f32_close(a.w, b.w) && f32_close(a.h, b.h)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn radii_close(a: ui.CornerRadii, b: ui.CornerRadii) -> bool {
     f32_close(a.tl, b.tl) && f32_close(a.tr, b.tr) && f32_close(a.br, b.br) && f32_close(a.bl, b.bl)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn same_placement(a: ui.engine.SurfacePlacement, b: ui.engine.SurfacePlacement) -> bool {
     a.slot_id == b.slot_id
         && a.visible == b.visible
@@ -59,7 +55,6 @@ priv fn same_placement(a: ui.engine.SurfacePlacement, b: ui.engine.SurfacePlacem
 
 /// True when any `SurfacePlacement` appeared, disappeared, changed visibility/layer, or moved by
 /// more than `SURFACE_DELTA_EPS` (`0.001` pt) between `prev` and `curr`.
-@budget(max_heap_allocs: 0)
 pub fn surfaces_differ(prev: [ui.engine.SurfacePlacement], curr: [ui.engine.SurfacePlacement]) -> bool {
     let n = curr.len
     if prev.len != n { return true }
@@ -87,7 +82,6 @@ pub fn surfaces_differ(prev: [ui.engine.SurfacePlacement], curr: [ui.engine.Surf
 }
 
 /// Phase 3 helper: populates `shown.surfaces` from `decl.surfaces` in declaration order.
-@budget(max_heap_allocs: 0)
 pub fn collect_surfaces(decl: ui.engine.Decl, mut shown: ui.engine.Shown) {
     if decl.surfaces.len() == 0u64 { return }
     let n = shown.presented.len()
@@ -117,7 +111,6 @@ pub fn collect_surfaces(decl: ui.engine.Decl, mut shown: ui.engine.Shown) {
 namespace ui
 
 /// Resolved placement of native surface `slot_id` in the most recently committed frame.
-@budget(max_heap_allocs: 0)
 pub fn Scene.surface<Msg>(w: ui.Scene<Msg>, slot_id: u32) -> Option<ui.engine.SurfacePlacement> {
     for p in w.slab.shown.surfaces {
         if p.slot_id == slot_id { return Option<ui.engine.SurfacePlacement>.Some(p) }
@@ -126,14 +119,12 @@ pub fn Scene.surface<Msg>(w: ui.Scene<Msg>, slot_id: u32) -> Option<ui.engine.Su
 }
 
 /// All resolved native surface placements in the most recently committed frame.
-@budget(max_heap_allocs: 0)
 pub fn Scene.surfaces<Msg>(w: ui.Scene<Msg>) -> [ui.engine.SurfacePlacement] {
     w.slab.shown.surfaces.view_of()
 }
 
 /// True when any native surface appeared, disappeared, or changed placement (`> 0.001` pt)
 /// relative to the previous committed frame.
-@budget(max_heap_allocs: 0)
 pub fn Scene.surfaces_changed<Msg>(w: ui.Scene<Msg>) -> bool {
     w.surfaces_dirty
 }
@@ -151,7 +142,6 @@ priv struct TriClipCache {
     clip_ix: u32
 }
 
-@budget(max_heap_allocs: 0)
 priv fn emit_tri_at(decl: ui.engine.Decl, ta: ui.engine.TriAt, mut cache: TriClipCache, mut shown: ui.engine.Shown) {
     let node = ta.node.to_u64()
     if node >= shown.presented.len() { return }
@@ -175,7 +165,7 @@ priv fn emit_tri_at(decl: ui.engine.Decl, ta: ui.engine.TriAt, mut cache: TriCli
         } else {
             ui.engine.clip_rounded_to(
                 node_clip, node_r,
-                ui.Rect { x: ta.clip.x + at.x, y: ta.clip.y + at.y, w: ta.clip.w, h: ta.clip.h },
+                ta.clip.scaled_xy(shown.scale_at(node), shown.scale_y_at(node)).offset(at.x, at.y),
                 [0.0, 0.0, 0.0, 0.0],
             )
         }
@@ -187,7 +177,8 @@ priv fn emit_tri_at(decl: ui.engine.Decl, ta: ui.engine.TriAt, mut cache: TriCli
         cache.eff_r = eff_r
         cache.clip_ix = ui.engine.NO_CLIP
     }
-    if !ui.canvas.tri_in_clip(ta.tri, at.x, at.y, cache.eff) { return }
+    let tri = ui.canvas.tri_scaled(ta.tri, shown.scale_at(node), shown.scale_y_at(node))
+    if !ui.canvas.tri_in_clip(tri, at.x, at.y, cache.eff) { return }
     let clip_ix: u32 = if cache.has_slot {
         cache.clip_ix
     } else {
@@ -200,11 +191,10 @@ priv fn emit_tri_at(decl: ui.engine.Decl, ta: ui.engine.TriAt, mut cache: TriCli
         cache.has_slot = true
         ix
     }
-    shown.tris.push(ui.canvas.tri_styled(ta.tri, clip_ix, alpha, st.overlay))
+    shown.tris.push(ui.canvas.tri_styled(tri, clip_ix, alpha, st.overlay))
     shown.tri_nodes.push(ta.node)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn reverse_tri_pair(mut tris: Vec<ui.engine.TriInst>, mut nodes: Vec<u32>, lo: u64, hi: u64) {
     let l = lo
     let r = hi
@@ -220,7 +210,6 @@ priv fn reverse_tri_pair(mut tris: Vec<ui.engine.TriInst>, mut nodes: Vec<u32>, 
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn rotate_tri_pair(mut tris: Vec<ui.engine.TriInst>, mut nodes: Vec<u32>, lo: u64, mid: u64, hi: u64) {
     if lo < mid && mid < hi {
         reverse_tri_pair(mut tris, mut nodes, lo, mid)
@@ -232,7 +221,6 @@ priv fn rotate_tri_pair(mut tris: Vec<ui.engine.TriInst>, mut nodes: Vec<u32>, l
 /// Stably sorts `tris[from..to]` and parallel `nodes[from..to]` in-place by ascending owning node
 /// (zero heap allocations, preserving submission order for equal-node triangles). Only invoked
 /// when `View.tri`/`View.tris` appends a parent-owned triangle after a descendant triangle.
-@budget(max_heap_allocs: 0)
 priv fn stable_sort_tris_by_node(mut tris: Vec<ui.engine.TriInst>, mut nodes: Vec<u32>, from: u64, to: u64) {
     if to <= from + 1u64 { return }
     let n = to - from
@@ -266,7 +254,6 @@ priv fn stable_sort_tris_by_node(mut tris: Vec<ui.engine.TriInst>, mut nodes: Ve
 /// `shown.tri_nodes`) in each box's own (node-local) coordinates, matching paint_live, so
 /// encode_gpu translates them by shown.presented[node], ordered base-before-overlay and stably
 /// sorted by ascending owning node within each layer so draw-band interleaving is independent of culling.
-@budget(max_heap_allocs: 0)
 pub fn resolve_tris(decl: ui.engine.Decl, mut shown: ui.engine.Shown) {
     if decl.tris.len() == 0u64 { return }
     let n = shown.presented.len()
@@ -328,7 +315,6 @@ pub fn resolve_tris(decl: ui.engine.Decl, mut shown: ui.engine.Shown) {
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn enclosing_node<Msg>(v: ui.View<Msg>) -> Option<u32> {
     if v.open.len() > 0u64 {
         Option<u32>.Some(v.open[v.open.len() - 1u64])

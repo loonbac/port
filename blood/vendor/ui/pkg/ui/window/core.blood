@@ -89,7 +89,7 @@ pub const A11Y_ACT_FOCUS: u32 = 2u32
 pub const A11Y_ACT_VOICE: u32 = 3u32
 
 /// Wire key codes carried in `HostEvent.a` (matching `UI_KEY_*` in `pkg/ui/ui_host_abi.h`).
-/// Arrows (`0xF700..0xF703`) and navigation/editing keys (`0xF728..0xF72D`) keep `HostEvent` unchanged.
+/// Arrows (`0xF700..0xF703`) and navigation/editing keys (`0xF727..0xF72D`) keep `HostEvent` unchanged.
 pub const HOST_KEY_TAB: i32 = 9
 pub const HOST_KEY_ENTER: i32 = 13
 pub const HOST_KEY_ESCAPE: i32 = 27
@@ -111,6 +111,7 @@ pub const HOST_KEY_F9: i32 = 63244
 pub const HOST_KEY_F10: i32 = 63245
 pub const HOST_KEY_F11: i32 = 63246
 pub const HOST_KEY_F12: i32 = 63247
+pub const HOST_KEY_INSERT: i32 = 63271
 pub const HOST_KEY_DELETE: i32 = 63272
 pub const HOST_KEY_HOME: i32 = 63273
 pub const HOST_KEY_END: i32 = 63275
@@ -562,7 +563,9 @@ pub fn Window.event_input(sh: ui.Window, ev: ui.engine.HostEvent, pointer_x: f32
     }
 }
 
-/// Reads UTF-8 text from the native system pasteboard when supported and non-empty.
+/// Reads UTF-8 text from the native system pasteboard when supported, non-empty, and at most
+/// 64 MiB (Linux shells currently cap clipboard payloads at 4 MiB). Makes up to three attempts if
+/// the reported byte length changes between the size probe and the copy.
 pub fn Window.clipboard_read(sh: ui.Window) -> Option<str> needs { ui.WindowHost } {
     ui.engine.host_clipboard_read(sh.core.host_handle())
 }
@@ -676,6 +679,17 @@ fn begin_hostless_dispatch<Msg: std.Clone>(
     begin_host_dispatch(mut w, ev, decoded)
 }
 
+priv fn route_finish_key_clipboard<Msg: std.Clone>(
+    mut driver: RouteDriver,
+    shell: ui.Window,
+    mut scene: ui.Scene<Msg>,
+    move pump: Pump<Msg>,
+) -> Pump<Msg> needs { ui.WindowHost } {
+    if !awaits_key_clipboard(driver.input) { return move pump }
+    sync_field_clipboard_in(mut scene, shell.core.host_handle(), driver.ev)
+    resume_key_clipboard(mut driver.input, mut scene)
+}
+
 priv fn route_start_dispatch<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost } {
     // Match ios.route and ui_web.Surface.step: drop backward EV_TICK without rewinding w.now_ns.
     if d.ev.kind == EV_TICK && d.ev.t_ns < w.now_ns {
@@ -683,17 +697,27 @@ priv fn route_start_dispatch<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window,
         d.flags = if !w.quit { RT_ALIVE } else { 0u8 }
         return (move d, .Done)
     }
-    sync_field_clipboard_in(mut w, sh.core.host_handle(), d.ev)
+    w.host_clip = .Local
     let decoded: Option<ui.Input> = if d.ev.kind == EV_KEY_UP || d.ev.kind == EV_MODS {
         .None
     } else {
         sh.event_input(d.ev, w.eph.pointer_x, w.eph.pointer_y)
     }
+    if sh.core.host_handle() != 0u64 {
+        if decoded is .Some(.Key { key, mods })
+            && ui.edit_key(key, mods) is .Copy | .Cut | .Paste {
+            // Defer host clipboard I/O until focus-sync and any focused `View.on_input` probe pass.
+            w.host_clip = .Deferred
+        }
+    }
     let (dispatched, idrv, pump) = begin_host_dispatch(mut w, d.ev, decoded)
-    if dispatched && !(pump is .Done) {
+    if dispatched {
         d.input = move idrv
-        d.stage = .DispatchInput
-        return (move d, move pump)
+        let next = route_finish_key_clipboard(mut d, sh, mut w, move pump)
+        if !(next is .Done) {
+            d.stage = .DispatchInput
+            return (move d, move next)
+        }
     }
     d.stage = .Done
     d.flags = route_finish_dispatch(sh, mut w)
@@ -782,6 +806,20 @@ priv fn route_retry_input_draw<Msg>(mut d: RouteDriver, sh: ui.Window, mut w: ui
     false
 }
 
+priv fn route_after_dispatch_draw<Msg: std.Clone>(
+    move driver: RouteDriver,
+    shell: ui.Window,
+    mut scene: ui.Scene<Msg>,
+) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost, MeasureTextHost } {
+    if route_retry_input_draw(mut driver, shell, mut scene) { return (move driver, .Draw) }
+    let pump = driver.input.after_draw(mut scene)
+    let next = route_finish_key_clipboard(mut driver, shell, mut scene, move pump)
+    if !(next is .Done) { return (move driver, move next) }
+    driver.stage = .Done
+    driver.flags = route_finish_dispatch(shell, mut scene)
+    (move driver, .Done)
+}
+
 fn RouteDriver.after_route_draw_measured<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost, MeasureTextHost } {
     match d.stage {
         .Done | .StepDraw => (move d, .Done)
@@ -796,14 +834,7 @@ fn RouteDriver.after_route_draw_measured<Msg: std.Clone>(move d: RouteDriver, sh
             }
             route_start_dispatch(move d, sh, mut w)
         }
-        .DispatchInput => {
-            if route_retry_input_draw(mut d, sh, mut w) { return (move d, .Draw) }
-            let pump = d.input.after_draw(mut w)
-            if !(pump is .Done) { return (move d, move pump) }
-            d.stage = .Done
-            d.flags = route_finish_dispatch(sh, mut w)
-            (move d, .Done)
-        }
+        .DispatchInput => route_after_dispatch_draw(move d, sh, mut w)
     }
 }
 
@@ -854,14 +885,7 @@ fn RouteDriver.after_step_draw_measured<Msg: std.Clone>(move d: RouteDriver, mut
             d.flags = 0u8
             route_start_dispatch(move d, sh, mut w)
         }
-        .DispatchInput => {
-            if route_retry_input_draw(mut d, sh, mut w) { return (move d, .Draw) }
-            let pump = d.input.after_draw(mut w)
-            if !(pump is .Done) { return (move d, move pump) }
-            d.stage = .Done
-            d.flags = route_finish_dispatch(sh, mut w)
-            (move d, .Done)
-        }
+        .DispatchInput => route_after_dispatch_draw(move d, sh, mut w)
     }
 }
 
@@ -1253,7 +1277,7 @@ namespace ui.engine
 
 /// The key a host names by `code`: Tab 9, Enter 13, Escape 27, Backspace 127, Space 32, the
 /// arrow keys 0xF700..0xF703, function keys 0xF704..0xF70F (F1..F12), and navigation/editing keys
-/// 0xF728..0xF72D (Delete, Home, End, PageUp, PageDown — macOS, Linux, and Windows map to the same
+/// 0xF727..0xF72D (Insert, Delete, Home, End, PageUp, PageDown — macOS, Linux, and Windows share the same
 /// wire codes), and any other code the character itself.
 pub fn mac_key(code: i32) -> ui.KeyIn {
     if code >= HOST_KEY_F1 && code <= HOST_KEY_F12 {
@@ -1264,6 +1288,7 @@ pub fn mac_key(code: i32) -> ui.KeyIn {
         127 => ui.KeyIn.Backspace, 32 => ui.KeyIn.Space,
         63232 => ui.KeyIn.Up, 63233 => ui.KeyIn.Down,
         63234 => ui.KeyIn.Left, 63235 => ui.KeyIn.Right,
+        63271 => ui.KeyIn.Insert,
         63272 => ui.KeyIn.Delete, 63273 => ui.KeyIn.Home,
         63275 => ui.KeyIn.End, 63276 => ui.KeyIn.PageUp,
         63277 => ui.KeyIn.PageDown,

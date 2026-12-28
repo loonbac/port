@@ -28,6 +28,7 @@ pub struct Surface<Msg> {
     priv expanded_runs: Vec<ui.engine.TextRun> = []
     /// Set by a step that drew something, until `show_single_line` presents it.
     priv unshown: bool = false
+    path_breaks: bool = false
 }
 
 pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
@@ -404,7 +405,7 @@ pub fn Surface.frame_single_line<A: ui.App<Msg>, Msg>(
 /// The first half of `Surface.frame`: builds and lays out without presenting. An app that corrects
 /// its scroll position from the new layout steps until it is right, then shows the result once.
 pub fn Surface.step_hidden<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
-    let text = ui.engine.HostText { handle }
+    let text = ui.engine.HostText { handle, path_breaks: s.path_breaks }
     let pending = s.window.pending_focus
     if s.window.step_host_text(app, mut s.shell, text) is .Idle { return }
     s.unshown = true
@@ -441,7 +442,7 @@ pub fn Surface.frame_single_line_with<A, Msg: std.Storable>(
     max_runs: u64,
     draw: |A, mut ui.View<Msg>| -> () from { draw },
 ) needs { ui.WindowHost } {
-    let text = ui.engine.HostText { handle }
+    let text = ui.engine.HostText { handle, path_breaks: s.path_breaks }
     let pending = s.window.pending_focus
     if s.window.step_host_text_with(app, mut s.shell, text, draw) is .Idle {
         s.show_single_line(handle, max_run_dp, max_runs)
@@ -472,7 +473,7 @@ priv fn finish_frame<Msg>(mut s: Surface<Msg>, handle: u64, max_run_dp: f32, max
     let frame_text: [u8] = if fb.text.len() > 0u64 { fb.text.view_of() } else { s.window.slab.v.decl.bytes.view_of() }
     let use_expanded = std.f32.is_finite(max_run_dp) && max_run_dp > 0.0
         && provide { ui.engine.HostTextProbe.Live } { ui.engine.expand_frame_runs_with(
-            ui.engine.HostText { handle },
+            ui.engine.HostText { handle, path_breaks: s.path_breaks },
             fb.runs.view_of(),
             frame_text,
             fb.clips.view_of(),

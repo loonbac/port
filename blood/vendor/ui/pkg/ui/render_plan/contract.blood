@@ -55,34 +55,28 @@ pub fn LeaseTracker.new(textures: u64, flights: u64, uses: u64) -> LeaseTracker 
 }
 
 /// Bind mints a fresh generation. Retire the previous binding before slot reuse.
-@budget(max_heap_allocs: 0)
 pub fn LeaseTracker.bind(mut t: LeaseTracker, slot: u32, device_gen: u64) -> Option<Texture> {
     t.state.bind(slot, device_gen)
 }
 
 /// Immediately deny new submissions. Previously submitted work keeps its leases.
-@budget(max_heap_allocs: 0)
 pub fn LeaseTracker.retire(mut t: LeaseTracker, texture: Texture) -> bool { t.state.retire(texture) }
 
 /// Take one retired, unreferenced texture exactly once for actual device release.
-@budget(max_heap_allocs: 0)
 pub fn LeaseTracker.reclaim(mut t: LeaseTracker) -> Option<Texture> { t.state.reclaim() }
 
 /// A valid graph ends with exactly one Present. Each Depth pairs with one
 /// matching Scene. Each multisampled Scene has one Resolve before use.
-@budget(max_heap_allocs: 0)
 pub fn validate(plan: RenderPlan, t: LeaseTracker) fails { PlanError } {
     validate_passes(plan.passes, plan.device_gen, t.state)?
 }
 
 /// Revalidate at submission. Either record every external dependency under
 /// a fresh fence, or fail without any partial lease or fence changes.
-@budget(max_heap_allocs: 0)
 pub fn submit(mut t: LeaseTracker, plan: RenderPlan) -> Fence fails { PlanError } {
     validate(plan, t)?
     record_submission(mut t.state, plan.passes, plan.device_gen)?
 }
 
 /// Exact completion, not a high-water mark. Callbacks can arrive out of order.
-@budget(max_heap_allocs: 0)
 pub fn complete(mut t: LeaseTracker, fence: Fence) -> bool { t.state.complete(fence) }

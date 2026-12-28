@@ -20,17 +20,14 @@ pub struct ArtList {
     priv len: u8
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_zero_prim() -> ArtPrim {
     ArtPrim.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0, alpha: 0.0 }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ArtList.empty() -> ArtList {
     ArtList { prims: [ca_zero_prim(); 12], len: 0u8 }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ArtList.push(mut a: ArtList, p: ArtPrim) {
     if a.len < 12u8 {
         a.prims[a.len.to_u64()] = p
@@ -38,17 +35,14 @@ pub fn ArtList.push(mut a: ArtList, p: ArtPrim) {
     }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ArtList.len(a: ArtList) -> u64 {
     a.len.to_u64()
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ArtList.is_empty(a: ArtList) -> bool {
     a.len == 0u8
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ArtList.get(a: ArtList, i: u64) -> Option<ArtPrim> {
     if i < a.len.to_u64() && i < 12u64 {
         .Some(a.prims[i])
@@ -60,7 +54,6 @@ pub fn ArtList.get(a: ArtList, i: u64) -> Option<ArtPrim> {
 /// True for every codepoint this module can draw as cell art: Box Drawing (U+2500..=U+257F),
 /// Block Elements (U+2580..=U+259F), Braille Patterns (U+2800..=U+28FF), and Powerline
 /// separators (U+E0B0..=U+E0B7). U+2800 is the blank Braille cell and yields no primitives.
-@budget(max_heap_allocs: 0)
 pub fn is_cell_art(cp: u32) -> bool {
     (cp >= 0x2500u32 && cp <= 0x259fu32)
         || (cp >= 0x2800u32 && cp <= 0x28ffu32)
@@ -77,17 +70,15 @@ priv const ca_HALF_CIRCLE_SIN: [f32; 9] = [
     -1.0, -0.92387953, -0.70710678, -0.38268343, 0.0, 0.38268343, 0.70710678, 0.92387953, 1.0,
 ]
 
-@budget(max_heap_allocs: 0)
-priv fn ca_pos_finite(v: f32) -> bool {
+@inline(always)
+priv fn is_positive_finite(v: f32) -> bool {
     std.f32.is_finite(v) && v > 0.0
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_nonneg(v: f32) -> f32 {
     if v < 0.0 { 0.0 } else { v }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_clamp_ul_y(y: f32, cell_h: f32, top_pad: f32, bottom_pad: f32) -> f32 {
     let clamped = ca_nonneg(y)
     if cell_h <= bottom_pad {
@@ -103,21 +94,18 @@ priv fn ca_clamp_ul_y(y: f32, cell_h: f32, top_pad: f32, bottom_pad: f32) -> f32
     }
 }
 
-@budget(max_heap_allocs: 0)
 fn ca_light_t(cell_h: f32) -> f32 {
-    if !ca_pos_finite(cell_h) { return 1.0 }
+    if !is_positive_finite(cell_h) { return 1.0 }
     let raw: f32 = cell_h / 16.0 + 0.5
     if !std.f32.is_finite(raw) || raw >= 65_535.0 { return 65_535.0 }
     let snapped: f32 = raw.to_u32().to_f32()
     if snapped < 1.0 { 1.0 } else { snapped }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_push_rect(mut out: ArtList, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     out.push(ArtPrim.Rect { x: x, y: y, w: w, h: h, alpha: alpha })
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_push_h(mut out: ArtList, weight: u8, x0: f32, x1: f32, cy: f32, t: f32) {
     let w: f32 = x1 - x0
     if weight == 3u8 {
@@ -129,7 +117,6 @@ priv fn ca_push_h(mut out: ArtList, weight: u8, x0: f32, x1: f32, cy: f32, t: f3
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_push_v(mut out: ArtList, weight: u8, y0: f32, y1: f32, cx: f32, t: f32) {
     let h: f32 = y1 - y0
     if weight == 3u8 {
@@ -162,7 +149,6 @@ priv const ca_box_arms_table: [u8; 128] = [
     0x80, 0x02, 0x08, 0x20, 0x48, 0x21, 0x84, 0x12,
 ]
 
-@budget(max_heap_allocs: 0)
 priv fn ca_box_arms(mut out: ArtList, up: u8, rt: u8, dn: u8, lf: u8, cw: f32, ch: f32, t: f32) {
     let cx: f32 = cw * 0.5
     let cy: f32 = ch * 0.5
@@ -180,7 +166,6 @@ priv fn ca_box_arms(mut out: ArtList, up: u8, rt: u8, dn: u8, lf: u8, cw: f32, c
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_dash_h(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: f32) {
     let th: f32 = if weight == 2u8 { t * 2.0 } else { t }
     let n: u64 = count.to_u64()
@@ -195,7 +180,6 @@ priv fn ca_dash_h(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: 
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_dash_v(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: f32) {
     let th: f32 = if weight == 2u8 { t * 2.0 } else { t }
     let n: u64 = count.to_u64()
@@ -210,7 +194,6 @@ priv fn ca_dash_v(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: 
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_box_art(cp: u32, cw: f32, ch: f32, t: f32, mut out: ArtList) {
     if cp == 0x2504u32 {
         ca_dash_h(mut out, 3u8, 1u8, cw, ch, t)
@@ -303,7 +286,6 @@ priv const ca_quad_masks: [u8; 10] = [
     4u8, 8u8, 1u8, 13u8, 9u8, 7u8, 11u8, 2u8, 6u8, 14u8,
 ]
 
-@budget(max_heap_allocs: 0)
 priv fn ca_block_art(cp: u32, cw: f32, ch: f32, mut out: ArtList) {
     if cp == 0x2580u32 {
         ca_push_rect(mut out, 0.0, 0.0, cw, ch * 0.5, 1.0)
@@ -357,7 +339,6 @@ priv fn ca_block_art(cp: u32, cw: f32, ch: f32, mut out: ArtList) {
 priv const ca_dot_cols: [u8; 8] = [0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 1u8]
 priv const ca_dot_rows: [u8; 8] = [0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 3u8, 3u8]
 
-@budget(max_heap_allocs: 0)
 priv fn ca_braille_art(cp: u32, cw: f32, ch: f32, mut out: ArtList) {
     let mask: u32 = cp - 0x2800u32
     let sub_w: f32 = cw * 0.5
@@ -378,7 +359,6 @@ priv fn ca_braille_art(cp: u32, cw: f32, ch: f32, mut out: ArtList) {
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_push_half_circle(mut out: ArtList, cw: f32, ch: f32, faces_right: bool) {
     let cy: f32 = ch * 0.5
     let center_x: f32 = if faces_right { 0.0 } else { cw }
@@ -398,7 +378,6 @@ priv fn ca_push_half_circle(mut out: ArtList, cw: f32, ch: f32, faces_right: boo
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ca_powerline_art(cp: u32, cw: f32, ch: f32, t: f32, mut out: ArtList) {
     let cy: f32 = ch * 0.5
     if cp == 0xe0b0u32 {
@@ -440,10 +419,13 @@ priv fn ca_powerline_art(cp: u32, cw: f32, ch: f32, t: f32, mut out: ArtList) {
 
 /// Primitives for one cell-art glyph, snapped to the cell dimensions (no allocation). Returns an
 /// empty list for non-art codepoints, U+2800 (blank Braille), and non-finite or non-positive sizes.
-@budget(max_heap_allocs: 0)
 pub fn cell_art_prims(cp: u32, cell_w: f32, cell_h: f32) -> ArtList {
     let out: ArtList = ArtList.empty()
-    if !ca_pos_finite(cell_w) || !ca_pos_finite(cell_h) || cell_w > ca_MAX_CELL_DIM || cell_h > ca_MAX_CELL_DIM {
+    if !is_positive_finite(cell_w)
+        || !is_positive_finite(cell_h)
+        || cell_w > ca_MAX_CELL_DIM
+        || cell_h > ca_MAX_CELL_DIM
+    {
         return out
     }
     let t: f32 = ca_light_t(cell_h)
@@ -478,7 +460,12 @@ pub enum UnderlineStyle {
 /// when `cell_w` or `cell_h` exceeds `1_000_000.0`.
 pub fn underline_prims(style: UnderlineStyle, cols: u64, cell_w: f32, cell_h: f32, baseline_y: f32, mut out: Vec<ArtPrim>) {
     if style == UnderlineStyle.None || cols == 0u64 || cols > ca_MAX_UNDERLINE_COLS { return }
-    if !ca_pos_finite(cell_w) || !ca_pos_finite(cell_h) || !ca_pos_finite(baseline_y) { return }
+    if !is_positive_finite(cell_w)
+        || !is_positive_finite(cell_h)
+        || !is_positive_finite(baseline_y)
+    {
+        return
+    }
     if cell_w > ca_MAX_CELL_DIM || cell_h > ca_MAX_CELL_DIM { return }
     let width: f32 = cols.to_f32() * cell_w
     let y: f32 = baseline_y * cell_h

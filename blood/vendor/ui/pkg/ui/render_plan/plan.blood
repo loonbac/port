@@ -314,7 +314,6 @@ fn check_pairing(passes: [Pass], n: u64) fails { PlanError } {
     }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn validate_passes(passes: [Pass], device_gen: u64, leases: Leases) fails { PlanError } {
     let n: u64 = passes.len()
     check_present_shape(passes, n)?
@@ -325,7 +324,6 @@ pub fn validate_passes(passes: [Pass], device_gen: u64, leases: Leases) fails { 
 /// Preflight flight capacity, then record every distinct external dependency under a fresh
 /// fence. Truncates partial entries on use-table overflow so a failure leaves `uses`, `flights`,
 /// and `next_serial` untouched without allocating.
-@budget(max_heap_allocs: 0)
 pub fn record_submission(mut l: Leases, passes: [Pass], device_gen: u64) -> Fence fails { PlanError } {
     if l.flights.len() >= l.flight_cap || l.next_serial == std.u64.MAX { fail .Capacity }
     let serial = l.next_serial

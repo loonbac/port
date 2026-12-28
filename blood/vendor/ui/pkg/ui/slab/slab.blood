@@ -331,9 +331,31 @@ pub enum Transition {
     Curve(ui.motion.Spring)
 }
 
+/// Reading order for a subtree. At the root Inherit means LeftToRight.
+@derive(Eq, Hash, Copy)
+pub enum Direction { Inherit, LeftToRight, RightToLeft }
+
+/// Converts an inline distance or velocity between logical and physical coordinates.
+/// Absolute window positions and vertical distances stay physical.
+@budget(max_heap_allocs: 0)
+pub fn Direction.horizontal(dir: ui.Direction, x: f32) -> f32 {
+    if dir == .RightToLeft { -x } else { x }
+}
+
+/// What a scrollable container does when a direct-touch drag pulls past either end of its content.
+@derive(Eq, Show, Hash, Copy)
+pub enum Overscroll {
+    /// Stop hard at `0` and the end (default; desktop and iOS).
+    None
+    /// Stretch scrolled content along the vertical axis, pinned at the pulled edge,
+    /// when content can scroll and motion is `MotionPref.Full`.
+    Stretch
+}
+
 /// Visual, padding, clip, motion, and typography style of a declared node; `Decl.styles[0]` is `Style.plain()`.
 @derive(Eq, Hash, Copy)
 pub struct Style {
+    direction: ui.Direction = .Inherit
     pad: ui.Insets = ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, specified: false }
     radius: f32 = 0.0
     /// Optional per-corner radii `[tl, tr, br, bl]` in points. When present, overrides `radius`.
@@ -380,6 +402,13 @@ pub struct Style {
     shadow_blur: f32 = 0.0
     shadow_dy: f32 = 0.0
     shadow_alpha: f32 = 0.0
+    /// Uniform presentation scale for this node and its children. Layout stays at natural size.
+    /// The anchor is a fraction of the node's bounds, measured from the physical top left.
+    scale: f32 = 1.0
+    /// Clockwise degrees about anchor_x/y. Android caches the active card during rotation.
+    rotation: f32 = 0.0
+    anchor_x: f32 = 0.5
+    anchor_y: f32 = 0.5
     /// Opacity of the subtree, multiplied through its ancestors.
     opacity: f32 = 1.0
     /// Optional explicit opacity (`0..=1`) used on the Paint-only path while hovered (and while
@@ -422,6 +451,8 @@ pub struct Style {
     /// Its surface on the Mac: flat, or lit glass (`ui.QUAD_GLASS`, `ui.QUAD_GLASS_PILL`) whose rim
     /// is its border, or a faint white one.
     glass: ui.Glass = ui.Glass.Flat
+    /// Edge feedback on a `Scroll` or `List` container when dragged past either end; defaults to `None`.
+    pub overscroll: ui.Overscroll = ui.Overscroll.None
     /// Optional per-quad Liquid Glass optics (rim width, glow spread/strength, prism, sheen, corner, wash).
     glass_rim: Option<ui.GlassRim> = Option.None
     /// Optional 2-stop linear gradient surface (`ui.QUAD_GRADIENT`).
@@ -795,6 +826,70 @@ pub struct Font {
     size_pt: f32 = 0.0
     align: ui.TextAlign = ui.TextAlign.Left
     explicit_face: bool = false
+    /// Baseline pitch in points. Zero uses the host line box.
+    line_height: f32 = 0.0
+    /// Keep first ascent and last descent at their natural height.
+    trim_line_height: bool = true
+    /// Ask Android to use the font’s equal-width digits (OpenType tnum).
+    tabular_digits: bool = false
+    /// Additional spacing in points, applied by Android's text shaper.
+    letter_spacing: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Font.block_height(f: ui.Font, natural: f32, lines: u64) -> f32 {
+    let count = if lines > 0u64 { lines } else { 1u64 }
+    let pitch = f.pitch()
+    if pitch == 0.0 { return natural * count.to_f32() }
+    if f.trim_line_height { natural + pitch * (count - 1u64).to_f32() } else { pitch * count.to_f32() }
+}
+
+@budget(max_heap_allocs: 0)
+fn Font.pitch(f: ui.Font) -> f32 {
+    std.f32.round(std.num.min<f32>(ui.nonneg_f32(f.line_height), 255.9375) * 16.0) / 16.0
+}
+
+/// Nine bits of tracking magnitude, one for tabular digits and one for the sign.
+@budget(max_heap_allocs: 0)
+fn Font.feature_bits(f: ui.Font) -> u32 {
+    let digits = if f.tabular_digits { 512u32 } else { 0u32 }
+    if f.letter_spacing == 0.0 || !std.f32.is_finite(f.letter_spacing) || !(f.effective_pt() > 0.0) { return digits }
+    let em = f.letter_spacing / f.effective_pt()
+    // Keep the full quarter-em range and fine steps for ordinary tracking.
+    let units = std.num.min<f32>(std.f32.abs(em) * 4096.0, 1021.0)
+    let magnitude = std.f32.round(if units > 256.0 { 256.0 + (units - 256.0) / 3.0 } else { units }).to_u32()
+    let sign = if em < 0.0 && magnitude > 0u32 { 1024u32 } else { 0u32 }
+    digits | sign | magnitude
+}
+
+@budget(max_heap_allocs: 0)
+fn Font.measure_key(f: ui.Font) -> u32 {
+    f.face.to_u32() | (f.feature_bits() << 8u32)
+}
+
+/// Indexed TextRun lane 1: draw band (8), features (11), pitch in sixteenths (12), untrimmed (1).
+@budget(max_heap_allocs: 0)
+fn Font.run_style(f: ui.Font) -> u32 {
+    let pitch = (f.pitch() * 16.0).to_u32()
+    let untrimmed = if pitch > 0u32 && !f.trim_line_height { 0x80000000u32 } else { 0u32 }
+    (f.feature_bits() << 8u32) | (pitch << 19u32) | untrimmed
+}
+
+/// Extra leading follows the ascent ratio. Contracting a line reverses the split.
+@budget(max_heap_allocs: 0)
+fn line_inset(pitch: f32, natural: f32, baseline: f32) -> f32 {
+    if natural <= 0.0 { return 0.0 }
+    let ratio = baseline / natural
+    let extra = pitch - natural
+    extra * (if extra >= 0.0 { ratio } else { 1.0 - ratio })
+}
+
+@budget(max_heap_allocs: 0)
+fn Font.set_lines(f: ui.Font, m: ui.engine.GlyphMetrics, lines: u64) -> ui.engine.GlyphMetrics {
+    if !(f.line_height > 0.0) { return m }
+    let natural = m.h / std.num.max<u64>(1u64, lines).to_f32()
+    let base = if f.trim_line_height || natural <= 0.0 { m.base } else { m.base + line_inset(f.pitch(), natural, m.base) }
+    ui.engine.GlyphMetrics { h: f.block_height(natural, lines), base, ..m }
 }
 
 @inline(always)
@@ -995,6 +1090,13 @@ pub fn Decl.clips_children(d: ui.engine.Decl, i: u64) -> bool {
     d.styles[d.style[i].to_u64()].clip_children
 }
 
+/// Returns the `Overscroll` mode of node `i` without materializing a full `ui.Style`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Decl.overscroll(d: ui.engine.Decl, i: u64) -> ui.Overscroll {
+    d.styles[d.style[i].to_u64()].overscroll
+}
+
 /// Returns whether node `i` snaps its direct children (either via `Box.snap` or `Style.snap_children`).
 @inline(always)
 @budget(max_heap_allocs: 0)
@@ -1185,10 +1287,16 @@ pub struct FadeIcon {
 /// clipped/culled against `shown.clip`, and tagged with `STROKE_OVERLAY`), in each box's own
 /// coordinates, ordered base-before-overlay with one `lives` record per canvas.
 pub struct Shown {
+    rotation_supported: bool = false
+    rotation_from: u64 = std.u64.MAX
+    rotation_end: u64 = 0u64
     id: Vec<ui.Id>
     kind: Vec<ui.engine.Kind>
     laid: Vec<ui.Rect>
     presented: Vec<ui.Rect>
+    scales: Vec<f32>
+    /// Total vertical presentation scale per row (includes ancestor `Overscroll.Stretch`), parallel to `scales`.
+    priv scales_y: Vec<f32>
     clip: Vec<ui.Rect>
     /// Accumulated per-corner clip radii `[tl, tr, br, bl]` in points, parallel to `clip`.
     clip_radii: Vec<[f32; 4]> = []
@@ -1268,6 +1376,8 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
         kind: Vec.with_capacity<ui.engine.Kind>(rows_cap)
         laid: Vec.with_capacity<ui.Rect>(rows_cap)
         presented: Vec.with_capacity<ui.Rect>(rows_cap)
+        scales: Vec.with_capacity<f32>(rows_cap)
+        scales_y: Vec.with_capacity<f32>(rows_cap)
         clip: Vec.with_capacity<ui.Rect>(rows_cap)
         clip_radii: Vec.with_capacity<[f32; 4]>(rows_cap)
         alpha: Vec.with_capacity<f32>(rows_cap)
@@ -1291,10 +1401,14 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
 
 @budget(max_heap_allocs: 0)
 pub fn Shown.clear(mut s: ui.engine.Shown) {
+    s.rotation_from = std.u64.MAX
+    s.rotation_end = 0u64
     s.id.clear()
     s.kind.clear()
     s.laid.clear()
     s.presented.clear()
+    s.scales.clear()
+    s.scales_y.clear()
     s.clip.clear()
     s.clip_radii.clear()
     s.alpha.clear()
@@ -1475,4 +1589,18 @@ pub fn Frame.new<Msg>(cap: u64, vw: f32, vh: f32) -> ui.engine.Frame<Msg> {
         out: ui.engine.Projected.new(cap)
         ran: Vec.with_capacity<ui.engine.Phase>(if cap == 0u64 { 0u64 } else { 4u64 })
     }
+}
+
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+pub fn Shown.scale_at(s: ui.engine.Shown, i: u64) -> f32 {
+    if i < s.scales.len() { s.scales[i] } else { 1.0 }
+}
+
+/// Total vertical presentation scale of row `i` (uniform scale composed with any ancestor stretch).
+@budget(max_heap_allocs: 0)
+pub fn Shown.scale_y_at(s: ui.engine.Shown, i: u64) -> f32 {
+    if i < s.scales_y.len() { s.scales_y[i] } else { s.scale_at(i) }
 }

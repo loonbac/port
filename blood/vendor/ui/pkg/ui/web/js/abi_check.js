@@ -61,10 +61,11 @@ function parsePackedStruct(src, name) {
 
 export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')) {
   const read = rel => readFile(resolve(repoRoot, rel), 'utf8')
-  const [uiTypes, gpuAbi, gpuEncode, shellCore, a11y, textFieldInput, wgsl, surface, previewFrame] = await Promise.all([
+  const [uiTypes, gpuAbi, gpuEncode, canvas, shellCore, a11y, textFieldInput, wgsl, surface, previewFrame] = await Promise.all([
     read('pkg/ui/mac/ui_types.h'),
     read('pkg/ui/gpu/abi.blood'),
     read('pkg/ui/gpu/encode.blood'),
+    read('pkg/ui/canvas.blood'),
     read('pkg/ui/window/core.blood'),
     read('pkg/ui/a11y.blood'),
     read('pkg/ui/field/input.blood'),
@@ -99,6 +100,10 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
     ['sizeMilli', 'size_milli'], ['face', 'face'], ['align', 'align'], ['rgba', 'rgba'],
     ['shift', 'shift'], ['loose', 'loose'], ['fadeY', 'fade_y'],
   ]) checkOff('TextRun', f, abi.RUN[k])
+
+  for (const [k, f] of [
+    ['ctrl', 'ctrl'], ['endW', 'end_w'], ['arc', 'arc'], ['ink', 'ink'], ['meta', 'meta'],
+  ]) checkOff('StrokeInst', f, abi.STROKE[k])
 
   checkOff('ClipRect', 'rect', abi.CLIP.rect)
   checkOff('ClipRect', 'radii', abi.CLIP.radii)
@@ -219,6 +224,24 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(abi.QUAD_OVERLAY_BAND_MASK, gpuConsts.get('QUAD_OVERLAY_BAND_MASK'))
   assert.equal(gpuConsts.get('IMAGE_OVERLAY_BAND_SHIFT'), abi.QUAD_OVERLAY_BAND_SHIFT)
   assert.equal(gpuConsts.get('IMAGE_OVERLAY_BAND_MASK'), abi.QUAD_OVERLAY_BAND_MASK)
+  for (const [k, c] of [
+    ['line', 'STROKE_LINE'], ['bezier', 'STROKE_BEZIER'], ['arc', 'STROKE_ARC'],
+  ]) assert.equal(abi.STROKE_KIND[k], gpuConsts.get(c), `${c} drift`)
+  assert.equal(abi.CAP_ROUND, gpuConsts.get('CAP_ROUND'), 'CAP_ROUND drift')
+  assert.equal(abi.CAP_DASH, gpuConsts.get('CAP_DASH'), 'CAP_DASH drift')
+  assert.equal(gpuConsts.get('STROKE_BAND_SHIFT'), abi.QUAD_OVERLAY_BAND_SHIFT, 'STROKE_BAND_SHIFT drift')
+  assert.equal(gpuConsts.get('STROKE_BAND_MASK'), abi.QUAD_OVERLAY_BAND_MASK, 'STROKE_BAND_MASK drift')
+  const strokeOvMatch = canvas.match(/^pub const STROKE_OVERLAY\s*:\s*u32\s*=\s*(.+?)\s*(?:\/\/.*)?$/m)
+  assert.ok(strokeOvMatch, 'Could not find pub const STROKE_OVERLAY')
+  const strokeOvExpr = strokeOvMatch[1]
+  const strokeOv = strokeOvExpr === 'ui.engine.QUAD_OVERLAY'
+    ? gpuConsts.get('QUAD_OVERLAY')
+    : /^(?:\d+|0x[0-9a-fA-F]+)(?:u32)?$/.test(strokeOvExpr)
+      ? Number(strokeOvExpr.replace(/u32$/, ''))
+      : undefined
+  assert.equal(strokeOv, abi.QUAD_OVERLAY, 'STROKE_OVERLAY drift')
+  assert.equal(abi.QUAD_OVERLAY_BAND_MASK & (abi.CAP_ROUND | abi.QUAD_OVERLAY | abi.CAP_DASH), 0, 'STROKE_BAND_MASK bit collision')
+  assert.equal((abi.CAP_ROUND & abi.QUAD_OVERLAY) | (abi.CAP_ROUND & abi.CAP_DASH) | (abi.QUAD_OVERLAY & abi.CAP_DASH), 0, 'stroke cap/overlay bit collision')
   assert.equal(abi.QUAD_FIELD_MARK & (gpuConsts.get('QUAD_SQUIRCLE') | abi.QUAD_OVERLAY | abi.QUAD_FROST | abi.QUAD_CLIP_INDEX | abi.QUAD_OVERLAY_BAND_MASK | 0xffff0000), 0, 'QUAD_FIELD_MARK bit collision')
   assert.equal(abi.QUAD_OVERLAY_BAND_MASK & (gpuConsts.get('QUAD_SQUIRCLE') | abi.QUAD_OVERLAY | abi.QUAD_FROST | abi.QUAD_CLIP_INDEX | abi.QUAD_FIELD_MARK | 0xffff0000), 0, 'QUAD_OVERLAY_BAND_MASK bit collision')
   assert.equal(abi.RUN_BANDED, 8)

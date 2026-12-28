@@ -3,13 +3,32 @@ namespace ui.android
 
 /// The View should deliver Back as Escape while a page or overlay can close.
 pub const REQ_BACK: u32 = 32u32
-/// On DOWN, keep every movement with this control instead of scrolling.
+/// Opt into EV_BACK instead of Escape while a layer can close.
+pub const REQ_BACK_PREVIEW: u32 = 128u32
+/// mods: phase, a: progress in ten-thousandths, b: left (0), right (1) or no edge (-1).
+pub const EV_BACK: u32 = 267u32
+pub const BACK_START: u32 = 2u32
+pub const BACK_PROGRESS: u32 = 3u32
+pub const BACK_COMMIT: u32 = 5u32
+pub const BACK_CANCEL: u32 = 6u32
+/// On DOWN (or on TICK before scrolling starts), keep every movement with this control instead of scrolling.
 pub const REQ_CAPTURE: u32 = 64u32
+
+/// In a scroll reply, absorb the fling even when requesting animation frames.
+pub const REQ_STOP_FLING: u32 = REQ_CAPTURE
+
+/// EV_SCROLL release and momentum speed in viewport pixels per second.
+pub fn scroll_velocity(data: [u8]) -> (f32, f32) {
+    if data.len() != 8u64 { return (0.0, 0.0) }
+    (std.f32.from_bits(std.bytes.load_u32_le(data, 0u64)), std.f32.from_bits(std.bytes.load_u32_le(data, 4u64)))
+}
 
 /// Application callback from BloodView.postEvent. The app chooses a and the byte payload.
 pub const EV_EXTERNAL: u32 = 265u32
 /// The View reports the system sp-to-dp curve on attachment and font scale changes.
 pub const EV_TEXT_SCALE: u32 = 266u32
+/// Animated keyboard height above navigation, with lower and upper bounds.
+pub const EV_IME: u32 = 268u32
 /// a is the system font scale in thousandths.
 pub const EV_EDGES: u32 = 257u32
 /// Relative scale in mods (IEEE f32 bits), focus in a,b (sixteenths of a dp).

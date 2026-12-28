@@ -36,8 +36,11 @@ priv const DEFAULT_LINEAR_SUITE: str = "linearizable"
 
 /// Options for `Spec.linearizable` and `Spec.try_linearizable`.
 ///
-/// - `max_configs`: `(state, linearized calls)` configurations a search may enter before
-///   returning `Proof.Unknown { reason: .BudgetExceeded, .. }`.
+/// - `max_configs`: one budget of `max_configs` `(state, linearized calls)` configurations, with
+///   coupled roots counted separately against the same cap, shared across components, frontier
+///   probes, and shrink replays. Stops with `Proof.Unknown { reason: .BudgetExceeded, .. }` on the
+///   first component that exhausts it, or halts frontier tightening and shrinking early once a
+///   violation is found.
 /// - `shrink_replays`: replays a shrink may spend minimizing a failing history.
 /// - `name`: suite name stamped onto failure ids, details, and `bt1_` replay tokens. When empty,
 ///   defaults to `"linearizable"` so emitted tokens carry a non-empty suite and round-trip via
@@ -54,6 +57,23 @@ pub struct LinearOptions {
 /// What one search decided: a linearization exists, none does, or the bound ran out first.
 @derive(Copy)
 priv enum Decide { Yes, No, Over }
+
+/// Shared configuration and coupled-root budget across all components, frontier probes, and shrink
+/// replays of one `try_linearizable` call.
+@derive(Copy)
+priv struct SearchBudget {
+    priv limit: u64,
+    priv configs: u64,
+    priv roots: u64,
+}
+
+priv fn SearchBudget.new(limit: u64) -> SearchBudget {
+    SearchBudget { limit, configs: 0, roots: 0 }
+}
+
+priv fn SearchBudget.is_exhausted(b: SearchBudget, key_count: u64) -> bool {
+    b.configs >= b.limit || (key_count > 1 && b.roots >= b.limit)
+}
 
 /// A sort key: an event's time, 0 to invoke or 1 to return, and its node; or a key/client grouping.
 @derive(Eq, Ord, Copy)
@@ -208,12 +228,6 @@ priv fn build_client_order<A>(calls: Vec<Call<A>>, sub: Vec<u64>, req: buf<bool>
     ClientOrder { prev_req, cli_id, cli_ord, n_clients: if n == 0 { 0 } else { c_count + 1 } }
 }
 
-/// Whether the calls `sub` names linearize from some initial state, respecting both real-time
-/// intervals and per-client program order (even on tied timestamps such as `[T, T]` -> `[T, T]`).
-/// Each configuration entered is counted in `spent` against `max_configs`. A call not in `need`
-/// OR indeterminate (`return_t is .None`, `:info`) is optional: its return is `EventTime.Open`, may
-/// take effect at any point at or after `invoke_t` or never take effect, and if linearized must
-/// still respect real-time and client order.
 priv struct TupleKey { priv ids: Vec<u64> }
 
 impl std.Eq for TupleKey {
@@ -250,7 +264,13 @@ priv fn advance_odometer(mut odom: buf<u64>, k: u64, r: u64) -> bool {
     }
 }
 
-priv fn decide_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(m: M, calls: Vec<Call<A>>, sub: Vec<u64>, comp_keys: Vec<u64>, need: buf<bool>, max_configs: u64, mut spent: u64) -> Decide {
+/// Whether the calls `sub` names linearize from some initial state, respecting both real-time
+/// intervals and per-client program order (even on tied timestamps such as `[T, T]` -> `[T, T]`).
+/// Each configuration entered (and each coupled root tried) is counted in `budget` against
+/// `budget.limit`. A call not in `need` OR indeterminate (`return_t is .None`, `:info`) is
+/// optional: its return is `EventTime.Open`, may take effect at any point at or after `invoke_t`
+/// or never take effect, and if linearized must still respect real-time and client order.
+priv fn decide_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(m: M, calls: Vec<Call<A>>, sub: Vec<u64>, comp_keys: Vec<u64>, need: buf<bool>, mut budget: SearchBudget) -> Decide {
     let coupled: bool = comp_keys.len() > 1u64
     let k_keys: u64 = comp_keys.len()
     let n: u64 = sub.len()
@@ -314,13 +334,12 @@ priv fn decide_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone
     let stack: Vec<Frame> = std.Vec.with_capacity<Frame>(n)
     let odom: buf<u64> = std.buf.filled<u64>(if coupled { k_keys } else { 0u64 }, 0u64)
     let has_coupled: bool = coupled
-    let roots_tried: u64 = 0u64
     let base_pos: u64 = 0u64
     let over: bool = false
     let res: Decide = loop {
         if coupled {
             if !has_coupled { break Decide.No }
-            if roots_tried >= max_configs {
+            if budget.roots >= budget.limit {
                 over = true
                 break Decide.Over
             }
@@ -330,7 +349,7 @@ priv fn decide_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone
         let root: u64 = if coupled {
             let ids: Vec<u64> = std.Vec.with_capacity<u64>(k_keys)
             for s: u64 in 0..k_keys { ids.push(base_ids[odom.get(s)]) }
-            roots_tried = roots_tried + 1u64
+            budget.roots = budget.roots + 1
             has_coupled = advance_odometer(mut odom, k_keys, r)
             intern_state(mut tuples, mut tuple_ix, TupleKey { ids })
         } else {
@@ -377,7 +396,7 @@ priv fn decide_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone
                                 Option<u64>.None
                             } else {
                                 bits.set(j / 64, bits.get(j / 64) | word)
-                                if spent >= max_configs { over = true }
+                                if budget.configs >= budget.limit { over = true }
                                 let entered: bool = if over {
                                     false
                                 } else if opt_idx.len() == 0 {
@@ -398,7 +417,7 @@ priv fn decide_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone
                                     memo_add(mut memo, id, mkey)
                                 }
                                 if entered {
-                                    spent = spent + 1
+                                    budget.configs = budget.configs + 1
                                     Option.Some { value: id }
                                 } else {
                                     bits.set(j / 64, bits.get(j / 64) & ~word)
@@ -551,8 +570,9 @@ priv fn partitions<A>(calls: Vec<Call<A>>) -> Vec<Vec<u64>> {
 }
 
 /// The earliest return time by which the completed calls returned can no longer linearize, the
-/// rest (and all `:info` indeterminate calls) remaining optional.
-priv fn frontier<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(m: M, calls: Vec<Call<A>>, sub: Vec<u64>, comp_keys: Vec<u64>, max_configs: u64) -> u64 {
+/// rest (and all `:info` indeterminate calls) remaining optional. If `budget` runs out before the
+/// binary search finishes, returns the tightest already-proved impossible upper bound.
+priv fn frontier<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(m: M, calls: Vec<Call<A>>, sub: Vec<u64>, comp_keys: Vec<u64>, mut budget: SearchBudget) -> u64 {
     let ts: Vec<u64> = []
     for j: u64 in 0..sub.len() {
         let c: Call<A> = calls[sub[j]]
@@ -563,14 +583,17 @@ priv fn frontier<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>
     ts.dedup()
     let need: buf<bool> = std.buf.filled<bool>(sub.len(), false)
     loop (lo: u64 = 0, hi: u64 = ts.len() - 1) {
-        if lo >= hi { break ts[hi] }
+        if lo >= hi || budget.is_exhausted(comp_keys.len()) { break ts[hi] }
         let mid: u64 = lo + (hi - lo) / 2
         for j: u64 in 0..sub.len() {
             let c: Call<A> = calls[sub[j]]
             need.set(j, c.return_t is .Some(rt) && rt <= ts[mid])
         }
-        let spent: u64 = 0
-        if decide_in<M, S, A>(m, calls, sub, comp_keys, need, max_configs, mut spent) is Decide.No { continue(lo, mid) } else { continue(mid + 1, hi) }
+        match decide_in<M, S, A>(m, calls, sub, comp_keys, need, mut budget) {
+            .No => continue(lo, mid),
+            .Yes => continue(mid + 1, hi),
+            .Over => break ts[hi],
+        }
     }
 }
 
@@ -641,60 +664,99 @@ priv fn model_has_init<M: Model<S, A>, S, A>(m: M) -> bool {
     init_check.len() > 0u64
 }
 
+priv enum HistoryOutcome {
+    Checked(Check),
+    Over,
+}
+
+priv fn run_history_judge<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    j: HistoryJudge<M, S, A>,
+    mut tr: Trial,
+    mut budget: SearchBudget,
+) -> HistoryOutcome {
+    trial_set_protocol(mut tr, .History)
+    // Share malformed-call and rootless-model prechecks with `linearizable` before any vacuous
+    // pass (`sub.len() == 0` or `planned == 0`) or `decide_in` call.
+    for s_i in 0..j.sub.len() {
+        let ci = j.sub[s_i]
+        if malformed_return_t<A>(j.calls[ci]) is .Some(rt) {
+            let bad = malformed_call_hit(j.name, ci, j.calls[ci].invoke_t, rt)
+            return .Checked(.Fail { op: bad.id.op, kind: bad.id.kind, detail: bad.detail })
+        }
+    }
+    if !model_has_init<M, S, A>(j.m) {
+        return .Checked(.Fail {
+            op: "model",
+            kind: .InitNone,
+            detail: "${j.name}: Model.init produced no initial state",
+        })
+    }
+    if j.sub.len() == 0 {
+        return .Checked(.Pass)
+    }
+    let need = std.buf.filled<bool>(j.sub.len(), false)
+    for _s in 0..tr.planned() {
+        if trial_draw_limit_hit(mut tr) {
+            return .Checked(.Reject)
+        }
+        let start = tr.cursor()
+        let idx = tr.pick(j.sub.len())
+        if trial_has_drift(tr) {
+            // Stop before `decide_in` so strict-replay substitution of `0` never reaches `Model.step`.
+            return .Checked(.Reject)
+        }
+        if j.calls[j.sub[idx]].return_t is .Some(_) { need.set(idx, true) }
+        tr.record_span(start, tr.cursor(), "call")
+    }
+    if tr.planned() == 0 {
+        .Checked(.Pass)
+    } else {
+        match decide_in<M, S, A>(j.m, j.calls, j.sub, j.comp_keys, need, mut budget) {
+            .Yes => .Checked(.Pass),
+            .No => .Checked(.Fail {
+                op: "history",
+                kind: .Linearizability,
+                detail: "${j.name}: the calls drawn cannot all take effect",
+            }),
+            .Over => {
+                // Budget exhaustion is inconclusive: reject the tape so sweeps never count it
+                // as passing evidence and shrinking never adopts it.
+                tr.reject()
+                return .Over
+            },
+        }
+    }
+}
+
+priv fn shrink_history<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    judge: HistoryJudge<M, S, A>,
+    lock: FailureId,
+    max_steps: u64,
+    replay_budget: u64,
+    move draws: Vec<u64>,
+    mut budget: SearchBudget,
+) -> Shrunk {
+    let suite = lock.suite_name() ?? ""
+    let c = framed_shrink_cursor(move draws, replay_budget, max_steps)
+    let res = shrink_fixpoint(c, lock) { xs, max_draws, max_planned, mut out =>
+        if budget.is_exhausted(judge.comp_keys.len()) {
+            out = .StopBeforeReplay
+        } else if begin_judge_trial(xs, max_steps, max_draws, max_planned) is .Some(tr) {
+            match run_history_judge<M, S, A>(judge, mut tr, mut budget) {
+                .Checked(chk) => { out = finish_judge_trial(mut tr, suite, max_draws, move chk) },
+                .Over => { out = .Stop },
+            }
+        }
+    }
+    res.shrunk
+}
+
 impl<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone> Judge for HistoryJudge<M, S, A> {
     fn run(j: Self, mut tr: Trial) -> Check {
-        trial_set_protocol(mut tr, TapeProtocol.History)
-        // Share malformed-call and rootless-model prechecks with `linearizable` before any vacuous
-        // pass (`sub.len() == 0` or `planned == 0`) or `decide_in` call.
-        for s_i: u64 in 0..j.sub.len() {
-            let ci: u64 = j.sub[s_i]
-            if malformed_return_t<A>(j.calls[ci]) is .Some(rt) {
-                let bad: FailureHit = malformed_call_hit(j.name, ci, j.calls[ci].invoke_t, rt)
-                return Check.Fail { op: bad.id.op, kind: bad.id.kind, detail: bad.detail }
-            }
-        }
-        if !model_has_init<M, S, A>(j.m) {
-            return Check.Fail {
-                op: "model",
-                kind: FailureKind.InitNone,
-                detail: "${j.name}: Model.init produced no initial state",
-            }
-        }
-        if j.sub.len() == 0 {
-            return Check.Pass
-        }
-        let need: buf<bool> = std.buf.filled<bool>(j.sub.len(), false)
-        for _s: u64 in 0..tr.planned() {
-            if trial_draw_limit_hit(mut tr) {
-                return Check.Reject
-            }
-            let start: u64 = tr.cursor()
-            let idx: u64 = tr.pick(j.sub.len())
-            if trial_has_drift(tr) {
-                // Stop before `decide_in` so strict-replay substitution of `0` never reaches `Model.step`.
-                return Check.Reject
-            }
-            if j.calls[j.sub[idx]].return_t is .Some(_) { need.set(idx, true) }
-            tr.record_span(start, tr.cursor(), "call")
-        }
-        let spent: u64 = 0
-        if tr.planned() == 0 {
-            Check.Pass
-        } else {
-            match (decide_in<M, S, A>(j.m, j.calls, j.sub, j.comp_keys, need, j.max_configs, mut spent)) {
-                Decide.Yes => Check.Pass,
-                Decide.No => Check.Fail {
-                    op: "history",
-                    kind: FailureKind.Linearizability,
-                    detail: "${j.name}: the calls drawn cannot all take effect",
-                },
-                Decide.Over => {
-                    // Budget exhaustion is inconclusive: reject the tape so sweeps never count it
-                    // as passing evidence and shrinking never adopts it.
-                    tr.reject()
-                    Check.Reject
-                },
-            }
+        let budget = SearchBudget.new(j.max_configs)
+        match run_history_judge<M, S, A>(j, mut tr, mut budget) {
+            .Checked(chk) => chk,
+            .Over => .Reject,
         }
     }
 }
@@ -1019,26 +1081,27 @@ priv fn try_linearizable_in<M: Model<S, A> + Named<A>, S: std.Clone + std.Eq + s
         return fail_proof
     }
     let (comps, n_keys): (Vec<KeyComp>, u64) = coupled_components(log)
-    let spent: u64 = 0
+    let budget = SearchBudget.new(options.max_configs)
     let over: bool = false
     let bad: Option<u64> = loop (p: u64 = 0) {
-        if p >= comps.len() { break Option<u64>.None }
+        if p >= comps.len() { break .None }
         let need: buf<bool> = std.buf.filled<bool>(comps[p].calls.len(), false)
         for j: u64 in 0..comps[p].calls.len() {
             need.set(j, log[comps[p].calls[j]].return_t is .Some(_))
         }
-        let used: u64 = 0
-        let d: Decide = decide_in<M, S, A>(m, log, comps[p].calls, comps[p].keys, need, options.max_configs, mut used)
-        spent = spent + used
-        if d is Decide.No { break Option<u64>.Some { value: p } }
-        if d is Decide.Over { over = true }
+        let d: Decide = decide_in<M, S, A>(m, log, comps[p].calls, comps[p].keys, need, mut budget)
+        if d is .No { break .Some(p) }
+        if d is .Over {
+            over = true
+            break .None
+        }
         continue(p + 1)
     }
     match (bad) {
         .None => if over {
-            Proof.Unknown { reason: UnknownReason.BudgetExceeded, detail: "${name}: a search passed ${options.max_configs} configurations before deciding" }
+            .Unknown { reason: .BudgetExceeded, detail: "${name}: searches exhausted the shared ${options.max_configs} budget before deciding" }
         } else {
-            Proof.Proved { stats: ProofStats.Linear { calls: log.len(), configs: spent, keys: std.arena.narrow_u32(n_keys) } }
+            .Proved { stats: .Linear { calls: log.len(), configs: budget.configs, keys: std.arena.narrow_u32(n_keys) } }
         },
         .Some(value) => {
             let comp: KeyComp = try { comps.swap_remove(value)? } catch {
@@ -1052,7 +1115,7 @@ priv fn try_linearizable_in<M: Model<S, A> + Named<A>, S: std.Clone + std.Eq + s
             let key: u64 = if ckeys.len() > 0u64 { ckeys[0] } else { log[sub[0]].key }
             let is_multi: bool = ckeys.len() > 1u64
             let key_label: str = if is_multi { format_key_list(ckeys) } else { "" }
-            let t: u64 = frontier<M, S, A>(m, log, sub, ckeys, options.max_configs)
+            let t: u64 = frontier<M, S, A>(m, log, sub, ckeys, mut budget)
             let lanes: str = swimlane_of<M, A>(m, log, sub, t)
             let picks: Vec<u64> = []
             for p: u64 in 0..sub.len() {
@@ -1070,7 +1133,7 @@ priv fn try_linearizable_in<M: Model<S, A> + Named<A>, S: std.Clone + std.Eq + s
             if picks.len() == 0u64 {
                 return Proof.Unknown { reason: UnknownReason.Internal, detail: "${name}: partition ${value} failed to linearize with no completed calls to shrink" }
             }
-            let found: Shrunk = shrink<HistoryJudge<M, S, A>>(judge, id, picks.len(), options.shrink_replays, draws)
+            let found: Shrunk = shrink_history<M, S, A>(judge, id, picks.len(), options.shrink_replays, move draws, mut budget)
             let conflict_calls: u64 = if found.frames.len() > 0 { found.frames.len() } else { picks.len() }
             let detail: str = if is_multi {
                 "${name} keys ${key_label}: no linearization by t=${t}; ${conflict_calls} calls conflict"

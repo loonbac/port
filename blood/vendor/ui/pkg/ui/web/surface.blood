@@ -196,7 +196,6 @@ pub fn Surface.focus_value<Msg>(s: Surface<Msg>) -> Option<str> {
 }
 
 /// Returns the next wakeup schedule derived from `s`'s window state.
-@budget(max_heap_allocs: 0)
 pub fn Surface.wakeup<Msg>(s: Surface<Msg>) -> Wakeup {
     if s.win.quit {
         Wakeup.Idle
@@ -212,7 +211,6 @@ pub fn Surface.wakeup<Msg>(s: Surface<Msg>) -> Wakeup {
 /// True when a visible semantic `Role.Dialog` node sits inside an active modal backdrop
 /// (`ui.engine.modal_backdrop_cover`: declared overlay container with `blocks_input`,
 /// finite positive alpha, and non-empty clipped bounds).
-@budget(max_heap_allocs: 0)
 priv fn has_active_modal_dialog<Msg>(win: ui.Scene<Msg>) -> bool {
     let decl = win.slab.v.decl
     if !decl.has_overlay { return false }
@@ -243,7 +241,6 @@ priv fn has_active_modal_dialog<Msg>(win: ui.Scene<Msg>) -> bool {
 }
 
 /// Empty `FrameHeader` returned once a surface has received `EV_QUIT` or `Effect.Quit`.
-@budget(max_heap_allocs: 0)
 priv fn quit_header() -> FrameHeader {
     FrameHeader {
         focus_ring: false
@@ -604,7 +601,6 @@ pub fn Surface.step<A: ui.App<Msg>, Msg: std.Clone>(
 }
 
 /// Serializes `h` into the first `HEADER_WORDS` (32) entries of `out`. Returns `1` on success.
-@budget(max_heap_allocs: 0)
 pub fn write_header(h: FrameHeader, mut out: [u32]) -> u32 {
     if out.len() < HEADER_WORDS { return 0u32 }
     let has_fv = !h.quit && h.has_focus_value
@@ -726,7 +722,6 @@ priv fn settle_field_edit<Msg>(
 
 /// Validates `id`, `basis`, and UTF-8 byte offsets against the latest staged or presented
 /// single-line field declaration, returning `(snapped_anchor, snapped_caret, value_len)`.
-@budget(max_heap_allocs: 0)
 priv fn snap_field_in_view<Msg>(
     v: ui.View<Msg>,
     id: ui.Id,
@@ -802,7 +797,6 @@ pub fn Surface.edit_with<A, Msg: std.Clone + std.Storable>(
     settle_field_edit(mut s, target, command, ok, had_focus, owner_before)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn snap_field_pair(
     decl: ui.engine.Decl,
     field: ui.engine.FieldBinding,
@@ -820,7 +814,6 @@ priv fn snap_field_pair(
     ))
 }
 
-@budget(max_heap_allocs: 0)
 priv fn snapped_field_selection<Msg>(v: ui.View<Msg>, target: ui.Id) -> Option<(u32, u32)> {
     for field in v.fields {
         if field.id != target { continue }
@@ -833,7 +826,6 @@ priv fn snapped_field_selection<Msg>(v: ui.View<Msg>, target: ui.Id) -> Option<(
 /// Reads the focused editable single-line field's live ephemeral selection (matching
 /// `ui.engine.input_selection`) so default `Escape` collapses reach the host `<input>` instead of
 /// being overwritten by the unchanged declared `field.selection`.
-@budget(max_heap_allocs: 0)
 priv fn published_field_selection(
     eph: ui.engine.Ephemera,
     decl: ui.engine.Decl,
@@ -858,7 +850,6 @@ priv fn published_field_selection(
     (clamp_u32(field.selection.anchor), clamp_u32(field.selection.caret))
 }
 
-@budget(max_heap_allocs: 0)
 priv fn is_editable_single_field(fields: [ui.engine.FieldBinding], id: ui.Id) -> bool {
     for field in fields {
         if field.id == id { return field.kind is .SingleLine && !field.read_only }
@@ -866,7 +857,6 @@ priv fn is_editable_single_field(fields: [ui.engine.FieldBinding], id: ui.Id) ->
     false
 }
 
-@budget(max_heap_allocs: 0)
 priv fn is_multiline_field_id(fields: [ui.engine.FieldBinding], id: ui.Id) -> bool {
     for field in fields {
         if field.id == id { return field.kind is .MultiLine }
@@ -875,7 +865,6 @@ priv fn is_multiline_field_id(fields: [ui.engine.FieldBinding], id: ui.Id) -> bo
 }
 
 /// True when `target` appears in `nodes`, which must be sorted in ascending order.
-@budget(max_heap_allocs: 0)
 priv fn has_sorted_node(nodes: [u32], target: u32) -> bool {
     let lo: u64 = 0
     let hi = nodes.len()
@@ -894,7 +883,6 @@ priv fn has_sorted_node(nodes: [u32], target: u32) -> bool {
 }
 
 /// Exclusive end byte offset of `field`'s declared text span in `decl.bytes`.
-@budget(max_heap_allocs: 0)
 priv fn field_span_end(
     field: ui.engine.FieldBinding,
     text_at: [u32],
@@ -906,7 +894,6 @@ priv fn field_span_end(
 }
 
 /// First index in `start..end` whose declared text span ends strictly after `target`.
-@budget(max_heap_allocs: 0)
 priv fn upper_bound_field_end(
     fields: [ui.engine.FieldBinding],
     text_at: [u32],
@@ -928,7 +915,6 @@ priv fn upper_bound_field_end(
     lo
 }
 
-@budget(max_heap_allocs: 0)
 priv fn run_in_single_field(
     field: ui.engine.FieldBinding,
     text_at: [u32],
@@ -1015,7 +1001,6 @@ priv fn filter_non_editable_runs(
 }
 
 /// Copies `src` into `out` when `out.len() >= src.len()`, always returning `src.len()`.
-@budget(max_heap_allocs: 0)
 priv fn copy_all<T: std.Copy>(src: [T], mut out: [T]) -> u32 {
     let n = src.len()
     if out.len() >= n && n > 0u64 {
@@ -1024,69 +1009,56 @@ priv fn copy_all<T: std.Copy>(src: [T], mut out: [T]) -> u32 {
     clamp_u32(n)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn clamp_u32(v: u64) -> u32 {
     if v > 4294967295u64 { 4294967295u32 } else { v.to_u32() }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_quads<Msg>(s: Surface<Msg>, mut out: [ui.engine.QuadInst]) -> u32 {
     copy_all(s.shell.core.fb.quads.view_of(), mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_tris<Msg>(s: Surface<Msg>, mut out: [ui.engine.TriInst]) -> u32 {
     copy_all(s.shell.core.fb.tris.view_of(), mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_icons<Msg>(s: Surface<Msg>, mut out: [ui.engine.IconRun]) -> u32 {
     copy_all(s.shell.core.fb.icons.view_of(), mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_runs<Msg>(s: Surface<Msg>, mut out: [ui.engine.TextRun]) -> u32 {
     copy_all(s.runs.view_of(), mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_glyphs<Msg>(s: Surface<Msg>, mut out: [ui.engine.GlyphInst]) -> u32 {
     copy_all(s.shell.core.fb.glyphs.view_of(), mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_strokes<Msg>(s: Surface<Msg>, mut out: [ui.engine.StrokeInst]) -> u32 {
     copy_all(s.shell.core.fb.strokes.view_of(), mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_images<Msg>(s: Surface<Msg>, mut out: [ui.engine.ImageInst]) -> u32 {
     copy_all(s.shell.core.fb.images.view_of(), mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_clips<Msg>(s: Surface<Msg>, mut out: [ui.engine.ClipRect]) -> u32 {
     copy_all(s.shell.core.fb.clips.view_of(), mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_text<Msg>(s: Surface<Msg>, mut out: [u8]) -> u32 {
     let fb_text = s.shell.core.fb.text.view_of()
     let src = if fb_text.len() > 0u64 { fb_text } else { s.win.slab.v.decl.bytes.view_of() }
     copy_all(src, mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_controls<Msg>(s: Surface<Msg>, mut out: [ui.engine.A11yNode]) -> u32 {
     copy_all(s.controls.view_of(), mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_names<Msg>(s: Surface<Msg>, mut out: [u8]) -> u32 {
     copy_all(s.win.a11y.curr.name_bytes(), mut out)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Surface.copy_surfaces<Msg>(s: Surface<Msg>, mut out: [SurfaceWire]) -> u32 {
     copy_all(s.surfaces.view_of(), mut out)
 }

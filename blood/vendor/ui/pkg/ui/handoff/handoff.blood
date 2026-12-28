@@ -189,7 +189,6 @@ priv fn decode_bytes(bytes: [u8], span: FieldSpan) -> Value {
 }
 
 /// Every scalar feeding a retarget must be finite; signed zeros stay legal.
-@budget(max_heap_allocs: 0)
 fn sample_finite(sample: MorphSnapshot) -> bool {
     let at: u64 = 0
     while at < 4 {

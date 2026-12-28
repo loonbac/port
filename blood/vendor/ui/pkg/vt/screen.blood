@@ -14,6 +14,13 @@ pub enum Charset {
     DecSpecial,
 }
 
+/// Pending single-shift (`SS2` / `SS3`) charset override consumed by the next printable scalar.
+@derive(Copy, Eq, Hash, Show)
+pub enum SingleShift {
+    G2,
+    G3,
+}
+
 /// Cached outcome of binding `Screen.active_link` onto `(cached_link_page_id, cached_link_epoch)`.
 @derive(Copy, Eq, Hash, Show)
 pub enum LinkCache {
@@ -50,11 +57,15 @@ pub struct SavedCursor {
     pub row: u64,
     pub col: u64,
     pub style: Style,
+    pub protected: bool,
     pub origin: bool,
     pub pending_wrap: bool,
     pub g0: Charset,
     pub g1: Charset,
+    pub g2: Charset,
+    pub g3: Charset,
     pub active_charset: CharsetSlot,
+    pub single_shift: Option<SingleShift>,
 }
 
 priv fn default_tab_stops(cols: u64) -> Vec<u64> {
@@ -91,12 +102,14 @@ pub struct Screen {
     pub tabs: Vec<u64>,
     pub style: Style,
     pub semantic: SemanticKind,
+    /// `DECSCA` pen state: printed cells carry `CELL_PROTECTED_BIT`, which `DECSED`/`DECSEL` skip.
+    pub protected: bool,
     /// Cached `style_id` for `(cached_page_id, cached_page_epoch)` so repeated ASCII
     /// writes skip `StyleTable.try_intern`.
     pub cached_style_id: u16,
     pub cached_page_id: u32,
     pub cached_page_epoch: u64,
-    /// Cached ASCII cell base word (`style_id << 32 | semantic << 30 | hyperlink_bit`).
+    /// Cached ASCII cell base word (`style_id << 32 | pen_bits | hyperlink_bit`).
     pub cached_ascii_base: u64,
     /// Cached BCE fill word for `style`.
     pub cached_erase_raw: u64,
@@ -106,7 +119,10 @@ pub struct Screen {
     pub cached_link_epoch: u64,
     pub g0: Charset,
     pub g1: Charset,
+    pub g2: Charset,
+    pub g3: Charset,
     pub active_charset: CharsetSlot,
+    pub single_shift: Option<SingleShift>,
     pub last_cp: u32,
     /// Cached location of the current cursor row (cleared on row move/scroll).
     pub cached_row: Option<RowLoc>,
@@ -152,6 +168,7 @@ pub fn Screen.new(rows: u64, cols: u64, max_bytes: u64, has_scrollback: bool, in
         tabs: default_tab_stops(c),
         style: Style.default(),
         semantic: .None,
+        protected: false,
         cached_style_id: 0u16,
         cached_page_id: 0u32,
         cached_page_epoch: 0u64,
@@ -163,7 +180,10 @@ pub fn Screen.new(rows: u64, cols: u64, max_bytes: u64, has_scrollback: bool, in
         cached_link_epoch: 0u64,
         g0: .Ascii,
         g1: .Ascii,
+        g2: .Ascii,
+        g3: .Ascii,
         active_charset: .G0,
+        single_shift: .None,
         last_cp: 0u32,
         cached_row: .None,
         kitty: KittyStack.new(),
@@ -253,21 +273,38 @@ pub fn Screen.invalidate_style_cache(mut s: Screen) {
     s.cached_erase_raw = s.style.erase_cell_raw()
     if s.style.is_default() {
         s.cached_style_id = 0u16
-        s.cached_ascii_base = ascii_cell_base_semantic(0u16, s.has_active_link(), s.semantic)
+        s.cached_ascii_base = ascii_cell_base_pen(0u16, s.has_active_link(), screen_pen_bits(s))
     }
 }
 
 @inline(always)
 pub fn Screen.active_is_dec_graphics(s: Screen) -> bool {
-    match s.active_charset {
-        .G0 => s.g0 is .DecSpecial,
-        .G1 => s.g1 is .DecSpecial,
+    match s.single_shift {
+        .Some(.G2) => s.g2 is .DecSpecial,
+        .Some(.G3) => s.g3 is .DecSpecial,
+        .None => match s.active_charset {
+            .G0 => s.g0 is .DecSpecial,
+            .G1 => s.g1 is .DecSpecial,
+        },
     }
+}
+
+/// Reports whether a one-shot `SS2` or `SS3` charset override is pending.
+@inline(always)
+pub fn Screen.has_single_shift(s: Screen) -> bool {
+    s.single_shift is .Some
 }
 
 @inline(always)
 pub fn Screen.has_active_link(s: Screen) -> bool {
     s.active_link is .Some(_)
+}
+
+/// `CELL_PEN_MASK` bits for cells printed with the current pen.
+@inline(always)
+priv fn screen_pen_bits(s: Screen) -> u64 {
+    let prot: u64 = if s.protected { CELL_PROTECTED_BIT } else { 0u64 }
+    (s.semantic.to_bits() << CELL_SEMANTIC_SHIFT) | prot
 }
 
 @inline(always)
@@ -320,7 +357,7 @@ priv fn Screen.resolve_style_intern(mut s: Screen, page_id: u32) -> u16 {
     s.cached_style_id = sid
     s.cached_page_id = page_id
     s.cached_page_epoch = ep
-    s.cached_ascii_base = ascii_cell_base_semantic(sid, s.has_active_link(), s.semantic)
+    s.cached_ascii_base = ascii_cell_base_pen(sid, s.has_active_link(), screen_pen_bits(s))
     sid
 }
 
@@ -331,7 +368,7 @@ pub fn Screen.resolve_style_for_page(mut s: Screen, page_id: u32) -> u16 {
     if s.cached_page_epoch == ep && s.cached_page_id == page_id { return s.cached_style_id }
     if s.style.is_default() {
         s.cached_style_id = 0u16; s.cached_page_id = page_id; s.cached_page_epoch = ep
-        s.cached_ascii_base = ascii_cell_base_semantic(0u16, s.has_active_link(), s.semantic)
+        s.cached_ascii_base = ascii_cell_base_pen(0u16, s.has_active_link(), screen_pen_bits(s))
         return 0u16
     }
     if s.sc_page_epoch == ep && s.sc_page_id == page_id {
@@ -341,7 +378,7 @@ pub fn Screen.resolve_style_for_page(mut s: Screen, page_id: u32) -> u16 {
             s.cached_style_id = sid
             s.cached_page_id = page_id
             s.cached_page_epoch = ep
-            s.cached_ascii_base = ascii_cell_base_semantic(sid, s.has_active_link(), s.semantic)
+            s.cached_ascii_base = ascii_cell_base_pen(sid, s.has_active_link(), screen_pen_bits(s))
             return sid
         }
     }
@@ -461,7 +498,7 @@ pub fn Screen.mark_all_dirty(mut s: Screen) {
     let full_words: u64 = s.rows >> 6u64
     let i: u64 = 0u64
     while i < full_words {
-        s.dirty[i] = 0xFFFF_FFFF_FFFF_FFFFu64
+        s.dirty[i] = std.u64.MAX
         i += 1u64
     }
     let rem: u64 = s.rows & 63u64

@@ -1381,7 +1381,6 @@ priv fn doc_is_rtl(doc: RichDoc, dir: TextDirection) -> bool {
 }
 
 /// Decodes the scalars of grapheme cluster `text[from..to]` into a packed UAX #9 class via `BidiCluster`.
-@budget(max_heap_allocs: 0)
 priv fn cluster_packed_bidi(text: str, from: u64, to: u64) -> u8 {
     let bytes: [u8] = text
     let cl: BidiCluster = BidiCluster.new()

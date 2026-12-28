@@ -536,6 +536,7 @@ priv fn is_ctx_handle(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
     let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, ty) else { return false }
     if args.len() != 0 { return false }
     let info = std.meta.def_info(s, def)
+    if info.path != "std.ffi.Ctx" { return false }
     let layout = std.meta.layout(s, def)
     if !(layout.repr is std.meta.Repr.Transparent) { return false }
     let std.meta.DefShape.Struct { linear: false, fields, .. } = info.shape else { return false }

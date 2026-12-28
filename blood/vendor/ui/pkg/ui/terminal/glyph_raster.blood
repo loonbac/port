@@ -103,11 +103,6 @@ priv struct GrDirtyRange {
 }
 
 @inline(always)
-priv fn gr_pos_finite(v: f32) -> bool {
-    std.f32.is_finite(v) && v > 0.0
-}
-
-@inline(always)
 priv fn gr_clamp01(v: f32) -> f32 {
     if !std.f32.is_finite(v) || v <= 0.0 {
         0.0
@@ -137,7 +132,10 @@ priv fn gr_dim_px(pt: f32, scale: f32) -> u32 {
 /// Compute clamped device-pixel dimensions `(w, h)` in `1..=GLYPH_RASTER_MAX_DIM_PX` for a glyph box.
 /// Returns `(0, 0)` when `box_w_pt`, `box_h_pt`, or `scale_factor` is non-positive or non-finite.
 pub fn glyph_raster_dims(box_w_pt: f32, box_h_pt: f32, scale_factor: f32) -> (u32, u32) {
-    if !gr_pos_finite(box_w_pt) || !gr_pos_finite(box_h_pt) || !gr_pos_finite(scale_factor) {
+    if !is_positive_finite(box_w_pt)
+        || !is_positive_finite(box_h_pt)
+        || !is_positive_finite(scale_factor)
+    {
         return (0u32, 0u32)
     }
     (gr_dim_px(box_w_pt, scale_factor), gr_dim_px(box_h_pt, scale_factor))
@@ -273,7 +271,7 @@ priv fn gr_build_transform(
     let lh: f32 = if entry.line_height > 0u32 { entry.line_height.to_f32() } else { upm }
     let bb: GrBounds = gr_compute_bbox(entry.outline)
     let sc: GrScale = gr_compute_scale(entry.size, inner_w, inner_h, upm, adv, lh, bb)
-    if !gr_pos_finite(sc.sx) || !gr_pos_finite(sc.sy) || !std.f32.is_finite(sc.rw) {
+    if !is_positive_finite(sc.sx) || !is_positive_finite(sc.sy) || !std.f32.is_finite(sc.rw) {
         return .None
     }
     let ox: f32 = match entry.align_x {
@@ -706,7 +704,7 @@ pub fn rasterized_glyph_spans(
     if max_spans == 0u64 || rg.width == 0u32 || rg.height == 0u32 {
         return Vec.new<GlyphAlphaSpan>()
     }
-    if !gr_pos_finite(box_w_pt) || !gr_pos_finite(box_h_pt) {
+    if !is_positive_finite(box_w_pt) || !is_positive_finite(box_h_pt) {
         return Vec.new<GlyphAlphaSpan>()
     }
     let w_u64: u64 = rg.width.to_u64()
@@ -717,7 +715,7 @@ pub fn rasterized_glyph_spans(
     }
     let cell_px_w: f32 = box_w_pt / rg.width.to_f32()
     let cell_px_h: f32 = box_h_pt / rg.height.to_f32()
-    if !gr_pos_finite(cell_px_w) || !gr_pos_finite(cell_px_h) {
+    if !is_positive_finite(cell_px_w) || !is_positive_finite(cell_px_h) {
         return Vec.new<GlyphAlphaSpan>()
     }
     let cap: u64 = std.num.min<u64>(max_spans, gr_INIT_SPANS_CAP)

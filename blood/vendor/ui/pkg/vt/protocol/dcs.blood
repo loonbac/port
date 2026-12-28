@@ -13,9 +13,6 @@ pub const DCS_MAX_BYTES: u64 = 1024u64 * 1024u64
 priv const DC_MAX_CAP_NAME_BYTES: u64 = 7u64
 priv const DC_XTGETTCAP_MAX_REPLIES: u64 = 1024u64
 priv const DC_XTGETTCAP_MAX_REPLY_BYTES: u64 = 65_536u64
-priv const DC_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
-priv const DC_U64_MAX_DIV10: u64 = 1_844_674_407_370_955_161u64
-priv const DC_U64_MAX_MOD10: u64 = 5u64
 
 /// Classified DCS command kind returned by `dcs_classify`.
 @derive(Copy, Eq, Hash, Show)
@@ -417,9 +414,7 @@ priv fn dc_push_hex_upper(mut out: std.bytes.Bytes, s: str) {
     out.reserve(n * 2u64)
     let i: u64 = 0u64
     while i < n {
-        let b: u8 = src[i]
-        out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
-        out.push_byte(std.enc.hex_digit_upper((b & 0x0Fu8).to_u64()))
+        out.push_hex(src[i].to_u64(), 2, .Upper)
         i += 1u64
     }
 }
@@ -496,64 +491,6 @@ pub struct DcsStateSnapshot {
     pub modify_other_keys: ModifyOtherKeys,
 }
 
-@derive(Copy, Eq)
-priv enum DcColorSlot {
-    Fg,
-    Bg,
-}
-
-@inline(always)
-priv fn dc_inc_sat_u64(v: u64) -> u64 {
-    if v < DC_U64_MAX { v + 1u64 } else { DC_U64_MAX }
-}
-
-priv fn dc_push_sgr_color(mut out: std.bytes.Bytes, color: Color, slot: DcColorSlot) {
-    match color {
-        .Default => {},
-        .Indexed(idx) => {
-            let iv: u64 = idx.to_u64()
-            match slot {
-                .Fg => {
-                    if iv >= 16u64 {
-                        out.push_str(";38:5:")
-                        out.push_u64(iv)
-                    } else if iv >= 8u64 {
-                        out.push_byte(';')
-                        out.push_u64(90u64 + (iv - 8u64))
-                    } else {
-                        out.push_byte(';')
-                        out.push_u64(30u64 + iv)
-                    }
-                },
-                .Bg => {
-                    if iv >= 16u64 {
-                        out.push_str(";48:5:")
-                        out.push_u64(iv)
-                    } else if iv >= 8u64 {
-                        out.push_byte(';')
-                        out.push_u64(100u64 + (iv - 8u64))
-                    } else {
-                        out.push_byte(';')
-                        out.push_u64(40u64 + iv)
-                    }
-                },
-            }
-        },
-        .Rgb { r, g, b } => {
-            let prefix: str = match slot {
-                .Fg => ";38:2::",
-                .Bg => ";48:2::",
-            }
-            out.push_str(prefix)
-            out.push_u64(r.to_u64())
-            out.push_byte(':')
-            out.push_u64(g.to_u64())
-            out.push_byte(':')
-            out.push_u64(b.to_u64())
-        },
-    }
-}
-
 priv fn dc_push_sgr_style(mut out: std.bytes.Bytes, style: Style) {
     out.push_byte('0')
     if style.has_attr(ATTR_BOLD) { out.push_str(";1") }
@@ -572,8 +509,14 @@ priv fn dc_push_sgr_style(mut out: std.bytes.Bytes, style: Style) {
     if style.has_attr(ATTR_REVERSE) { out.push_str(";7") }
     if style.has_attr(ATTR_HIDDEN) { out.push_str(";8") }
     if style.has_attr(ATTR_STRIKE) { out.push_str(";9") }
-    dc_push_sgr_color(mut out, style.fg(), .Fg)
-    dc_push_sgr_color(mut out, style.bg(), .Bg)
+    let fg = style.fg()
+    if !(fg is .Default) {
+        let _ = push_sgr_color(mut out, true, fg, .Fg, .Colon)
+    }
+    let bg = style.bg()
+    if !(bg is .Default) {
+        let _ = push_sgr_color(mut out, true, bg, .Bg, .Colon)
+    }
 }
 
 /// Encode the `DECRPSS` response for a `DECRQSS` payload (`m`, `r`, `s`, ` q`,
@@ -596,17 +539,17 @@ pub fn dcs_handle_decrqss(body: [u8], st: DcsStateSnapshot) -> std.bytes.Bytes {
         }
         if b0 == 'r' {
             out.push_bytes(b"\x1bP1$r")
-            out.push_u64(dc_inc_sat_u64(st.scroll_top))
+            out.push_u64(st.scroll_top.saturating_add(1))
             out.push_byte(';')
-            out.push_u64(dc_inc_sat_u64(st.scroll_bottom))
+            out.push_u64(st.scroll_bottom.saturating_add(1))
             out.push_str("r\x1b\\")
             return out
         }
         if b0 == 's' && st.left_right_margin {
             out.push_bytes(b"\x1bP1$r")
-            out.push_u64(dc_inc_sat_u64(st.scroll_left))
+            out.push_u64(st.scroll_left.saturating_add(1))
             out.push_byte(';')
-            out.push_u64(dc_inc_sat_u64(st.scroll_right))
+            out.push_u64(st.scroll_right.saturating_add(1))
             out.push_str("s\x1b\\")
             return out
         }
@@ -927,12 +870,11 @@ priv struct DcIdSplit {
 }
 
 priv fn dc_rfind_byte(src: [u8], from: u64, to: u64, needle: u8) -> u64 {
-    let i: u64 = to
-    while i > from {
-        i -= 1u64
-        if src[i] == needle { return i }
+    if from >= to { return to }
+    match std.bytes.rfind_byte(src[from..to], needle) {
+        .Some(at) => from + at,
+        .None => to,
     }
-    to
 }
 
 priv fn dc_is_ascii_digits(src: [u8]) -> bool {
@@ -956,7 +898,7 @@ priv fn dc_parse_u64(src: [u8]) -> Option<u64> {
         let b: u8 = src[i]
         if b < '0' || b > '9' { return .None }
         let d: u64 = (b - '0').to_u64()
-        if acc > DC_U64_MAX_DIV10 || (acc == DC_U64_MAX_DIV10 && d > DC_U64_MAX_MOD10) {
+        if acc > (std.u64.MAX - d) / 10 {
             return .None
         }
         acc = acc * 10u64 + d

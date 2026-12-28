@@ -654,36 +654,12 @@ static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
 }
 
 // One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
-UI_LINUX_INTERNAL void key_up_sym(LinuxShell *s, xkb_keysym_t sym) {
-    if (sym == XKB_KEY_Shift_L) s->shift_l_seen = false;
-    if (sym == XKB_KEY_Shift_R) s->shift_r_seen = false;
-}
-
 UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
     if (!s->xkb_st) return;
     uint32_t mods = xkb_mods(s->xkb_st);
     uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
     uint64_t ts = mono_ns();
     if (compose_key(s, sym, mods, is_repeat, ts)) return;
-    // PORT patch: both-shifts chord -> synthetic EV_KEY (a=0xF8FE) the
-    // application can bind (plugin menu). Any intervening non-shift key
-    // press breaks the chord; repeats never re-fire it.
-    {
-        bool is_sl = sym == XKB_KEY_Shift_L;
-        bool is_sr = sym == XKB_KEY_Shift_R;
-        if (is_sl) s->shift_l_seen = true;
-        if (is_sr) s->shift_r_seen = true;
-        if (s->shift_l_seen && s->shift_r_seen && !is_repeat) {
-            s->shift_l_seen = false;
-            s->shift_r_seen = false;
-            push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = 0xF8FE, .t_ns = ts });
-            return;
-        }
-        if (!is_sl && !is_sr) {
-            s->shift_l_seen = false;
-            s->shift_r_seen = false;
-        }
-    }
     int32_t named = named_key_code(sym);
     // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
     // and nowhere else.
@@ -823,6 +799,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     s->no_key = (kind & UI_WINDOW_NO_KEY) != 0 || s->is_overlay;
     s->ignores_mouse = (kind & UI_WINDOW_IGNORES_MOUSE) != 0;
     s->activating = (kind & UI_WINDOW_ACTIVATING) != 0 && !s->no_key;
+    s->theme_light = (kind & UI_WINDOW_LIGHT) != 0uLL;
     if ((kind & UI_WINDOW_HEADLESS_DAEMON) != 0) {
         s->headless_daemon = true;
         s->custom_headless = true;
@@ -882,12 +859,10 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         destroy_shell(s, false);
         return 0uLL;
     }
-    // PORT patch: enable premultiplied alpha for standard Wayland
-    // windows too, so an opacity < 1 root lets the desktop show
-    // through (opaque content is unchanged: alpha stays 1).
-    if (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap) {
+    if (s->is_panel && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
         ui_gpu_enable_transparency(s->gpu);
     }
+    ui_gpu_set_theme(s->gpu, s->theme_light);
     uint64_t handle = ui_host_table_alloc(&g_shells, s);
     if (handle == 0uLL) {
         destroy_shell(s, false);
@@ -1950,6 +1925,10 @@ uint64_t blood_ui_adopt(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0uLL;
     if (linux_live_is_active(host, s)) return 0uLL;
+    if (s->kind == UI_SURFACE_XCB) {
+        if (!s->xcb || !s->xwin) return 0uLL;
+        if (xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
+    }
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     UiLinuxA11y *old_a11y = NULL;
     pthread_mutex_lock(&g_linux_a11y_mu);
@@ -2028,9 +2007,12 @@ uint64_t blood_ui_adopt(uint64_t host) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
 #endif
+    bool cursor_ok = true;
+    if (s->kind == UI_SURFACE_XCB) cursor_ok = x11_set_cursor(s, UI_CURSOR_DEFAULT) != 0uLL;
+    if (!cursor_ok) shell_die(s);
     reset_fd_watches(host);
     signal_wake(s);
-    return host;
+    return cursor_ok ? host : 0uLL;
 }
 uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) { return blood_linux_set_visible(host, visible); }
 
@@ -2055,6 +2037,7 @@ uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || light > 1uLL) return 0u;
     s->theme_light = light != 0uLL;
+    if (s->gpu) ui_gpu_set_theme(s->gpu, s->theme_light);
     return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
 }
 
@@ -2111,6 +2094,7 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_cursor(s, kind);
+    if (s->kind == UI_SURFACE_XCB) return x11_set_cursor(s, kind);
     return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
 }
 

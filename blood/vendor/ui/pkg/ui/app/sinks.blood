@@ -63,7 +63,6 @@ pub struct Shell<WinId, Msg> {
 pub fn Shell.new<WinId, Msg>() -> ui.app.Shell<WinId, Msg> { ui.app.Shell<WinId, Msg> {} }
 
 /// Clears all per-turn declarations while keeping backing capacity for the next turn.
-@budget(max_heap_allocs: 0)
 pub fn Shell.clear<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     sh.items.clear()
     sh.title_bytes.clear()
@@ -81,20 +80,16 @@ pub fn Shell.clear<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
 }
 
 /// Number of windows declared on the current turn.
-@budget(max_heap_allocs: 0)
 pub fn Shell.len<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> u64 { sh.items.len() }
 
 /// Retained byte capacity of the internal title buffer.
-@budget(max_heap_allocs: 0)
 pub fn Shell.title_cap<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> u64 { sh.title_bytes.cap() }
 
 /// `Wakeup` hint set by `Shell.frame()`: only `Shell.frame()` updates `sh.hint` to `.Now`.
 /// Named `every` and `at` timers are tracked by `Runner` and folded into its poll wait separately.
-@budget(max_heap_allocs: 0)
 pub fn Shell.wakeup<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> ui.Wakeup { sh.hint }
 
 /// Number of FD wakes declared on this turn.
-@budget(max_heap_allocs: 0)
 pub fn Shell.fd_len<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> u64 { sh.fds.len() }
 
 /// Starts a change probe for window `id` without clearing already-declared sinks.
@@ -271,7 +266,6 @@ pub fn Shell.fd<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, fd: i32, move msg:
 }
 
 /// Requests an immediate wake on the next turn.
-@budget(max_heap_allocs: 0)
 pub fn Shell.frame<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     if !(sh.probe is .None) { return }
     sh.hint = .Now

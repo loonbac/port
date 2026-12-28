@@ -7,15 +7,29 @@ pub const EV_SUBMIT: u32 = 261u32
 pub const EV_EDITOR_HEIGHT: u32 = 262u32
 
 @derive(Copy, Eq)
-pub enum Keyboard { Text, Message, Password, Link, Number }
+pub enum Keyboard { Text, Message, Password, Link, Number, Plain }
 @derive(Copy, Eq)
-pub enum ReturnKey { Done, Next, Send, Newline }
+pub enum ReturnKey { Done, Next, Send, Newline, Search, Go }
+
+pub const EDITOR_SPAN_MEDIUM: u32 = 1u32
+
+/// Inline style over `Editor.value` in UTF-8 byte offsets `[start, end)`.
+/// Bit 0 of `flags` (`EDITOR_SPAN_MEDIUM`) selects medium weight (500).
+@derive(Copy, Eq)
+pub struct EditorSpan {
+    pub start: u32 = 0u32
+    pub end: u32 = 0u32
+    pub rgb: u32 = 0u32
+    pub flags: u32 = 0u32
+}
 
 /// The app owns this value. A revision changes only on an app write. This lets
 /// several edits arrive before the next frame while rejecting stale IME writes.
 pub struct Editor {
     pub value: str = ""
     pub selection: ui.FieldSelection = ui.FieldSelection {}
+    pub placeholder: str = ""
+    pub hint_rgb: u32 = 0x888888u32
     pub keyboard: Keyboard = .Text
     pub action: ReturnKey = .Done
     pub height: f32 = 44.0
@@ -24,6 +38,13 @@ pub struct Editor {
     pub size: f32 = 16.0
     pub face: u8 = 0u8
     pub rgb: u32 = 0xFFFFFFu32
+    pub caret_rgb: Option<u32> = .None
+    pub spans: Vec<EditorSpan> = []
+    /// Shift the native overlay with keyboard inset progress on the same vsync.
+    pub dock_to_ime: bool = false
+    /// Keep the native overlay focused and the IME open while hidden, passing
+    /// touches through and suppressing live edit and submit events.
+    pub hold_ime: bool = false
     pub revision: u64 = 0u64
 }
 
@@ -39,23 +60,39 @@ pub fn Editor.set(mut e: Editor, move value: str, anchor: u64, caret: u64) {
     e.revision += 1u64
 }
 
+/// A conflict carries the keyboard's complete snapshot, never a patch.
+pub enum EditResult {
+    Ignored
+    Applied
+    Conflict { revision: u64, value: str, selection: ui.FieldSelection }
+}
+
 /// Call before routing common events. A true result needs a fresh frame.
 pub fn Editor.receive(mut e: Editor, id: ui.Id, ev: ui.engine.HostEvent, data: [u8]) -> bool {
-    if ev.kind != EV_EDIT && ev.kind != EV_EDITOR_HEIGHT { return false }
-    if data.len() < 16u64 || std.bytes.load_u64_le(data, 0u64) != id.bits
-        || std.bytes.load_u64_le(data, 8u64) != e.revision { return false }
+    e.receive_checked(id, ev, data) is .Applied
+}
+
+/// Report stale edits without applying them. Only the owning app can resolve them.
+pub fn Editor.receive_checked(mut e: Editor, id: ui.Id, ev: ui.engine.HostEvent, data: [u8]) -> EditResult {
+    if ev.kind != EV_EDIT && ev.kind != EV_EDITOR_HEIGHT { return .Ignored }
+    if data.len() < 16u64 || std.bytes.load_u64_le(data, 0u64) != id.bits { return .Ignored }
+    let revision = std.bytes.load_u64_le(data, 8u64)
     if ev.kind == EV_EDITOR_HEIGHT {
-        if !(e.keyboard is .Message) { return false }
+        if revision != e.revision || !(e.keyboard is .Message) { return .Ignored }
         let h = std.num.min<f32>(e.max_height, std.num.max<f32>(44.0, ev.a.to_f32() / 16.0))
-        if e.height == h { return false }
+        if e.height == h { return .Ignored }
         e.height = h
-        return true
+        return .Applied
     }
-    if ev.a < 0 || ev.b < 0 { return false }
-    let text = try { std.text.from_utf8_slice(data[16u64..data.len()])? } catch { std.Malformed => return false }
-    e.selection = ui.FieldSelection { anchor: boundary(text, ev.a.to_u64()), caret: boundary(text, ev.b.to_u64()) }
+    if ev.a < 0 || ev.b < 0 { return .Ignored }
+    let text = try { std.text.from_utf8_slice(data[16u64..data.len()])? } catch { std.Malformed => return .Ignored }
+    let selection = ui.FieldSelection { anchor: boundary(text, ev.a.to_u64()), caret: boundary(text, ev.b.to_u64()) }
+    if revision != e.revision {
+        return .Conflict { revision, value: move text, selection }
+    }
+    e.selection = selection
     e.value = move text
-    true
+    .Applied
 }
 
 /// Use this text in the Blood declaration, including when the editor is inactive.
@@ -79,7 +116,8 @@ pub fn Editor.declare<Msg>(e: Editor, mut v: ui.View<Msg>, key: str, label: str,
     // Android reports the measured message height with 4 dp above and below.
     let pad = if style.pad.specified { style.pad } else { ui.Insets.xy(ui.engine.BUTTON_PAD_X, ui.engine.BUTTON_PAD_Y) }
     let spec = e.spec(mut v, ui.Style { pad, ..style })
-    v.platform_field(key, label, e.display(), e.selection, e.revision, e.keyboard is .Message, spec)
+    let hint = if e.placeholder.len == 0u64 { label } else { e.placeholder }
+    v.platform_field_with_hint(key, label, hint, e.display(), e.selection, e.revision, e.keyboard is .Message, spec)
 }
 
 priv fn presented_field<Msg>(s: Surface<Msg>, id: ui.Id) -> Option<ui.engine.FieldBinding> {
@@ -119,18 +157,26 @@ pub fn Surface.overlay<Msg>(mut s: Surface<Msg>, id: ui.Id) -> bool {
 /// JNI asks for size first, then supplies a buffer of that size. Coordinates
 /// are dp and selections are UTF-8 offsets in both directions on this wire.
 pub fn Editor.write<Msg>(e: Editor, s: Surface<Msg>, id: ui.Id, mut out: [u8]) -> u64 {
-    if s.inner.window.focused() != id { return 0u64 }
-    let .Some(f) = presented_field(s, id) else { return 0u64 }
-    if f.read_only { return 0u64 }
-    let n = f.node.to_u64()
-    let shown = s.inner.window.slab.shown
-    let r = if f.kind is .MultiLine {
-        ui.engine.editor_text_rect(shown.presented[n], shown.style[n].pad)
-    } else {
-        ui.engine.button_text_rect(shown.presented[n], shown.style[n].pad)
+    if id.is_none() { return 0u64 }
+    let r = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let clip = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if s.inner.window.focused() == id && presented_field(s, id) is .Some(f) {
+        if f.read_only { return 0u64 }
+        let n = f.node.to_u64()
+        let shown = s.inner.window.slab.shown
+        r = if f.kind is .MultiLine {
+            ui.engine.editor_text_rect(shown.presented[n], shown.style[n].pad)
+        } else {
+            ui.engine.button_text_rect(shown.presented[n], shown.style[n].pad)
+        }
+        if !e.hold_ime {
+            clip = ui.engine.clip_to(shown.clip[n], r)
+        }
+    } else if !e.hold_ime {
+        return 0u64
     }
-    let clip = ui.engine.clip_to(shown.clip[n], r)
-    let size = 80u64 + e.value.len
+    let span_count = e.spans.len()
+    let size = 96u64 + e.placeholder.len + e.value.len + span_count * 16u64
     if out.len() < size { return size }
     std.bytes.store_u64_le_slice(mut out, 0u64, id.bits)
     std.bytes.store_u64_le_slice(mut out, 8u64, e.revision)
@@ -142,10 +188,29 @@ pub fn Editor.write<Msg>(e: Editor, s: Surface<Msg>, id: ui.Id, mut out: [u8]) -
     }
     std.bytes.store_u32_le_slice(mut out, 64u64, e.rgb)
     std.bytes.store_u32_le_slice(mut out, 68u64, e.face.to_u32())
-    let kind: u32 = match e.keyboard { .Text => 0, .Message => 1, .Password => 2, .Link => 3, .Number => 4 }
-    let action: u32 = match e.action { .Done => 0, .Next => 1, .Send => 2, .Newline => 3 }
+    let kind: u32 = match e.keyboard { .Text => 0, .Message => 1, .Password => 2, .Link => 3, .Number => 4, .Plain => 5 }
+    let action: u32 = match e.action { .Done => 0, .Next => 1, .Send => 2, .Newline => 3, .Search => 4, .Go => 5 }
     std.bytes.store_u32_le_slice(mut out, 72u64, kind)
-    std.bytes.store_u32_le_slice(mut out, 76u64, action)
-    for i in 0u64..e.value.len { out[80u64 + i] = e.value.byte(i) }
+    let action_word: u32 = action
+    if e.dock_to_ime { action_word = action_word | 0x80000000u32 }
+    if e.hold_ime { action_word = action_word | 0x40000000u32 }
+    std.bytes.store_u32_le_slice(mut out, 76u64, action_word)
+    std.bytes.store_u32_le_slice(mut out, 80u64, e.hint_rgb)
+    std.bytes.store_u32_le_slice(mut out, 84u64, e.placeholder.len.to_u32())
+    let caret: u32 = match e.caret_rgb { .Some(c) => c | 0xFF000000u32, .None => 0u32 }
+    std.bytes.store_u32_le_slice(mut out, 88u64, caret)
+    std.bytes.store_u32_le_slice(mut out, 92u64, span_count.to_u32())
+    for i in 0u64..e.placeholder.len { out[96u64 + i] = e.placeholder.byte(i) }
+    let val_at = 96u64 + e.placeholder.len
+    for i in 0u64..e.value.len { out[val_at + i] = e.value.byte(i) }
+    let span_at = val_at + e.value.len
+    for i in 0u64..span_count {
+        let sp = e.spans[i]
+        let at = span_at + i * 16u64
+        std.bytes.store_u32_le_slice(mut out, at, sp.start)
+        std.bytes.store_u32_le_slice(mut out, at + 4u64, sp.end)
+        std.bytes.store_u32_le_slice(mut out, at + 8u64, sp.rgb)
+        std.bytes.store_u32_le_slice(mut out, at + 12u64, sp.flags)
+    }
     size
 }

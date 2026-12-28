@@ -216,6 +216,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 
 ## Animation
 
+Set `scale` on a style to scale the whole group after layout. The anchor is a fraction of the group's bounds: `anchor_x: 0.0, anchor_y: 0.0` fixes the top left and both default to 0.5 (center). A scale of 1 keeps the natural size. Picking and accessibility follow the presented bounds. For example, `ui.Style { scale: if down { 0.97 } else { 1.0 }, animate: true }` springs a button and its contents together. Use `.Scale` for an explicit track.
+
 Set `animate: true` or `transition: .Curve(spring)` with a `ui.motion.Spring` on a style to animate its changes. `fade_enter` and `fade_exit` fade nodes in and out. `v.spring_size()` animates changes to a fixed width or height. Call it right after a leaf such as `v.rect`, first inside a container, or immediately after a container closes. `v.spring(name, target, token)` returns a number that springs toward `target`, for use in `draw`.
 
 ## Test without a window
@@ -250,8 +252,13 @@ test "clicking Add counts up" {
 - `v.on_click` does nothing on a scroll container or a text field.
 - Reading `v.width()` or `v.height()`, or using `v.list`, rebuilds the whole frame on every resize. `v.vp()` reads the size without that.
 - The heights passed to `ui.VList.from` and the offset passed to `scroll_to` use 1/64-point units. Convert with `ui.engine.units(pt)`. `push`, `prepend` and `resize` take points.
-- `v.canvas` draws at most 256 strokes and 128 triangles; extras are counted in `Rec.dropped` and reported by `ui.lint_layout`. Use `v.tris` for larger triangle meshes.
-- A `v.key` shortcut takes its key before a focused text field's own editing and before Tab and Enter handling.
+- `v.canvas` draws at most 256 strokes and 128 triangles; extras are counted in `Ctx.dropped()`
+  (and `Rec.dropped`) and reported by `ui.lint_layout`. Use `v.tris` for larger triangle meshes.
+- Key order is `v.on_key`, then `v.on_input` (unless it returns `.Pass`; `Hotkey` skips it), then a
+  focused editable single-line `v.field` or `v.text_field`'s own typing, caret (including Up and
+  Down on macOS), delete, select-all, paste, undo, redo, and selected-text copy and cut keys, then
+  `v.key`, then Tab, Enter, Escape, and other defaults. Empty-selection copy and cut fall through
+  to `v.key`, as do keys on `v.platform_field`; attach `v.on_key` to a field to override it.
 - `v.key` matches modifiers exactly. On Linux and Windows, Ctrl maps to `cmd` and Super or the Windows key maps to `ctrl`.
 - On the desktop, only the left mouse button reaches your app. Right and middle clicks are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
@@ -262,3 +269,9 @@ test "clicking Add counts up" {
 
 - [Native UI guide](../../docs/guide/ui.md): the short reference, also printed by `blood guide ui`.
 - [`ui.tokens`](tokens/README.md): shared themes, keys and text measurement.
+
+### Paragraph spacing
+
+Set `ui.Font.line_height` to the baseline interval in points. With `trim_line_height: true` (the default), one line has its natural height and each additional line adds one interval. Set it to false for a full line box on every line. Zero keeps host metrics.
+
+On Android, `letter_spacing` is additional space in points. Paint shapes each run with that spacing, including emoji and joining scripts. Pass the same font to measurement and drawing. The host key uses the low byte for the face and the next eleven bits for tracking (steps of 1/4096 em up to 1/16 em and 3/4096 em above it, sign in bit 18) and `tabular_digits` (bit 17). Set `tabular_digits: true` for aligned numbers. Android requests OpenType `tnum` without changing the typeface.

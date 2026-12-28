@@ -190,6 +190,7 @@ pub fn slider<Msg: std.Clone>(
             })
             v.button_box("action", label, .Fill, .Fill, action_st, inc_msg.clone())
             v.describe_u64(0u8, pct)
+            let rtl = v.rtl()
             v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
                 if ev.kind is .Cancel { return .None }
                 let span = ev.rect.w - SLIDER_THUMB_SIZE
@@ -198,12 +199,12 @@ pub fn slider<Msg: std.Clone>(
                 } else {
                     0.0
                 }
-                let next = slider_from_ratio(r, spec)
+                let next = slider_from_ratio(if rtl { 1.0 - r } else { r }, spec)
                 if next == value { .None } else { .Some(on_change(next)) }
             })
-            v.on_key(.Left, ui.Mods {}, dec_msg.clone())
+            v.on_key(if rtl { .Right } else { .Left }, ui.Mods {}, dec_msg.clone())
             v.on_key(.Down, ui.Mods {}, move dec_msg)
-            v.on_key(.Right, ui.Mods {}, inc_msg.clone())
+            v.on_key(if rtl { .Left } else { .Right }, ui.Mods {}, inc_msg.clone())
             v.on_key(.Up, ui.Mods {}, move inc_msg)
             v.on_key(.PageDown, ui.Mods {}, move page_dec)
             v.on_key(.PageUp, ui.Mods {}, move page_inc)

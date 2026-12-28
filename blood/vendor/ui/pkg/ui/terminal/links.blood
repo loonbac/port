@@ -16,6 +16,319 @@ pub struct DetectedLink {
     target: LinkTarget,
 }
 
+/// Returns the byte offset of the first `:` when `uri` begins with a valid RFC 3986 scheme
+/// (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+priv fn uri_scheme_end(uri: str) -> Option<u64> {
+    let len = uri.len()
+    if len == 0 || !std.text.is_ascii_alpha(uri.byte(0)) {
+        return .None
+    }
+    for i in 1..len {
+        let byte = uri.byte(i)
+        if byte == ':' {
+            return .Some(i)
+        }
+        if !(std.text.is_ascii_alnum(byte) || byte == '+' || byte == '-' || byte == '.') {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Scalars replaced with `U+FFFD` in link previews: everything flagged by
+/// `ui.tokens.is_hidden_or_control`, plus the combining grapheme joiner (`U+034F`), which is
+/// invisible without altering `pkg/ui/menu.blood`'s label filter.
+priv fn is_preview_hidden(codepoint: u32) -> bool {
+    ui.tokens.is_hidden_or_control(codepoint) || codepoint == 0x034F
+}
+
+/// Scalars skipped when locating `scheme://userinfo@host` so neither hidden/control scalars nor
+/// zero-width combining marks or variation selectors (such as `U+034F` or `U+FE0F`) can break the
+/// authority opener and leak embedded credentials.
+priv fn is_userinfo_scan_ignored(codepoint: u32) -> bool {
+    is_preview_hidden(codepoint) || ui.tokens.scalar_width(codepoint) == 0
+}
+
+priv fn has_matching_scalar(text: str, predicate: (u32) -> bool) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte >= 0x20 && byte < 0x7F {
+            i += 1
+            continue
+        }
+        let decoded = std.text.decode_char(text, i)
+        if decoded.len == 0 {
+            break
+        }
+        if predicate(decoded.c) {
+            return true
+        }
+        i += decoded.len
+    }
+    false
+}
+
+priv fn strip_scan_ignored(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let decoded = std.text.decode_char(raw, i)
+        if decoded.len == 0 {
+            break
+        }
+        if !is_userinfo_scan_ignored(decoded.c) {
+            out.push(raw[i..i + decoded.len])
+        }
+        i += decoded.len
+    }
+    out
+}
+
+/// Replaces every preview-hidden scalar with `U+FFFD` so invisible characters can neither reorder
+/// the line nor silently vanish to mimic a clean hostname or filename.
+priv fn replace_preview_hidden(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let decoded = std.text.decode_char(raw, i)
+        if decoded.len == 0 {
+            break
+        }
+        if is_preview_hidden(decoded.c) {
+            out.push("\u{FFFD}")
+        } else {
+            out.push(raw[i..i + decoded.len])
+        }
+        i += decoded.len
+    }
+    out
+}
+
+/// Maps a scalar-boundary byte offset in `strip_scan_ignored(raw)` back to its byte offset in
+/// `raw`.
+priv fn raw_offset_for_stripped(raw: str, stripped_offset: u64) -> u64 {
+    let i: u64 = 0
+    let kept: u64 = 0
+    while i < raw.len() {
+        let decoded = std.text.decode_char(raw, i)
+        if decoded.len == 0 {
+            break
+        }
+        if !is_userinfo_scan_ignored(decoded.c) {
+            if kept == stripped_offset {
+                return i
+            }
+            kept += decoded.len
+        }
+        i += decoded.len
+    }
+    raw.len()
+}
+
+priv fn is_url_slash(byte: u8) -> bool {
+    byte == '/' || byte == '\\'
+}
+
+/// Returns the `(start, end)` byte range of the authority component of `url`.
+///
+/// For `http` and `https`, skips any run of `/` or `\` after `:` (including zero slashes) to match
+/// lenient browser parsing of forms like `https:\\user:pass@host`, `https:/\user:pass@host`, and
+/// `https:user:pass@host`. For `file`, accepts any two `/` or `\` bytes after `:` so `file:///a@b`
+/// keeps its empty authority. All other schemes require an exact `://`.
+priv fn authority_bounds(url: str) -> Option<(u64, u64)> {
+    let .Some(scheme_end) = uri_scheme_end(url) else {
+        return .None
+    }
+    let len = url.len()
+    let scheme: view str = url[0..scheme_end]
+    let authority_start: u64 = if std.text.eq_ignore_ascii_case(scheme, "http")
+        || std.text.eq_ignore_ascii_case(scheme, "https")
+    {
+        let start = scheme_end + 1
+        while start < len && is_url_slash(url.byte(start)) {
+            start += 1
+        }
+        start
+    } else if std.text.eq_ignore_ascii_case(scheme, "file") {
+        if scheme_end + 3 > len || !is_url_slash(url.byte(scheme_end + 1)) || !is_url_slash(url.byte(scheme_end + 2)) {
+            return .None
+        }
+        scheme_end + 3
+    } else {
+        if scheme_end + 3 > len || url.byte(scheme_end + 1) != '/' || url.byte(scheme_end + 2) != '/' {
+            return .None
+        }
+        scheme_end + 3
+    }
+    let authority_end = authority_start
+    while authority_end < len {
+        let byte = url.byte(authority_end)
+        if is_url_slash(byte) || byte == '?' || byte == '#' {
+            break
+        }
+        authority_end += 1
+    }
+    .Some((authority_start, authority_end))
+}
+
+/// Returns the `(start, end)` byte range of `userinfo` (excluding `@`) inside `url`'s authority.
+priv fn userinfo_span(url: str) -> Option<(u64, u64)> {
+    let .Some((authority_start, authority_end)) = authority_bounds(url) else {
+        return .None
+    }
+    let last_at: Option<u64> = .None
+    for i in authority_start..authority_end {
+        if url.byte(i) == '@' {
+            last_at = .Some(i)
+        }
+    }
+    let .Some(at) = last_at else {
+        return .None
+    }
+    .Some((authority_start, at))
+}
+
+/// Sanitizes a URL for preview and replaces any `userinfo@` segment with `***@`. Userinfo is
+/// located on the zero-width- and hidden-scalar-stripped view first so injected bidi, C1, or
+/// combining scalars (such as `https:\u{202E}//user:pass@host` or `https:\u{034F}//user:pass@host`)
+/// cannot bypass redaction, while remaining preview-hidden scalars stay visible as `U+FFFD`.
+priv fn sanitize_preview_url(url: str) -> str {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if !has_matching_scalar(trimmed, is_userinfo_scan_ignored) {
+        let .Some((start, end)) = userinfo_span(trimmed) else {
+            return trimmed
+        }
+        let prefix = trimmed[0..start]
+        let suffix = trimmed[end..trimmed.len()]
+        return "${prefix}***${suffix}"
+    }
+    let stripped = strip_scan_ignored(trimmed)
+    if stripped.trim().is_empty() {
+        return ""
+    }
+    let stripped_left = stripped.trim_start()
+    let lead = stripped.len() - stripped_left.len()
+    let redacted = if userinfo_span(stripped_left) is .Some((stripped_start, stripped_end)) {
+        let raw_start = raw_offset_for_stripped(trimmed, lead + stripped_start)
+        let raw_end = raw_offset_for_stripped(trimmed, lead + stripped_end)
+        let prefix = trimmed[0..raw_start]
+        let suffix = trimmed[raw_end..trimmed.len()]
+        "${prefix}***${suffix}"
+    } else {
+        trimmed
+    }
+    replace_preview_hidden(redacted)
+}
+
+priv fn sanitize_preview_text(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if !has_matching_scalar(trimmed, is_preview_hidden) {
+        return trimmed
+    }
+    if strip_scan_ignored(trimmed).trim().is_empty() {
+        return ""
+    }
+    replace_preview_hidden(trimmed)
+}
+
+/// Returns the byte offset where the host ends inside `url[authority_start..authority_end]`,
+/// stopping before any `:port` suffix while respecting bracketed IPv6 literals.
+priv fn authority_host_end(url: str, authority_start: u64, authority_end: u64) -> u64 {
+    let host_start = authority_start
+    for i in authority_start..authority_end {
+        if url.byte(i) == '@' {
+            host_start = i + 1
+        }
+    }
+    if host_start < authority_end && url.byte(host_start) == '[' {
+        for i in (host_start + 1)..authority_end {
+            if url.byte(i) == ']' {
+                return if i + 1 < authority_end && url.byte(i + 1) == ':' { i + 1 } else { authority_end }
+            }
+        }
+        return authority_end
+    }
+    for i in host_start..authority_end {
+        if url.byte(i) == ':' {
+            return i
+        }
+    }
+    authority_end
+}
+
+/// Fits a sanitized URL into `max_cells` while keeping its full scheme and authority whenever
+/// it fits: when `origin` is narrower than `max_cells`, middle-elides only the path/query/fragment;
+/// when `origin` equals `max_cells`, returns `origin` intact and drops the trailing path. When
+/// `origin` exceeds `max_cells`, separates the host from any `:port` suffix (so padded ports such
+/// as `:000...443` cannot push the domain out) and either keeps the full host with a middle-elided
+/// `:port`/path tail (dropping the tail when the host fills `max_cells` exactly) or middle-elides
+/// the host so the trailing domain suffix stays visible whenever the budget is wide enough for it.
+priv fn fit_preview_url(move clean: str, max_cells: u64, method: ui.tokens.WidthMethod) -> str {
+    let len = clean.len()
+    if ui.tokens.str_width_range_with(clean, 0, len, method, 0) <= max_cells {
+        return clean
+    }
+    let .Some((authority_start, authority_end)) = authority_bounds(clean) else {
+        return ui.tokens.fit_with(clean, max_cells, .Middle, method)
+    }
+    let origin_width = ui.tokens.str_width_range_with(clean, 0, authority_end, method, 0)
+    if origin_width < max_cells {
+        let fitted_rest = ui.tokens.fit_with(clean[authority_end..len].clone(), max_cells - origin_width, .Middle, method)
+        let origin = clean[0..authority_end]
+        return "${origin}${fitted_rest}"
+    }
+    if origin_width == max_cells {
+        return clean[0..authority_end].clone()
+    }
+    let host_end = authority_host_end(clean, authority_start, authority_end)
+    let host_width = ui.tokens.str_width_range_with(clean, 0, host_end, method, 0)
+    if host_width < max_cells {
+        let fitted_tail = ui.tokens.fit_with(clean[host_end..len].clone(), max_cells - host_width, .Middle, method)
+        let host_prefix = clean[0..host_end]
+        return "${host_prefix}${fitted_tail}"
+    }
+    if host_width == max_cells {
+        return clean[0..host_end].clone()
+    }
+    let host_owned = clean[0..host_end].clone()
+    if host_end == len || max_cells <= 1 {
+        return ui.tokens.fit_with(host_owned, max_cells, .Middle, method)
+    }
+    let fitted_host = ui.tokens.fit_with(host_owned, max_cells - 1, .Middle, method)
+    "${fitted_host}…"
+}
+
+/// Formats a hovered link target for the single-line corner preview pill. Fits the full sanitized
+/// text (OSC 8 payloads are already capped by `vt.MAX_OSC_BYTES`) so URLs preserve their host and
+/// real trailing filename.
+priv fn format_link_preview(target: LinkTarget, max_cells: u64, method: ui.tokens.WidthMethod) -> str {
+    if max_cells == 0 {
+        return ""
+    }
+    match target {
+        .Url(url) => {
+            let clean = sanitize_preview_url(url)
+            if clean.is_empty() { "" } else { fit_preview_url(move clean, max_cells, method) }
+        }
+        .File { path, line, col } => {
+            let raw = match (line, col) {
+                (.Some(line_number), .Some(column_number)) => "${path}:${line_number}:${column_number}",
+                (.Some(line_number), .None) => "${path}:${line_number}",
+                _ => path.clone(),
+            }
+            let clean = sanitize_preview_text(raw)
+            if clean.is_empty() { "" } else { ui.tokens.fit_with(clean, max_cells, .Middle, method) }
+        }
+    }
+}
+
 /// Whether a URI scheme is safe to hand to the desktop opener. Only http, https, file and mailto
 /// are allowed, case-insensitively. Unknown schemes, shell-like schemes and control characters
 /// are rejected.
@@ -32,29 +345,8 @@ pub fn is_safe_uri_scheme(uri: str) -> bool {
         }
         scan = scan + 1u64
     }
-    let colon: u64 = n
-    let at: u64 = 0u64
-    while at < n {
-        if uri.byte(at) == 58u8 {
-            colon = at
-            break
-        }
-        at = at + 1u64
-    }
-    if colon == n || colon == 0u64 {
+    let .Some(colon) = uri_scheme_end(uri) else {
         return false
-    }
-    let first: u8 = uri.byte(0u64)
-    if !std.text.is_ascii_alpha(first) {
-        return false
-    }
-    let k: u64 = 1u64
-    while k < colon {
-        let b: u8 = uri.byte(k)
-        if !(std.text.is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8) {
-            return false
-        }
-        k = k + 1u64
     }
     let scheme: view str = uri[0u64..colon]
     std.text.eq_ignore_ascii_case(scheme, "http")

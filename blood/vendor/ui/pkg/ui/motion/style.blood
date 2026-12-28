@@ -5,6 +5,19 @@ namespace ui.engine
 
 const FILL_LANES: [ui.Prop; 4] = [ui.Prop.Red, ui.Prop.Green, ui.Prop.Blue, ui.Prop.FillAlpha]
 
+/// Every track lane `start_tracks` (`X`, `Y` FLIP) and `Tracks.style_change` can insert for one
+/// opted live node in a single message rebuild.
+priv const OPTED_NODE_LANES: [ui.Prop; 11] = [
+    .X, .Y, .Scale, .Rotation, .Alpha, .Radius, .Border, .Red, .Green, .Blue, .FillAlpha
+]
+
+/// Converts a presented `radius` or `border_w` back to local points at composed `scale`, returning
+/// `fallback` when `scale` is non-positive or `NaN`.
+@inline(always)
+priv fn unscale_style_metric(presented: f32, scale: f32, fallback: f32) -> f32 {
+    if scale > 0.0 { presented / scale } else { fallback }
+}
+
 @inline(always)
 @budget(max_heap_allocs: 0)
 priv fn finite_or_zero(x: f32) -> f32 {
@@ -230,11 +243,45 @@ fn Tracks.surface_to(mut t: Tracks, id: ui.Id, from: ui.handoff.StyleTarget,
     t.toward(id, .FillAlpha, from_a, vel_a, to_a, now, custom)
 }
 
+/// Upper bound on new track slots `Tracks.style_change` can insert for a returning ghost whose
+/// prior presented style was `old` at composed `old_scale`.
+priv fn returning_style_track_need(
+    t: Tracks,
+    id: ui.Id,
+    old: ui.Style,
+    old_scale: f32,
+    next: ui.Style,
+) -> u64 {
+    let add: u64 = 0
+    if old.rotation != next.rotation && !t.has_track(id, .Rotation) { add += 1 }
+    if old.scale != next.scale && !t.has_track(id, .Scale) { add += 1 }
+    if !t.has_track(id, .Alpha) { add += 1 }
+    let old_radius = unscale_style_metric(old.radius, old_scale, next.radius)
+    if old_radius != next.radius && !t.has_track(id, .Radius) { add += 1 }
+    let old_border = unscale_style_metric(old.border_w, old_scale, next.border_w)
+    if old_border != next.border_w && !t.has_track(id, .Border) { add += 1 }
+    if next.bg is .Some(_) {
+        if old.bg != next.bg {
+            add += FILL_LANES.len()
+        } else {
+            // An active unpinned FillAlpha track promotes the 3 RGB lanes to .AutoPremul;
+            // FillAlpha itself already occupies a slot.
+            let fill_alpha_slot = slot(t, id, .FillAlpha)
+            if fill_alpha_slot < t.items.len() && !(t.items[fill_alpha_slot].pin is .Pinned) {
+                add += FILL_LANES.len() - 1
+            }
+        }
+    }
+    add
+}
+
 @budget(max_heap_allocs: 0)
 fn Tracks.style_change(mut t: Tracks, id: ui.Id, old: ui.Style, next: ui.Style, returning: bool, now: u64) {
     let opted = returning || next.animate || next.transition is .Curve(_)
     if !opted {
         if t.items.len() == 0 { return }
+        if !t.is_pinned(id, .Rotation) { t.drop(id, .Rotation) }
+        if !t.is_pinned(id, .Scale) { t.drop(id, .Scale) }
         let ai = slot(t, id, .Alpha)
         let keep_enter = ai < t.items.len() && next.fade_enter
             && !(old.animate || old.transition is .Curve(_))
@@ -248,6 +295,12 @@ fn Tracks.style_change(mut t: Tracks, id: ui.Id, old: ui.Style, next: ui.Style, 
             }
         }
         return
+    }
+    if old.rotation != next.rotation || slot(t, id, .Rotation) < t.items.len() {
+        t.toward(id, .Rotation, old.rotation, 0.0, next.rotation, now, next.transition)
+    }
+    if old.scale != next.scale || slot(t, id, .Scale) < t.items.len() {
+        t.toward(id, .Scale, old.scale, 0.0, next.scale, now, next.transition)
     }
     if returning || old.opacity != next.opacity || slot(t, id, .Alpha) < t.items.len() {
         t.toward(id, .Alpha, ui.clamp01(old.opacity), 0.0, ui.clamp01(next.opacity), now, next.transition)

@@ -52,6 +52,11 @@ priv fn take_word(mut b: ui.Breaker, mut spaces: u64, n: u64) {
     if n == 0u64 { return }
     take_spaces(mut b, spaces, n)
     spaces = 0u64
+    if b.cur + n > b.fit && b.cur > 0u64 {
+        if b.cur > b.widest { b.widest = b.cur }
+        b.lines += 1
+        b.cur = 0
+    }
     if b.cur > 0u64 {
         b.cur = b.cur + n
         return
@@ -68,14 +73,15 @@ impl ui.engine.TextSystem for ui.OutlineText {
         let (from, to) = clamp_span(bytes.len(), at, len)
         for i in from..to { if ui.utf8_is_lead(bytes[i]) { scalars = scalars + 1 } }
         let sc = font.effective_scale()
-        ui.engine.GlyphMetrics { w: t.advance * sc * scalars.to_f32(), h: t.line * sc, base: t.ascent * sc, cap: t.cap * sc }
+        font.set_lines(ui.engine.GlyphMetrics { w: (t.advance * sc + font.letter_spacing) * scalars.to_f32(), h: t.line * sc, base: t.ascent * sc, cap: t.cap * sc }, 1u64)
     }
     fn wrap(t: ui.OutlineText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
         let sc = font.effective_scale()
-        let advance = t.advance * sc
+        let advance = t.advance * sc + font.letter_spacing
         let ratio = if advance > 0.0 { width / advance } else { 0.0 }
         let fit: u64 = if !(ratio >= 1.0) { 1 } else if ratio >= 1073741824.0 { 1073741824 } else { ratio.to_u64() }
         let b = ui.Breaker { fit }
+        let breaks = ui.SoftBreaks.new()
         let word: u64 = 0
         let spaces: u64 = 0
         let (from, to) = clamp_span(bytes.len(), at, len)
@@ -93,16 +99,22 @@ impl ui.engine.TextSystem for ui.OutlineText {
                 if b.cur > b.widest { b.widest = b.cur }
                 b.lines = b.lines + 1
                 b.cur = 0
-            } else if ui.utf8_is_lead(c) { word = word + 1 }
+            } else if ui.utf8_is_lead(c) {
+                if breaks.at(bytes.view_of(), from, i, to) {
+                    take_word(mut b, mut spaces, word)
+                    word = 0
+                }
+                word = word + 1
+            }
         }
         take_word(mut b, mut spaces, word)
         take_spaces(mut b, spaces, 0u64)
         let widest = if b.cur > b.widest { b.cur } else { b.widest }
-        ui.engine.GlyphMetrics { w: advance * widest.to_f32(), h: t.line * sc * b.lines.to_f32(), base: t.ascent * sc, cap: t.cap * sc }
+        font.set_lines(ui.engine.GlyphMetrics { w: advance * widest.to_f32(), h: t.line * sc * b.lines.to_f32(), base: t.ascent * sc, cap: t.cap * sc }, b.lines)
     }
     fn empty(t: ui.OutlineText, font: ui.Font) -> ui.engine.GlyphMetrics {
         let sc = font.effective_scale()
-        ui.engine.GlyphMetrics { w: 0.0, h: t.line * sc, base: t.ascent * sc, cap: t.cap * sc }
+        font.set_lines(ui.engine.GlyphMetrics { w: 0.0, h: t.line * sc, base: t.ascent * sc, cap: t.cap * sc }, 1u64)
     }
 }
 

@@ -102,6 +102,8 @@ typedef struct MacShell {
     bool               ignores_mouse;
     bool               activating;
     bool               tabbed;
+    bool               unified_toolbar;
+    bool               entering_fullscreen;
     int32_t            launch_prev_pid;
     bool               changing_policy;
     bool               screen_share_private;
@@ -112,6 +114,8 @@ typedef struct MacShell {
     // NSWindow.delegate does not own it: this field does, until blood_ui_close.
     UiWinDelegate     *delegate;
     NSWindow          *window;
+    // Host-owned empty unified toolbar detached across native full screen (main thread only).
+    NSToolbar         *fullscreen_toolbar;
     NSVisualEffectView *vibrancy;
     NSView            *content_bg;
     NSView            *metal_view;
@@ -1360,7 +1364,60 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
 @property (nonatomic, assign) uint64_t shellHandle;
 @end
 
+@interface UiMetalView () <NSUserInterfaceValidations>
+@end
+
 static uint32_t translate_mods(NSEventModifierFlags flags);
+
+// Maps standard Edit menu responder actions to the EV_KEY chords Blood handles for keyboard
+// shortcuts (shared by action dispatch and NSUserInterfaceValidations).
+static bool ui_edit_action_key(SEL action, uint32_t *mods_out, int32_t *ch_out, int32_t *kc_out) {
+    uint32_t mods = UI_MOD_CMD;
+    int32_t ch = 0;
+    int32_t kc = 0;
+    if (action == @selector(undo:))           { ch = 'z'; kc = kVK_ANSI_Z; }
+    else if (action == @selector(redo:))      { mods = UI_MOD_CMD | UI_MOD_SHIFT; ch = 'z'; kc = kVK_ANSI_Z; }
+    else if (action == @selector(cut:))       { ch = 'x'; kc = kVK_ANSI_X; }
+    else if (action == @selector(copy:))      { ch = 'c'; kc = kVK_ANSI_C; }
+    else if (action == @selector(paste:))     { ch = 'v'; kc = kVK_ANSI_V; }
+    else if (action == @selector(selectAll:)) { ch = 'a'; kc = kVK_ANSI_A; }
+    else return false;
+    if (mods_out) *mods_out = mods;
+    if (ch_out) *ch_out = ch;
+    if (kc_out) *kc_out = kc;
+    return true;
+}
+
+// Reject nil-target AppKit fallback from a different key window (e.g. a sheet or floating panel)
+// onto a background main window; allow hidden/windowless calls when no window is key or attached.
+static bool edit_action_targets_view(NSView *view) {
+    NSWindow *win = view.window;
+    NSWindow *kw = NSApp ? [NSApp keyWindow] : nil;
+    return !kw || !win || kw == win;
+}
+
+static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
+    if (!edit_action_targets_view(view)) return;
+    uint32_t mods = 0u;
+    int32_t ch = 0;
+    int32_t kc = 0;
+    if (!ui_edit_action_key(action, &mods, &ch, &kc)) return;
+    bool wake = false;
+    {
+        BORROW_SHELL(s, handle);
+        if (!s || ui_shell_core_is_closing(&s->core)) return;
+        HostEvent ev = {
+            .kind = UI_INBOX_EV_KEY,
+            .mods = mods,
+            .a = ch,
+            .b = kc,
+            .t_ns = shell_now_ns(s),
+        };
+        bool pushed = inbox_push(s, ev);
+        wake = pushed && !s->headless && !tl_live_poll.in_appkit_send;
+    }
+    if (wake) post_wakeup_event();
+}
 
 @implementation UiMetalView
 - (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
@@ -1809,6 +1866,25 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     (void)point;
     return NSNotFound;
 }
+
+// --- Standard Edit menu actions (keyboard Cmd chords skip g_edit_menu in menu_bar_perform_key) ---
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+    SEL action = item ? item.action : NULL;
+    if (!action) return NO;
+    if (ui_edit_action_key(action, NULL, NULL, NULL)) {
+        if (!edit_action_targets_view(self)) return NO;
+        BORROW_SHELL(s, self.shellHandle);
+        return (s != NULL && !ui_shell_core_is_closing(&s->core)) ? YES : NO;
+    }
+    return [self respondsToSelector:action];
+}
+
+- (void)undo:(id)sender      { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)redo:(id)sender      { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)cut:(id)sender       { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)copy:(id)sender      { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)paste:(id)sender     { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
+- (void)selectAll:(id)sender { (void)sender; dispatch_edit_action(self, self.shellHandle, _cmd); }
 @end
 
 typedef struct {
@@ -1903,6 +1979,54 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
 }
 @end
 
+static bool shell_set_window_toolbar_preserving_frame(MacShell *s, NSWindow *target, NSToolbar *toolbar) {
+    NSRect frame = target.frame;
+    bool prev_prog = s->resizing_programmatic;
+    s->resizing_programmatic = true;
+    target.toolbar = toolbar;
+    bool restored_frame = false;
+    if (s->window == target && !ui_shell_core_is_closing(&s->core) && !NSEqualRects(target.frame, frame)) {
+        [target setFrame:frame display:NO];
+        restored_frame = true;
+    }
+    s->resizing_programmatic = prev_prog;
+    return restored_frame;
+}
+
+// Detach the host's own empty unified toolbar for native full screen so AppKit does not display
+// an empty overlay toolbar bar across the top of the window when the menu bar is revealed.
+static bool shell_stash_fullscreen_toolbar(MacShell *s, NSWindow *target) {
+    if (!s || !target || s->window != target || !s->unified_toolbar || s->fullscreen_toolbar) return false;
+    NSToolbar *toolbar = target.toolbar;
+    if (!toolbar || toolbar.delegate != nil || toolbar.items.count != 0) return false;
+    if (![toolbar.identifier isEqualToString:@"blood.unified"]) return false;
+    s->fullscreen_toolbar = toolbar;
+    bool restored_frame = shell_set_window_toolbar_preserving_frame(s, target, nil);
+    if (s->window == target && target.toolbar != nil) {
+        s->fullscreen_toolbar = nil;
+    }
+    return restored_frame;
+}
+
+static bool shell_restore_fullscreen_toolbar(MacShell *s, NSWindow *target) {
+    if (!s || !target || s->window != target || !s->fullscreen_toolbar) return false;
+    NSToolbar *saved = s->fullscreen_toolbar;
+    s->fullscreen_toolbar = nil;
+    if (target.toolbar != nil) return false;
+    return shell_set_window_toolbar_preserving_frame(s, target, saved);
+}
+
+// Reconcile toolbar attachment against AppKit's live full-screen bit once not mid-enter, covering
+// native tabbed windows (NSWindowTabGroup) and direct restores that skip willEnter/didExit.
+static bool shell_sync_fullscreen_toolbar(MacShell *s, NSWindow *target) {
+    if (!s || !target || s->window != target || s->entering_fullscreen) return false;
+    if (!s->unified_toolbar && !s->fullscreen_toolbar) return false;
+    if ((target.styleMask & NSWindowStyleMaskFullScreen) != 0) {
+        return shell_stash_fullscreen_toolbar(s, target);
+    }
+    return shell_restore_fullscreen_toolbar(s, target);
+}
+
 static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *window, NSNotificationName name) {
     NSWindow *target = window;
     if (!target || !name) return;
@@ -1916,8 +2040,10 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
             s->in_live_resize = false;
         }
         s->sync_next_present = true;
+        s->entering_fullscreen = false;
         if ((target.styleMask & NSWindowStyleMaskFullScreen) == 0) {
             s->shadow_dirty = true;
+            (void)shell_restore_fullscreen_toolbar(s, target);
         }
         should_wake = !s->headless;
     }
@@ -1935,6 +2061,45 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 @end
 
 @implementation UiWinDelegate
+- (void)windowWillEnterFullScreen:(NSNotification *)n {
+    NSWindow *target = n ? (NSWindow *)n.object : nil;
+    if (!target) return;
+    bool wake = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s && s->window == target) {
+            s->entering_fullscreen = true;
+            wake = shell_stash_fullscreen_toolbar(s, target) && !s->headless;
+        }
+    }
+    if (wake) post_wakeup_event();
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)n {
+    NSWindow *target = n ? (NSWindow *)n.object : nil;
+    if (!target) return;
+    bool wake = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s && s->window == target) {
+            s->entering_fullscreen = false;
+            wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
+        }
+    }
+    if (wake) post_wakeup_event();
+}
+- (void)windowDidExitFullScreen:(NSNotification *)n {
+    NSWindow *target = n ? (NSWindow *)n.object : nil;
+    if (!target) return;
+    bool wake = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s && s->window == target) {
+            s->entering_fullscreen = false;
+            wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
+        }
+    }
+    if (wake) post_wakeup_event();
+}
 - (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
     notify_fullscreen_transition_failed(
         self.shellHandle, window, @UI_MAC_WINDOW_DID_FAIL_TO_ENTER_FULLSCREEN_NOTIFICATION
@@ -1972,6 +2137,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         if (s) {
             have = true;
             tabbed = s->tabbed;
+            (void)shell_sync_fullscreen_toolbar(s, s->window);
             inbox_push(s, (HostEvent){ .kind = UI_EV_FOCUS, .t_ns = shell_now_ns(s) });
             post_wakeup_event();
         }
@@ -2058,6 +2224,8 @@ static void detach_appkit(MacShell *s) {
     if (s->delegate) s->delegate.shellHandle = 0uLL;
     if ([s->metal_view isKindOfClass:[UiMetalView class]]) ((UiMetalView *)s->metal_view).shellHandle = 0uLL;
     if ([s->overlay_metal_view isKindOfClass:[UiOverlayMetalView class]]) ((UiOverlayMetalView *)s->overlay_metal_view).shellHandle = 0uLL;
+    s->fullscreen_toolbar = nil;
+    s->entering_fullscreen = false;
     if (s->window) {
         if (s->tabbed || g_close_menu_tabbed || g_close_menu_desired) sync_close_menu_for_key_window(s->window);
         s->window.delegate = nil;
@@ -2294,6 +2462,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         }
     }
     s->tabbed = base_kind == UI_WINDOW_STANDARD && (kind & UI_WINDOW_TABBED) != 0 && !s->headless;
+    s->unified_toolbar = unified_toolbar && !s->is_panel;
     if (s->headless_daemon) {
         s->max_frames = 0;
     } else if (s->headless && !s->custom_headless) {
@@ -4818,6 +4987,11 @@ static void finish_close_shell(MacShell *s) {
     ui_mac_a11y_destroy(s->a11y);
     s->a11y = NULL;
     pthread_mutex_unlock(&s->a11y_mu);
+    if (s->fullscreen_toolbar) {
+        @autoreleasepool {
+            s->fullscreen_toolbar = nil;
+        }
+    }
     ui_metal_destroy(s->metal);
     s->metal = NULL;
     free(s->overlay_hits_heap);

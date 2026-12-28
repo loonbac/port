@@ -32,7 +32,12 @@ pub struct Preedit {
 
 /// How far the scroll view `id` has moved its content up: sprung, so a pan past an end springs back.
 @derive(Copy)
-pub struct ScrollAt { id: ui.Id, y: ui.engine.Sprung, touched: u64 = 0u64 }
+pub struct ScrollAt {
+    id: ui.Id
+    y: ui.engine.Sprung
+    touched: u64 = 0u64
+    pub stretch: ui.engine.StretchPair = ui.engine.StretchPair {}
+}
 
 /// Active pointer-drag gesture latched on `Input.Down`, capturing the owner and start geometry.
 @derive(Copy, Eq)
@@ -162,6 +167,8 @@ pub struct Ephemera {
     scroll: Vec<ui.engine.ScrollAt>
     scroll_cap: u64
     scroll_clock: u64
+    /// Backing display pixel scale (px per logical point/dp) used by `Overscroll.Stretch` thresholds.
+    pub pixel_scale: f32 = 1.0
 }
 
 pub fn Ephemera.with_capacity(cap: u64) -> ui.engine.Ephemera {
@@ -448,7 +455,7 @@ priv fn scroll_victim(scroll: Vec<ui.engine.ScrollAt>, t_ns: u64) -> u64 {
     for i in 0..scroll.len() {
         let s = scroll[i]
         if s.touched < any_ts { any_ts = s.touched; any_ix = i }
-        if !s.y.busy(t_ns) && (!has_idle || s.touched < idle_ts) {
+        if !s.y.busy(t_ns) && !s.stretch.is_active() && (!has_idle || s.touched < idle_ts) {
             has_idle = true
             idle_ts = s.touched
             idle_ix = i
@@ -476,7 +483,7 @@ pub fn Ephemera.scroll_at(e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> ui.mot
 pub fn Ephemera.scroll_busy(e: ui.engine.Ephemera, t_ns: u64) -> bool {
     let busy = false
     for s in e.scroll {
-        if s.y.busy(t_ns) { busy = true; break }
+        if s.y.busy(t_ns) || s.stretch.is_busy() { busy = true; break }
     }
     busy
 }
@@ -489,10 +496,11 @@ priv fn scroll_set(mut e: ui.engine.Ephemera, id: ui.Id, y: ui.engine.Sprung, t_
     let i = scroll_slot(e, id)
     let was = if i < n { e.scroll[i].y.at(t_ns).x } else { 0.0 }
     let was_busy = i < n && e.scroll[i].y.busy(t_ns)
+    let keep_stretch = if i < n { e.scroll[i].stretch } else { ui.engine.StretchPair {} }
     let now_x = y.at(t_ns).x
     let busy = y.busy(t_ns)
     let changed = now_x != was || busy || was_busy
-    let zero_rest = !busy && y.seg.target == 0.0
+    let zero_rest = !busy && y.seg.target == 0.0 && !keep_stretch.is_active()
     if zero_rest {
         if i < n {
             if i + 1u64 < n { e.scroll[i] = e.scroll[n - 1u64] }
@@ -502,7 +510,7 @@ priv fn scroll_set(mut e: ui.engine.Ephemera, id: ui.Id, y: ui.engine.Sprung, t_
         return was != 0.0
     }
     if changed { e.scroll_clock = e.scroll_clock.wrapping_add(1u64) }
-    let entry = ui.engine.ScrollAt { id, y, touched: e.scroll_clock }
+    let entry = ui.engine.ScrollAt { id, y, touched: e.scroll_clock, stretch: keep_stretch }
     if i < n {
         if changed { e.scroll[i] = entry }
     } else if n < e.scroll_cap {
@@ -554,6 +562,24 @@ pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, lai
             // A spring can be passing `most` right now, so its old target decides, not what it shows.
             let _ = scroll_set(mut e, id, ui.engine.Sprung.rest(range.most), t_ns)
             changed = true
+        }
+        if range.overscroll is ui.Overscroll.None || (range.height > 0.0 && !(range.most > 0.0)) {
+            if e.stretch_finish(id, t_ns) { changed = true }
+        } else if range.height > 0.0 {
+            let cur = scroll_slot(e, id)
+            if cur < e.scroll.len()
+                && e.scroll[cur].stretch.bottom.is_active()
+                && e.scroll[cur].y.seg.target + 0.5 < range.most
+            {
+                // New content grew past the bottom: let an active bottom stretch recede smoothly.
+                let p = e.scroll[cur].stretch
+                let next = ui.engine.StretchPair { top: p.top, bottom: p.bottom.release(t_ns) }
+                if next != p {
+                    e.scroll[cur].stretch = next
+                    e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+                    changed = true
+                }
+            }
         }
     }
     changed
