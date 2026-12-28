@@ -205,7 +205,19 @@ pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
                         i = j
                         continue
                     }
-                    s.pending.push(byte)
+                    // Overflow: fill to the cap in bulk (never byte-by-byte
+                    // rescans), then drop pending once more input follows.
+                    let room = MAX_PENDING_SEQUENCE - s.pending.len()
+                    if room > j - i {
+                        room = j - i
+                    }
+                    append_bytes(mut s.pending, bytes[i..i + room])
+                    i += room
+                    if i < bytes.len() {
+                        s.pending.clear()
+                        s.state = .Ground
+                        continue
+                    }
                 }
             }
             .DcsEscape => {
@@ -267,7 +279,19 @@ pub fn Scanner.advance(mut s: Scanner, bytes: [u8]) -> Scan {
                         i = j
                         continue
                     }
-                    s.pending.push(byte)
+                    // Overflow: fill to the cap in bulk (never byte-by-byte
+                    // rescans), then drop pending once more input follows.
+                    let room = MAX_PENDING_SEQUENCE - s.pending.len()
+                    if room > j - i {
+                        room = j - i
+                    }
+                    append_bytes(mut s.pending, bytes[i..i + room])
+                    i += room
+                    if i < bytes.len() {
+                        s.pending.clear()
+                        s.state = .Ground
+                        continue
+                    }
                 }
             }
             .ApcEscape => {

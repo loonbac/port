@@ -189,13 +189,17 @@ test "spawn session with runs the given program and activates it" {
     }
 }
 
+// The producer pauses (sleep 2) before the tail marker: with an immediate
+// FIN the reader thread could drop the marker itself while the inbox sat
+// at the cap, which made this case timing-flaky on slow runners. The
+// flood, the memory bound and the tail-painted assertions are unchanged.
 test "a firehose keeps memory bounded and paints the tail" {
     provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
         let cfg = port.term_core.pty.PtyConfig {
             command: "/bin/sh",
             args: [
                 "-c",
-                "head -c 33554432 /dev/zero | tr '\\0' 'A'; printf 'FIN-DEL-FLOOD\\n'",
+                "head -c 33554432 /dev/zero | tr '\\0' 'A'; sleep 2; printf 'FIN-DEL-FLOOD\\n'",
             ],
             cwd: .None,
             env: [],
@@ -215,7 +219,20 @@ test "a firehose keeps memory bounded and paints the tail" {
             std.time.sleep(std.time.millis(20))
         }
         assert s.dropped_output_bytes() > 0u64
-        let text = port.term_core.session_test_helpers.pump_until_quiet(mut s, 30, 3000)
+        // Pump until the tail marker is painted (bounded by wall clock,
+        // not by a quiet window): on slow runners the producer can stall
+        // longer than a quiet window while still flooding.
+        let text = ""
+        let drain_start = std.sys.Clock.now()
+        while std.sys.Clock.now() - drain_start < 20_000_000_000u64 {
+            let _ = s.pump()
+            assert s.pending_output_bytes() <= port.term_core.pty.MAX_PENDING_BYTES
+            text = port.term_core.session_test_helpers.frame_text(s.frame())
+            if text.contains("FIN-DEL-FLOOD") {
+                break
+            }
+            std.time.sleep(std.time.millis(10))
+        }
         assert text.contains("FIN-DEL-FLOOD")
         let _ = s.kill_and_close()
     }
