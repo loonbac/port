@@ -722,6 +722,7 @@ priv const NAMED_LEFT: u32 = 11u32
 priv const NAMED_RIGHT: u32 = 12u32
 priv const NAMED_UP: u32 = 13u32
 priv const NAMED_DOWN: u32 = 14u32
+priv const NAMED_INSERT: u32 = 15u32
 priv const NAMED_F_BASE: u32 = 100u32
 
 /// Modifier flags from a pkg/ui `Mods`. On Linux (`target_os() == 0`) the
@@ -747,6 +748,9 @@ priv fn named_id(key: ui.KeyIn) -> u32 {
         .Backspace => NAMED_BACKSPACE
         .Space => NAMED_SPACE
         .Delete => NAMED_DELETE
+        // Insert exists in the v0.0.23 vendored ui.KeyIn (previous commit
+        // of this branch); the 0.0.22 enum had no such arm.
+        .Insert => NAMED_INSERT
         .Home => NAMED_HOME
         .End => NAMED_END
         .PageUp => NAMED_PAGEUP
@@ -972,6 +976,7 @@ priv fn named_name(id: u32) -> str {
         NAMED_BACKSPACE => "Backspace"
         NAMED_SPACE => " "
         NAMED_DELETE => "Delete"
+        NAMED_INSERT => "Insert"
         NAMED_HOME => "Home"
         NAMED_END => "End"
         NAMED_PAGEUP => "PageUp"
@@ -1012,6 +1017,9 @@ priv fn named_code_of_name(name: str) -> u32 {
     }
     if name == "Delete" {
         return NAMED_DELETE
+    }
+    if name == "Insert" {
+        return NAMED_INSERT
     }
     if name == "Home" {
         return NAMED_HOME
