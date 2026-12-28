@@ -167,6 +167,44 @@ test "max_pending_sequence_exceeded_drops_pending_and_recovers" {
     assert scanner.pending_len() == 0
 }
 
+test "max_pending_apc_exceeded_drops_pending_and_recovers" {
+    let scanner = port.term_core.graphics.Scanner.new()
+
+    let _ = scanner.advance(bytes_of("\x1b_G"))
+    let huge: Vec<u8> = std.Vec.filled(port.term_core.graphics.MAX_PENDING_SEQUENCE + 10, 'A')
+    let _ = scanner.advance(huge)
+
+    assert scanner.pending_len() == 0
+
+    let scan = scanner.advance(bytes_of("\x1b_Gi=1;payload\x1b\\"))
+    assert scan.events.len() == 1
+    let ev = scan.events[0]
+    if ev is .Kitty(payload) {
+        assert payload == bytes_of("Gi=1;payload")
+    } else {
+        assert false
+    }
+    assert scanner.pending_len() == 0
+}
+
+test "pending_at_exact_cap_is_retained_until_one_more_byte" {
+    let scanner = port.term_core.graphics.Scanner.new()
+
+    let _ = scanner.advance(bytes_of("\x1bPq"))
+    // pending holds ESC 'P' 'q' (3 bytes); fill exactly to the cap.
+    let fill: Vec<u8> = std.Vec.filled(port.term_core.graphics.MAX_PENDING_SEQUENCE - 3, '~')
+    let _ = scanner.advance(fill)
+    assert scanner.pending_len() == port.term_core.graphics.MAX_PENDING_SEQUENCE
+
+    // One more byte takes the >= cap branch: pending drops, then recovers.
+    let _ = scanner.advance(bytes_of("~"))
+    assert scanner.pending_len() == 0
+
+    let scan = scanner.advance(bytes_of("\x1bPq#0;2;100;0;0~\x1b\\"))
+    assert scan.events.len() == 1
+    assert scanner.pending_len() == 0
+}
+
 test "sixel_palette_definition_rgb_percentages_and_selection" {
     let scanner = port.term_core.graphics.Scanner.new()
 
