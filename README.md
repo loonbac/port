@@ -1,4 +1,4 @@
-# PORT — Plugin-Oriented Rust Terminal
+# PORT — Plugin-Oriented Runtime Terminal
 
 A terminal emulator written in Rust on [GPUI](https://github.com/zed-industries/zed), built around one idea: **every core behaviour can be replaced by a plugin, without touching the terminal core.**
 

@@ -74,7 +74,7 @@ cat > "$DIST/$BIN.desktop" <<DESKTOP
 Type=Application
 Name=PORT
 GenericName=Terminal Emulator
-Comment=Plugin-Oriented Rust Terminal
+Comment=Plugin-Oriented Runtime Terminal
 Exec=$BIN
 Icon=port-terminal
 Terminal=false
@@ -226,7 +226,7 @@ Priority: optional
 Architecture: amd64
 Depends: libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libfreetype6, libfontconfig1
 Maintainer: loonbac <loonbac@users.noreply.github.com>
-Description: Plugin-Oriented Rust Terminal
+Description: Plugin-Oriented Runtime Terminal
  Terminal emulator written in Rust on GPUI, with a plugin system where any
  core behaviour can be replaced without touching the core.
 CONTROL
@@ -263,7 +263,7 @@ CONTROL
 Name:           port
 Version:        $VERSION
 Release:        1%{?dist}
-Summary:        PORT: Plugin-Oriented Rust Terminal
+Summary:        PORT: Plugin-Oriented Runtime Terminal
 License:        MIT
 URL:            https://github.com/loonbac/port
 
@@ -301,7 +301,7 @@ SPECFILE
 Name:           $PKG_NAME
 Version:        $VERSION
 Release:        1%{?dist}
-Summary:        Plugin-Oriented Rust Terminal
+Summary:        Plugin-Oriented Runtime Terminal
 License:        MIT
 BuildArch:      x86_64
 
@@ -347,7 +347,7 @@ SPECFILE
 pkgname=port
 pkgver=$VERSION
 pkgrel=1
-pkgdesc="Plugin-Oriented Rust Terminal"
+pkgdesc="Plugin-Oriented Runtime Terminal"
 arch=('x86_64')
 license=('MIT')
 package() {
