@@ -27,7 +27,7 @@ el `AGENTS.md` global y no se repiten aquí.
    arriba; si apunta al store de NixOS, ningún cambio en `~/Proyectos/port` aparecerá
    ahí hasta reconstruir e instalar el paquete.
 2. **Compila el binario Blood:** `scripts/build-blood.sh [salida]` (por defecto
-   `dist/port-blood`; toolchain Blood 0.0.25 en `$HOME/.local/blood/blood` o `$BLOOD`,
+   `dist/port-blood`; toolchain Blood 0.0.26 en `$HOME/.local/blood/blood` o `$BLOOD`,
    clang/lld vía `nix shell`) o `nix build .#port-blood` (`result/bin/port`). El entorno
    de runtime (LD_LIBRARY_PATH con libs vendorizadas y de nix, ICD de Vulkan, display)
    está documentado en la cabecera de `scripts/build-blood.sh`.
@@ -62,13 +62,13 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
 <!-- agents-template:end id="intro" -->
 ## 0. Mapa de este repositorio (rellenar por repo)
 
-- **Stack:** Blood 0.0.25 (toolchain fijado en `flake.nix` y en `blood/package.lock`,
-  `refs/tags/v0.0.25`) sobre el workspace `blood/`; ventana con `pkg/ui` vendoreada
+- **Stack:** Blood 0.0.26 (toolchain fijado en `flake.nix` y en `blood/package.lock`,
+  `refs/tags/v0.0.26`) sobre el workspace `blood/`; ventana con `pkg/ui` vendoreada
   (shell Linux Wayland/X11 + wgpu vendorizado); empaquetado Nix en `flake.nix`
   (`packages.<system>.port-blood`, versión PORT 0.1.13). La versión Rust anterior quedó
   preservada en la rama `rust`; no mezclar ambos stacks.
 - **Comandos:** desde la raíz del repo; los de `blood` dentro de `blood/` y con la
-  toolchain 0.0.25 disponible (`blood` en PATH, `$HOME/.local/blood/blood` o `$BLOOD`):
+  toolchain 0.0.26 disponible (`blood` en PATH, `$HOME/.local/blood/blood` o `$BLOOD`):
   - Prueba de un archivo: `blood test` desde `blood/` (las pruebas viven al lado de la
     fuente como `*_tests.blood`; el filtro por nombre no está documentado, no asumirlo)
   - Pruebas completas: `blood test` desde `blood/`
@@ -77,7 +77,7 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
     `port.ui.main.main`) o `nix build .#port-blood` (binario en `result/bin/port`)
 - **Checks:** `blood pkg lock`, `blood pkg fetch`, `blood check` y `blood test` sobre el
   workspace `blood/`; puerta actual: el workflow remoto
-  `.github/workflows/ci-blood.yml` (ubuntu-24.04, instala Blood 0.0.25 verificado por
+  `.github/workflows/ci-blood.yml` (ubuntu-24.04, instala Blood 0.0.26 verificado por
   sha256, corre esos checks y compila el binario de humo con `--version`).
 - **CI local:** sin `ci/ci-local` todavía en la era Blood (ver sección 9 para adoptarlo);
   no quedan `ci/checks` ni atestación firmada de la etapa Rust.
@@ -90,8 +90,8 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
   | `blood/plugin-api/` | Contrato in-process: registro, hooks, servicios del host e instalación | `port.plugin_api.*` (`package.blood`) |
   | `blood/plugin-sdk/` | SDK y protocolo para plugins externos (procesos aparte) | `port.plugin_sdk.*` (`package.blood`) |
   | `blood/ui/` | Ventana `pkg/ui`: composición, vista de terminal e input | `port.ui.main.main` (entry de build) |
-  | `blood/hot-plugins/` | Carga de plugins hot (dylibs `--export-rt`/`std.hot`) | `port.hot_plugins.*` (`package.blood`) |
-  | `blood/vendor/pty/`, `blood/vendor/ui/pkg/**` | Paquetes upstream vendoreados desde anomalyco/blood v0.0.25, con parches locales documentados en `odd/tasks/blood-rewrite.md` | Los `package.blood` de cada paquete vendoreado |
+  | `blood/hot-plugins/` | Carga de plugins hot (dylibs `--export-rt`/`std.hot`); el host demo vive en `blood/hot-plugins-demo/` (paquete raíz aparte) | `port.hot_plugins.*` (`package.blood`) |
+  | `blood/vendor/pty/`, `blood/vendor/ui/pkg/**` | Paquetes upstream vendoreados desde anomalyco/blood v0.0.26, con parches locales documentados en `odd/tasks/blood-rewrite.md` | Los `package.blood` de cada paquete vendoreado |
 
 - **No editar a mano:** `blood/package.lock` (se regenera con `blood pkg lock` desde
   `blood/`); `blood/vendor/**` salvo el parche puntual y documentado al re-vendorizar una
