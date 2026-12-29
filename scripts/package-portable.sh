@@ -8,8 +8,8 @@
 # Uso:  scripts/package-portable.sh [SALIDA.tar.gz]
 #       Salida por defecto: dist/port-<version>-linux-x86_64.tar.gz
 # Entorno:
-#   BLOOD_BIN     binario ya construido a empaquetar (si no, se construye con
-#                 scripts/build-blood.sh)
+#   PORTABLE_BIN  binario ya construido a empaquetar (alias: BLOOD_BIN; si
+#                 no se pasa, se construye con scripts/build-blood.sh)
 #   PORTABLE_ALLOW_NIXSTORE=1   permite resolver librerías desde /nix/store
 #                 (sube el baseline de glibc al de esta máquina; por defecto
 #                 se rechaza para que el tarball sea el de la distro de CI)
@@ -49,7 +49,7 @@ mkdir -p "$PKG/bin" "$PKG/lib" \
   "$PKG/share/pixmaps"
 
 # --- Binario -----------------------------------------------------------------
-BIN_SRC="${PORTABLE_BIN:-}"
+BIN_SRC="${PORTABLE_BIN:-${BLOOD_BIN:-}}"
 if [ -z "$BIN_SRC" ]; then
   BIN_SRC="$STAGE/port-build"
   "$ROOT/scripts/build-blood.sh" "$BIN_SRC"
@@ -112,6 +112,12 @@ resolve_lib() {
   for dir in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib /lib/x86_64-linux-gnu /run/current-system/sw/lib /run/opengl-driver/lib; do
     if [ -f "$dir/$soname" ]; then echo "$dir/$soname"; return 0; fi
   done
+  # 4b) Match por SONAME dentro de las rutas estándar (p. ej. libbz2.so.1.0
+  #     de Ubuntu, sin symlink -dev): cubre lo que ldconfig no liste.
+  for dir in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib /lib/x86_64-linux-gnu /run/current-system/sw/lib /run/opengl-driver/lib; do
+    [ -d "$dir" ] || continue
+    for f in "$dir"/*.so*; do [ -f "$f" ] || continue; [ "$(readelf -d "$f" 2>/dev/null | grep SONAME | sed -n 's/.*\[\(.*\)\].*/\1/p' | head -1)" = "$soname" ] && { echo "$f"; return 0; }; done
+  done
   # 5) Store de nix (solo dev machines con PORTABLE_ALLOW_NIXSTORE=1): el
   #    ldconfig de nixpkgs no siempre tiene caché usable fuera de un build.
   if [ "${PORTABLE_ALLOW_NIXSTORE:-0}" = "1" ]; then
@@ -146,10 +152,11 @@ for soname in "${SONAMES[@]}"; do
     missing=1
     continue
   fi
-  case "$src" in
+  resolved="$(readlink -f "$src" 2>/dev/null || echo "$src")"
+  case "$resolved" in
     /nix/store/*)
       if [ "${PORTABLE_ALLOW_NIXSTORE:-0}" != "1" ]; then
-        echo "la librería $soname resuelve a $src (store de nix): el tarball" >&2
+        echo "la librería $soname resuelve a $resolved (store de nix): el tarball" >&2
         echo "quedaría atado al glibc de esta máquina. Empaquetá en un entorno" >&2
         echo "genérico (CI Ubuntu) o exportá PORTABLE_ALLOW_NIXSTORE=1." >&2
         exit 1
@@ -185,11 +192,20 @@ for f in "$PKG"/lib/*.so*; do
 done
 
 # --- Autochequeo: sin LD_LIBRARY_PATH no debe faltar ninguna librería ----------
-if env -u LD_LIBRARY_PATH ldd "$PKG/bin/port" 2>/dev/null | grep -q "not found"; then
+LDD_OUT="$(env -u LD_LIBRARY_PATH ldd "$PKG/bin/port" "$PKG/lib/libwgpu_native.so" 2>/dev/null || true)"
+if printf '%s\n' "$LDD_OUT" | grep -q "not found"; then
   echo "error: quedan librerías sin resolver tras empaquetar:" >&2
-  env -u LD_LIBRARY_PATH ldd "$PKG/bin/port" | grep "not found" >&2 || true
+  printf '%s\n' "$LDD_OUT" | grep "not found" >&2 || true
   exit 1
 fi
+for soname in "${SONAMES[@]}" libwgpu_native.so; do
+  line="$(printf '%s\n' "$LDD_OUT" | grep -F "$soname =>" | head -1 || true)"
+  case "$line" in
+    *"$PKG/lib/$soname"*|*"/../lib/$soname"*) ;;
+    ""|*"not found"*) [ -n "$line" ] && { echo "error: $soname no resolvió dentro del bundle: $line" >&2; exit 1; } ;;
+    *) echo "error: $soname resolvió fuera del bundle: $line" >&2; exit 1 ;;
+  esac
+done
 
 # --- Tarball ---------------------------------------------------------------------
 mkdir -p "$(dirname "$OUT")"
