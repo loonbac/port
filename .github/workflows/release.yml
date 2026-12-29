@@ -1,0 +1,64 @@
+# Release de PORT: publica el tarball portable en GitHub Releases.
+#
+# Disparo: push de un tag v* o workflow_dispatch con input `tag` (tag
+# existente). El tag debe coincidir con PORT_VERSION de scripts/version.sh
+# (si no, el job de publicación falla a propósito: primero se bumpea la
+# versión en el árbol, se commitea, y recién entonces se taggea).
+#
+# La puerta es el workflow reutilizable ci-blood.yml (checks completos +
+# empaquetado + subida del artifact); este workflow solo baja ese artifact
+# y lo adjunta a la release. Hardening igual que ci-blood.yml: acciones
+# fijadas a SHA completo, solo actions/* oficiales.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag existente a publicar (p. ej. v0.1.14); debe coincidir con PORT_VERSION"
+        required: true
+        type: string
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci-blood.yml
+
+  release:
+    needs: checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout del tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Bajar tarball portable
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: port-portable-linux-x86_64
+          path: dist
+
+      - name: Publicar en GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          source scripts/version.sh
+          if [ "$TAG" != "v$PORT_VERSION" ]; then
+            echo "::error::el tag $TAG no coincide con PORT_VERSION=$PORT_VERSION (scripts/version.sh)"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/port-*-linux-x86_64.tar.gz --clobber
+          else
+            gh release create "$TAG" dist/port-*-linux-x86_64.tar.gz --title "PORT $TAG" --generate-notes
+          fi
