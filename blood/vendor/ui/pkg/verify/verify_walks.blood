@@ -218,11 +218,11 @@ pub fn walk_u64_tape(
     mut masked: u64,
     mut frames: Vec<verify.StepFrame>,
     move initial: u64,
-    draw: fn(u64, mut std.Tape) -> Option<u64>,
-    tag: fn(u64) -> str,
-    step: fn(u64, u64) -> Turn,
-    oracle: fn(u64, u64) -> (u64, bool),
-    check: fn(u64) -> Vec<verify.FailureId>,
+    draw: (u64, mut std.Tape) -> Option<u64>,
+    tag: u64 -> str,
+    step: (u64, u64) -> Turn,
+    oracle: (u64, u64) -> (u64, bool),
+    check: u64 -> Vec<verify.FailureId>,
 ) -> verify.Check {
     let state: u64 = initial
     loop (i: u64 = 0) {
@@ -266,11 +266,11 @@ pub fn walk_u64(
     suite: str,
     mut tr: verify.Trial,
     move initial: u64,
-    draw: fn(u64, mut std.Tape) -> Option<u64>,
-    tag: fn(u64) -> str,
-    step: fn(u64, u64) -> Turn,
-    oracle: fn(u64, u64) -> (u64, bool),
-    check: fn(u64) -> Vec<verify.FailureId>,
+    draw: (u64, mut std.Tape) -> Option<u64>,
+    tag: u64 -> str,
+    step: (u64, u64) -> Turn,
+    oracle: (u64, u64) -> (u64, bool),
+    check: u64 -> Vec<verify.FailureId>,
 ) -> verify.Check {
     let t: std.Tape = tr.take_tape()
     let masked: u64 = 0u64
@@ -287,11 +287,11 @@ pub fn replay_u64(
     draws: Vec<u64>,
     max_steps: u64,
     move initial: u64,
-    draw: fn(u64, mut std.Tape) -> Option<u64>,
-    tag: fn(u64) -> str,
-    step: fn(u64, u64) -> Turn,
-    oracle: fn(u64, u64) -> (u64, bool),
-    check: fn(u64) -> Vec<verify.FailureId>,
+    draw: (u64, mut std.Tape) -> Option<u64>,
+    tag: u64 -> str,
+    step: (u64, u64) -> Turn,
+    oracle: (u64, u64) -> (u64, bool),
+    check: u64 -> Vec<verify.FailureId>,
 ) -> verify.Check {
     let t: std.Tape = std.Tape.replaying(draws)
     let planned: u64 = t.uint_span(0u64, max_steps)

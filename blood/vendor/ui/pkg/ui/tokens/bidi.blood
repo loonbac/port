@@ -33,7 +33,6 @@ pub const BIDI_BN: u8 = 11u8
 /// punctuation block, combining marks, variation selectors, presentation forms, common symbols,
 /// the supplementary RTL planes, and Unicode Tags (`U+E0001`, `U+E0020..=U+E007F`); anything else
 /// is `L`.
-@budget(max_heap_allocs: 0)
 pub fn bidi_class(cp: u32) -> u8 {
     if cp < 0x80u32 {
         if (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32) { return BIDI_L }
@@ -175,14 +174,12 @@ pub const BIDI_RTL_MIN_CP: u32 = 0x0590u32
 priv const BIDI_NONE: u8 = 0xFFu8
 
 /// Returns `true` when `cls` is one of the three strong UAX #9 classes (`L`, `R`, or `AL`).
-@budget(max_heap_allocs: 0)
 priv fn is_strong_class(cls: u8) -> bool {
     cls == BIDI_L || cls == BIDI_R || cls == BIDI_AL
 }
 
 /// Returns `true` when `cp` is one of the 10 UAX #29 `Prepend` scalars mapped to `BIDI_AN`
 /// (`U+0600..=U+0605`, `U+06DD`, `U+0890..=U+0891`, `U+08E2`).
-@budget(max_heap_allocs: 0)
 priv fn is_an_prepend(cp: u32) -> bool {
     (cp >= 0x0600 && cp <= 0x0605) || cp == 0x06DD || cp == 0x0890 || cp == 0x0891 || cp == 0x08E2
 }
@@ -197,17 +194,14 @@ pub struct BidiRun {
 }
 
 /// Returns `true` when the run has an odd (right-to-left) embedding level.
-@budget(max_heap_allocs: 0)
 pub fn BidiRun.is_rtl(r: BidiRun) -> bool { (r.level & 1u8) != 0u8 }
 
 /// Returns `true` when `cp` is an explicit isolate formatter (`U+2066..=U+2069`, reset under `L1`).
-@budget(max_heap_allocs: 0)
 pub fn bidi_is_isolate_formatter(cp: u32) -> bool {
     cp >= 0x2066u32 && cp <= 0x2069u32
 }
 
 /// Pack a raw `BIDI_*` class and optional `L1`-reset flag for `bidi_resolve_implicit_in_place`.
-@budget(max_heap_allocs: 0)
 pub fn bidi_pack_class(raw_cls: u8, l1_reset: bool) -> u8 {
     let cls: u8 = raw_cls & BIDI_CLASS_MASK
     if l1_reset || cls == BIDI_WS || cls == BIDI_BN {
@@ -244,11 +238,9 @@ pub struct BidiCluster {
 }
 
 /// An empty `BidiCluster` accumulator.
-@budget(max_heap_allocs: 0)
 pub fn BidiCluster.new() -> BidiCluster { BidiCluster {} }
 
 /// Feeds one Unicode scalar `cp` from the cluster into `c`.
-@budget(max_heap_allocs: 0)
 pub fn BidiCluster.push(mut c: BidiCluster, cp: u32) {
     let bc: u8 = bidi_class(cp)
     if bc == BIDI_BN { return }
@@ -274,7 +266,6 @@ pub fn BidiCluster.push(mut c: BidiCluster, cp: u32) {
 }
 
 /// Returns the packed UAX #9 class for all scalars pushed into `c`.
-@budget(max_heap_allocs: 0)
 pub fn BidiCluster.finish(c: BidiCluster) -> u8 {
     if c.base_cls != BIDI_NONE {
         let cls: u8 = if c.trailing_non_bn && (c.base_cls == BIDI_ES || c.base_cls == BIDI_CS || c.base_cls == BIDI_WS) {
@@ -297,7 +288,6 @@ pub fn BidiCluster.finish(c: BidiCluster) -> u8 {
 /// `X9` and inherit the preceding resolved level in `I1`/`I2` (or `para_level` at line start and
 /// inside the trailing `L1` reset suffix). On exit, every element holds an embedding level in
 /// `0..=MAX_BIDI_LEVEL`.
-@budget(max_heap_allocs: 0)
 pub fn bidi_resolve_implicit_in_place(mut levels: Vec<u8>, base_rtl: bool) {
     let sos: u8 = if base_rtl { BIDI_R } else { BIDI_L }
     let _ = bidi_resolve_implicit_from(mut levels, base_rtl, sos)
@@ -311,7 +301,6 @@ pub fn bidi_resolve_implicit_in_place(mut levels: Vec<u8>, base_rtl: bool) {
 /// `prev_strong_in` values fall back to `sos`. Because `W1` starts `prev_w1 = sos`, a line-initial
 /// `BIDI_NSM` (after optional `BN`) takes `sos` and overwrites the carried strong class for
 /// `W2`/`W7`.
-@budget(max_heap_allocs: 0)
 priv fn bidi_resolve_implicit_from(mut levels: Vec<u8>, base_rtl: bool, prev_strong_in: u8) -> u8 {
     let sos: u8 = if base_rtl { BIDI_R } else { BIDI_L }
     let eos: u8 = sos
@@ -521,7 +510,6 @@ priv fn bidi_resolve_implicit_from(mut levels: Vec<u8>, base_rtl: bool, prev_str
 
 /// Reverse the half-open slice `items[from..to]` in place without allocating (no-op if empty,
 /// length 1, or out of bounds).
-@budget(max_heap_allocs: 0)
 priv fn reverse_range<T>(mut items: Vec<T>, from: u64, to: u64) {
     if to <= from || to - from <= 1u64 || to > items.len() { return }
     let a: u64 = from
@@ -542,11 +530,8 @@ priv trait BidiL2 {
 }
 
 impl BidiL2 for Vec<BidiRun> {
-    @budget(max_heap_allocs: 0)
     fn l2_len(runs: Vec<BidiRun>) -> u64 { runs.len() }
-    @budget(max_heap_allocs: 0)
     fn l2_level(runs: Vec<BidiRun>, i: u64) -> u8 { runs[i].level }
-    @budget(max_heap_allocs: 0)
     fn l2_reverse(mut runs: Vec<BidiRun>, from: u64, to: u64) {
         reverse_range(mut runs, from, to)
     }
@@ -560,11 +545,8 @@ priv struct ParallelLevels<T: std.Storable> {
 }
 
 impl<T: std.Storable> BidiL2 for ParallelLevels<T> {
-    @budget(max_heap_allocs: 0)
     fn l2_len(s: ParallelLevels<T>) -> u64 { s.levels.len() }
-    @budget(max_heap_allocs: 0)
     fn l2_level(s: ParallelLevels<T>, i: u64) -> u8 { s.levels[i] }
-    @budget(max_heap_allocs: 0)
     fn l2_reverse(mut s: ParallelLevels<T>, from: u64, to: u64) {
         reverse_range(mut s.items, s.base + from, s.base + to)
         reverse_range(mut s.levels, from, to)
@@ -573,7 +555,6 @@ impl<T: std.Storable> BidiL2 for ParallelLevels<T> {
 
 /// Single shared UAX #9 `L2` traversal: reverse every contiguous maximal sequence with
 /// `level >= lvl` from `max_level` down to the lowest odd level.
-@budget(max_heap_allocs: 0)
 priv fn bidi_reorder_l2<C: BidiL2>(mut seq: C) {
     let n: u64 = BidiL2.l2_len(seq)
     if n <= 1u64 { return }
@@ -606,7 +587,6 @@ priv fn bidi_reorder_l2<C: BidiL2>(mut seq: C) {
 
 /// Reorder `runs` in-place per UAX #9 `L2`, reversing every contiguous maximal sequence with
 /// `run.level >= lvl` from `max_level` down to the lowest odd level.
-@budget(max_heap_allocs: 0)
 pub fn bidi_reorder_runs_in_place(mut runs: Vec<BidiRun>) {
     bidi_reorder_l2(mut runs)
 }
@@ -614,7 +594,6 @@ pub fn bidi_reorder_runs_in_place(mut runs: Vec<BidiRun>) {
 /// Reorder `items[base..base + levels.len()]` in-place per UAX #9 `L2` using parallel
 /// embedding `levels`; `levels` is also permuted into visual order so nested passes stay
 /// aligned. Returns silently when `base + levels.len() > items.len()`.
-@budget(max_heap_allocs: 0)
 priv fn bidi_reorder_by_levels<T: std.Storable>(mut items: Vec<T>, base: u64, mut levels: Vec<u8>) {
     let n: u64 = levels.len()
     if n <= 1u64 || base > items.len() || n > items.len() - base { return }

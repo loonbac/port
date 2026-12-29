@@ -292,21 +292,10 @@ priv fn sl_push_html_scalar(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-priv fn sl_hex_digit(v: u8) -> u8 {
-    if v < 10u8 {
-        48u8 + v
-    } else {
-        87u8 + v
-    }
-}
-
 priv fn sl_push_hex(mut out: std.bytes.Bytes, rgb: Rgb) {
-    out.push_byte(sl_hex_digit((rgb.r >> 4u8) & 15u8))
-    out.push_byte(sl_hex_digit(rgb.r & 15u8))
-    out.push_byte(sl_hex_digit((rgb.g >> 4u8) & 15u8))
-    out.push_byte(sl_hex_digit(rgb.g & 15u8))
-    out.push_byte(sl_hex_digit((rgb.b >> 4u8) & 15u8))
-    out.push_byte(sl_hex_digit(rgb.b & 15u8))
+    out.push_hex(rgb.r.to_u64(), 2, .Lower)
+    out.push_hex(rgb.g.to_u64(), 2, .Lower)
+    out.push_hex(rgb.b.to_u64(), 2, .Lower)
 }
 
 priv fn sl_resolve_color(c: Color, palette: Palette, fallback: Rgb) -> Rgb {

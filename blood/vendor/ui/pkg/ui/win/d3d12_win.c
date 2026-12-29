@@ -771,7 +771,7 @@ static bool configure_targets(UiGpu *g) {
         return true;
     }
 
-    // Swapchain path (DirectComposition or HWND, ready for M2 PR 3).
+    // Swapchain path (DirectComposition or HWND).
     if (!g->swapchain) {
         DXGI_SWAP_CHAIN_DESC1 scd;
         memset(&scd, 0, sizeof(scd));

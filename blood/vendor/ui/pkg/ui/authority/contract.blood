@@ -37,47 +37,39 @@ pub fn ControlRegistry.reserve(mut a: ControlRegistry, owners: u64, jobs: u64) {
 
 /// Lifetimes. Attach issues a fresh incarnation. Move preserves work but revokes
 /// the subtree's old input. Retire removes the subtree and its outstanding work.
-@budget(max_heap_allocs: 0)
 pub fn ControlRegistry.attach(mut a: ControlRegistry, key: u64, at: Mount, action: u32) -> Option<Owner> {
     a.state.attach(key, at, action)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ControlRegistry.move_owner(mut a: ControlRegistry, owner: Owner, to: Mount) -> bool {
     a.state.move_owner(owner, to)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ControlRegistry.retire(mut a: ControlRegistry, owner: Owner) -> bool {
     a.state.retire(owner)
 }
 
 /// Eligibility. Each actual enablement transition invalidates old subtree
 /// targets, even disable then re-enable before a frame. Revoke preserves enablement.
-@budget(max_heap_allocs: 0)
 pub fn ControlRegistry.set_enabled(mut a: ControlRegistry, owner: Owner, enabled: bool) -> bool {
     a.state.set_enabled(owner, enabled)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ControlRegistry.revoke(mut a: ControlRegistry, owner: Owner) -> bool {
     a.state.revoke(owner)
 }
 
 /// Enabled includes ancestry. A retired or unknown key has no right.
-@budget(max_heap_allocs: 0)
 pub fn ControlRegistry.right(a: ControlRegistry, key: u64) -> Option<Right> { a.state.right(key) }
 
 /// Services. Supersede only this slot. Consume removes the exact live ticket
 /// once (for delivery or cancellation), freeing its capacity and returning
 /// false if already consumed, superseded, or stale. Moving or disabling is not
 /// retirement.
-@budget(max_heap_allocs: 0)
 pub fn ControlRegistry.start(mut a: ControlRegistry, owner: Owner, slot: Slot) -> Option<Ticket> {
     a.state.start(owner, slot)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ControlRegistry.consume(mut a: ControlRegistry, ticket: Ticket) -> bool { a.state.consume(ticket) }
 
 @derive(Copy, Eq)
@@ -92,6 +84,9 @@ pub enum Lane { Control, Scroll }
 /// Already clipped, back to front. None is a blocker in both lanes.
 @derive(Copy)
 pub struct Region {
+    degrees: f32 = 0.0
+    pivot_x: f32 = 0.0
+    pivot_y: f32 = 0.0
     x: f32
     y: f32
     w: f32
@@ -158,52 +153,43 @@ pub fn DisplayedLatch.reserve(mut l: DisplayedLatch, routes: u64, stops: u64) {
 
 /// Swap an owned projection for cleared, reserved storage. A newer preparation
 /// may coalesce an older preparation, never the submitted or displayed frame.
-@budget(max_heap_allocs: 0)
 pub fn DisplayedLatch.prepare(mut l: DisplayedLatch, mut frame: RouteTable) -> bool {
     prepare_frame(mut l, mut frame)
 }
 
 /// One outstanding submission. Backpressure returns false without losing either frame.
-@budget(max_heap_allocs: 0)
 pub fn DisplayedLatch.submit(mut l: DisplayedLatch, receipt: Submission) -> bool {
     submit_frame(mut l, receipt)
 }
 
 /// Accept only the exact receipt. A drop releases the submission, never the visible frame.
-@budget(max_heap_allocs: 0)
 pub fn DisplayedLatch.confirm(mut l: DisplayedLatch, receipt: Submission, result: Presentation) -> bool {
     confirm_frame(mut l, receipt, result)
 }
 
 /// A borrow ends before the next publication. Never address a newer declaration with it.
-@budget(max_heap_allocs: 0)
 pub fn DisplayedLatch.routes(l: DisplayedLatch) -> view RouteTable from { l } { l.visible }
 
 /// Picking uses half-open geometry only. A rejected front hit never falls through.
-@budget(max_heap_allocs: 0)
 pub fn pick(routes: RouteTable, lane: Lane, x: f32, y: f32) -> Option<Pick> {
     pick_region(routes.stamp, routes.rows, lane, x, y)
 }
 
 /// Continues a front-to-back pick strictly below `before`, returning the hit and its row index.
-@budget(max_heap_allocs: 0)
 pub fn pick_below(routes: RouteTable, lane: Lane, x: f32, y: f32, before: u64) -> Option<(Pick, u64)> {
     pick_region_below(routes.stamp, routes.rows, lane, x, y, before)
 }
 
 /// Direct focus, keyboard and accessibility activation use the same control projection.
-@budget(max_heap_allocs: 0)
 pub fn lookup(routes: RouteTable, key: u64) -> Option<Pick> {
     find_control(routes.stamp, routes.rows, key)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn field_route(routes: RouteTable, p: Pick) -> Option<FieldRoute> {
     find_field(routes.stamp, routes.fields, p)
 }
 
 /// Re-read live authority at dispatch. No cached grant can outlive an update.
-@budget(max_heap_allocs: 0)
 pub fn admit(a: ControlRegistry, p: Pick) -> Option<Target> {
     check_right(p, a.right(p.target.owner.key))
 }

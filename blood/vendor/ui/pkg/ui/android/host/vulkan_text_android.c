@@ -26,9 +26,6 @@
 #define BLOOD_VK_TEXT_INITIAL_QUADS   256u
 #define BLOOD_VK_TEXT_INITIAL_STAGING 65536u
 
-typedef struct VkTextQuadGpu {
-    float rect[4], uv[4], color[4], clip[4], clip_radii[4], fade[3], pad;
-} VkTextQuadGpu;
 
 static_assert(sizeof(VkTextQuadGpu) == 96u, "VkTextQuadGpu stride must be 96 bytes");
 static_assert(offsetof(VkTextQuadGpu, rect) == 0u, "VkTextQuadGpu.rect offset");
@@ -64,6 +61,7 @@ typedef struct VtPlane {
 struct BloodVkText {
     BloodVkTextVk vk;
     BloodAndroidText *text;
+    float measure_scale;
     BloodAndroidTextAtlas *atlas;
     BloodAndroidTextQuad *scratch;
     uint32_t scratch_cap, dim;
@@ -84,11 +82,11 @@ static bool vt_src_rasterize(
     void *ctx, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t face,
     float scale, uint32_t ink, BloodAndroidTextBitmap *out) {
     return blood_android_text_rasterize(
-        (BloodAndroidText *)ctx, text, text_len, size_pt, face, NULL, 0u, scale, ink, out);
+        ((BloodVkText *)ctx)->text, text, text_len, size_pt, face, NULL, 0u, scale, ink, out);
 }
 
 static bool vt_src_font_metrics(void *ctx, float size_pt, uint32_t face, float out[4]) {
-    return blood_android_text_font_metrics((BloodAndroidText *)ctx, size_pt, face, out);
+    return blood_vk_text_font_metrics(ctx, size_pt, face, out);
 }
 
 static bool vt_dispatch_complete(const BloodVkTextVk *vk) {
@@ -350,11 +348,12 @@ static bool vt_create_descriptors_and_layout(BloodVkText *vt, bool *out_device_l
 }
 
 BLOOD_VK_INTERNAL bool blood_vk_text_rebuild_pipeline(
-    BloodVkText *vt, VkRenderPass render_pass, bool *out_device_lost) {
+    BloodVkText *vt, VkRenderPass render_pass, bool encoded, bool *out_device_lost) {
     if (out_device_lost != NULL) *out_device_lost = false;
     if (vt == NULL || vt->vk.device == VK_NULL_HANDLE) return false;
     const BloodVkTextVk *vk = &vt->vk;
 
+    blood_android_text_atlas_set_encoded(vt->atlas, encoded);
     if (vt->pipeline != VK_NULL_HANDLE) {
         vk->DestroyPipeline(vk->device, vt->pipeline, NULL);
         vt->pipeline = VK_NULL_HANDLE;
@@ -451,11 +450,12 @@ BLOOD_VK_INTERNAL BloodVkText *blood_vk_text_create(
     vt->mask.pending_y0 = dim;
     vt->mask.pending_y1 = 0u;
 
-    vt->text = blood_android_text_create(vm);
+    vt->measure_scale = vk->encoded ? scale : 1.0f;
+    vt->text = blood_android_text_create_for_target(vm, vk->encoded);
     if (vt->text == NULL) goto fail;
 
     const BloodAndroidTextSource src = {
-        .ctx = vt->text, .rasterize = vt_src_rasterize,
+        .encoded = vk->encoded, .ctx = vt, .rasterize = vt_src_rasterize,
         .font_metrics = vt_src_font_metrics, .free_bitmap = blood_android_text_free_bitmap,
     };
     vt->atlas = blood_android_text_atlas_create(dim, scale, &src);
@@ -467,7 +467,7 @@ BLOOD_VK_INTERNAL BloodVkText *blood_vk_text_create(
         goto fail;
     }
     if (render_pass != VK_NULL_HANDLE &&
-        !blood_vk_text_rebuild_pipeline(vt, render_pass, out_device_lost)) {
+        !blood_vk_text_rebuild_pipeline(vt, render_pass, vk->encoded, out_device_lost)) {
         goto fail;
     }
     return vt;
@@ -510,7 +510,8 @@ BLOOD_VK_INTERNAL void blood_vk_text_set_fonts(BloodVkText *vt, struct BloodAndr
 }
 
 BLOOD_VK_INTERNAL void blood_vk_text_set_scale(BloodVkText *vt, float scale) {
-    if (vt != NULL && vt->atlas != NULL) (void)blood_android_text_atlas_set_scale(vt->atlas, scale);
+    if (vt && vt->atlas && blood_android_text_atlas_set_scale(vt->atlas, scale) && vt->vk.encoded)
+        vt->measure_scale = scale;
 }
 
 static bool vt_stage(BloodVkText *vt, VtPlane *p, BloodAndroidTextAtlas *atlas,
@@ -630,6 +631,9 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
         uint32_t bucket = ((src_q->overlay != 0u ? 1u : 0u) << 8u) | (uint32_t)src_q->band;
         out->band_counts[bucket]++;
     }
+    out->vertices = dst;
+    out->mask_generation = blood_android_text_atlas_generation(vt->atlas);
+    if (vt->color_ready) out->color_generation = blood_android_text_atlas_generation(color);
     out->total_quads = total;
     return true;
 }
@@ -712,11 +716,14 @@ BLOOD_VK_INTERNAL float blood_vk_text_measure(
     BloodVkText *vt, const uint8_t *p, uint64_t n, float pt,
     uint32_t weight, const uint8_t *family, uint64_t len) {
     if (vt == NULL || vt->text == NULL) return 0.0f;
-    return blood_android_text_measure(vt->text, p, n, pt, weight, family, len);
+    return blood_android_text_measure(vt->text, p, n, pt * vt->measure_scale, weight, family, len)
+        / vt->measure_scale;
 }
 
 BLOOD_VK_INTERNAL bool blood_vk_text_font_metrics(
     BloodVkText *vt, float size_pt, uint32_t face, float out[4]) {
     if (vt == NULL || vt->text == NULL) return false;
-    return blood_android_text_font_metrics(vt->text, size_pt, face, out);
+    if (!blood_android_text_font_metrics(vt->text, size_pt * vt->measure_scale, face, out)) return false;
+    for (int i = 0; i < 4; i++) out[i] /= vt->measure_scale;
+    return true;
 }

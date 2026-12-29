@@ -5,13 +5,13 @@
 namespace ui
 
 /// Sentinel index for a node with no parent or no next sibling (`u32.MAX`).
-pub const NO_NODE: u32 = 4294967295;
+pub const NO_NODE: u32 = 4294967295
 
 /// Unkeyed sentinel (`Id { bits: 0 }`).
-pub const NO_KEY: Id = Id { bits: 0 };
+pub const NO_KEY: Id = Id { bits: 0 }
 
 /// Root basis for hierarchical component keys (FNV-1a 64-bit offset basis).
-pub const ROOT_KEY: Id = Id { bits: 14695981039346656037 };
+pub const ROOT_KEY: Id = Id { bits: 14695981039346656037 }
 
 /// Computed layout rectangle of a node, filled by layout.
 @derive(std.Default, Copy)
@@ -28,12 +28,11 @@ impl std.Eq for Rect {
 }
 
 /// Largest finite layout magnitude `nonneg_f32` admits so pairwise sums/differences cannot overflow `f32`.
-pub const MAX_LAYOUT_F32: f32 = 1.0e30;
+pub const MAX_LAYOUT_F32: f32 = 1.0e30
 
 /// Clamps negative, `-0.0`, `NaN`, and non-finite (`±Inf`) floats to `0.0`; caps finite values
 /// above `MAX_LAYOUT_F32` so downstream layout arithmetic never turns into `±Inf` or `NaN`.
 @inline(always)
-@budget(max_heap_allocs: 0)
 pub fn nonneg_f32(v: f32) -> f32 {
     if !std.f32.is_finite(v) || !(v > 0.0) { 0.0 }
     else if v > MAX_LAYOUT_F32 { MAX_LAYOUT_F32 }
@@ -41,20 +40,17 @@ pub fn nonneg_f32(v: f32) -> f32 {
 }
 
 /// Constructs a rectangle at `(x, y)` of size `(w, h)`.
-@budget(max_heap_allocs: 0)
 pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect { x, y, w, h }
 }
 
 /// Zero-sized rectangle at the origin.
 @inline(always)
-@budget(max_heap_allocs: 0)
 pub fn Rect.zero() -> Rect {
     Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 }
 
 /// Whether `(x, y)` lies inside the half-open box `[r.x, r.x + r.w) × [r.y, r.y + r.h)`.
-@budget(max_heap_allocs: 0)
 pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool {
     ui.engine.finite_rect(r)
         && std.f32.is_finite(x) && std.f32.is_finite(y)
@@ -64,25 +60,21 @@ pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool {
 }
 
 /// Trailing edge `r.x + r.w`.
-@budget(max_heap_allocs: 0)
 pub fn Rect.right(r: Rect) -> f32 {
     r.x + r.w
 }
 
 /// Bottom edge `r.y + r.h`.
-@budget(max_heap_allocs: 0)
 pub fn Rect.bottom(r: Rect) -> f32 {
     r.y + r.h
 }
 
 /// Translates `r` by `(dx, dy)` without changing its size.
-@budget(max_heap_allocs: 0)
 pub fn Rect.offset(r: Rect, dx: f32, dy: f32) -> Rect {
     Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
 }
 
 /// Shrinks `r` by `px` horizontally and `py` vertically on both sides, clamping dimensions at 0.
-@budget(max_heap_allocs: 0)
 pub fn Rect.inset_xy(r: Rect, px: f32, py: f32) -> Rect {
     let ix: f32 = if std.f32.is_finite(px) { px } else { 0.0 }
     let iy: f32 = if std.f32.is_finite(py) { py } else { 0.0 }
@@ -99,49 +91,42 @@ pub fn Rect.inset_xy(r: Rect, px: f32, py: f32) -> Rect {
 }
 
 /// Shrinks `r` uniformly by `pad` on all four sides, clamping dimensions at 0.
-@budget(max_heap_allocs: 0)
 pub fn Rect.inset(r: Rect, pad: f32) -> Rect {
     r.inset_xy(pad, pad)
 }
 
 /// Copy of `r` with width set to `w` (clamped at 0).
-@budget(max_heap_allocs: 0)
 pub fn Rect.with_w(r: Rect, w: f32) -> Rect {
     Rect { x: r.x, y: r.y, w: nonneg_f32(w), h: r.h }
 }
 
 /// Copy of `r` with height set to `h` (clamped at 0).
-@budget(max_heap_allocs: 0)
 pub fn Rect.with_h(r: Rect, h: f32) -> Rect {
     Rect { x: r.x, y: r.y, w: r.w, h: nonneg_f32(h) }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn split_span(total: f32, want: f32, gap: f32) -> (f32, f32, f32) {
     let span: f32 = nonneg_f32(total)
     let head_raw: f32 = nonneg_f32(want)
     let head: f32 = if head_raw > span { span } else { head_raw }
     let used_raw: f32 = head + nonneg_f32(gap)
-    let used: f32 = if used_raw > span { span } else { used_raw };
+    let used: f32 = if used_raw > span { span } else { used_raw }
     (head, used, span - used)
 }
 
 /// Carves a leading strip of width `w` followed by `gap` from `r`, returning `(left, rest)`.
-@budget(max_heap_allocs: 0)
 pub fn Rect.split_left(r: Rect, w: f32, gap: f32) -> (Rect, Rect) {
-    let (lw, used, rest) = split_span(r.w, w, gap);
+    let (lw, used, rest) = split_span(r.w, w, gap)
     (Rect { w: lw, ..r }, Rect { x: r.x + used, w: rest, ..r })
 }
 
 /// Carves a top strip of height `h` followed by `gap` from `r`, returning `(top, rest)`.
-@budget(max_heap_allocs: 0)
 pub fn Rect.split_top(r: Rect, h: f32, gap: f32) -> (Rect, Rect) {
-    let (th, used, rest) = split_span(r.h, h, gap);
+    let (th, used, rest) = split_span(r.h, h, gap)
     (Rect { h: th, ..r }, Rect { y: r.y + used, h: rest, ..r })
 }
 
 /// Axis-aligned intersection of `a` and `b`, clamping width and height at `0.0` when disjoint.
-@budget(max_heap_allocs: 0)
 priv fn rect_intersect(a: Rect, b: Rect) -> Rect {
     let x0 = std.num.max<f32>(a.x, b.x)
     let y0 = std.num.max<f32>(a.y, b.y)
@@ -206,10 +191,10 @@ priv fn ui_wy_fold(a: u64, b: u64, n: u64) -> u64 {
 
 /// A byte slice's hash, bit-for-bit identical to `std`'s `str.hash()` for identical UTF-8 bytes,
 /// with zero heap allocations. Mirrors `std/num.blood:hash_bytes` for every length.
-/// Kept local because `std.Hash for [T]` is deliberately unbudgeted (`std/num.blood`), while
-/// `Id.child_bytes` promises `@budget(max_heap_allocs: 0)`.
+/// Kept local to use direct `std.bytes.load_u64_le` and `std.bytes.load_u32_le` word loads instead
+/// of `std.slice.hash<u8>`'s byte-by-byte `slice_pack_u64_le` and `slice_pack_u32_le` packing
+/// (`std/slice.blood`); zero-allocation behavior is checked in `pkg/ui/ui_tests.blood`.
 @inline
-@budget(max_heap_allocs: 0)
 priv fn ui_hash_bytes_slice(b: [u8]) -> u64 {
     let n: u64 = b.len
     if n >= 8 {
@@ -257,7 +242,6 @@ pub fn Id.child(parent: Id, name: str) -> Id {
 
 /// Derives a named child key under `parent` from a byte slice: the zero-copy byte-slice twin of
 /// [[Id.child]], yielding the identical `Id` for identical UTF-8 bytes and never `NO_KEY`.
-@budget(max_heap_allocs: 0)
 pub fn Id.child_bytes(parent: Id, name: [u8]) -> Id {
     step_key(parent, avalanche(1, ui_hash_bytes_slice(name)))
 }
@@ -274,7 +258,15 @@ pub fn key(name: str) -> Id {
 
 /// True when `b` starts a UTF-8 scalar (not a continuation byte).
 @inline(always)
-@budget(max_heap_allocs: 0)
 pub fn utf8_is_lead(b: u8) -> bool {
     (b & 0xC0u8) != 0x80u8
+}
+
+
+fn Rect.scaled(r: ui.Rect, k: f32) -> ui.Rect {
+    ui.Rect.new(r.x * k, r.y * k, r.w * k, r.h * k)
+}
+
+fn Rect.scaled_xy(r: ui.Rect, kx: f32, ky: f32) -> ui.Rect {
+    ui.Rect.new(r.x * kx, r.y * ky, r.w * kx, r.h * ky)
 }

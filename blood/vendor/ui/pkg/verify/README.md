@@ -1,11 +1,10 @@
 # verify
 
-Pure Blood verification library (`caps: []`; `test_caps: [.Clock, .Env, .Stdio]` for its own test
+Pure Blood verification library (`caps: []`; `test_caps: [.Clock, .Env, .Scheduler, .Stdio]` for its own test
 batch). Bind a model once with `verify.spec<M, S, A>(model)` and drive every engine as a method on
 it, or run single-closure property, differential, and simulation tests over `std.Tape`. Those
-engines share one `FailureId`, one `std.Tape`, one `bt1_` replay token codec, one `ShrinkCursor`,
-and one `Proof<A>` verdict; the stateless concurrency explorer in `conc.blood` is separate and
-uses `ConcVerdict`, `ConcFailure`, and `shrink_choices` over schedule `choices` (`Vec<u16>`).
+engines share one `FailureId`, one `std.Tape`, one `bt1_` replay token codec, one `std.tape.ShrinkCursor`,
+and one `Proof<A>` verdict.
 
 ## Core vocabulary (`model.blood`)
 
@@ -71,11 +70,10 @@ are empty.
 | `liveness.blood` | `Spec.liveness`, `Spec.try_liveness`, `Spec.liveness_of`, `Spec.try_liveness_of`, `LivenessOptions`, `Temporal<S, A, P, K>`, `Property<P>`, `Fairness<K>` | Decides temporal properties under fairness; see [Liveness semantics](#liveness-semantics) below. |
 | `conform.blood` | `Spec.conform`, `Spec.try_conform`, `Spec.refine`, `Spec.try_refine`, `Spec.refine_out`, `Spec.try_refine_out`, `ConformOptions`, `RefineOptions`, `Sut<S, A>`, `Refused`, `Snapshot<Snap>` | Exact-only conformance replay and refinement; see [Conformance and refinement](#conformance-and-refinement) below. |
 | `linear.blood` | `Spec.linearizable`, `Spec.try_linearizable`, `LinearOptions`, `Call<A>` (`Call.completed`, `Call.indeterminate`) | Wing–Gong search with Lowe's memo over coupled key components, enforcing real-time and per-client program order (including tied timestamps). Indeterminate calls have `return_t: .None` (`:info`). Malformed calls (`return_t < invoke_t`) yield `Violated` (`HistoryMalformed`). Set `LinearOptions.replay` to strictly replay a saved `bt1_` witness. |
-| `conc.blood` | `explore_dfs`, `explore_dpor`, `ConcConfig`, `ConcEvent`, `ConcAccess`, `ConcRunEnd`, `ConcRunResult`, `ConcFailure`, `ConcVerdict`, `count_preemptions`, `shrink_choices`, `format_conc_failure`, `RelayDetector`, `RelayStatus`, `WeakMem`, `SC_OBJ` | Stateless pure-Blood concurrency exploration (exhaustive DFS and DPOR with sleep sets) over deterministic `Vec<u16>` schedule `choices`, plus non-progress wake detection (`RelayDetector`) and an explicit view-based memory model (`WeakMem`). Uses `ConcVerdict`, `ConcFailure`, and `shrink_choices` rather than `Proof<A>`, `std.Tape`, `FailureId`, `bt1_`, or `ShrinkCursor`. |
 | `pbt.blood` | `verify.property`, `verify.check`, `TrialOptions` | Single-closure tape property testing (`(mut std.Tape) -> bool`) with ShortLex shrinking, `replay:`, and `regress:`. Zero total accepted trials return `Unknown` (`AllRejected` or `NoTrials`). |
 | `compare.blood` | `verify.compare`, `verify.check_compare` | Differential testing of `fast` vs `full` oracle sharing `TrialOptions`, shrinking, `replay:`, and `regress:`. |
 | `run.blood` | `Spec.campaign`, `Spec.try_campaign`, `Spec.sweep`, `Spec.walk`, `campaign`, `sweep`, `simulate`, `simulate_with`, `replay_simulate`, `SweepMode`, `Harvest`, `Check` (takes `CampaignOptions` and `WalkOptions` from `model.blood`) | Randomized tape-backed campaigns and bug-harvesting sweeps over `Spec`, custom `Judge` impls (using `Trial` and returning `Check`), or closure-based simulations paired with `ReachTracker`. `Spec.walk` runs one `std.Gen` tape walk with `WalkOptions` (`max_steps = 64`, `deadlock = false`, `name = ""`), defaulting the suite name to `"walk"`. |
-| `shrink.blood` | `Judge`, `ShrinkCursor` (`new`, `best`, `stats`, `next_candidate`, `record_reject`, `record_tape`), `ShrinkStats`, `shrink` | Shared pull-based ShortLex shrinker (marked span deletion, ddmin chunks, zero, halve, swap, and boundary scan). Shrinking is heuristic (bounded by the internal `SCAN_LIMIT = 64` and the replay budget), so witnesses are small rather than guaranteed globally minimal. |
+| `shrink.blood` | `Judge`, `shrink` | Identity-locked ShortLex shrink driver over `std.tape.ShrinkCursor` (in `std/tape/shrink.blood`, with `std.tape.ShrinkCursor.Stats` and `std.tape.ShrinkCursor.Stage`). Shrinking is heuristic (bounded by `std.tape.ShrinkCursor`'s internal scan limit of 64 and the replay budget), so witnesses are small rather than guaranteed globally minimal. |
 | `reach.blood` | `ReachTracker` (`new`, `expect`, `always`, `always_or_unreachable`, `sometimes`, `reachable`, `unreachable`, `maximize`, `minimize`, `failed`, `immediate_failure`, `site`, `watermark`, `sites_len`, `merge`, `check_all`, `summary`), `SwarmMask` (`all`, `from_bits`, `bits`, `count`, `enabled`, `active_count`, `pick_enabled`), `swarm_mask`, `swarm_fault_mask` | Zero-ambient-state Antithesis-style reachability tracking, guidance watermarks, and Groce swarm masks (max 64 bits, enforced via private fields). Predeclare required sites with `rt.expect(.Always, name)` / `rt.expect(.Sometimes, name)` / `rt.expect(.Reachable, name)` to catch vacuous passes. |
 | `break_gate.blood` | `breaks`, `all_break`, `BreakOptions`, `BreakVerdict` (`render`), `SurvivedKind` | Fail-first mutation gate. Any non-`Violated` verdict (`Proved`, `Bounded`, `Sampled`, `Unknown`) reports `Survived`. `BreakOptions { op, kind }` pins the expected `FailureId`. |
 | `assert.blood` | `Proof.assert_ok`, `Proof.assert_proved`, `Proof.assert_violated`, `BreakVerdict.assert_caught`, `assert_all_break`, `ReachTracker.assert_all` | Consolidated test assertions delegating to `std.test.fail_msg` (`needs { std.test.Asserts }`). `assert_ok` accepts `Proved` or `Sampled`. |
@@ -176,6 +174,3 @@ are printed separately.
 - Cacheable (`needs {}`, fiber-free) tests are remembered in the store's verdict cache keyed by the compiler
   image, target, `BLOOD_*` settings, and transitive cone digest (`BLOOD_NO_VERDICT_CACHE=1` forces
   re-execution).
-- `pkg/verify/segstore_spec_tests.blood` exercises all four model-checking engines (safety,
-  liveness, byte-framed SUT refinement, linearizability + seeded sweeps, and mutation gates) on a
-  standalone `SegStore` protocol model.

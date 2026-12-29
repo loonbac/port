@@ -8,11 +8,12 @@ namespace ui.engine
 @derive(Eq, Show, std.Default, Copy)
 pub struct HostText {
     handle: u64 = 0u64
+    /// Break paths and links when this host expands its own wrapped runs.
+    path_breaks: bool = false
     fallback_adv: f32 = 7.8
     fontset_rev: u64 = 0u64
 }
 
-@budget(max_heap_allocs: 0)
 pub fn HostText.headless() -> ui.engine.HostText {
     ui.engine.HostText { handle: 0u64, fallback_adv: 7.8, fontset_rev: 0u64 }
 }
@@ -20,7 +21,6 @@ pub fn HostText.headless() -> ui.engine.HostText {
 namespace ui
 
 /// Returns a `HostText` bound to `sh` (`fallback_adv` when headless/closed).
-@budget(max_heap_allocs: 0)
 pub fn Window.host_text(sh: ui.Window) -> ui.engine.HostText {
     ui.engine.HostText { handle: sh.core.host_handle(), fallback_adv: 7.8, fontset_rev: sh.fontset_rev }
 }
@@ -30,7 +30,6 @@ pub fn Window.host_text(sh: ui.Window) -> ui.engine.HostText {
 /// (closed or zero-handle `Window.headless`, as distinct from a live `SurfaceMode.Headless`
 /// window), `size_pt` is not finite and positive, or the host returns a count other than
 /// `ui.FONT_METRICS_LEN` or any non-finite or invalid slot.
-@budget(max_heap_allocs: 0)
 pub fn Window.font_metrics(sh: ui.Window, size_pt: f32, face: u8) -> Option<ui.FontMetrics> needs { ui.WindowHost } {
     ui.engine.txa_fetch_metrics(sh.core.host_handle(), size_pt, face)
 }
@@ -47,7 +46,6 @@ priv struct TxaMetrics {
 
 /// One `WindowHost.font_metrics` reply as metrics, or `None` when the count is not four or any
 /// slot is non-finite or invalid for layout.
-@budget(max_heap_allocs: 0)
 priv fn txa_host_reply(got: u64, slots: [f32]) -> Option<ui.FontMetrics> {
     if got == ui.FONT_METRICS_LEN && slots.len >= ui.FONT_METRICS_LEN {
         let m = ui.FontMetrics {
@@ -64,13 +62,13 @@ priv fn txa_host_reply(got: u64, slots: [f32]) -> Option<ui.FontMetrics> {
 /// Host text-measurement and vertical-metrics probe backing `HostText` and single-line `TextRun`
 /// expansion (`HostTextProbe.Live` forwards directly to `ui.WindowHost`).
 pub service HostTextProbe {
-    fn measure(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32
+    fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32
     fn metrics(handle: u64, size_pt: f32, face: u8) -> Option<ui.FontMetrics>
 }
 
 /// Live `HostTextProbe` backed by `ui.WindowHost.measure_text` and `ui.WindowHost.font_metrics`.
 pub layer HostTextProbe.Live: HostTextProbe needs { ui.WindowHost } {
-    fn measure(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32 {
+    fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32 {
         measure_host_text(handle, text, size_pt, face)
     }
     fn metrics(handle: u64, size_pt: f32, face: u8) -> Option<ui.FontMetrics> {
@@ -82,7 +80,6 @@ pub layer HostTextProbe.Live: HostTextProbe needs { ui.WindowHost } {
 
 /// Fetches vertical metrics for `face` at `size_pt` from a live host handle via `HostTextProbe`,
 /// returning `.None` when `handle == 0`, `size_pt` is not finite and positive, or the reply is unusable.
-@budget(max_heap_allocs: 0)
 priv fn txa_fetch_metrics_probe(handle: u64, size_pt: f32, face: u8) -> Option<ui.FontMetrics> needs { HostTextProbe } {
     if handle == 0u64 || !(std.f32.is_finite(size_pt) && size_pt > 0.0) { return .None }
     if HostTextProbe.metrics(handle, size_pt, face) is .Some(m) && m.valid() {
@@ -93,13 +90,11 @@ priv fn txa_fetch_metrics_probe(handle: u64, size_pt: f32, face: u8) -> Option<u
 
 /// Fetches vertical metrics for `face` at `size_pt` from a live host handle, returning `.None`
 /// when `handle == 0`, `size_pt` is not finite and positive, or the host reply is unusable.
-@budget(max_heap_allocs: 0)
 priv fn txa_fetch_metrics(handle: u64, size_pt: f32, face: u8) -> Option<ui.FontMetrics> needs { ui.WindowHost } {
     provide { HostTextProbe.Live } { txa_fetch_metrics_probe(handle, size_pt, face) }
 }
 
 /// The `FontMetrics` a host reply yields: four valid finite slots, else `FontMetrics.fallback(sc)`.
-@budget(max_heap_allocs: 0)
 pub fn txa_metrics_from_host(got: u64, slots: [f32], sc: f32) -> ui.FontMetrics {
     match txa_host_reply(got, slots) {
         .Some(value) => value
@@ -109,7 +104,6 @@ pub fn txa_metrics_from_host(got: u64, slots: [f32], sc: f32) -> ui.FontMetrics 
 
 /// Exactly one metrics lookup per `line`/`wrap`: ask the host once when there is a live handle
 /// and a positive finite point size, and fall back deterministically otherwise.
-@budget(max_heap_allocs: 0)
 priv fn txa_resolve_pt_probe(t: ui.engine.HostText, size_pt: f32, sc: f32, face: u8) -> TxaMetrics needs { HostTextProbe } {
     if txa_fetch_metrics_probe(t.handle, size_pt, face) is .Some(value) {
         return TxaMetrics { m: value, host: true }
@@ -117,24 +111,20 @@ priv fn txa_resolve_pt_probe(t: ui.engine.HostText, size_pt: f32, sc: f32, face:
     TxaMetrics { m: ui.FontMetrics.fallback(sc), host: false }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn txa_resolve_probe(t: ui.engine.HostText, font: ui.Font) -> TxaMetrics needs { HostTextProbe } {
     txa_resolve_pt_probe(t, font.effective_pt(), font.effective_scale(), font.face)
 }
 
 @inline(always)
-@budget(max_heap_allocs: 0)
 priv fn txa_fallback_line_h(sc: f32) -> f32 { 16.0 * sc }
 
 @inline(always)
-@budget(max_heap_allocs: 0)
 priv fn txa_line_h(resolved: TxaMetrics, sc: f32) -> f32 {
     if resolved.host { resolved.m.line_h() } else { txa_fallback_line_h(sc) }
 }
 
 /// Pre-metrics headless line box (`16 * sc` tall, baseline `12 * sc`), kept bit-for-bit for
 /// `handle == 0` and every unusable host reply.
-@budget(max_heap_allocs: 0)
 priv fn txa_fallback_ink(sc: f32, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
     let n = if lines == 0u64 { 1u64 } else { lines }
     let line_h = txa_fallback_line_h(sc)
@@ -143,7 +133,6 @@ priv fn txa_fallback_ink(sc: f32, w: f32, lines: u64) -> ui.engine.GlyphMetrics 
 }
 
 /// `lines` of `w`-wide text from resolved metrics (real host metrics or the documented fallback).
-@budget(max_heap_allocs: 0)
 priv fn txa_ink(resolved: TxaMetrics, sc: f32, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
     if resolved.host { resolved.m.ink(w, lines) } else { txa_fallback_ink(sc, w, lines) }
 }
@@ -151,7 +140,6 @@ priv fn txa_ink(resolved: TxaMetrics, sc: f32, w: f32, lines: u64) -> ui.engine.
 /// Decodes the valid UTF-8 scalar starting at `at` within `bytes[..limit]`: (scalar, length).
 /// Invalid, overlong, surrogate, or truncated sequences decode as `(U+FFFD, 1)`.
 /// Returns the `(U+FFFD, 0)` sentinel when `at >= limit`.
-@budget(max_heap_allocs: 0)
 priv fn txa_decode(bytes: [u8], at: u64, limit: u64) -> (u32, u64) {
     if at >= limit { return (65533u32, 0u64) }
     let b0: u8 = bytes[at]
@@ -186,7 +174,6 @@ namespace ui
 /// Zero-allocation UAX #29 extended grapheme cluster boundary walker over UTF-8 `bytes[..limit]`,
 /// clamping `limit` to `bytes.len` and returning `limit` when `at >= limit`. Malformed UTF-8
 /// bytes each form a standalone 1-byte cluster (delegates to [[std.text.next_grapheme_bytes]]).
-@budget(max_heap_allocs: 0)
 pub fn next_utf8_cluster(bytes: [u8], at: u64, limit: u64) -> u64 {
     let lim = if limit <= bytes.len { limit } else { bytes.len }
     if at >= lim { return lim }
@@ -196,7 +183,6 @@ pub fn next_utf8_cluster(bytes: [u8], at: u64, limit: u64) -> u64 {
 /// The valid UTF-8 scalar starting at `at` within `bytes[..limit]`: (scalar, length). Invalid,
 /// overlong, surrogate, or truncated sequences decode as `(U+FFFD, 1)`. Returns the
 /// `(U+FFFD, 0)` sentinel when `at >= limit` or `at >= bytes.len`.
-@budget(max_heap_allocs: 0)
 pub fn utf8_scalar(bytes: [u8], at: u64, limit: u64) -> (u32, u64) {
     let lim = if limit <= bytes.len { limit } else { bytes.len }
     if at >= lim { return (65533u32, 0u64) }
@@ -206,7 +192,6 @@ pub fn utf8_scalar(bytes: [u8], at: u64, limit: u64) -> (u32, u64) {
 /// Start of the UAX #29 extended grapheme cluster holding byte `at - 1` of `bytes[base..]`, the
 /// inverse of `next_utf8_cluster` (`base` when `at <= base`). Resyncs locally via
 /// [[std.text.prev_grapheme_bytes]], so stepping left costs one cluster per step.
-@budget(max_heap_allocs: 0)
 pub fn prev_utf8_cluster(bytes: [u8], base: u64, at: u64) -> u64 {
     let end = if at <= bytes.len { at } else { bytes.len }
     if end <= base { return base }
@@ -215,7 +200,6 @@ pub fn prev_utf8_cluster(bytes: [u8], base: u64, at: u64) -> u64 {
 
 /// `at` moved down to the nearest cluster boundary of `bytes[base..limit]` (clamped into the
 /// span), so an arbitrary caller offset never splits a scalar or an emoji sequence.
-@budget(max_heap_allocs: 0)
 pub fn snap_utf8_cluster(bytes: [u8], base: u64, limit: u64, at: u64) -> u64 {
     let lim = if limit <= bytes.len { limit } else { bytes.len }
     if at <= base || lim <= base { return base }
@@ -240,7 +224,6 @@ priv struct SpanCache {
     priv width: [f32; 16]
 }
 
-@budget(max_heap_allocs: 0)
 priv fn span_cache_new() -> SpanCache {
     SpanCache {
         lo: [0u64; 16],
@@ -250,7 +233,6 @@ priv fn span_cache_new() -> SpanCache {
 }
 
 @overflow(wrap)
-@budget(max_heap_allocs: 0)
 priv fn host_span_hash(bytes: [u8], lo: u64, hi: u64) -> u64 {
     let h: u64 = 0xCBF2_9CE4_8422_2325u64
     for i in lo..hi {
@@ -259,7 +241,6 @@ priv fn host_span_hash(bytes: [u8], lo: u64, hi: u64) -> u64 {
     h
 }
 
-@budget(max_heap_allocs: 0)
 priv fn host_bytes_eq(bytes: [u8], a: u64, b: u64, len: u64) -> bool {
     if a == b { return true }
     for i in 0u64..len {
@@ -270,14 +251,16 @@ priv fn host_bytes_eq(bytes: [u8], a: u64, b: u64, len: u64) -> bool {
 
 /// Internal to `pkg/ui`: deterministic single-line fallback advance width for `text`
 /// matching `HostText.headless()` (reused by `TextMeasureCache`).
-@budget(max_heap_allocs: 0)
-fn host_fallback_width(fallback_adv: f32, sc: f32, text: [u8]) -> f32 {
+fn host_fallback_width(fallback_adv: f32, sc: f32, text: [u8], key: u32 = 0u32) -> f32 {
     if text.len() == 0u64 || !(sc > 0.0) { return 0.0 }
     let scalars: u64 = 0u64
     for i in 0u64..text.len() {
         if ui.utf8_is_lead(text[i]) { scalars = scalars + 1u64 }
     }
-    ui.nonneg_f32(fallback_adv) * sc * scalars.to_f32()
+    let magnitude = ((key >> 8u32) & 511u32).to_f32()
+    let em = (if magnitude > 256.0 { 256.0 + (magnitude - 256.0) * 3.0 } else { magnitude }) / 4096.0
+    let tracking = if (key & 0x40000u32) != 0u32 { -em } else { em }
+    ui.nonneg_f32(ui.nonneg_f32(fallback_adv) * sc + tracking * 13.0 * sc) * scalars.to_f32()
 }
 
 /// Invariant font/host parameters for a single measurement, wrap, or chunk pass.
@@ -286,12 +269,11 @@ priv struct MeasureCtx {
     priv t: ui.engine.HostText
     priv size_pt: f32
     priv sc: f32
-    priv face: u8
+    priv face: u32
 }
 
 /// Returns `(width, cacheable)`. Failed live-host replies (non-finite or `<= 0.0`) return the
 /// fallback advance with `cacheable = false` so transient host errors never poison `SpanCache`.
-@budget(max_heap_allocs: 0)
 priv fn host_measure_span_checked(
     mc: MeasureCtx,
     bytes: [u8],
@@ -305,12 +287,11 @@ priv fn host_measure_span_checked(
     if mc.t.handle != 0u64 && mc.size_pt > 0.0 {
         let measured = HostTextProbe.measure(mc.t.handle, bytes[lo..hi], mc.size_pt, mc.face)
         if std.f32.is_finite(measured) && measured > 0.0 { return (measured, true) }
-        return (host_fallback_width(mc.t.fallback_adv, mc.sc, bytes[lo..hi]), false)
+        return (host_fallback_width(mc.t.fallback_adv, mc.sc, bytes[lo..hi], mc.face), false)
     }
-    (host_fallback_width(mc.t.fallback_adv, mc.sc, bytes[lo..hi]), true)
+    (host_fallback_width(mc.t.fallback_adv, mc.sc, bytes[lo..hi], mc.face), true)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn host_measure_cached(
     mc: MeasureCtx,
     bytes: [u8],
@@ -347,19 +328,16 @@ priv const MAX_CHUNK_EST_BYTES: f32 = 2048.0
 priv const MAX_RUN_KEY_BYTES: u64 = 65_536u64
 
 @inline(always)
-@budget(max_heap_allocs: 0)
 priv fn host_single_cluster_fallback(mc: MeasureCtx) -> f32 {
     ui.nonneg_f32(mc.t.fallback_adv) * mc.sc
 }
 
-@budget(max_heap_allocs: 0)
 priv fn snap_utf8_scalar_down(bytes: [u8], base: u64, at: u64) -> u64 {
     let p = at
     while p > base && !ui.utf8_is_lead(bytes[p]) { p = p - 1u64 }
     p
 }
 
-@budget(max_heap_allocs: 0)
 priv fn snap_probe_end(bytes: [u8], pos: u64, limit: u64) -> u64 {
     if limit <= pos { return pos }
     if limit - pos <= MAX_TEXT_PROBE_BYTES { return limit }
@@ -368,7 +346,6 @@ priv fn snap_probe_end(bytes: [u8], pos: u64, limit: u64) -> u64 {
     if snapped >= first { snapped } else { first }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn measure_cluster_bounded(
     mc: MeasureCtx,
     bytes: [u8],
@@ -390,7 +367,6 @@ priv fn measure_cluster_bounded(
     host_single_cluster_fallback(mc)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn host_measure_long(
     mc: MeasureCtx,
     bytes: [u8],
@@ -409,7 +385,6 @@ priv fn host_measure_long(
     total
 }
 
-@budget(max_heap_allocs: 0)
 priv fn measure_word_for_wrap(
     mc: MeasureCtx,
     bytes: [u8],
@@ -436,7 +411,6 @@ priv fn measure_word_for_wrap(
 /// at least one cluster even when a single cluster exceeds `max_w` or `MAX_TEXT_PROBE_BYTES`).
 /// Returns `(end, width, hit_byte_cap)` where `hit_byte_cap` is true when `end < limit` stopped
 /// at the `MAX_TEXT_PROBE_BYTES` window while still fitting within `max_w`.
-@budget(max_heap_allocs: 0)
 priv fn fit_cluster_prefix_bounded(
     mc: MeasureCtx,
     bytes: [u8],
@@ -496,7 +470,6 @@ priv fn fit_cluster_prefix_bounded(
     if lo_fit > pos { (lo_fit, lo_w, false) } else { (hi_over, hi_w, false) }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn fit_word_line_bounded(
     mc: MeasureCtx,
     bytes: [u8],
@@ -522,6 +495,8 @@ priv fn fit_word_line_bounded(
 /// Zero-allocation pull cursor yielding wrapped `(line_lo, line_hi, width)` spans over `bytes`,
 /// shared by `HostText.wrap` (measurement) and `expand_single_line_runs_with` (emission).
 priv struct WrapCursor {
+    priv breaks: ui.SoftBreaks = ui.SoftBreaks.new()
+    priv lo: u64 = 0
     priv hi: u64
     priv pos: u64
     priv line_lo: u64
@@ -541,13 +516,11 @@ priv struct WrapCursor {
 }
 
 @inline(always)
-@budget(max_heap_allocs: 0)
 priv fn is_ascii_space_cluster(bytes: [u8], pos: u64, next: u64) -> bool {
     next == pos + 1u64 && bytes[pos] == ' '
 }
 
 @inline(always)
-@budget(max_heap_allocs: 0)
 priv fn is_newline_cluster(bytes: [u8], pos: u64, next: u64) -> bool {
     if next == pos + 1u64 {
         let b = bytes[pos]
@@ -557,7 +530,6 @@ priv fn is_newline_cluster(bytes: [u8], pos: u64, next: u64) -> bool {
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn wrap_cursor_new(
     mc: MeasureCtx,
     bytes: [u8],
@@ -579,7 +551,7 @@ priv fn wrap_cursor_new(
         host_single_cluster_fallback(mc)
     }
     WrapCursor {
-        hi, pos: lo, line_lo: lo, line_hi: lo, cur_w: 0.0, spaces: 0u64,
+        lo, hi, pos: lo, line_lo: lo, line_hi: lo, cur_w: 0.0, spaces: 0u64,
         word_lo: lo, word_hi: lo, word_w: 0.0, space_w, lim,
         has_word: false, breaking_word: false, flushing_tail: false, at_newline: false, done: false,
     }
@@ -587,7 +559,6 @@ priv fn wrap_cursor_new(
 
 /// Advances one pending space-break step before a trailing word of width `tail_w` (or `0.0` at
 /// line end), consuming only the single break space and preserving remaining spaces on the next line.
-@budget(max_heap_allocs: 0)
 priv fn step_break_one_space(mut c: WrapCursor, tail_w: f32) -> Option<(u64, u64, f32)> {
     let gap = c.space_w * c.spaces.to_f32()
     if !(c.cur_w + gap + tail_w > c.lim) {
@@ -628,7 +599,6 @@ priv fn step_break_one_space(mut c: WrapCursor, tail_w: f32) -> Option<(u64, u64
     .Some(line)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn wrap_cursor_next(
     mut c: WrapCursor,
     mc: MeasureCtx,
@@ -655,6 +625,13 @@ priv fn wrap_cursor_next(
             if !c.breaking_word {
                 if c.spaces > 0u64 && step_break_one_space(mut c, c.word_w) is .Some(line) { break .Some(line) }
                 if c.cur_w > 0.0 {
+                    if c.lim > 0.0 && c.cur_w + c.word_w > c.lim {
+                        let line = (c.line_lo, c.line_hi, c.cur_w)
+                        c.line_lo = c.word_lo
+                        c.line_hi = c.word_lo
+                        c.cur_w = 0.0
+                        break .Some(line)
+                    }
                     c.cur_w = c.cur_w + c.word_w
                     c.line_hi = c.word_hi
                     c.has_word = false
@@ -709,6 +686,7 @@ priv fn wrap_cursor_next(
         let w0 = c.pos
         c.pos = next
         while c.pos < c.hi {
+            if mc.t.path_breaks && c.breaks.at(bytes, c.lo, c.pos, c.hi) { break }
             let nx = ui.next_utf8_cluster(bytes, c.pos, c.hi)
             if is_ascii_space_cluster(bytes, c.pos, nx) || is_newline_cluster(bytes, c.pos, nx) { break }
             c.pos = nx
@@ -722,22 +700,20 @@ priv fn wrap_cursor_next(
 }
 
 /// Measures `len` bytes of `bytes` from `at` in `font` on one line via `WindowHost`.
-@budget(max_heap_allocs: 0)
 pub fn HostText.line(t: ui.engine.HostText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics needs { ui.WindowHost } {
     provide { HostTextProbe.Live } {
-        let mc = MeasureCtx { t, size_pt: font.effective_pt(), sc: font.effective_scale(), face: font.face }
+        let mc = MeasureCtx { t, size_pt: font.effective_pt(), sc: font.effective_scale(), face: font.measure_key() }
         let resolved = txa_resolve_probe(t, font)
         let from = at.to_u64()
         let (w, _) = host_measure_span_checked(mc, bytes.view_of(), from, from + len.to_u64())
-        txa_ink(resolved, mc.sc, w, 1u64)
+        font.set_lines(txa_ink(resolved, mc.sc, w, 1u64), 1u64)
     }
 }
 
 /// Measures `len` bytes of `bytes` from `at` in `font`, wrapped to `width`, via `HostTextProbe`.
-@budget(max_heap_allocs: 0)
 pub fn HostText.wrap_with(t: ui.engine.HostText, font: ui.Font, bytes: [u8], at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics needs { ui.engine.HostTextProbe } {
-    let mc = MeasureCtx { t, size_pt: font.effective_pt(), sc: font.effective_scale(), face: font.face }
-    let resolved = txa_resolve_pt_probe(t, mc.size_pt, mc.sc, mc.face)
+    let mc = MeasureCtx { t, size_pt: font.effective_pt(), sc: font.effective_scale(), face: font.measure_key() }
+    let resolved = txa_resolve_pt_probe(t, mc.size_pt, mc.sc, font.face)
     let n = bytes.len()
     let lo = if at.to_u64() <= n { at.to_u64() } else { n }
     let raw_hi = lo + len.to_u64()
@@ -750,11 +726,10 @@ pub fn HostText.wrap_with(t: ui.engine.HostText, font: ui.Font, bytes: [u8], at:
         if line.2 > widest { widest = line.2 }
         lines = lines + 1u64
     }
-    txa_ink(resolved, mc.sc, widest, lines)
+    font.set_lines(txa_ink(resolved, mc.sc, widest, lines), lines)
 }
 
 /// Measures `len` bytes of `bytes` from `at` in `font`, wrapped to `width`, via `WindowHost`.
-@budget(max_heap_allocs: 0)
 pub fn HostText.wrap(t: ui.engine.HostText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics needs { ui.WindowHost } {
     provide { HostTextProbe.Live } {
         t.wrap_with(font, bytes.view_of(), at, len, width)
@@ -762,13 +737,43 @@ pub fn HostText.wrap(t: ui.engine.HostText, font: ui.Font, bytes: Vec<u8>, at: u
 }
 
 /// Empty-line vertical metrics for `font` via `WindowHost`.
-@budget(max_heap_allocs: 0)
 pub fn HostText.empty(t: ui.engine.HostText, font: ui.Font) -> ui.engine.GlyphMetrics needs { ui.WindowHost } {
     provide { HostTextProbe.Live } {
-        txa_ink(txa_resolve_probe(t, font), font.effective_scale(), 0.0, 1u64)
+        font.set_lines(txa_ink(txa_resolve_probe(t, font), font.effective_scale(), 0.0, 1u64), 1u64)
     }
 }
 
+// Keep the original point size and wrap widths while a subtree changes scale.
+// Only indexed, banded runs carry horizontal scale in lane 2 and total vertical scale in lane 3
+// (zero in lane 3 inherits lane 2).
+priv fn presentation_scale_xy(tr: ui.engine.TextRun) -> (f32, f32) {
+    let flags = ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
+    if (tr.align & flags) != flags { return (1.0, 1.0) }
+    let lanes = std.simd.f32x4.to_array(tr.clip)
+    let kx = if lanes[2] > 0.0 && std.f32.is_finite(lanes[2]) { lanes[2] } else { 1.0 }
+    let ky = if lanes[3] > 0.0 && std.f32.is_finite(lanes[3]) { lanes[3] } else { kx }
+    (kx, ky)
+}
+
+priv fn scale_chunks(mut out: Vec<ui.engine.TextRun>, start: u64, kx: f32, ky: f32, rx0: f32, ry0: f32) {
+    if kx == 1.0 && ky == 1.0 { return }
+    for ix in start..out.len() {
+        let r = std.simd.f32x4.to_array(out[ix].rect)
+        if kx == ky && out[ix].loose == 0.0 {
+            let dx = r[0] - rx0
+            let dy = r[1] - ry0
+            let sh = std.simd.f32x2.to_array(out[ix].shift)
+            out[ix].rect = std.simd.f32x4.from_array([rx0 * kx + dx, ry0 * ky + dy, r[2] * kx, r[3] * ky])
+            out[ix].shift = std.simd.f32x2.from_array([sh[0] + dx * (kx - 1.0), sh[1] + dy * (ky - 1.0)])
+        } else {
+            out[ix].rect = std.simd.f32x4.from_array([r[0] * kx, r[1] * ky, r[2] * kx, r[3] * ky])
+        }
+    }
+}
+
+/// Shifted screen-space clip edges (matching `ui_clips.h`: clip boxes stay in screen space).
+/// Keeping them unscaled avoids dividing by tiny presentation scales (which can overflow `f32`)
+/// and keeps exact-touch screen boundaries exact instead of rounding them through natural space.
 @derive(Copy)
 priv struct RunClipBounds {
     priv valid: bool
@@ -784,17 +789,47 @@ priv struct EmitRunCtx {
     priv tr: ui.engine.TextRun
     priv rx0: f32
     priv rw0: f32
+    priv zoom: f32
+    priv zoom_y: f32
     priv clip: RunClipBounds
     priv max_run_dp: f32
     priv max_runs: u64
 }
 
-@budget(max_heap_allocs: 0)
+/// True when screen-space `width` and `height` both exceed `1.0`, matching the guard in all four
+/// native text backends.
+@inline(always)
+priv fn is_drawable_screen_size(width: f32, height: f32) -> bool {
+    width > 1.0 && height > 1.0
+}
+
+@inline(always)
+priv fn has_drawable_screen_size(tr: ui.engine.TextRun) -> bool {
+    let rc = std.simd.f32x4.to_array(tr.rect)
+    is_drawable_screen_size(rc[2], rc[3])
+}
+
+/// True when screen-space `[start, start + len)` overlaps `[clip_lo, clip_hi)` using `f32`
+/// endpoint addition, matching the Linux, macOS, and Windows hosts' initial `float` intersection at
+/// zero shift (Android's `ui_clip_intersect_aabb` sums in `double` and keeps any `> 0.0f` overlap).
+/// Callers pass finite `clip_lo` and `clip_hi` from `resolve_run_clip_bounds`, so a positive
+/// overflow of `start + len` to `+Inf` still compares greater than `clip_lo`.
+@inline(always)
+priv fn span_hits_clip(start: f32, len: f32, clip_lo: f32, clip_hi: f32) -> bool {
+    start < clip_hi && start + len > clip_lo
+}
+
+/// True when a chunk starting at rescaled screen-space `screen_x` (plus its natural advance and
+/// overhang pad scaled by `zoom`) reaches past `clip_x0`.
+@inline(always)
+priv fn chunk_past_clip_left(screen_x: f32, adv: f32, pad: f32, zoom: f32, clip_x0: f32) -> bool {
+    screen_x.to_f64() + (adv.to_f64() + pad.to_f64()) * zoom.to_f64() > clip_x0.to_f64()
+}
+
 priv fn finite4(a: f32, b: f32, c: f32, d: f32) -> bool {
     std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.is_finite(c) && std.f32.is_finite(d)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn resolve_run_clip_bounds(
     tr: ui.engine.TextRun,
     clips: [ui.engine.ClipRect],
@@ -822,13 +857,11 @@ priv fn resolve_run_clip_bounds(
 }
 
 @inline(always)
-@budget(max_heap_allocs: 0)
 priv fn pos_finite_f32(v: f32) -> f32 {
     if std.f32.is_finite(v) && v > 0.0 { v } else { 0.0 }
 }
 
 @inline(always)
-@budget(max_heap_allocs: 0)
 priv fn aligned_line_x(rx0: f32, rw0: f32, total_w: f32, align: u8) -> f32 {
     let emitted_w = if std.f32.is_finite(total_w) { total_w } else { rw0 }
     let room = ui.nonneg_f32(rw0 - emitted_w)
@@ -848,17 +881,27 @@ priv fn emit_left_aligned_chunks(
     mut cache: SpanCache,
     mut out: Vec<ui.engine.TextRun>,
 ) needs { HostTextProbe } {
+    let screen_h = line_h * ec.zoom_y
     let offset: f32 = 0.0
     let pos = l_lo
     while pos < l_hi && out.len() < ec.max_runs {
         let chunk_x = start_x + offset
-        if !(chunk_x < run_right) || (ec.clip.has_clip && !(chunk_x < ec.clip.x1)) { break }
+        let rem_w = run_right - chunk_x
+        let screen_x = chunk_x * ec.zoom
+        let screen_w = rem_w * ec.zoom
+        if !(chunk_x < run_right)
+            || !is_drawable_screen_size(screen_w, screen_h)
+            || (ec.clip.has_clip && !(screen_x < ec.clip.x1))
+        {
+            break
+        }
         let (end, adv, _) = fit_cluster_prefix_bounded(ec.mc, bytes, pos, l_hi, ec.max_run_dp, mut cache)
         if end <= pos { break }
         let step_adv = pos_finite_f32(adv)
         let chunk_len = end - pos
-        let rem_w = run_right - chunk_x
-        let vis_x = !ec.clip.has_clip || chunk_x + step_adv + ec.mc.size_pt > ec.clip.x0
+        let vis_x = !ec.clip.has_clip
+            || (span_hits_clip(screen_x, screen_w, ec.clip.x0, ec.clip.x1)
+                && chunk_past_clip_left(screen_x, step_adv, ec.mc.size_pt, ec.zoom, ec.clip.x0))
         if chunk_len <= MAX_RUN_KEY_BYTES && rem_w > 1.0 && vis_x {
             out.push(ui.engine.TextRun {
                 rect: std.simd.f32x4.from_array([chunk_x, line_y, rem_w, line_h]),
@@ -888,12 +931,15 @@ priv fn emit_line_chunks(
     let left_align = ec.tr.align & 0xFCu8
     let run_right = ec.rx0 + ec.rw0
     if !std.f32.is_finite(run_right) { return }
-    if ec.clip.has_clip && (!(ec.rx0 < ec.clip.x1) || !(run_right > ec.clip.x0)) { return }
+    let sr = std.simd.f32x4.to_array(ec.tr.rect)
+    let screen_h = line_h * ec.zoom_y
+    if !is_drawable_screen_size(sr[2], screen_h) { return }
+    if ec.clip.has_clip && !span_hits_clip(sr[0], sr[2], ec.clip.x0, ec.clip.x1) { return }
     if al != 1u8 && al != 2u8 {
         emit_left_aligned_chunks(ec, bytes, l_lo, l_hi, ec.rx0, run_right, line_y, line_h, left_align, mut cache, mut out)
         return
     }
-    if ec.clip.has_clip && ec.rx0 < ec.clip.x0 {
+    if ec.clip.has_clip && sr[0] < ec.clip.x0 {
         let total_w: f32 = 0.0
         let pos = l_lo
         while pos < l_hi && total_w < ec.rw0 {
@@ -914,7 +960,7 @@ priv fn emit_line_chunks(
         if end <= pos { break }
         let step_adv = pos_finite_f32(adv)
         let chunk_len = end - pos
-        let before_clip_right = !ec.clip.has_clip || ec.rx0 + total_w < ec.clip.x1
+        let before_clip_right = !ec.clip.has_clip || (ec.rx0 + total_w) * ec.zoom < ec.clip.x1
         if chunk_len <= MAX_RUN_KEY_BYTES && before_clip_right {
             out.push(ui.engine.TextRun {
                 rect: std.simd.f32x4.from_array([total_w, line_y, step_adv, line_h]),
@@ -935,8 +981,12 @@ priv fn emit_line_chunks(
         let ir = std.simd.f32x4.to_array(item.rect)
         let cx = x0 + ir[0u64]
         let rem_w = run_right - cx
-        let vis_x = !ec.clip.has_clip || (cx < ec.clip.x1 && cx + ir[2u64] + ec.mc.size_pt > ec.clip.x0)
-        if cx < run_right && rem_w > 1.0 && vis_x {
+        let screen_x = cx * ec.zoom
+        let screen_w = rem_w * ec.zoom
+        let vis_x = !ec.clip.has_clip
+            || (span_hits_clip(screen_x, screen_w, ec.clip.x0, ec.clip.x1)
+                && chunk_past_clip_left(screen_x, ir[2], ec.mc.size_pt, ec.zoom, ec.clip.x0))
+        if cx < run_right && rem_w > 1.0 && is_drawable_screen_size(screen_w, screen_h) && vis_x {
             out[write_ix] = ui.engine.TextRun { rect: std.simd.f32x4.from_array([cx, line_y, rem_w, line_h]), ..item }
             write_ix = write_ix + 1u64
         }
@@ -966,8 +1016,18 @@ priv fn emit_wrapped_line(
     let line_w = if trim_hi == l_hi { raw_w } else { ui.nonneg_f32(raw_w - (l_hi - trim_hi).to_f32() * space_w) }
     let span_len = trim_hi - l_lo
     if span_len <= MAX_TEXT_PROBE_BYTES && !(line_w > ec.max_run_dp) {
-        if !(ec.rw0 > 1.0) || !(line_h > 1.0) { return }
-        if ec.clip.has_clip && (ec.rx0 >= ec.clip.x1 || ec.rx0 + ec.rw0 <= ec.clip.x0) { return }
+        let screen_w = ec.rw0 * ec.zoom
+        if !(ec.rw0 > 1.0)
+            || !(line_h > 1.0)
+            || !is_drawable_screen_size(screen_w, line_h * ec.zoom_y)
+        {
+            return
+        }
+        if ec.clip.has_clip
+            && !span_hits_clip(ec.rx0 * ec.zoom, screen_w, ec.clip.x0, ec.clip.x1)
+        {
+            return
+        }
         out.push(ui.engine.TextRun {
             rect: std.simd.f32x4.from_array([ec.rx0, line_y, ec.rw0, line_h]),
             byte_off: l_lo.to_u32(),
@@ -988,8 +1048,10 @@ priv fn ensure_expanded_prefix(
 ) {
     if expanded { return }
     expanded = true
-    let copy_n = std.num.min<u64>(upto, max_runs)
-    for j in 0u64..copy_n { out.push(runs[j]) }
+    for j in 0..upto {
+        if out.len() >= max_runs { break }
+        if has_drawable_screen_size(runs[j]) { out.push(runs[j]) }
+    }
 }
 
 /// Expands wrapped `TextRun`s (matching `text_run_is_wrapped`) and single-line runs wider than
@@ -1033,16 +1095,19 @@ pub fn expand_frame_runs_with(
     let cached_face: u8 = 0u8
     let cached_size_milli: u16 = 0u16
     let cached_line_h: f32 = 0.0
+    let baseline: f32 = 0.0
     for i in 0u64..runs.len() {
         if expanded && out.len() >= max_runs { break }
         let tr = runs[i]
         let r_lo = tr.byte_off.to_u64()
         let r_len = tr.byte_len.to_u64()
+        if !has_drawable_screen_size(tr) { continue }
         let rc = std.simd.f32x4.to_array(tr.rect)
-        let rx0 = rc[0u64]
-        let ry0 = rc[1u64]
-        let rw0 = rc[2u64]
-        let rh0 = rc[3u64]
+        let (zoom, zoom_y) = presentation_scale_xy(tr)
+        let rx0 = rc[0u64] / zoom
+        let ry0 = rc[1u64] / zoom_y
+        let rw0 = rc[2u64] / zoom
+        let rh0 = rc[3u64] / zoom_y
         let drawable = tr.size_milli != 0u16 && r_len > 0u64 && r_lo <= n_bytes && r_len <= n_bytes - r_lo
             && r_lo + r_len <= std.u32.MAX.to_u64() && tr.rgba[3u64] != 0u8
             && finite4(rx0, ry0, rw0, rh0) && rw0 > 1.0 && rh0 > 1.0
@@ -1051,7 +1116,11 @@ pub fn expand_frame_runs_with(
             continue
         }
         let size_pt = tr.size_milli.to_f32() / 16.0
-        let mc = MeasureCtx { t, size_pt, sc: size_pt / 13.0, face: tr.face }
+        let flags = RUN_CLIP_INDEX | RUN_BANDED
+        let style = if (tr.align & flags) == flags { std.simd.f32x4.to_array(tr.clip)[1u64].to_bits() } else { 0u32 }
+        let pitch = ((style >> 19u32) & 4095u32).to_f32() / 16.0
+        let face = tr.face.to_u32() | (style & 0x7ff00u32)
+        let mc = MeasureCtx { t, size_pt, sc: size_pt / 13.0, face }
         let sh = std.simd.f32x2.to_array(tr.shift)
         let sx = if std.f32.is_finite(sh[0u64]) { sh[0u64] } else { 0.0 }
         let sy = if std.f32.is_finite(sh[1u64]) { sh[1u64] } else { 0.0 }
@@ -1062,11 +1131,14 @@ pub fn expand_frame_runs_with(
             if out.len() >= max_runs { break }
             let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
             if !clip.valid { continue }
+            if clip.has_clip && !span_hits_clip(rc[0], rc[2], clip.x0, clip.x1) { continue }
             let line_h: f32 = if has_cached_lh && cached_face == tr.face && cached_size_milli == tr.size_milli {
                 cached_line_h
             } else {
                 let resolved = txa_resolve_pt_probe(t, mc.size_pt, mc.sc, tr.face)
                 let lh = txa_line_h(resolved, mc.sc)
+                baseline = txa_ink(resolved, mc.sc, 0.0, 1u64).base
+                has_cached_lh = false
                 if resolved.host || t.handle == 0u64 {
                     has_cached_lh = true
                     cached_face = tr.face
@@ -1075,21 +1147,57 @@ pub fn expand_frame_runs_with(
                 }
                 lh
             }
-            if !(std.f32.is_finite(line_h) && line_h > 1.0) { continue }
-            let ec = EmitRunCtx { mc, tr, rx0, rw0, clip, max_run_dp, max_runs }
+            let screen_h = line_h * zoom_y
+            if !(std.f32.is_finite(line_h) && line_h > 1.0)
+                || !is_drawable_screen_size(rc[2], screen_h)
+            {
+                continue
+            }
+            let step = if pitch > 0.0 { pitch } else { line_h }
+            let trimmed = (style & 0x8000_0000) == 0
+            let inset = if trimmed { 0.0 } else { ui.line_inset(step, line_h, baseline) }
+            // Reject on the original top edge only when no line can start above rc[1]; contracted
+            // untrimmed lines (inset < 0) and the +0.5 bottom slack can overhang rc vertically.
+            if clip.has_clip && inset >= 0.0 && !(rc[1] < clip.y1) { continue }
+            let start = out.len()
+            defer { scale_chunks(mut out, start, zoom, zoom_y, rx0, ry0) }
+            let ec = EmitRunCtx { mc, tr, rx0, rw0, zoom, zoom_y, clip, max_run_dp, max_runs }
             let cur = wrap_cursor_new(mc, bytes, r_lo, r_hi, ui.nonneg_f32(rw0), mut cache)
             let space_w = cur.space_w
             let line_idx: u64 = 0u64
             let bottom = ry0 + rh0 + 0.5
             while wrap_cursor_next(mut cur, mc, bytes, mut cache) is .Some(line) {
-                let line_y = ry0 + line_idx.to_f32() * line_h
+                let line_y = ry0 + inset + line_idx.to_f32() * step
                 line_idx = line_idx + 1u64
-                if line_y + line_h > bottom || (clip.has_clip && line_y >= clip.y1) { break }
-                if clip.has_clip && line_y + line_h <= clip.y0 { continue }
+                let end_y = if trimmed { line_y + line_h } else { ry0 + line_idx.to_f32() * step }
+                let screen_y = line_y * zoom_y
+                if end_y > bottom || (clip.has_clip && !(screen_y < clip.y1)) { break }
+                if clip.has_clip && !(screen_y + screen_h > clip.y0) { continue }
                 emit_wrapped_line(ec, bytes, line.0, line.1, line.2, space_w, line_y, line_h, mut cache, mut out)
                 if out.len() >= max_runs { break }
             }
             continue
+        }
+        // With both outer edges kept, even a single line has leading. The atlas
+        // centers ink in its box, so hand it the natural box at the requested baseline.
+        if (style & 0x80000000u32) != 0u32 && pitch > 0.0 {
+            ensure_expanded_prefix(runs, i, max_runs, mut expanded, mut out)
+            if out.len() >= max_runs { break }
+            let resolved = txa_resolve_pt_probe(t, mc.size_pt, mc.sc, tr.face)
+            let ink = txa_ink(resolved, mc.sc, 0.0, 1u64)
+            let dy = (rh0 - pitch) * 0.5 + ui.line_inset(pitch, ink.h, ink.base)
+            rh0 = ink.h
+            if zoom == zoom_y && zoom != 1.0 && tr.loose == 0.0 {
+                let rest_y = rc[1] + dy
+                sy += dy * (zoom_y - 1.0)
+                ry0 = rest_y / zoom_y
+                tr.rect = std.simd.f32x4.from_array([rc[0], rest_y, rc[2], rh0 * zoom_y])
+                tr.shift = std.simd.f32x2.from_array([sx, sy])
+            } else {
+                ry0 += dy
+                tr.rect = std.simd.f32x4.from_array([rc[0], ry0 * zoom_y, rc[2], rh0 * zoom_y])
+            }
+            if !has_drawable_screen_size(tr) { continue }
         }
         let long = r_len > MAX_TEXT_PROBE_BYTES
         let width = if long { 0.0 } else { host_measure_cached(mc, bytes, r_lo, r_hi, mut cache) }
@@ -1119,7 +1227,11 @@ pub fn expand_frame_runs_with(
                 } else {
                     let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
                     if !clip.valid { continue }
-                    let ec = EmitRunCtx { mc, tr, rx0, rw0, clip, max_run_dp, max_runs }
+                    let start = out.len()
+                    defer { scale_chunks(mut out, start, zoom, zoom_y, rx0, ry0) }
+                    let ec = EmitRunCtx {
+                        mc, tr, rx0, rw0, zoom, zoom_y, clip, max_run_dp, max_runs,
+                    }
                     emit_line_chunks(ec, frame_bytes.view_of(), at, hi, ry0, rh0, mut cache, mut out)
                 }
                 continue
@@ -1134,8 +1246,16 @@ pub fn expand_frame_runs_with(
         if out.len() >= max_runs { break }
         let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
         if !clip.valid { continue }
-        if clip.has_clip && (ry0 >= clip.y1 || ry0 + rh0 <= clip.y0) { continue }
-        let ec = EmitRunCtx { mc, tr, rx0, rw0, clip, max_run_dp, max_runs }
+        let sr = std.simd.f32x4.to_array(tr.rect)
+        if clip.has_clip
+            && (!span_hits_clip(sr[1], sr[3], clip.y0, clip.y1)
+                || !span_hits_clip(ry0 * zoom_y, rh0 * zoom_y, clip.y0, clip.y1))
+        {
+            continue
+        }
+        let start = out.len()
+        defer { scale_chunks(mut out, start, zoom, zoom_y, rx0, ry0) }
+        let ec = EmitRunCtx { mc, tr, rx0, rw0, zoom, zoom_y, clip, max_run_dp, max_runs }
         emit_line_chunks(ec, bytes, r_lo, r_hi, ry0, rh0, mut cache, mut out)
     }
     expanded
@@ -1192,19 +1312,16 @@ layer NoHostText: HostTextOps {
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
-@budget(max_heap_allocs: 0)
 fn text_line<T: ui.engine.TextSystem>(t: T, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics needs { HostTextOps } {
     HostTextOps.line(font, bytes, at, len) ?? ui.engine.TextSystem.line(t, font, bytes, at, len)
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
-@budget(max_heap_allocs: 0)
 fn text_wrap<T: ui.engine.TextSystem>(t: T, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics needs { HostTextOps } {
     HostTextOps.wrap(font, bytes, at, len, width) ?? ui.engine.TextSystem.wrap(t, font, bytes, at, len, width)
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
-@budget(max_heap_allocs: 0)
 fn text_empty<T: ui.engine.TextSystem>(t: T, font: ui.Font) -> ui.engine.GlyphMetrics needs { HostTextOps } {
     HostTextOps.empty(font) ?? ui.engine.TextSystem.empty(t, font)
 }

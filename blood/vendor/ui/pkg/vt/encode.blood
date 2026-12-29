@@ -262,8 +262,6 @@ pub fn encode_key_into(ev: KeyEvent, config: KeyEncodeConfig, mut out: std.bytes
     }
 }
 
-priv const EN_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
-
 /// Append encoded mouse report bytes for `ev` into `out` according to `modes`.
 pub fn encode_mouse_into(ev: MouseEvent, modes: Modes, mut out: std.bytes.Bytes) {
     if modes.mouse_tracking is .None {
@@ -317,7 +315,7 @@ pub fn encode_mouse_into(ev: MouseEvent, modes: Modes, mut out: std.bytes.Bytes)
             }
         },
         .Sgr => {
-            if ev.col == EN_U64_MAX || ev.row == EN_U64_MAX {
+            if ev.col == std.u64.MAX || ev.row == std.u64.MAX {
                 return
             }
             let col1: u64 = ev.col + 1u64
@@ -332,7 +330,7 @@ pub fn encode_mouse_into(ev: MouseEvent, modes: Modes, mut out: std.bytes.Bytes)
             if release { out.push_byte('m') } else { out.push_byte('M') }
         },
         .Urxvt => {
-            if ev.col == EN_U64_MAX || ev.row == EN_U64_MAX {
+            if ev.col == std.u64.MAX || ev.row == std.u64.MAX {
                 return
             }
             let col1: u64 = ev.col + 1u64

@@ -56,6 +56,7 @@ typedef struct BloodVkText BloodVkText;
 
 typedef struct BloodVkTextVk {
     VkDevice device;
+    bool encoded;
     VkPhysicalDeviceMemoryProperties mem_props;
 #define BLOOD_VK_TEXT_FIELD(s) PFN_vk##s s;
     BLOOD_VK_TEXT_FNS(BLOOD_VK_TEXT_FIELD)
@@ -73,7 +74,13 @@ static_assert(offsetof(BloodVkTextPush, viewport_dp) == 0u, "BloodVkTextPush.vie
 static_assert(offsetof(BloodVkTextPush, scale) == 8u, "BloodVkTextPush.scale");
 static_assert(offsetof(BloodVkTextPush, flags) == 12u, "BloodVkTextPush.flags");
 
+typedef struct VkTextQuadGpu {
+    float rect[4], uv[4], color[4], clip[4], clip_radii[4], fade[3], pad;
+} VkTextQuadGpu;
+
 typedef struct BloodVkTextFramePrep {
+    VkTextQuadGpu *vertices;
+    uint64_t mask_generation, color_generation;
     uint32_t total_quads;
     uint32_t band_counts[BLOOD_VK_TEXT_BUCKETS];
     uint32_t upload_y0;
@@ -105,6 +112,7 @@ BLOOD_VK_INTERNAL void blood_vk_text_destroy(BloodVkText *vt, bool safe_to_destr
 BLOOD_VK_INTERNAL bool blood_vk_text_rebuild_pipeline(
     BloodVkText *vt,
     VkRenderPass render_pass,
+    bool encoded,
     bool *out_device_lost);
 
 struct BloodAndroidFonts;

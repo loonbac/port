@@ -68,7 +68,7 @@ pub fn Scene.bind_messages<Msg>(mut w: Scene<Msg>) {
 namespace ui.engine
 
 @derive(Copy)
-pub struct ScrollRange { key: u64, height: f32, most: f32 }
+pub struct ScrollRange { key: u64, height: f32, most: f32, pub overscroll: ui.Overscroll = ui.Overscroll.None }
 
 /// Scroll node `i`'s viewport height as laid out, and how far its content can move in it.
 @budget(max_heap_allocs: 0)
@@ -76,7 +76,7 @@ priv fn laid_scroll_range(decl: Decl, laid: Laid, i: u64, id: ui.Id) -> ScrollRa
     let height = scroll_viewport_h(decl, i, laid.target[i])
     let extent = content_h_laid(decl, i, laid.target)
     let most = if height > 0.0 { ui.nonneg_f32(extent - height) } else { 0.0 }
-    ScrollRange { key: id.bits, height, most }
+    ScrollRange { key: id.bits, height, most, overscroll: decl.overscroll(i) }
 }
 
 /// Unclipped presented bounds of one draggable or `View.on_input` node captured under a confirmed route stamp.
@@ -106,12 +106,14 @@ pub struct DisplayedField {
     wide_field: bool
     line_w: f32
     value_len: u32
+    priv layer: DisplayedKey
 }
 
 /// Confirmed node index, resolved overlay flag, and modal-backdrop occlusion flag for one
-/// `KeyBind` slot captured alongside `FrameData`, so `bound_key_slot` never reads unconfirmed,
-/// resized, or aborted slab state. `occluded` is `true` for scoped `View.key` entries whose
-/// resolved scope node is fully covered by an active modal backdrop.
+/// `KeyBind` slot or displayed field layer captured alongside `FrameData`, so `bound_key_slot`
+/// never reads unconfirmed, resized, or aborted slab state. `occluded` is `true` for scoped
+/// `View.key` entries whose resolved scope node is fully covered by an active modal backdrop, and
+/// stays `false` for field layers (field occlusion lives in `FrameData.occluded`).
 @derive(Copy, Eq)
 pub struct DisplayedKey { node: u32, overlay: bool, occluded: bool = false }
 
@@ -122,6 +124,7 @@ pub struct FrameData {
     /// Kept separate from `RouteTable.rows` so offscreen controls stay unpickable with no
     /// displayed route (`Scene.control` stays `.None`) while typing and IME commits still route.
     focused_field: Option<ui.authority.FieldRoute> = .None
+    priv focused_field_layer: Option<DisplayedKey> = .None
     focused_input: Option<FocusedInputRoute> = .None
     top_modal: Option<u32> = .None
     tabs: Vec<ui.authority.Target>
@@ -249,6 +252,7 @@ fn push_field(mut r: Routing, target: ui.authority.Target, decl: Decl, laid: Lai
                 wide_field: slide_min_w > text_rect.w
                 line_w: field_line_width(decl, laid, f, stops)
                 value_len: f.value_len
+                layer: field_displayed_layer(shown, f)
             })
         }
         if f.editor is .Some(link) { r.staged.editors.push(link) }
@@ -285,6 +289,13 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
         }
     } else {
         ui.authority.Region { x: rect.x, y: rect.y, w: rect.w, h: rect.h, target: .None }
+    }
+    let root = shown.rotation_from
+    if h.node.to_u64() >= root && h.node.to_u64() < shown.rotation_end {
+        let box = shown.presented[root]
+        area.degrees = shown.style[root].rotation
+        area.pivot_x = box.x + box.w * shown.style[root].anchor_x
+        area.pivot_y = box.y + box.h * shown.style[root].anchor_y
     }
     if h.blocks { add_region(mut r, h.overlay, area) }
     if !(h.kind is .Button | .Scroll) { return }
@@ -438,6 +449,7 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
     r.staged.block = r.current
     r.staged.focus = .None
     r.staged.focused_field = .None
+    r.staged.focused_field_layer = .None
     r.staged.focused_input = .None
     r.staged.top_modal = .None
     r.staged.keys.clear()
@@ -458,6 +470,7 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
     r.hover_path.reserve(r.staged.inputs.len())
     r.published_path.reserve(r.staged.inputs.len())
     r.staged.focused_field = focused_offscreen_field(r.window, m, d, shown, fields)
+    r.staged.focused_field_layer = focused_field_layer_of(r.staged.focused_field, shown, fields)
     r.staged.focused_input = focused_offscreen_input(r.window, m, d, shown, focus, use_m_index)
     let aligned = d.len() == shown.exiting_from.to_u64()
     let top_modal = if aligned && d.has_overlay {
@@ -528,6 +541,7 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
         r.scratch.fields.clear()
         r.scratch.stops.clear()
         r.staged.focused_field = .None
+        r.staged.focused_field_layer = .None
         r.staged.focused_input = .None
         r.staged.top_modal = .None
         r.staged.keys.clear()
@@ -547,6 +561,7 @@ pub fn Routing.submit(mut r: Routing, mut latch: ui.authority.DisplayedLatch, re
     r.staged = move old
     r.staged.focus = .None
     r.staged.focused_field = .None
+    r.staged.focused_field_layer = .None
     r.staged.focused_input = .None
     r.staged.top_modal = .None
     r.staged.keys.clear()
@@ -567,6 +582,7 @@ pub fn Routing.confirm(mut r: Routing, mut latch: ui.authority.DisplayedLatch,
     r.submitted.block = .None
     r.submitted.focus = .None
     r.submitted.focused_field = .None
+    r.submitted.focused_field_layer = .None
     r.submitted.focused_input = .None
     r.submitted.top_modal = .None
     r.submitted.keys.clear()
@@ -766,6 +782,43 @@ fn field_in_list(list: Vec<DisplayedField>, target: ui.authority.Target) -> Opti
         if df.target == target { return .Some(df) }
     }
     .None
+}
+
+priv fn empty_displayed_layer() -> DisplayedKey {
+    DisplayedKey { node: ui.NO_NODE, overlay: false }
+}
+
+priv fn field_displayed_layer(shown: Shown, field: FieldBinding) -> DisplayedKey {
+    let index = field.node.to_u64()
+    if index >= shown.id.len() || shown.id[index] != field.id {
+        return empty_displayed_layer()
+    }
+    let overlay = index < shown.style.len() && shown.style[index].overlay
+    DisplayedKey { node: field.node, overlay }
+}
+
+priv fn focused_field_layer_of(
+    route: Option<ui.authority.FieldRoute>,
+    shown: Shown,
+    fields: [FieldBinding],
+) -> Option<DisplayedKey> {
+    let .Some(found) = route else { return .None }
+    for field in fields {
+        if field.id.bits == found.target.owner.key {
+            return .Some(field_displayed_layer(shown, field))
+        }
+    }
+    .None
+}
+
+/// Returns the confirmed `(node, overlay)` layer of an onscreen or focused offscreen single-line
+/// field in `frame`, or `NO_NODE` when absent.
+priv fn displayed_field_layer(frame: FrameData, target: ui.authority.Target) -> DisplayedKey {
+    if field_in_list(frame.fields, target) is .Some(displayed) { return displayed.layer }
+    if frame.focused_field is .Some(offscreen) && offscreen.target == target {
+        if frame.focused_field_layer is .Some(offscreen_layer) { return offscreen_layer }
+    }
+    empty_displayed_layer()
 }
 
 namespace ui

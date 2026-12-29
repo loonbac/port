@@ -13,27 +13,27 @@ pub struct PaintText {
     pub font: ui.Font
     pub pin_x: ui.Pin = .Start
     pub pin_y: ui.Pin = .Start
+    /// Scale this mark about its center without changing the font or measuring again.
+    pub scale: f32 = 1.0
     pub trim_cap: bool = false
     pub shift_x: f32 = 0.0
     pub shift_y: f32 = 0.0
     pub fade_y: f32 = 0.0
 }
 
-@budget(max_heap_allocs: 0)
 priv fn pin_code(p: ui.Pin) -> u8 {
     match p { .Start => 0u8, .Center => 1u8, .End => 2u8 }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn pin_from_code(code: u8) -> ui.Pin {
     if code == 1u8 { .Center } else if code == 2u8 { .End } else { .Start }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn PaintText.valid(p: ui.PaintText) -> bool {
     let pt = p.font.effective_pt()
     paint_bounds_ok(p.at)
         && paint_color_ok(p.color, 1.0)
+        && std.f32.is_finite(p.scale) && p.scale >= 0.0
         && std.f32.is_finite(p.font.size_pt) && p.font.size_pt >= 0.0
         && std.f32.is_finite(p.font.scale) && p.font.scale >= 0.0
         && std.f32.is_finite(pt) && pt >= 0.0
@@ -41,7 +41,6 @@ priv fn PaintText.valid(p: ui.PaintText) -> bool {
         && std.f32.is_finite(p.fade_y) && p.fade_y >= 0.0
 }
 
-@budget(max_heap_allocs: 0)
 priv fn text_align_code(a: ui.TextAlign) -> u8 {
     match a {
         ui.TextAlign.Left => 0u8
@@ -54,7 +53,7 @@ namespace ui.engine
 
 priv const PT_FLAG_TRIM_CAP: u8 = 16u8
 
-/// Compact retained-node-free text mark stored in `Decl.paint_texts` (60 bytes, `Copy`).
+/// Compact retained-node-free text mark stored in `Decl.paint_texts` (68 bytes, `Copy`).
 @derive(Copy)
 pub struct PaintTextAt {
     pub node: u32
@@ -67,7 +66,9 @@ pub struct PaintTextAt {
     shift_x: f32
     shift_y: f32
     fade_y: f32
+    scale: f32
     size_pt: f32
+    run_style: u32
     color_a: f32
     ink_lin: f32
     rgb: [u8; 3]
@@ -78,7 +79,6 @@ pub struct PaintTextAt {
 
 /// Emits every consecutive `decl.paint_texts` entry attached to presented node `i`, computing
 /// the group's clip, radii, and backdrop luminance once for the whole batch.
-@budget(max_heap_allocs: 0)
 fn emit_paint_texts_at(
     decl: ui.engine.Decl,
     shown: ui.engine.Shown,
@@ -111,6 +111,13 @@ fn emit_paint_texts_at(
     let bg_lin = resolve_backdrop_lin_y(decl, shown, theme, i, true)
     let overlay_bit: u8 = if overlay { 128u8 } else { 0u8 }
     let bytes_len = decl.bytes.len()
+    let scale = shown.scale_at(i)
+    let scale_y = shown.scale_y_at(i)
+    let rest_box: Option<(f32, f32)> = if scale != 1.0 && scale == scale_y {
+        unscaled_origin(decl, shown, i)
+    } else {
+        .None
+    }
 
     for idx in from..end {
         let it = decl.paint_texts[idx]
@@ -122,10 +129,16 @@ fn emit_paint_texts_at(
         if a_u8 == 0u8 { continue }
         let px = ui.pin_from_code(it.flags & 3u8)
         let py = ui.pin_from_code((it.flags >> 2u8) & 3u8)
-        let local = ui.Rect.new(it.x, it.y, it.w, it.h)
-        let run_tr = local.offset(box.x + px.offset(box.w - it.w), box.y + py.offset(box.h - it.h))
+        let local = ui.Rect.new(it.x, it.y, it.w, it.h).scaled_xy(scale, scale_y)
+        let run_tr = local.offset(box.x + px.offset(box.w - local.w), box.y + py.offset(box.h - local.h))
+        if it.scale != 1.0 {
+            run_tr.x += run_tr.w * (1.0 - it.scale) * 0.5
+            run_tr.y += run_tr.h * (1.0 - it.scale) * 0.5
+            run_tr.w *= it.scale
+            run_tr.h *= it.scale
+        }
         if !ui.paint_bounds_ok(run_tr) { continue }
-        let shifted_tr = ui.Rect.new(run_tr.x + it.shift_x, run_tr.y + it.shift_y, run_tr.w, run_tr.h)
+        let shifted_tr = ui.Rect.new(run_tr.x + it.shift_x * scale, run_tr.y + it.shift_y * scale_y, run_tr.w, run_tr.h)
         if !ui.paint_bounds_ok(shifted_tr) { continue }
         let pad = 16.0 * (it.size_pt / 13.0)
         if !touches_clip(shifted_tr, run_clip, pad) { continue }
@@ -138,16 +151,29 @@ fn emit_paint_texts_at(
             run_tr, run_clip, it.byte_off, it.byte_len, it.size_pt, it.face, align,
             it.rgb[0u64], it.rgb[1u64], it.rgb[2u64], a_u8,
         )
-        if it.shift_x != 0.0 || it.shift_y != 0.0 {
-            run = run.shifted(it.shift_x, it.shift_y, 0.0)
+        let sx = it.shift_x * scale
+        let sy = it.shift_y * scale_y
+        if scale * it.scale != 1.0 || scale_y * it.scale != 1.0 {
+            if it.scale == 1.0 && rest_box is .Some((bx, by)) {
+                let rest_w = box.w / scale
+                let rest_h = box.h / scale
+                let rest_x = bx + it.x + px.offset(rest_w - it.w)
+                let rest_y = by + it.y + py.offset(rest_h - it.h)
+                run.rect = std.simd.f32x4.from_array([rest_x, rest_y, run_tr.w, run_tr.h])
+                run = run.shifted(run_tr.x - rest_x + sx, run_tr.y - rest_y + sy, 0.0)
+            } else {
+                run = run.shifted(sx, sy, 1.0)
+            }
+        } else if it.shift_x != 0.0 || it.shift_y != 0.0 {
+            run = run.shifted(sx, sy, 0.0)
         }
-        if it.fade_y != 0.0 { run.fade_y = it.fade_y }
+        if it.fade_y != 0.0 { run.fade_y = it.fade_y * scale_y }
         let run_band: u32 = if shifted_tr.w > 0.0 && shifted_tr.h > 0.0 {
             band_place_rect(mut bands, overlay, RANK_GLYPH, shifted_tr, run_clip)
         } else {
             band_current(bands, overlay)
         }
-        fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb))
+        fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb, scale * it.scale, it.run_style, scale_y * it.scale))
     }
     end
 }
@@ -183,6 +209,7 @@ pub fn View.paint_text<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) 
         ]
         std.buf.push_str(mut v.decl.bytes.items, text)
         v.decl.paint_texts.push(ui.engine.PaintTextAt {
+            run_style: mark.font.run_style()
             node
             byte_off: cur_bytes.to_u32()
             byte_len: tlen.to_u32()
@@ -192,6 +219,7 @@ pub fn View.paint_text<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) 
             h: mark.at.h
             shift_x: mark.shift_x
             shift_y: mark.shift_y
+            scale: mark.scale
             fade_y: mark.fade_y
             size_pt
             color_a: mark.color.a

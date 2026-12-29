@@ -106,7 +106,7 @@ pub fn TxQueue.consume(mut q: TxQueue, n: u64) {
 }
 
 /// Clamps `timeout_ms` to at least `1 ms` because `http.read_deadline(now, 0) == now` expires
-/// immediately before reading in `pkg/http/socket.blood`.
+/// immediately before reading in `pkg/http/h1/socket.blood`.
 pub fn ws_effective_poll_ms(timeout_ms: u64) -> u64 {
     if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
 }
@@ -536,7 +536,7 @@ pub fn LocalSession.spawn_with_env(
     }
     let options: pty.SpawnOptions = pty.SpawnOptions {
         cwd: cwd.clone(),
-        env: pty.EnvPolicy.Overlay(move overlay),
+        env: .Overlay { set: move overlay },
         size: tr_win_size(size, .None),
         raw_win_args: raw_win_args.clone(),
     }
@@ -987,8 +987,10 @@ pub fn build_demo_sample() -> str {
     out.push("\x1b[34m│\x1b[0m  \x1b[1mBlood Terminal\x1b[0m \x1b[2m· pkg/ui/terminal · pure-Blood VT500 + pkg/ui\x1b[0m        \x1b[34m│\x1b[0m\r\n")
     out.push("\x1b[34m╰──────────────────────────────────────────────────────────────────────╯\x1b[0m\r\n\r\n")
 
-    // Truecolor 24-bit gradient.
-    out.push("  Truecolor  ")
+    // Truecolor 24-bit gradient. Pre-allocate blank default-background rows before each
+    // background-colored line so bottom-row wraps do not BCE-fill trailing cells; unlike a
+    // trailing CSI K, this preserves the final cell at exact-fit widths (61 and 53 columns).
+    out.push("\n\n\n\x1b[3A  Truecolor  ")
     let i: u64 = 0u64
     while i < 48u64 {
         let r: u64 = (i * 255u64) / 47u64
@@ -1006,7 +1008,7 @@ pub fn build_demo_sample() -> str {
     out.push("\x1b[0m\r\n")
 
     // ANSI 16 swatches.
-    out.push("  ANSI 16    ")
+    out.push("\n\n\n\x1b[3A  ANSI 16    ")
     let c: u64 = 0u64
     while c < 8u64 {
         out.push("\x1b[4")
@@ -1031,7 +1033,7 @@ pub fn build_demo_sample() -> str {
     out.push("  Sparkline  \x1b[36m⣀⣤⣶⣿⣶⣤⣀\x1b[32m⢀⣠⣴⣾⣷⣦⣄⡀\x1b[33m⣀⣤⣶⣿⣷⣶⣤⣀\x1b[0m  ▁▂▃▄▅▆▇█\r\n\r\n")
 
     // Powerline statusline (angled segments + rounded-cap chip).
-    out.push("  Powerline  \x1b[48;2;97;175;239;38;2;15;17;22;1m NORMAL \x1b[48;2;46;54;70;38;2;97;175;239;22m\u{e0b0}\x1b[38;2;224;228;235m main \u{e0b1} ui.terminal \x1b[49;38;2;46;54;70m\u{e0b0}\x1b[0m  \x1b[38;2;110;64;201m\u{e0b6}\x1b[48;2;110;64;201;38;2;255;255;255;1m chip \x1b[49;22;38;2;110;64;201m\u{e0b4}\x1b[0m\r\n\r\n")
+    out.push("\n\n\n\x1b[3A  Powerline  \x1b[48;2;97;175;239;38;2;15;17;22;1m NORMAL \x1b[48;2;46;54;70;38;2;97;175;239;22m\u{e0b0}\x1b[38;2;224;228;235m main \u{e0b1} ui.terminal \x1b[49;38;2;46;54;70m\u{e0b0}\x1b[0m  \x1b[38;2;110;64;201m\u{e0b6}\x1b[48;2;110;64;201;38;2;255;255;255;1m chip \x1b[49;22;38;2;110;64;201m\u{e0b4}\x1b[0m\r\n\r\n")
 
     // Unicode / CJK / emoji ZWJ / flags.
     out.push("  Unicode    日本語  终端  터미널  ·  👩‍💻  🚀  🇺🇸  🇯🇵\r\n")

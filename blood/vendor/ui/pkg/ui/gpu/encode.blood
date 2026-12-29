@@ -390,8 +390,10 @@ priv fn clip_slot_vec(cix: u32) -> simd<f32, 4> {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn clip_slot_band_vec(cix: u32, band: u32) -> simd<f32, 4> {
-    std.simd.f32x4.from_array([std.f32.from_bits(cix), std.f32.from_bits(band & ui.engine.MAX_DRAW_BAND), 0.0, 0.0])
+priv fn clip_slot_band_vec(cix: u32, band: u32, scale: f32, style: u32, scale_y: f32) -> simd<f32, 4> {
+    let lx = if scale == 1.0 { 0.0 } else { scale }
+    let ly = if scale_y == scale { 0.0 } else { scale_y }
+    std.simd.f32x4.from_array([std.f32.from_bits(cix), std.f32.from_bits((band & ui.engine.MAX_DRAW_BAND) | style), lx, ly])
 }
 
 @budget(max_heap_allocs: 0)
@@ -419,17 +421,19 @@ priv fn apply_run_clip(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4], m
 
 /// Applies `run`'s clip and, when `band > 0`, packs `band` into `clip` lane 1 with
 /// `RUN_CLIP_INDEX | RUN_BANDED` (lane 0 holds the clip slot or `NO_CLIP` when unclipped).
-/// When `band == 0` or the clip table is full, leaves encoding untouched so clips are never corrupted.
+/// Lane 2 carries horizontal/uniform presentation scale (zero means 1:1); lane 3 carries total
+/// vertical presentation scale when it differs from lane 2 (zero inherits lane 2).
 @budget(max_heap_allocs: 0)
-fn apply_run_clip_and_band(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4], band: u32, mut fb: FrameBuffers) -> ui.engine.TextRun {
+fn apply_run_clip_and_band(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4], band: u32, mut fb: FrameBuffers, scale: f32 = 1.0, style: u32 = 0u32, scale_y: f32 = 0.0) -> ui.engine.TextRun {
     let clipped = apply_run_clip(run, clip, radii, mut fb)
     let b: u32 = band & ui.engine.MAX_DRAW_BAND
-    if b == 0u32 { return clipped }
+    let sy = if scale_y > 0.0 && std.f32.is_finite(scale_y) { scale_y } else { scale }
+    if b == 0u32 && scale == 1.0 && sy == 1.0 && style == 0u32 { return clipped }
     if (clipped.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
         let cix = std.simd.f32x4.to_array(clipped.clip)[0u64].to_bits()
         return ui.engine.TextRun {
             align: clipped.align | ui.engine.RUN_BANDED
-            clip: clip_slot_band_vec(cix, b)
+            clip: clip_slot_band_vec(cix, b, scale, style, sy)
             ..clipped
         }
     }
@@ -441,7 +445,7 @@ fn apply_run_clip_and_band(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4
     if ui.engine.is_no_clip(sc) {
         return ui.engine.TextRun {
             align: clipped.align | ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
-            clip: clip_slot_band_vec(ui.engine.NO_CLIP, b)
+            clip: clip_slot_band_vec(ui.engine.NO_CLIP, b, scale, style, sy)
             ..clipped
         }
     }
@@ -450,7 +454,7 @@ fn apply_run_clip_and_band(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4
     if cix.to_u64() < ui.engine.MAX_CLIPS {
         ui.engine.TextRun {
             align: clipped.align | ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
-            clip: clip_slot_band_vec(cix, b)
+            clip: clip_slot_band_vec(cix, b, scale, style, sy)
             ..clipped
         }
     } else {
@@ -527,6 +531,8 @@ struct LayerBand {
 
 /// Tracks independent `base` and `ov` draw bands (reused by layout-lint band replay), plus node-ordered sidecar cursors used only during `encode_gpu`.
 pub struct DrawBands {
+    rotation_first: u32 = 0u32
+    rotation_run: u64 = 0u64
     base: LayerBand = LayerBand {}
     ov: LayerBand = LayerBand {}
     img_cur: u64 = 0u64
@@ -1176,6 +1182,40 @@ priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme
     }
 }
 
+// Isolate one moving subtree in consecutive draw bands. The transparent marker
+// carries its pose through the existing host ABI, outside the content range.
+@budget(max_heap_allocs: 0)
+priv fn rotation_boundary(shown: Shown, i: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
+    let root = shown.rotation_from
+    let st = shown.style[root]
+    let band = band_current(bands, st.overlay)
+    if band >= MAX_DRAW_BAND { return }
+    if i == root {
+        bands.rotation_first = band + 1u32
+        bands.rotation_run = fb.runs.len()
+    } else if bands.rotation_first > 0u32 {
+        // Snap glyphs in texture pixels. Apply the moving origin after snapping.
+        let at = shown.presented[root]
+        for j in bands.rotation_run..fb.runs.len() {
+            let r = std.simd.f32x4.to_array(fb.runs[j].rect)
+            let by = std.simd.f32x2.to_array(fb.runs[j].shift)
+            fb.runs[j].rect = std.simd.f32x4.from_array([r[0] - at.x, r[1] - at.y, r[2], r[3]])
+            fb.runs[j].shift = std.simd.f32x2.from_array([by[0] + at.x, by[1] + at.y])
+        }
+        let data = ui.Rect.new(st.rotation, st.anchor_x, st.anchor_y, band.to_f32())
+        let flags = quad_flags_for_band(bands.rotation_first, st.overlay)
+        fb.quads.push(quad(shown.presented[root], data, 0x524f5400u32, flags, 0.0, 0.0,
+            ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 0.0))
+    }
+    if st.overlay {
+        bands.ov.band += 1u32
+        bands.ov.count = 0u32
+    } else {
+        bands.base.band += 1u32
+        bands.base.count = 0u32
+    }
+}
+
 /// Runs between successive live groups. With no bindings, this is one
 /// ordinary pass, with no per-node binding lookup or instance snapshots.
 @budget(max_heap_allocs: 0)
@@ -1183,6 +1223,10 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
     gctx: GhostTextCtx, first: u64, end: u64, mut slide: u64, mut field_slide: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
     let n = decl.len()
     for i in first..end {
+        if shown.rotation_end > 0u64 && (i == shown.rotation_from || i == shown.rotation_end) {
+            emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb)
+            rotation_boundary(shown, i, mut bands, mut fb)
+        }
         let live = i < n
         let k = shown.kind[i]
         let is_btn = k is ui.engine.Kind.Button
@@ -1258,6 +1302,11 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
                 if wide_field { run_tr = ui.Rect { w: ghost_ft.min_w, ..tr } }
             }
             let was_field = !live && (ghost_ft.flags & FADE_TEXT_FIELD) != 0u8
+            let zoom = shown.scale_at(i)
+            let zoom_y = shown.scale_y_at(i)
+            if (has_field || was_field) && !is_ml_field {
+                run_tr = single_line_field_text_band(run_tr, size_pt, zoom, zoom_y)
+            }
             // A field's text is clipped to its own rounded box, then to its text rect.
             let (run_clip, run_r) = if has_field || is_ml_field || was_field {
                 let (own, own_r) = ui.engine.clip_rounded_to(clip, clip_r, at, resolve_corner_radii(shown.style[i], at))
@@ -1308,16 +1357,76 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
                 }
                 if ghost_ft.slide_fade_y != 0.0 { run.fade_y = ghost_ft.slide_fade_y }
             }
+            if zoom != 1.0 || zoom_y != 1.0 {
+                let slide_by = std.simd.f32x2.to_array(run.shift)
+                run.shift = std.simd.f32x2.from_array([slide_by[0] * zoom, slide_by[1] * zoom_y])
+                run.fade_y *= zoom_y
+            }
             let sh = std.simd.f32x2.to_array(run.shift)
             let shifted_tr = ui.Rect.new(run_tr.x + sh[0u64], run_tr.y + sh[1u64], run_tr.w, run_tr.h)
+            if zoom != 1.0 || zoom_y != 1.0 {
+                if live && zoom == zoom_y {
+                    if unscaled_origin(decl, shown, i) is .Some((ux, uy)) {
+                        let rest_x = ux + (run_tr.x - at.x)
+                        let rest_y = uy + (run_tr.y - at.y)
+                        run.rect = std.simd.f32x4.from_array([rest_x, rest_y, run_tr.w, run_tr.h])
+                        run.shift = std.simd.f32x2.from_array([run_tr.x - rest_x + sh[0u64], run_tr.y - rest_y + sh[1u64]])
+                    } else {
+                        run.loose = 1.0
+                    }
+                } else {
+                    run.loose = 1.0
+                }
+            }
             let run_band: u32 = if rgba[3u64] > 0u8 && shifted_tr.w > 0.0 && shifted_tr.h > 0.0 {
                 band_place_rect(mut bands, overlay, RANK_GLYPH, shifted_tr, run_clip)
             } else {
                 band_current(bands, overlay)
             }
-            fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb))
+            fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb, zoom, f.run_style(), zoom_y))
         }
     }
+}
+
+// Recover the unscaled resting origin of a uniformly scaled live node by inverting
+// its enclosing `style.scale` ancestor chain, keeping scroll and motion offsets intact.
+// Returns `.None` when any ancestor applies a non-uniform stretch.
+priv fn unscaled_origin(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) -> Option<(f32, f32)> {
+    let n = decl.parent.len()
+    if i >= n { return .None }
+    let zoom = shown.scale_at(i)
+    if zoom == 1.0 || !(zoom > 0.0) || !std.f32.is_finite(zoom) { return .None }
+    if shown.scale_y_at(i) != zoom { return .None }
+    let cur = i
+    let rx = shown.presented[i].x
+    let ry = shown.presented[i].y
+    let steps = 0u64
+    while steps < 64u64 {
+        let cs = shown.scale_at(cur)
+        if shown.scale_y_at(cur) != cs { return .None }
+        let p = decl.parent[cur]
+        let ps = if p == ui.NO_NODE || p.to_u64() >= n { 1.0f32 } else { shown.scale_at(p.to_u64()) }
+        if cs != ps {
+            if !(ps > 0.0) || !(cs > 0.0) { return .None }
+            let local = cs / ps
+            let cp = shown.presented[cur]
+            let st = shown.style[cur]
+            let pre_w = cp.w / local
+            let pre_h = cp.h / local
+            let pre_x = cp.x - pre_w * (1.0 - local) * st.anchor_x
+            let pre_y = cp.y - pre_h * (1.0 - local) * st.anchor_y
+            rx = pre_x + (rx - cp.x) / local
+            ry = pre_y + (ry - cp.y) / local
+        }
+        if ps == 1.0 {
+            if std.f32.is_finite(rx) && std.f32.is_finite(ry) { return .Some((rx, ry)) }
+            return .None
+        }
+        if p == ui.NO_NODE || p.to_u64() >= n { return .None }
+        cur = p.to_u64()
+        steps += 1u64
+    }
+    .None
 }
 
 // A range ends after a group with local paint, or at the end of the frame.
@@ -1404,7 +1513,7 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
         ov_stroke_cur: ov_s_start
         clip_n
     }
-    fb.live_valid = live_bindings_ok(decl, shown)
+    fb.live_valid = shown.rotation_end == 0u64 && live_bindings_ok(decl, shown)
     let pi: u64 = 0
     let fi: u64 = 0
     let ti: u64 = 0
@@ -1447,6 +1556,9 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
     }
     encode_through(decl, shown, theme, gctx, shown.id.len(), mut cur, mut bands, mut fb)
     emit_sidecars_before(decl, shown, theme, gctx, std.u64.MAX, mut bands, mut fb)
+    if shown.rotation_end > 0u64 && shown.rotation_end == shown.id.len() {
+        rotation_boundary(shown, shown.rotation_end, mut bands, mut fb)
+    }
     if bands.tris_mixed { stable_partition_base_first(mut fb.tris) { t => ui.canvas.tri_is_overlay(t) } }
     if bands.strokes_mixed { stable_partition_base_first(mut fb.strokes) { s => ui.canvas.stroke_is_overlay(s) } }
 }

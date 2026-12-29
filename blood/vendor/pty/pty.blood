@@ -153,8 +153,9 @@ pub enum EchoState {
 pub enum EnvPolicy {
     /// Inherit the parent process environment unchanged.
     Inherit,
-    /// Inherit the parent environment and overlay `(key, value)` pairs (later duplicates win).
-    Overlay(Vec<(str, str)>),
+    /// Inherit the parent environment, remove any keys listed in `unset`, and apply `set`
+    /// `(key, value)` pairs (later duplicates win; when a key appears in both, `set` wins).
+    Overlay { set: Vec<(str, str)> = [], unset: Vec<str> = [] },
     /// Start from an empty environment containing only the supplied `(key, value)` pairs.
     Clear(Vec<(str, str)>),
 }
@@ -187,22 +188,23 @@ pub fn SpawnOptions.new(size: WinSize) -> SpawnOptions {
 /// with `EnvPolicy.Clear` never reads `environ`; `Inherit` and `Overlay` read `environ` and must
 /// not race a concurrent foreign `setenv`.
 pub shareable extern service PtySys {
-    @target(os = "linux", os = "macos")
+    @target(os: "linux", os: "macos")
     priv fn spawn(
         argv: [u8],
         cwd: [u8],
         env: [u8],
+        unset: [u8],
         clear_env: i32,
         size_cells: u32,
         size_pixels: u32,
         mut out_fd: i32,
         mut out_pid: i32,
     ) -> i32 = "blood_pty_spawn";
-    @target(os = "linux", os = "macos")
+    @target(os: "linux", os: "macos")
     priv fn resize(fd: i32, size_cells: u32, size_pixels: u32) -> i32 = "blood_pty_resize";
-    @target(os = "linux", os = "macos")
+    @target(os: "linux", os: "macos")
     priv fn line_mode(fd: i32) -> i32 = "blood_pty_line_mode";
-    @target(os = "linux", os = "macos")
+    @target(os: "linux", os: "macos")
     priv fn signal(
         pid: i32,
         sig_tag: i32,
@@ -210,39 +212,39 @@ pub shareable extern service PtySys {
         mut out_kind: i32,
         mut out_val: u32,
     ) -> i32 = "blood_pty_signal";
-    @target(os = "linux", os = "macos")
+    @target(os: "linux", os: "macos")
     priv fn try_wait(pid: i32, mut out_kind: i32, mut out_val: u32) -> i32 = "blood_pty_try_wait";
-    @target(os = "linux", os = "macos")
+    @target(os: "linux", os: "macos")
     priv fn reap(pid: i32, force: i32, grace_ms: i32, mut out_kind: i32, mut out_val: u32) -> i32 = "blood_pty_reap";
-    @target(os = "linux", os = "macos")
+    @target(os: "linux", os: "macos")
     priv fn test_pgrp_set_probe() -> i32 = "blood_pty_test_pgrp_set_probe";
 
     // Windows ConPTY ops (`kernel32.dll`), infallible (`GetLastError` translates on failure).
     // LLVM parameter/return shapes match `std.rt.WinKernelSys`, `std.WinProcSys`, `std.rt.WinRtSys`,
     // and `C_RT_SIGS` so single-shard Windows builds never hit conflicting declarations.
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_get_last_error() -> u32 = "GetLastError";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_set_last_error(code: u32) = "SetLastError";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_get_current_process_id() -> u32 = "GetCurrentProcessId";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_get_tick_count64() -> u64 = "GetTickCount64";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_close_handle(handle: u64) -> i32 = "CloseHandle";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_sleep(ms: u32) = "Sleep";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_create_event_w(sec: Option<WinPtr>, manual_reset: i32, initial_state: i32, name: Option<WinPtr>) -> u64 = "CreateEventW";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_reset_event(h_event: u64) -> i32 = "ResetEvent";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_create_pipe(mut read_pipe: u64, mut write_pipe: u64, attrs: Option<WinPtr>, size: u32) -> i32 = "CreatePipe";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_create_named_pipe_w(
         @ptr name: [u16],
         open_mode: u32,
@@ -253,7 +255,7 @@ pub shareable extern service PtySys {
         default_timeout: u32,
         sec_attrs: Option<WinPtr>,
     ) -> u64 = "CreateNamedPipeW";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_create_file_w(
         @ptr path: [u16],
         desired_access: u32,
@@ -263,15 +265,15 @@ pub shareable extern service PtySys {
         flags_and_attrs: u32,
         template_file: u64,
     ) -> u64 = "CreateFileW";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_create_pseudo_console(size: u32, h_input: u64, h_output: u64, flags: u32, mut h_pc: u64) -> i32 = "CreatePseudoConsole";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_resize_pseudo_console(h_pc: u64, size: u32) -> i32 = "ResizePseudoConsole";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_close_pseudo_console(h_pc: u64) = "ClosePseudoConsole";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_init_attr_list(list_ptr: Option<WinPtr>, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_update_attr(
         list_ptr: Option<WinPtr>,
         flags: u32,
@@ -281,17 +283,17 @@ pub shareable extern service PtySys {
         prev: Option<WinPtr>,
         ret_size: Option<WinPtr>,
     ) -> i32 = "UpdateProcThreadAttribute";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_delete_attr_list(list_ptr: Option<WinPtr>) = "DeleteProcThreadAttributeList";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_create_job_object_w(attrs: Option<WinPtr>, name: Option<WinPtr>) -> u64 = "CreateJobObjectW";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_set_information_job_object(h_job: u64, info_class: u32, @ptr info: [u64], info_len: u32) -> i32 = "SetInformationJobObject";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_assign_process_to_job_object(h_job: u64, h_process: u64) -> i32 = "AssignProcessToJobObject";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_terminate_job_object(h_job: u64, exit_code: u32) -> i32 = "TerminateJobObject";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_create_process_w(
         @ptr app_name: Option<[u16]>,
         @ptr mut cmd_line: [u16],
@@ -304,15 +306,15 @@ pub shareable extern service PtySys {
         @ptr startup_info: [u64],
         mut proc_info: WinProcessInfo,
     ) -> i32 = "CreateProcessW";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_get_file_attributes_w(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_resume_thread(h_thread: u64) -> u32 = "ResumeThread";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_get_exit_code_process(h_process: u64, mut exit_code: u32) -> i32 = "GetExitCodeProcess";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_terminate_process(h_process: Option<WinPtr>, exit_code: u32) -> i32 = "TerminateProcess";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_read_file(
         handle: Option<WinPtr>,
         @ptr mut buf: [u8],
@@ -320,7 +322,7 @@ pub shareable extern service PtySys {
         mut bytes_read: Option<WinU32Out>,
         overlapped: Option<WinPtr>,
     ) -> i32 = "ReadFile";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_write_file(
         handle: Option<WinPtr>,
         @ptr buf: [u8],
@@ -328,19 +330,19 @@ pub shareable extern service PtySys {
         mut bytes_written: Option<WinU32Out>,
         @ptr mut overlapped: [u64],
     ) -> i32 = "WriteFile";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_get_overlapped_result(
         h_file: u64,
         @ptr mut overlapped: [u64],
         mut transferred: u32,
         wait: i32,
     ) -> i32 = "GetOverlappedResult";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_cancel_io_ex(
         h_file: u64,
         @ptr mut overlapped: [u64],
     ) -> i32 = "CancelIoEx";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_peek_named_pipe(
         h_pipe: u64,
         buf: Option<WinPtr>,
@@ -349,19 +351,19 @@ pub shareable extern service PtySys {
         mut total_avail: u32,
         bytes_left: Option<WinPtr>,
     ) -> i32 = "PeekNamedPipe";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_get_process_heap() -> u64 = "GetProcessHeap";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_heap_alloc(h_heap: u64, flags: u32, bytes: u64) -> Option<WinPtr> = "HeapAlloc";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_heap_free(h_heap: u64, flags: u32, mem: Option<WinPtr>) -> i32 = "HeapFree";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_get_environment_strings_w() -> Option<WinPtr> = "GetEnvironmentStringsW";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_free_environment_strings_w(block: Option<WinPtr>) -> i32 = "FreeEnvironmentStringsW";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_lstrlen_w(s: Option<WinPtr>) -> i32 = "lstrlenW";
-    @target(os = "windows")
+    @target(os: "windows")
     priv fn win_wide_to_utf8(
         code_page: u32,
         flags: u32,
@@ -439,19 +441,34 @@ priv fn duration_to_ns(d: std.time.Duration) -> u64 {
 }
 
 priv fn has_nul(s: str) -> bool {
-    std.text.find_byte_in(s, 0u64, s.len, 0u8) < s.len
+    std.text.find_byte_in(s, 0u64, s.len(), 0u8) < s.len()
+}
+
+priv fn validate_env_key(key: str, program: str) fails { std.sys.IoError } {
+    if key.len() == 0 || has_nul(key) || std.text.find_byte_in(key, 0, key.len(), '=') < key.len() {
+        fail std.sys.io(.Invalid, program)
+    }
 }
 
 priv fn validate_env_entry(key: str, value: str, program: str) fails { std.sys.IoError } {
-    if key.len == 0u64 || has_nul(key) || std.text.find_byte_in(key, 0u64, key.len, 61u8) < key.len || has_nul(value) {
-        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    validate_env_key(key, program)?
+    if has_nul(value) {
+        fail std.sys.io(.Invalid, program)
     }
 }
 
 priv fn validate_env_policy(env: EnvPolicy, program: str) fails { std.sys.IoError } {
     match env {
         .Inherit => (),
-        .Overlay(entries) | .Clear(entries) => {
+        .Overlay { set, unset } => {
+            for i in 0..unset.len() {
+                validate_env_key(unset[i], program)?
+            }
+            for i in 0..set.len() {
+                validate_env_entry(set[i].0, set[i].1, program)?
+            }
+        },
+        .Clear(entries) => {
             for i: u64 in 0..entries.len() {
                 validate_env_entry(entries[i].0, entries[i].1, program)?
             }
@@ -468,17 +485,25 @@ priv fn push_env_entries(mut out: std.bytes.Bytes, entries: [(str, str)]) {
     }
 }
 
+priv fn push_env_keys(mut out: std.bytes.Bytes, keys: [str]) {
+    for i in 0..keys.len() {
+        out.push_str(keys[i])
+        out.push_byte(0)
+    }
+}
+
 priv fn sys_spawn(
     argv: [u8],
     cwd: [u8],
     env: [u8],
+    unset: [u8],
     clear_env: i32,
     size_cells: u32,
     size_pixels: u32,
     mut out_fd: i32,
     mut out_pid: i32,
 ) -> i32 needs { PtySys } {
-    if std.os.target_os() >= 2u8 {
+    if std.os.target() is .Windows | .Wasm {
         return std.os.ENOSYS
     }
     if !std.os.linux() {
@@ -486,9 +511,9 @@ priv fn sys_spawn(
         // concurrent `std.sys` or `pty` spawn inherits `err_pipe` before `FD_CLOEXEC` is set.
         let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
         defer { std.sys.WatchedSpawn.release(move held) }
-        return PtySys.spawn(argv, cwd, env, clear_env, size_cells, size_pixels, mut out_fd, mut out_pid)
+        return PtySys.spawn(argv, cwd, env, unset, clear_env, size_cells, size_pixels, mut out_fd, mut out_pid)
     }
-    PtySys.spawn(argv, cwd, env, clear_env, size_cells, size_pixels, mut out_fd, mut out_pid)
+    PtySys.spawn(argv, cwd, env, unset, clear_env, size_cells, size_pixels, mut out_fd, mut out_pid)
 }
 
 priv fn posix_spawn(program: str, args: [str], opts: SpawnOptions) -> PtyBackend needs { PtySys } fails { std.sys.IoError } {
@@ -500,15 +525,17 @@ priv fn posix_spawn(program: str, args: [str], opts: SpawnOptions) -> PtyBackend
         argv_buf.push_byte(0u8)
     }
     let cwd_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    if opts.cwd.len > 0u64 {
+    if opts.cwd.len() > 0u64 {
         cwd_buf.push_str(opts.cwd)
         cwd_buf.push_byte(0u8)
     }
     let env_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let unset_buf = std.bytes.Bytes.new()
     let clear_env: i32 = match opts.env {
         .Inherit => 0i32,
-        .Overlay(entries) => {
-            push_env_entries(mut env_buf, entries.view_of())
+        .Overlay { set, unset } => {
+            push_env_entries(mut env_buf, set.view_of())
+            push_env_keys(mut unset_buf, unset.view_of())
             0i32
         },
         .Clear(entries) => {
@@ -522,6 +549,7 @@ priv fn posix_spawn(program: str, args: [str], opts: SpawnOptions) -> PtyBackend
         argv_buf.view_of(),
         cwd_buf.view_of(),
         env_buf.view_of(),
+        unset_buf.view_of(),
         clear_env,
         pack_pair(opts.size.rows, opts.size.cols),
         pack_pair(opts.size.xpixel, opts.size.ypixel),
@@ -538,7 +566,8 @@ priv fn posix_spawn(program: str, args: [str], opts: SpawnOptions) -> PtyBackend
 ///
 /// `args` follow `argv[0]` (`program` itself becomes `argv[0]`). `options.cwd` sets the child's
 /// working directory when non-empty; `""` inherits the caller's. `options.env` selects `Inherit`,
-/// `Overlay` (later duplicate keys win), or `Clear` (empty baseline plus supplied pairs).
+/// `Overlay` (removes `unset` keys, then applies `set`; `set` wins on overlap and later duplicate
+/// keys win), or `Clear` (empty baseline plus supplied pairs).
 ///
 /// On POSIX, the child leads a new session (`setsid`) with the slave terminal on descriptors 0, 1,
 /// and 2 and `options.size` applied before `exec`. `EnvPolicy.Inherit` and `Overlay` read the
@@ -552,10 +581,10 @@ pub fn Pty.spawn(
     args: [str],
     options: SpawnOptions,
 ) -> Pty needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() > 2u8 {
+    if std.os.target() is .Wasm {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
-    if program.len == 0u64 {
+    if program.len() == 0u64 {
         fail std.sys.io(std.sys.IoKind.NotFound, "")
     }
     if has_nul(program) {
@@ -573,7 +602,7 @@ pub fn Pty.spawn(
         fail std.sys.io(std.sys.IoKind.Invalid, program)
     }
     validate_env_policy(options.env, program)?
-    let backend: PtyBackend = if std.os.target_os() == 2u8 {
+    let backend: PtyBackend = if std.os.target() is .Windows {
         .Windows { state: win_spawn(program, args, options)? }
     } else {
         posix_spawn(program, args, options)?
@@ -598,16 +627,16 @@ priv fn posix_read_some(raw_fd: i32, program: str, mut into: std.bytes.Bytes, mu
     let fd: std.os.Fd = std.os.from_raw(raw_fd)
     defer { let _ = std.os.into_raw(move fd) }
     let got: std.Result<u64, i32> = try {
-        std.Result.Ok { value: into.read_from_fd(fd, std.sys.READ_SPARE)? }
+        .Ok(into.read_from_fd(fd, std.sys.READ_SPARE)?)
     } catch {
-        std.os.Errno { code } => std.Result.Err { error: code },
+        std.os.Errno { code } => .Err(code),
     }
     match got {
-        std.Result.Ok { value: n } => {
+        .Ok(n) => {
             if n == 0u64 { eof = true }
             n
         },
-        std.Result.Err { error: code } => {
+        .Err(code) => {
             if code == std.os.EIO {
                 eof = true
                 0u64
@@ -628,13 +657,13 @@ pub fn Pty.read_some(mut p: Pty, mut into: std.bytes.Bytes) -> u64 needs { PtySy
     let eof_flag: bool = false
     let n: u64 = match p.backend {
         .Posix { fd, .. } => {
-            if std.os.target_os() >= 2u8 {
+            if std.os.target() is .Windows | .Wasm {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             posix_read_some(fd, p.program, mut into, mut eof_flag)?
         },
         .Windows { state } => {
-            if std.os.target_os() != 2u8 {
+            if !(std.os.target() is .Windows) {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             win_read_some(state, p.program, mut p.pending_out, mut p.pending_off, mut p.exit_drain, mut into, mut eof_flag)?
@@ -654,7 +683,7 @@ pub fn Pty.read_within(mut p: Pty, mut into: std.bytes.Bytes, timeout: std.time.
     let timeout_ns: u64 = duration_to_ns(timeout)
     match p.backend {
         .Posix { fd, .. } => {
-            if std.os.target_os() >= 2u8 {
+            if std.os.target() is .Windows | .Wasm {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             if fd < 0i32 {
@@ -666,7 +695,7 @@ pub fn Pty.read_within(mut p: Pty, mut into: std.bytes.Bytes, timeout: std.time.
             n
         },
         .Windows { state } => {
-            if std.os.target_os() != 2u8 {
+            if !(std.os.target() is .Windows) {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             let eof_flag: bool = false
@@ -678,26 +707,26 @@ pub fn Pty.read_within(mut p: Pty, mut into: std.bytes.Bytes, timeout: std.time.
 }
 
 priv fn posix_write_some(raw_fd: i32, program: str, bytes: [u8]) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
-    if std.os.target_os() >= 2u8 {
+    if std.os.target() is .Windows | .Wasm {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     if raw_fd < 0i32 {
         fail std.sys.io_of(std.os.EBADF, program)
     }
-    if bytes.len == 0u64 {
+    if bytes.len() == 0u64 {
         return 0u64
     }
-    let chunk: [u8] = bytes[0u64..std.os.io_end(0u64, bytes.len)]
+    let chunk: [u8] = bytes[0u64..std.os.io_end(0u64, bytes.len())]
     loop {
         let res: std.Result<u64, i32> = try {
             let rc: i64 = std.os.Libc.write(raw_fd, chunk)?
-            if rc <= 0i64 { std.Result.Err(std.os.EPIPE) } else { std.Result.Ok(rc.to_u64()) }
+            if rc <= 0i64 { .Err(std.os.EPIPE) } else { .Ok(rc.to_u64()) }
         } catch {
-            std.os.Errno { code } => std.Result.Err(code),
+            std.os.Errno { code } => .Err(code),
         }
         match res {
-            std.Result.Ok(step) => break step,
-            std.Result.Err(code) => if code == std.os.EINTR {
+            .Ok(step) => break step,
+            .Err(code) => if code == std.os.EINTR {
                 continue
             } else {
                 fail std.sys.io_of(code, program)
@@ -718,13 +747,13 @@ priv fn posix_write_some(raw_fd: i32, program: str, bytes: [u8]) -> u64 needs { 
 pub fn Pty.write_some(mut p: Pty, bytes: [u8]) -> u64 needs { PtySys, std.os.Libc } fails { std.sys.IoError } {
     match p.backend {
         .Posix { fd, .. } => {
-            if std.os.target_os() >= 2u8 {
+            if std.os.target() is .Windows | .Wasm {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             posix_write_some(fd, p.program, bytes)?
         },
         .Windows { state } => {
-            if std.os.target_os() != 2u8 {
+            if !(std.os.target() is .Windows) {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             win_write_some(state, p.program, bytes, mut p.pending_out, mut p.pending_off, mut p.exit_drain)?
@@ -744,7 +773,7 @@ pub fn Pty.write_some(mut p: Pty, bytes: [u8]) -> u64 needs { PtySys, std.os.Lib
 pub fn Pty.write_all(mut p: Pty, bytes: [u8]) needs { PtySys, std.os.Libc } fails { std.sys.IoError } {
     match p.backend {
         .Posix { fd, .. } => {
-            if std.os.target_os() >= 2u8 {
+            if std.os.target() is .Windows | .Wasm {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             if fd < 0i32 {
@@ -761,7 +790,7 @@ pub fn Pty.write_all(mut p: Pty, bytes: [u8]) needs { PtySys, std.os.Libc } fail
             }
         },
         .Windows { state } => {
-            if std.os.target_os() != 2u8 {
+            if !(std.os.target() is .Windows) {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             win_write_all(state, p.program, bytes, mut p.pending_out, mut p.pending_off, mut p.exit_drain)?
@@ -773,7 +802,7 @@ pub fn Pty.write_all(mut p: Pty, bytes: [u8]) needs { PtySys, std.os.Libc } fail
 pub fn Pty.resize(p: Pty, size: WinSize) needs { PtySys } fails { std.sys.IoError } {
     match p.backend {
         .Posix { fd, .. } => {
-            if std.os.target_os() >= 2u8 {
+            if std.os.target() is .Windows | .Wasm {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             if fd < 0i32 {
@@ -785,7 +814,7 @@ pub fn Pty.resize(p: Pty, size: WinSize) needs { PtySys } fails { std.sys.IoErro
             }
         },
         .Windows { state } => {
-            if std.os.target_os() != 2u8 {
+            if !(std.os.target() is .Windows) {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             win_resize(state, size, p.program)?
@@ -805,7 +834,7 @@ pub fn Pty.signal(mut p: Pty, sig: Signal) needs { PtySys } fails { std.sys.IoEr
     }
     match p.backend {
         .Posix { child_pid, .. } => {
-            if std.os.target_os() >= 2u8 {
+            if std.os.target() is .Windows | .Wasm {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             let exited: i32 = 0i32
@@ -820,7 +849,7 @@ pub fn Pty.signal(mut p: Pty, sig: Signal) needs { PtySys } fails { std.sys.IoEr
             }
         },
         .Windows { state } => {
-            if std.os.target_os() != 2u8 {
+            if !(std.os.target() is .Windows) {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
             let next_state: WinPty = state
@@ -845,7 +874,7 @@ pub fn Pty.try_wait(mut p: Pty) -> Option<ExitStatus> needs { PtySys } {
     }
     let observed: Option<ExitStatus> = match p.backend {
         .Posix { child_pid, .. } => {
-            if std.os.target_os() >= 2u8 {
+            if std.os.target() is .Windows | .Wasm {
                 .None
             } else {
                 let kind: i32 = 0i32
@@ -858,7 +887,7 @@ pub fn Pty.try_wait(mut p: Pty) -> Option<ExitStatus> needs { PtySys } {
             }
         },
         .Windows { state } => {
-            if std.os.target_os() != 2u8 {
+            if !(std.os.target() is .Windows) {
                 .None
             } else {
                 win_try_wait(state)
@@ -887,7 +916,7 @@ pub fn Pty.line_mode(p: Pty) -> LineMode needs { PtySys } {
     }
     match p.backend {
         .Posix { fd, .. } => {
-            if std.os.target_os() >= 2u8 || fd < 0i32 {
+            if std.os.target() is .Windows | .Wasm || fd < 0i32 {
                 .Unknown
             } else {
                 match PtySys.line_mode(fd) {
@@ -935,7 +964,7 @@ pub fn Pty.process_id(p: Pty) -> ProcessId {
 }
 
 priv fn posix_reap(child_pid: i32, mode: CloseMode) -> ExitStatus needs { PtySys } {
-    if std.os.target_os() >= 2u8 || child_pid <= 1i32 {
+    if std.os.target() is .Windows | .Wasm || child_pid <= 1i32 {
         return .Unknown
     }
     let kind: i32 = 3i32
@@ -958,7 +987,7 @@ priv fn close_and_reap(move p: Pty, mode: CloseMode) -> ExitStatus needs { PtySy
             PtyGuard.close(move guard)
             match backend {
                 .Posix { fd, child_pid } => {
-                    if std.os.target_os() >= 2u8 {
+                    if std.os.target() is .Windows | .Wasm {
                         reaped ?? .Unknown
                     } else if reaped is .Some(status) {
                         if fd >= 0i32 {
@@ -1001,7 +1030,7 @@ priv fn close_and_reap(move p: Pty, mode: CloseMode) -> ExitStatus needs { PtySy
                     }
                 },
                 .Windows { state } => {
-                    if std.os.target_os() != 2u8 {
+                    if !(std.os.target() is .Windows) {
                         reaped ?? .Unknown
                     } else {
                         win_close(state, mode, reaped)

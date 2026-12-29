@@ -153,6 +153,8 @@ pub struct TermSink {
     pub pending_dec: [u16; 32],
     pub pending_dec_len: u8,
     pub pending_dec_on: bool,
+    priv has_progress: bool,
+    priv has_pointer_shape: bool,
     priv kitty_allow_external_pause: bool,
     priv kitty_pending_transfer: Option<KgPendingTransfer>,
     priv kitty_pending_request: Option<KittyTransferRequest>,
@@ -174,6 +176,8 @@ pub fn TermSink.new() -> TermSink {
         pending_dec: [0u16; 32],
         pending_dec_len: 0u8,
         pending_dec_on: false,
+        has_progress: false,
+        has_pointer_shape: false,
         kitty_allow_external_pause: false,
         kitty_pending_transfer: .None,
         kitty_pending_request: .None,
@@ -203,7 +207,13 @@ pub fn TermSink.push_event(mut sink: TermSink, move ev: Event) {
             sink.events.push(move ev)
         }
     } else if sink.other_count < MAX_QUEUED_OTHER {
-        sink.other_count += 1u64
+        match ev {
+            .OscExt(.Progress { state, .. }) => { sink.has_progress = !(state is .Hidden) }
+            .OscExt(.PointerShape(.Some)) => { sink.has_pointer_shape = true }
+            .OscExt(.PointerShape(.None)) => { sink.has_pointer_shape = false }
+            _ => {}
+        }
+        sink.other_count += 1
         sink.events.push(move ev)
     }
 }
@@ -933,6 +943,14 @@ pub fn Terminal.format_vt(t: Terminal, max_scrollback_rows: u64) -> str {
 
 pub fn Terminal.format_plain(t: Terminal, max_scrollback_rows: u64) -> str {
     format_terminal_plain(t, max_scrollback_rows)
+}
+
+/// Borrow the active screen's OSC 133 prompt marks in sorted `(abs_row, col, seq)` order.
+pub fn Terminal.prompt_marks(t: Terminal) -> view PromptMarks from { t } {
+    match t.modes.screen {
+        .Primary => t.primary.marks,
+        .Alternate => t.alt.marks,
+    }
 }
 
 pub fn Terminal.prompt_marks_len(t: Terminal) -> u64 {

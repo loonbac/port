@@ -1,3 +1,6 @@
+// Kernel: emit_ascii_run scans printable-ASCII ground runs with u8x32 SIMD (non_print_mask32), alongside inline LF/CR/CSI fast paths in feed_active and a byte-at-a-time VT500/UTF-8 fallback.
+// Reference: pkg/vt/vt_tests.blood#vt_feed_slow_bytes
+// Test: pkg/vt/vt_tests.blood#chunk boundaries preserve parsed screen, styles, events, and SIMD equivalence
 /// Two-speed VT byte-stream ingestion: `u8x32` SIMD printable-ASCII ground scanner
 /// plus inline fast paths for `LF`/`CR` and simple `ESC [ ... m/H/K` sequences,
 /// falling back to the exact Paul Williams VT500 + RFC 3629 UTF-8 state machine.
@@ -8,7 +11,51 @@ namespace vt
 
 priv const REPLACEMENT_CHAR: u32 = 0xFFFDu32
 priv const GLYPH_MAX_APC_BYTES: u64 = 131_072u64
-priv const FEED_STR_SHRINK_CAP: u64 = 65_536u64
+
+/// Payload-handling policy for DCS and SOS/PM/APC string states.
+@derive(Copy, Eq)
+priv enum StrCapture {
+    /// Handle one byte via `feed_one_byte` (awaiting an APC prefix byte, or a non-string state).
+    StepOne,
+    /// Discard payload bytes until a terminator or cancel byte.
+    Ignore,
+    /// Append payload bytes into `Parser.str_buf` up to the given byte cap.
+    Capture(u64),
+}
+
+/// Classify how a `DcsKind` handles payload bytes.
+/// `feed_dcs_hook` routes `DcsKind.Ignore` directly to `.DcsIgnore`, so `.Ignore` is a fallback
+/// that does not occur under `.DcsPassthrough` during normal parsing.
+@inline(always)
+priv fn feed_dcs_capture(kind: DcsKind) -> StrCapture {
+    match kind {
+        .Ignore => .Ignore,
+        .Sixel => .Capture(MAX_SIXEL_DCS_BYTES),
+        .Xtgettcap | .Decrqss | .TmuxControl => .Capture(DCS_MAX_BYTES),
+    }
+}
+
+/// Classify how an APC `str_kind` handles payload bytes (`2` Kitty, `7` Glyph, `0` ignore).
+@inline(always)
+priv fn feed_apc_capture(str_kind: u8) -> StrCapture {
+    match str_kind {
+        2 => .Capture(KITTY_MAX_CHUNK_BYTES),
+        7 => .Capture(GLYPH_MAX_APC_BYTES),
+        0 => .Ignore,
+        _ => .StepOne,
+    }
+}
+
+/// Classify how `p`'s current parser state handles payload bytes.
+@inline(always)
+priv fn feed_str_capture(p: Parser) -> StrCapture {
+    match p.state {
+        .DcsIgnore => .Ignore,
+        .DcsPassthrough => feed_dcs_capture(p.dcs_kind),
+        .SosPmApcString => feed_apc_capture(p.str_kind),
+        _ => .StepOne,
+    }
+}
 
 /// 32-lane mask of bytes outside printable ASCII (`0x20..=0x7E`).
 @inline(always)
@@ -193,29 +240,23 @@ priv fn feed_dcs_hook(mut p: Parser, mut sink: TermSink, final_b: u8) {
 
 @cold
 priv fn feed_dcs_passthrough(mut p: Parser, mut sink: TermSink, b: u8) {
-    if b == 0x1Bu8 {
+    if b == 0x1B {
         p.state = .DcsEsc
         return
     }
-    if p.dcs_kind is .TmuxControl {
-        if b == 0x0Au8 {
-            if !p.str_overflow {
-                let ev: TmuxCcEvent = tmux_cc_parse_line(p.str_buf.view_of())
-                if ev is .Exit(_) { p.tmux_exited = true }
-                sink.push_event(.TmuxControl(move ev))
-            }
-            if p.str_buf.cap() > FEED_STR_SHRINK_CAP {
-                p.str_buf = std.bytes.Bytes.new()
-            } else {
-                p.str_buf.clear()
-            }
-            p.str_overflow = false
-        } else if (b >= 0x20u8 && b != 0x7Fu8) || b == 0x09u8 || b == 0x0Du8 {
-            p.str_push(b, DCS_MAX_BYTES)
+    let is_tmux = p.dcs_kind is .TmuxControl
+    if is_tmux && b == 0x0A {
+        if !p.str_overflow {
+            let ev = tmux_cc_parse_line(p.str_buf.view_of())
+            if ev is .Exit(_) { p.tmux_exited = true }
+            sink.push_event(.TmuxControl(move ev))
         }
-    } else if b >= 0x20u8 && b != 0x7Fu8 {
-        let limit: u64 = if p.dcs_kind is .Sixel { MAX_SIXEL_DCS_BYTES } else { DCS_MAX_BYTES }
-        p.str_push(b, limit)
+        parser_reset_str_buf(mut p)
+        p.str_overflow = false
+        return
+    }
+    if (b >= 0x20 && b != 0x7F) || (is_tmux && (b == 0x09 || b == 0x0D)) {
+        if feed_dcs_capture(p.dcs_kind) is .Capture(limit) { p.str_push(b, limit) }
     }
 }
 
@@ -470,23 +511,25 @@ priv fn feed_dispatch_glyph_apc(mut sink: TermSink, payload: [u8]) {
 
 @cold
 priv fn feed_apc_byte(mut p: Parser, b: u8) {
-    match p.str_kind {
-        1u8 => {
-            if b == 'G' { p.str_kind = 2u8 }
-            else if b == '2' { p.str_kind = 3u8 }
-            else { p.str_kind = 0u8 }
+    match feed_apc_capture(p.str_kind) {
+        .Capture(limit) => {
+            if b >= 0x20 && b != 0x7F { p.str_push(b, limit) }
         },
-        2u8 => {
-            if b >= 0x20u8 && b != 0x7Fu8 { p.str_push(b, KITTY_MAX_CHUNK_BYTES) }
+        .Ignore => {},
+        .StepOne => {
+            match p.str_kind {
+                1 => {
+                    if b == 'G' { p.str_kind = 2 }
+                    else if b == '2' { p.str_kind = 3 }
+                    else { p.str_kind = 0 }
+                },
+                3 => { p.str_kind = if b == '5' { 4 } else { 0 } },
+                4 => { p.str_kind = if b == 'a' { 5 } else { 0 } },
+                5 => { p.str_kind = if b == '1' { 6 } else { 0 } },
+                6 => { p.str_kind = if b == ';' { 7 } else { 0 } },
+                _ => { p.str_kind = 0 },
+            }
         },
-        3u8 => { p.str_kind = if b == '5' { 4u8 } else { 0u8 } },
-        4u8 => { p.str_kind = if b == 'a' { 5u8 } else { 0u8 } },
-        5u8 => { p.str_kind = if b == '1' { 6u8 } else { 0u8 } },
-        6u8 => { p.str_kind = if b == ';' { 7u8 } else { 0u8 } },
-        7u8 => {
-            if b >= 0x20u8 && b != 0x7Fu8 { p.str_push(b, GLYPH_MAX_APC_BYTES) }
-        },
-        _ => { p.str_kind = 0u8 },
     }
 }
 
@@ -779,9 +822,9 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
             }
         },
         .SosPmApcString => {
-            if b == 0x1Bu8 {
+            if b == 0x1B {
                 p.state = .SosPmApcEsc
-            } else if p.str_kind != 0u8 {
+            } else {
                 feed_apc_byte(mut p, b)
             }
         },
@@ -1047,7 +1090,8 @@ priv fn try_fast_csi(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: T
             s.cached_erase_raw = if st.bg.is_default() { 0u64 } else { st.erase_cell_raw() }
             if st.is_default() {
                 s.cached_style_id = 0u16
-                s.cached_ascii_base = ascii_cell_base_semantic(0u16, s.has_active_link(), s.semantic)
+                let pen: u64 = screen_pen_bits(s)
+                s.cached_ascii_base = ascii_cell_base_pen(0u16, s.has_active_link(), pen)
             }
         }
         return j + 1u64
@@ -1060,12 +1104,8 @@ priv fn try_fast_csi(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: T
         return j + 1u64
     }
     if c == 'K' && plen == 1u64 {
-        s.cursor.pending_wrap = false
         if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
-        let m: u16 = ps[0u64]
-        if m == 0u16 { screen_erase_row_range(mut s, s.cursor.row, s.cursor.col, s.cols) }
-        else if m == 1u16 { screen_erase_row_range(mut s, s.cursor.row, 0u64, s.cursor.col + 1u64) }
-        else if m == 2u16 { screen_erase_row_range(mut s, s.cursor.row, 0u64, s.cols) }
+        op_erase_line(mut s, ps[0u64].to_u64(), .All)
         return j + 1u64
     }
     if c >= 0x40u8 && c <= 0x7Eu8 && c != 'h' && c != 'l' && c != 'u' {
@@ -1085,7 +1125,7 @@ priv fn try_fast_csi(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: T
 /// Scan `data[start..n]` for the first C0 (`< 0x20`) or DEL (`0x7F`) byte using 2x-unrolled `u8x32`.
 @inline(always)
 @overflow(wrap)
-priv fn scan_osc_payload(data: [u8], start: u64, n: u64) -> u64 {
+priv fn scan_string_payload(data: [u8], start: u64, n: u64) -> u64 {
     let e: u64 = start
     let lo: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
     let del: simd<u8, 32> = std.simd.u8x32.splat(0x7Fu8)
@@ -1111,6 +1151,32 @@ priv fn scan_osc_payload(data: [u8], start: u64, n: u64) -> u64 {
     e
 }
 
+/// Bulk-advance `.DcsIgnore`, `.DcsPassthrough`, or `.SosPmApcString` across `data[start..n]`
+/// using `scan_string_payload`. Skips ignored C0/DEL bytes inline and stops at `ESC`/`CAN`/`SUB`
+/// (plus `TAB`/`LF`/`CR` for tmux control mode). Returns `start` for states requiring single-byte
+/// handling (awaiting an APC prefix byte, or any non-string state).
+@inline(always)
+priv fn feed_advance_str_payload(mut p: Parser, data: [u8], start: u64, n: u64) -> u64 {
+    let capture = feed_str_capture(p)
+    if capture is .StepOne { return start }
+    let is_tmux = (p.state is .DcsPassthrough) && (p.dcs_kind is .TmuxControl)
+    let i = start
+    while i < n {
+        let e = scan_string_payload(data, i, n)
+        if e > i {
+            if capture is .Capture(limit) {
+                parser_str_push_bytes(mut p, data[i..e], limit)
+            }
+        }
+        if e >= n { return n }
+        let stop = data[e]
+        if stop == 0x1B || stop == 0x18 || stop == 0x1A { return e }
+        if is_tmux && (stop == 0x0A || stop == 0x09 || stop == 0x0D) { return e }
+        i = e + 1
+    }
+    n
+}
+
 /// Bulk-append `chunk` into `p.osc_buf`, matching `Parser.osc_push` overflow semantics
 /// (the `(MAX_OSC_BYTES + 1)`-th byte sets `osc_overflow` and clears the buffer).
 @inline(always)
@@ -1130,7 +1196,7 @@ priv fn osc_bulk_push(mut p: Parser, chunk: [u8]) {
 @overflow(wrap)
 priv fn try_fast_osc(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, data: [u8], at: u64, n: u64) -> u64 {
     let start: u64 = at + 2u64
-    let e: u64 = scan_osc_payload(data, start, n)
+    let e: u64 = scan_string_payload(data, start, n)
     if e >= n {
         p.osc_buf.clear()
         p.osc_overflow = false
@@ -1159,7 +1225,7 @@ priv fn try_fast_osc(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermS
                 p.state = .Escape
                 return e + 1u64
             }
-            e = scan_osc_payload(data, e + 1u64, n)
+            e = scan_string_payload(data, e + 1u64, n)
             if e >= n {
                 p.osc_buf.clear()
                 p.osc_overflow = true
@@ -1618,7 +1684,8 @@ priv fn try_attach_zwj_run(mut s: Screen, modes: Modes, data: [u8], start: u64, 
     // If the pool stays full after compaction, match `feed_one_byte`: drop only the leading
     // `ZWJ` (`start + 3`) so the following emoji is placed normally instead of being swallowed.
     let .Some(gidx) = s.pages.pages[pid].push_grapheme_slice(sc[0u64..cnt], s.cols) else { return start + 3u64 }
-    let nc: Cell = cell_grapheme_raw(gidx, WIDE_PRIMARY, c.style_id(), c.has_hyperlink()).with_semantic(c.semantic())
+    let base: Cell = cell_grapheme_raw(gidx, WIDE_PRIMARY, c.style_id(), c.has_hyperlink())
+    let nc: Cell = cell_with_pen(base, raw)
     std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + tc - 1u64, nc.raw())
     s.mark_dirty_loc_n(s.cursor.row, loc, ROW_HAS_GRAPHEME, tc + 1u64, cnt - 1u64)
     pos
@@ -2053,15 +2120,9 @@ priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
     let n: u64 = data.len()
     let i: u64 = start
     while i < n {
-        if !(p.state is .Ground) || p.utf8_need != 0u8 || modes.insert_mode || modes.left_right_margin || s.active_is_dec_graphics() || s.has_double_width || sink.glyphs.len() > 0u64 {
-            if (p.state is .DcsIgnore) || ((p.state is .SosPmApcString) && p.str_kind == 0u8) {
-                while i < n {
-                    let sb: u8 = data[i]
-                    if sb == 0x1Bu8 || sb == 0x18u8 || sb == 0x1Au8 { break }
-                    i += 1u64
-                }
-                if i >= n { return n }
-            }
+        if !(p.state is .Ground) || p.utf8_need != 0u8 || modes.insert_mode || modes.left_right_margin || s.has_single_shift() || s.active_is_dec_graphics() || s.has_double_width || sink.glyphs.len() > 0u64 {
+            i = feed_advance_str_payload(mut p, data, i, n)
+            if i >= n { return n }
             feed_one_byte(mut s, mut modes, mut p, mut sink, mut palette, pixel_size, data[i])
             i += 1u64
             if !(sink.action is .None) { return i }
@@ -2124,7 +2185,8 @@ priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
                     if rlen != 0u64 {
                         if !s.style.is_default() {
                             s.style = Style.default(); s.cached_erase_raw = 0u64; s.cached_style_id = 0u16
-                            s.cached_ascii_base = ascii_cell_base_semantic(0u16, false, s.semantic)
+                            let pen: u64 = screen_pen_bits(s)
+                            s.cached_ascii_base = ascii_cell_base_pen(0u16, false, pen)
                         }
                         i += rlen; continue
                     }
@@ -2172,7 +2234,7 @@ priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
 priv fn advance_osc_string(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, data: [u8], start: u64, n: u64) -> u64 {
     let i: u64 = start
     while i < n {
-        let e: u64 = scan_osc_payload(data, i, n)
+        let e: u64 = scan_string_payload(data, i, n)
         if e > i {
             osc_bulk_push(mut p, data[i..e])
         }

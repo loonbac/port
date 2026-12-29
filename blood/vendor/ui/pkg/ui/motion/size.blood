@@ -19,7 +19,6 @@ pub fn SizeInputs.new(cap: u64) -> SizeInputs {
     }
 }
 
-@budget(max_heap_allocs: 0)
 fn Tracks.axis(mut t: Tracks, id: ui.Id, p: ui.Prop, dim: ui.Sizing, x: f32, velocity: f32,
     now: u64, transition: ui.Transition) {
     if t.is_pinned(id, p) { return }
@@ -32,7 +31,6 @@ fn Tracks.axis(mut t: Tracks, id: ui.Id, p: ui.Prop, dim: ui.Sizing, x: f32, vel
 
 /// Match by id once per new declaration. A placement-only tick neither
 /// rebuilds these columns nor reindexes the tree.
-@budget(max_heap_allocs: 0)
 pub fn Tracks.start_sizes(mut t: Tracks, d: Decl, prev: Shown, now: u64,
     kind: FrameKind, mut out: SizeInputs) {
     if t.morph.pending { t.morph.match_rows(d) }
@@ -81,7 +79,6 @@ pub fn Tracks.start_sizes(mut t: Tracks, d: Decl, prev: Shown, now: u64,
 
 /// Sampling the two axes precedes both measurement sweeps. This moves
 /// siblings, text wrapping, scroll ranges and clips together with the box.
-@budget(max_heap_allocs: 0)
 pub fn Tracks.sizes(t: Tracks, now: u64, mut out: SizeInputs) {
     for node in out.active {
         let w = slot(t, node.id, .Width)

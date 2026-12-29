@@ -1,6 +1,6 @@
-/// Pure-Blood Windows ConPTY backend for `pkg/pty` (`std.os.target_os() == 2u8`).
+/// Pure-Blood Windows ConPTY backend for `pkg/pty` (`std.os.target() is .Windows`).
 ///
-/// Calls `kernel32.dll` directly through the `@target(os = "windows")` entries on `PtySys` with
+/// Calls `kernel32.dll` directly through the `@target(os: "windows")` entries on `PtySys` with
 /// zero `unsafe` and zero C glue:
 /// - Overlapped `CreateNamedPipeW` (64 KiB, `FILE_FLAG_OVERLAPPED`) for ConPTY input (with a
 ///   synchronous `CreateFileW` slave read end) plus a 256 KiB `CreatePipe` output pipe and a
@@ -222,22 +222,22 @@ priv fn win_exit_status_with_signal(code: u32, last_signal: Option<Signal>) -> E
 }
 
 /// Byte index of the first NTFS Alternate Data Stream colon past a valid Windows prefix, or
-/// `path.len` when none is present.
+/// `path.len()` when none is present.
 priv fn win_ads_end(path: str) -> u64 {
     let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
-    std.text.find_byte_in(path, wp.prefix_end, path.len, 58u8)
+    std.text.find_byte_in(path, wp.prefix_end, path.len(), 58u8)
 }
 
 /// Whether `path` contains an NTFS Alternate Data Stream colon past a valid Windows prefix.
 priv fn win_has_ads_colon(path: str) -> bool {
-    win_ads_end(path) < path.len
+    win_ads_end(path) < path.len()
 }
 
 /// True when `path` names a `.bat` or `.cmd` script (case-insensitive, after stripping any NTFS
 /// ADS `:...` suffix and trailing `.` / ` `) — blocks CVE-2024-24576 command injection.
 priv fn win_is_disallowed_batch(path: str) -> bool {
     let end: u64 = win_ads_end(path)
-    if end < path.len {
+    if end < path.len() {
         std.sys.win_is_batch_extension(path[0u64..end])
     } else {
         std.sys.win_is_batch_extension(path)
@@ -246,8 +246,8 @@ priv fn win_is_disallowed_batch(path: str) -> bool {
 
 /// Whether `program` is a bare command name containing no `\`, `/`, or `:`.
 priv fn win_is_bare_name(program: str) -> bool {
-    if program.len == 0u64 { return false }
-    for i: u64 in 0..program.len {
+    if program.len() == 0u64 { return false }
+    for i: u64 in 0..program.len() {
         let b: u8 = program.byte(i)
         if b == 92u8 || b == 47u8 || b == 58u8 {
             return false
@@ -258,7 +258,7 @@ priv fn win_is_bare_name(program: str) -> bool {
 
 /// Whether a bare file name already carries a `.ext` after stripping trailing `.` and ` `.
 priv fn win_has_extension(name: str) -> bool {
-    let end: u64 = name.len
+    let end: u64 = name.len()
     while end > 0u64 {
         let b: u8 = name.byte(end - 1u64)
         if b == 46u8 || b == 32u8 {
@@ -274,13 +274,13 @@ priv fn win_has_extension(name: str) -> bool {
 priv fn win_has_leaf_extension(path: str) -> bool {
     let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
     let start: u64 = wp.prefix_end
-    for i: u64 in wp.prefix_end..path.len {
+    for i: u64 in wp.prefix_end..path.len() {
         let b: u8 = path.byte(i)
         if b == 92u8 || b == 47u8 {
             start = i + 1u64
         }
     }
-    win_has_extension(path[start..path.len])
+    win_has_extension(path[start..path.len()])
 }
 
 /// Looks up `key_upper` (ASCII case-insensitive, later entries win) across `base` and `entries`,
@@ -289,12 +289,12 @@ priv fn win_lookup_env_value(base: Vec<str>, entries: [(str, str)], key_upper: s
     let found: str = ""
     for i: u64 in 0..base.len() {
         let e: str = base[i]
-        if e.len > 0u64 && e.byte(0u64) == 61u8 {
+        if e.len() > 0u64 && e.byte(0u64) == 61u8 {
             continue
         }
-        let eq: u64 = std.text.find_byte_in(e, 0u64, e.len, 61u8)
-        if eq < e.len && std.text.eq_ignore_ascii_case(e[0u64..eq], key_upper) {
-            found = e[(eq + 1u64)..e.len].clone()
+        let eq: u64 = std.text.find_byte_in(e, 0u64, e.len(), 61u8)
+        if eq < e.len() && std.text.eq_ignore_ascii_case(e[0u64..eq], key_upper) {
+            found = e[(eq + 1u64)..e.len()].clone()
         }
     }
     for i: u64 in 0..entries.len() {
@@ -313,7 +313,7 @@ priv fn win_merge_env_lines(base: Vec<str>, entries: [(str, str)]) -> Vec<str> {
     let normal: Vec<str> = Vec.with_capacity<str>(base.len() + entries.len())
     for i: u64 in 0..base.len() {
         let e: str = base[i]
-        if e.len > 0u64 && e.byte(0u64) == 61u8 {
+        if e.len() > 0u64 && e.byte(0u64) == 61u8 {
             hidden.push(e.clone())
         } else {
             normal.push(e.clone())
@@ -332,6 +332,28 @@ priv fn win_merge_env_lines(base: Vec<str>, entries: [(str, str)]) -> Vec<str> {
         hidden.push(sorted[i].clone())
     }
     hidden
+}
+
+/// Drops inherited entries whose key matches any name in `unset` (ASCII case-insensitive),
+/// preserving hidden Windows per-drive cwd entries starting with `'='`.
+priv fn win_filter_unset_env(move base: Vec<str>, unset: [str]) -> Vec<str> {
+    if unset.len() == 0 { return base }
+    let out: Vec<str> = Vec.with_capacity(base.len())
+    for entry in move base {
+        if entry.len() > 0 && entry.byte(0) == '=' {
+            out.push(move entry)
+            continue
+        }
+        let eq = std.text.find_byte_in(entry, 0, entry.len(), '=')
+        let should_drop = if eq < entry.len() {
+            let key = entry[..eq]
+            for i in 0..unset.len() {
+                if std.text.eq_ignore_ascii_case(key, unset[i]) { break true }
+            } else { false }
+        } else { false }
+        if !should_drop { out.push(move entry) }
+    }
+    out
 }
 
 /// Encodes `win_merge_env_lines(base, entries)` into a sorted, double-NUL-terminated UTF-16
@@ -452,7 +474,7 @@ priv fn win_poll_sleep_ms(remaining_ns: u64) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Target-guarded Win32 operations (`std.os.target_os() == 2u8`)
+// Target-guarded Win32 operations (`std.os.target() is .Windows`)
 // ---------------------------------------------------------------------------
 
 priv fn win_handle_valid(h: u64) -> bool {
@@ -460,20 +482,20 @@ priv fn win_handle_valid(h: u64) -> bool {
 }
 
 priv fn win_close_handle_quiet(h: u64) needs { PtySys } {
-    if std.os.target_os() == 2u8 && win_handle_valid(h) {
+    if std.os.target() is .Windows && win_handle_valid(h) {
         let _ = PtySys.win_close_handle(h)
     }
 }
 
 priv fn win_last_io(program: str) -> std.sys.IoError needs { PtySys } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         return std.sys.io_of(std.os.ENOSYS, program)
     }
     std.sys.win_error_to_io(PtySys.win_get_last_error(), program)
 }
 
 priv fn win_read_inherited_env(program: str) -> Vec<str> needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     let out: Vec<str> = Vec.new<str>()
@@ -528,7 +550,7 @@ priv fn win_build_cmd_line(program: str, args: [str], raw_win_args: Option<str>)
 }
 
 priv fn win_build_cmd_utf16(program: str, args: [str], raw_win_args: Option<str>) -> Vec<u16> fails { std.sys.IoError } {
-    if std.text.find_byte_in(program, 0u64, program.len, 34u8) < program.len {
+    if std.text.find_byte_in(program, 0u64, program.len(), 34u8) < program.len() {
         fail std.sys.io(std.sys.IoKind.Invalid, program)
     }
     let cmd_str: str = win_build_cmd_line(program, args, raw_win_args)
@@ -540,7 +562,7 @@ priv fn win_build_cmd_utf16(program: str, args: [str], raw_win_args: Option<str>
 }
 
 priv fn win_is_existing_file(path: str) -> bool needs { PtySys } {
-    if std.os.target_os() != 2u8 || path.len == 0u64 {
+    if !(std.os.target() is .Windows) || path.len() == 0u64 {
         return false
     }
     let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(path)
@@ -570,7 +592,7 @@ priv fn win_bare_candidates(program: str, path_raw: str) -> Vec<str> {
 /// Bare names (no `\`, `/`, `:`) search ONLY fully-qualified effective `PATH` directories (never
 /// CWD), trying `.exe` before the bare name when extensionless via `GetFileAttributesW`.
 priv fn win_resolve_program(program: str, path_raw: str) -> str needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     if win_is_bare_name(program) {
@@ -596,7 +618,7 @@ priv fn win_resolve_program(program: str, path_raw: str) -> str needs { PtySys }
 /// `FILE_FLAG_FIRST_PIPE_INSTANCE`; `h_in_r` (slave read end) is opened synchronously via
 /// `CreateFileW` with `GENERIC_READ`.
 priv fn win_create_overlapped_in_pipe(program: str) -> (u64, u64) needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     let open_mode: u32 = WIN_PIPE_ACCESS_OUTBOUND
@@ -645,7 +667,7 @@ priv fn win_create_overlapped_in_pipe(program: str) -> (u64, u64) needs { PtySys
 }
 
 priv fn win_spawn(program: str, args: [str], opts: SpawnOptions) -> WinPty needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     if win_is_disallowed_batch(program) || win_has_ads_colon(program) {
@@ -663,13 +685,13 @@ priv fn win_spawn(program: str, args: [str], opts: SpawnOptions) -> WinPty needs
                 path_raw = win_lookup_env_value(base, [], "PATH")
             }
         },
-        .Overlay(entries) => {
-            if entries.len() > 0u64 {
-                let base: Vec<str> = win_read_inherited_env(program)?
+        .Overlay { set, unset } => {
+            if set.len() > 0 || unset.len() > 0 {
+                let base = win_filter_unset_env(win_read_inherited_env(program)?, unset.view_of())
                 if bare {
-                    path_raw = win_lookup_env_value(base, entries.view_of(), "PATH")
+                    path_raw = win_lookup_env_value(base, set.view_of(), "PATH")
                 }
-                env_u16 = win_merge_env_block(base, entries.view_of())
+                env_u16 = win_merge_env_block(base, set.view_of())
                 has_env = true
             } else if bare {
                 let base: Vec<str> = win_read_inherited_env(program)?
@@ -686,7 +708,7 @@ priv fn win_spawn(program: str, args: [str], opts: SpawnOptions) -> WinPty needs
     }
     let app_path: str = win_resolve_program(program, path_raw)?
     let app_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(app_path)
-    let has_cwd: bool = opts.cwd.len > 0u64
+    let has_cwd: bool = opts.cwd.len() > 0u64
     let cwd_u16: Vec<u16> = if has_cwd { std.sys.utf8_to_utf16_nul(opts.cwd) } else { Vec.new<u16>() }
 
     // 1. Create overlapped input named pipe (parent -> ConPTY), 256 KiB output anonymous pipe
@@ -881,7 +903,7 @@ priv fn win_read_pipe_now(
     count: u64,
     mut eof: bool,
 ) -> u64 needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     let cap: u64 = if count == 0u64 {
@@ -924,7 +946,7 @@ priv fn win_drain_pending(
     mut off: u64,
     mut exit_drain: WinExitDrain,
 ) -> bool needs { PtySys } {
-    if std.os.target_os() != 2u8 || !win_handle_valid(h_out_r) {
+    if !(std.os.target() is .Windows) || !win_handle_valid(h_out_r) {
         return false
     }
     loop {
@@ -975,7 +997,7 @@ priv fn win_drain_pending(
 /// Drains up to 256 KiB per tick from `h_out_r` into `scratch` and discards it during graceful
 /// close. Returns `false` once the pipe hits EOF or an error.
 priv fn win_drain_discard(h_out_r: u64, mut scratch: std.bytes.Bytes) -> bool needs { PtySys } {
-    if std.os.target_os() != 2u8 || !win_handle_valid(h_out_r) {
+    if !(std.os.target() is .Windows) || !win_handle_valid(h_out_r) {
         return false
     }
     for _ in 0u64..4u64 {
@@ -1018,7 +1040,7 @@ priv fn win_read_poll(
     deadline: Option<u64>,
     mut eof: bool,
 ) -> u64 needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     let from_buf: u64 = win_pending_take(mut pending, mut pending_off, mut into, std.sys.READ_SPARE)
@@ -1122,7 +1144,7 @@ priv fn win_read_within(
 /// until the IRP completes or aborts so the kernel can never touch `ov` or the caller's write
 /// slice after return. Returns `(completed_ok, bytes_transferred)`.
 priv fn win_cancel_and_drain_write(h_in_w: u64, mut ov: Vec<u64>) -> (bool, u32) needs { PtySys } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         return (false, 0u32)
     }
     {
@@ -1172,7 +1194,7 @@ priv fn win_write_chunk(
     mut pending_off: u64,
     mut exit_drain: WinExitDrain,
 ) -> u64 needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     let none_written: Option<WinU32Out> = .None
@@ -1181,7 +1203,7 @@ priv fn win_write_chunk(
         fail win_last_io(program)
     }
     win_fill_overlapped(mut ov, st.h_write_ev)
-    let chunk: u64 = if bytes.len > WIN_WRITE_CHUNK { WIN_WRITE_CHUNK } else { bytes.len }
+    let chunk: u64 = if bytes.len() > WIN_WRITE_CHUNK { WIN_WRITE_CHUNK } else { bytes.len() }
     let ok: i32 = {
         let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
         PtySys.win_write_file(
@@ -1246,7 +1268,7 @@ priv fn win_write_chunk(
             }
         }
     }
-    let _keep: u64 = ov.len() + bytes.len
+    let _keep: u64 = ov.len() + bytes.len()
     let wrote: u64 = wrote_u32.to_u64()
     if wrote == 0u64 {
         fail std.sys.io(std.sys.IoKind.BrokenPipe, program)
@@ -1264,13 +1286,13 @@ priv fn win_write_some(
     mut pending_off: u64,
     mut exit_drain: WinExitDrain,
 ) -> u64 needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     if !win_handle_valid(st.h_in_w) || !win_handle_valid(st.h_write_ev) {
         fail std.sys.io_of(std.os.EBADF, program)
     }
-    if bytes.len == 0u64 { return 0u64 }
+    if bytes.len() == 0u64 { return 0u64 }
     // Heap-backed 32-byte Win64 OVERLAPPED (16-byte aligned, never resized) so every FFI call
     // observes the exact same pinned address across the chunk's lifetime.
     let ov: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
@@ -1289,13 +1311,13 @@ priv fn win_write_all(
     mut pending_off: u64,
     mut exit_drain: WinExitDrain,
 ) needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     if !win_handle_valid(st.h_in_w) || !win_handle_valid(st.h_write_ev) {
         fail std.sys.io_of(std.os.EBADF, program)
     }
-    let total: u64 = bytes.len
+    let total: u64 = bytes.len()
     if total == 0u64 { return }
     let ov: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
     loop (at: u64 = 0u64) {
@@ -1303,11 +1325,11 @@ priv fn win_write_all(
         let wrote: u64 = win_write_chunk(st, program, bytes[at..total], true, mut ov, mut pending, mut pending_off, mut exit_drain)?
         continue(at + wrote)
     }
-    let _keep: u64 = ov.len() + bytes.len
+    let _keep: u64 = ov.len() + bytes.len()
 }
 
 priv fn win_resize(st: WinPty, size: WinSize, program: str) needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     if !win_handle_valid(st.h_pc) {
@@ -1320,7 +1342,7 @@ priv fn win_resize(st: WinPty, size: WinSize, program: str) needs { PtySys } fai
 }
 
 priv fn win_terminate_tree(st: WinPty, code: u32) -> i32 needs { PtySys } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         return 0i32
     }
     if win_handle_valid(st.h_job) {
@@ -1333,7 +1355,7 @@ priv fn win_terminate_tree(st: WinPty, code: u32) -> i32 needs { PtySys } {
 }
 
 priv fn win_terminate_and_wait(st: WinPty, code: u32) -> u32 needs { PtySys } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         return WIN_WAIT_TIMEOUT
     }
     let _ = win_terminate_tree(st, code)
@@ -1352,7 +1374,7 @@ priv fn win_signal(
     mut pending_off: u64,
     mut exit_drain: WinExitDrain,
 ) needs { PtySys } fails { std.sys.IoError } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         fail std.sys.io_of(std.os.ENOSYS, program)
     }
     match sig {
@@ -1381,7 +1403,7 @@ priv fn win_signal(
 }
 
 priv fn win_try_wait(st: WinPty) -> Option<ExitStatus> needs { PtySys } {
-    if std.os.target_os() != 2u8 || !win_handle_valid(st.h_proc) {
+    if !(std.os.target() is .Windows) || !win_handle_valid(st.h_proc) {
         return .None
     }
     let w: u32 = PtySys.win_wait_for_single_object(st.h_proc, 0u32)
@@ -1398,7 +1420,7 @@ priv fn win_try_wait(st: WinPty) -> Option<ExitStatus> needs { PtySys } {
 }
 
 priv fn win_read_exit_after_wait(st: WinPty, wait_res: u32) -> ExitStatus needs { PtySys } {
-    if std.os.target_os() != 2u8 || wait_res != WIN_WAIT_OBJECT_0 || !win_handle_valid(st.h_proc) {
+    if !(std.os.target() is .Windows) || wait_res != WIN_WAIT_OBJECT_0 || !win_handle_valid(st.h_proc) {
         return .Unknown
     }
     let code: u32 = 0u32
@@ -1410,7 +1432,7 @@ priv fn win_read_exit_after_wait(st: WinPty, wait_res: u32) -> ExitStatus needs 
 }
 
 priv fn win_close_pseudo_and_pipes(h_in_w: u64, h_out_r: u64, h_pc: u64) needs { PtySys } {
-    if std.os.target_os() != 2u8 { return }
+    if !(std.os.target() is .Windows) { return }
     // Always close `h_out_r` immediately before `ClosePseudoConsole` so `conhost` gets
     // `ERROR_BROKEN_PIPE` instead of blocking on unread output.
     win_close_handle_quiet(h_in_w)
@@ -1421,7 +1443,7 @@ priv fn win_close_pseudo_and_pipes(h_in_w: u64, h_out_r: u64, h_pc: u64) needs {
 }
 
 priv fn win_close(st: WinPty, mode: CloseMode, cached: Option<ExitStatus>) -> ExitStatus needs { PtySys } {
-    if std.os.target_os() != 2u8 {
+    if !(std.os.target() is .Windows) {
         return cached ?? .Unknown
     }
     if cached is .Some(status) {

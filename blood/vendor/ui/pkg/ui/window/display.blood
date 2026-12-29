@@ -30,7 +30,6 @@ pub struct DisplayMetrics {
 }
 
 /// All-zero `DisplayMetrics` used as an output slot for native display queries.
-@budget(max_heap_allocs: 0)
 pub fn DisplayMetrics.zero() -> ui.DisplayMetrics {
     let z = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
     ui.DisplayMetrics {
@@ -44,22 +43,17 @@ pub fn DisplayMetrics.zero() -> ui.DisplayMetrics {
     }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn DisplayMetrics.has_notch(m: ui.DisplayMetrics) -> bool { (m.flags & ui.DISPLAY_HAS_NOTCH) != 0u32 }
 
-@budget(max_heap_allocs: 0)
 pub fn DisplayMetrics.is_primary(m: ui.DisplayMetrics) -> bool { (m.flags & ui.DISPLAY_IS_PRIMARY) != 0u32 }
 
-@budget(max_heap_allocs: 0)
 pub fn DisplayMetrics.top_left_origin(m: ui.DisplayMetrics) -> bool { (m.flags & ui.DISPLAY_TOP_LEFT_ORIGIN) != 0u32 }
 
-@budget(max_heap_allocs: 0)
 pub fn DisplayMetrics.frame_rect(m: ui.DisplayMetrics) -> ui.Rect {
     let a = std.simd.f32x4.to_array(m.frame)
     ui.Rect.new(a[0u64], a[1u64], a[2u64], a[3u64])
 }
 
-@budget(max_heap_allocs: 0)
 pub fn DisplayMetrics.visible_rect(m: ui.DisplayMetrics) -> ui.Rect {
     let a = std.simd.f32x4.to_array(m.visible)
     ui.Rect.new(a[0u64], a[1u64], a[2u64], a[3u64])

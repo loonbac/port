@@ -11,10 +11,10 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 - `host/android_renderer.h` — pluggable C23 renderer vtable (`BloodAndroidRendererOps`) and `blood_android_set_renderer_ops` registration hook (defaults to an inert headless fallback when unset)
 - `host/native_activity.c` — C23 `ANativeActivity` host shell (`ALooper`, `AInputQueue`, `AChoreographer`, soft keyboard toggles, Back, instance-state snapshot round-trip, and handle-keyed synchronous `WindowHost` ABI bridge)
 - `host/bootstrap_android.c` — opt-in `__attribute__((constructor))` translation unit that auto-registers `blood_android_vulkan_renderer_ops()` during `dlopen` for zero-Java `android:hasCode="false"` `NativeActivity` APKs (list it in `c_sources` so `.init_array` is retained; omit for headless or custom registration)
-- `host/vulkan_android.{h,c}`, `host/vulkan_text_android.{h,c}`, `host/shaders_spv.h`, `host/shaders_text_spv.h`, and `host/shaders/{quad,text}.{vert,frag}` — C23 Vulkan 1.1 `VK_KHR_android_surface` renderer. It loads `libvulkan.so` dynamically and draws quads, triangles, images, strokes, icons, then text within each layer and draw band. Call `blood_android_vulkan_set_jvm(vm)` before renderer creation for text and icons. Icons use the Linux Unicode fallbacks in `ui_icons.h` and the density-scaled Android text atlas.
+- `host/vulkan_android.{h,c}`, `host/vulkan_text_android.{h,c}`, `host/shaders_spv.h`, `host/shaders_text_spv.h`, `host/shaders_card_spv.h`, and `host/shaders/{quad,text,card}.{vert,frag}` — C23 Vulkan 1.1 `VK_KHR_android_surface` renderer. It loads `libvulkan.so` dynamically and draws quads, triangles, images, strokes, icons, then text within each layer and draw band. Call `blood_android_vulkan_set_jvm(vm)` before renderer creation for text and icons. Icons use the Linux Unicode fallbacks in `ui_icons.h` and the density-scaled Android text atlas.
 - `host/image_store.h` — the activity retains up to 1,024 straight-alpha RGBA8 uploads totaling 16 MiB. Upload and release through the active event handle. Each Vulkan frame slot copies the pixels after a change or surface replacement; release unused images to reclaim space.
 - `host/text_android.{h,c}` — C23 JNI text measurement, font metrics, and ARGB rasterization backend for Android API 28+ (`android.graphics.{Paint,Typeface,Rect,Bitmap,Canvas}`); strictly decodes RFC 3629 UTF-8 to UTF-16 and requires no `-ljnigraphics` link dependency
-- `host/text_atlas_android.{h,c}` — Shelf-packed R8 masks for ordinary text. The first line with intrinsic color creates a separate RGBA8 atlas. Android shapes whole lines so mixed text, flags and joined emoji retain their original placement. The color cache keys on foreground RGB; opacity, clipping and selection backgrounds remain independent. Both samplers share one draw in the original run order. At the default width the mask is 2048×2048 (4 MiB) and color is 2048×1024 (8 MiB), each with one CPU copy, one GPU image and up to two staging copies. The color atlas keeps full line width and evicts independently.
+- `host/text_atlas_android.{h,c}` — Shelf-packed R8 masks for ordinary text. The first line with intrinsic color creates a separate RGBA8 atlas. Android shapes whole lines so mixed text, flags and joined emoji retain their original placement. The color cache keys on foreground RGB; opacity, clipping and selection backgrounds remain independent. Both samplers share one draw in the original run order. At the default width the mask is 4096×4096 (16 MiB) and color is 4096×1024 (16 MiB), each with one CPU copy, one GPU image and up to two staging copies. The color atlas keeps full line width and evicts independently.
 
 ## Embedding in an Activity
 
@@ -51,6 +51,13 @@ Return `surface.requests` after every event. Use `blood_android_snapshot` to
 save app state for activity recreation. Losing the Surface alone keeps the
 same app and images.
 
+BloodView asks Android for the highest refresh rate at the current resolution
+during touch, fling and continuous animation. It clears the request after
+250 ms of rest. Android still applies battery saver and display preferences.
+When only a spinner or other decorative animation is running, call
+`view.setBoostAnimations(false)` on the UI thread. Touch and fling still
+request high refresh. Set it back to `true` for other animations.
+
 The View refreshes the `reduce_motion` argument at attachment and whenever
 the window regains focus. When it is true, use instant transitions.
 
@@ -58,6 +65,35 @@ Pass `dirty = true` to `surface.requests` when restorable state changes.
 The worker caches a snapshot on that request. During Activity save the View
 allows the worker up to 16 ms for a newer snapshot, then uses the last
 completed one. Close runs asynchronously on the worker after detach.
+
+### Blend like Android Views
+
+`new BloodView(context)` keeps linear-light blending. Choose
+`new BloodView(context, BloodView.Blending.SRGB)` at startup for encoded sRGB
+blending. Use the same colors and alpha as ordinary Android Views; remove any
+manual alpha compensation. Blood still accepts linear premultiplied scene colors
+and straight-alpha sRGB images.
+
+Both modes default to an opaque surface in normal order with black uncovered pixels.
+Use `new BloodView(context, blending, BloodView.SurfaceMode.TRANSLUCENT)` for a
+media overlay that shows video through uncovered pixels. A native blendable UNORM swapchain
+is required for encoded blending; otherwise the renderer uses its usual linear
+target. Rebuild the Java and native parts together.
+
+### Rotating a card
+
+On Android, set `rotation` in clockwise degrees on the card container. The pivot uses the same fractions as `scale`: `(0, 0)` is the top left and `(0.5, 0.5)` is the center.
+
+```blood
+let style = v.style(ui.Style { rotation: 3.0, anchor_x: 0.5, anchor_y: 0.5 })
+v.col("card", ui.Box { w: .Fixed(288.0), h: .Fixed(224.0), style }) { mut v =>
+    v.text("title", "Catch Up", ui.StyleId.none())
+}
+```
+
+For a moving card, use `cmds.animate(ui.key("card"), ui.Prop.Rotation, degrees, ui.motion.SWIFT)` with the card's full key. This updates the angle on paint frames. Animate back to `0.0` to return to direct drawing and release the texture.
+
+The Android Vulkan host caches one rotating subtree per frame (the first nonzero angle in declaration order). Keep its contents in one layer and place it outside scrolling or clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts ignore rotation. If texture allocation fails Android draws the card unrotated.
 
 ### Callbacks from other threads
 
@@ -90,10 +126,26 @@ x and y (1/16 dp). Apply this even when the ratio is 1. Lifting a finger
 ends the pair; the remaining finger cannot tap. Handle these two events
 before routing common window events.
 
+During a keyboard animation on API 30+, `ui.android.EV_IME` reports each
+Android sample. `a` is the current height, `b` the lower bound and the
+payload a little-endian u32 upper bound, all above navigation in sixteenths
+of a dp. `mods` is 1 during motion and 0 at the end. Follow the current
+height directly, including reversals. Keep using `EV_EDGES` for initial
+layout and changes outside animations.
+
 ## Touch gestures
 
+On `EV_SCROLL`, read `let (vx, vy) = ui.android.scroll_velocity(text)` before
+routing. Direct Ended and momentum Began/Changed carry two little-endian
+f32 speeds in physical pixels per second. As with `ui.Input.Wheel`, positive
+means viewport right/down. Other samples return zero. Use the display scale
+to convert to dp. OR `ui.android.REQ_STOP_FLING` into the scroll reply to
+prevent a fling on release or end active momentum after absorbing its speed.
+You can still request frames for the spring. The bit means capture on DOWN or TICK, not SCROLL.
+
 For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
-with the reply to `EV_DOWN` on the handle. Every move, including vertical
+with the reply to `EV_DOWN` on the handle, or to `EV_TICK` while a touch is
+held before scrolling begins (such as after a long press). Every move, including vertical
 motion below touch slop, goes to Blood until release or cancellation. Leave
 the bit clear elsewhere so the enclosing list can scroll.
 
@@ -112,6 +164,15 @@ The keyboard gets Back first. With the keyboard closed, the View queues
 Escape down and up on the app thread. Android can decide where Back goes
 even if that thread is busy. At the root, omit the bit so Android handles
 leaving the Activity with its normal animation.
+
+For interactive previews, return `ui.android.REQ_BACK_PREVIEW` instead of
+`REQ_BACK` until the layer closes. Handle `ui.android.EV_BACK` on the app
+thread. On Android 14+ a swipe sends `BACK_START`, then `BACK_PROGRESS`,
+then `BACK_CANCEL` or `BACK_COMMIT` in `mods`. The progress is
+`a.to_f32() / 10000.0` and `b` is the swipe edge (0 left, 1 right).
+Restore the layer on cancel. Dismiss it only on commit, which can also
+arrive alone with edge -1 for buttons and older Android versions. These
+callbacks replace the Escape pair. Request a frame for each visual update.
 
 ### NativeActivity
 
@@ -222,6 +283,10 @@ blood test pkg/ui/android/
 
 ## Native text fields
 
+Before handling a shortcut in the Activity, check `view.isComposingText()`
+on the UI thread. If true, let the keyboard finish the current word first.
+This reads the live Android editor without waiting for Blood.
+
 Keep a `ui.android.Editor` per editable value in the model. Set its keyboard
 (Text, Message, Password, Link or Number), action (Done, Send, Next or Newline)
 and style. On `ui.android.EV_TEXT_SCALE`, convert each base size and
@@ -237,9 +302,22 @@ Message, set `max_height`; the editor scrolls past that height. Use
 s.entry.declare(mut v, "entry", "Message", ui.Style {})
 ```
 
-In the event callback, pass the field id, event and payload to
-`model.entry.receive(id, ev, text)` before normal routing. Invalidate the
-scene on true. On `EV_SUBMIT`, check the id and revision in the first two
+Pass the field name to `declare`. For a different empty-field example, set
+`Editor.placeholder` (for example, `"At least 12 characters"`) and keep
+`"Password"` as the label. Android exposes the name even when the example
+is visible. An empty placeholder uses the label as before.
+
+Before normal routing, call `model.entry.receive_checked(id, ev, text)`.
+Invalidate the scene on `.Applied`. A `.Conflict { revision, value, selection }`
+is a whole keyboard snapshot based on an older app revision of this field.
+The app's current value stays intact. Compare with the saved base revision
+before deciding what to keep. Use `entry.set` for a resolved value and
+invalidate the scene. Android restarts composition on the new revision.
+Selection changes can repeat the same text, so never append the snapshot
+blindly. The boolean `receive` helper returns true only for `.Applied`
+and discards conflicts.
+
+On `EV_SUBMIT`, check the id and revision in the first two
 little-endian u64s of the payload, then use the model's current value.
 `ev.a` is 0 for Done, 1 for Next, 2 for Send or 3 for Ctrl+Enter on a
 newline field. Next also sends Tab. Call `entry.set(move value, anchor, caret)`
@@ -259,6 +337,10 @@ saving passwords. Android handles composition, selection handles and clipboard
 shortcuts in the focused field. The Activity keeps its own Back callbacks.
 
 ### Screen readers
+
+Call `v.describe_heading()` immediately after `v.text(...)` or `v.text_box(...)`
+to make that text a TalkBack heading. It keeps the same key, style and
+named actions. It has no default click action.
 
 `BloodView` listens for Android accessibility services. `EV_ACCESS` sets
 `ev.a` to 1 when a service requests the tree and 0 when the last one disconnects.

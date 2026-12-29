@@ -181,6 +181,8 @@ priv struct ParentCache {
     alpha: f32 = 1.0
     clip: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    stretch: f32 = 1.0
+    anchor_y: f32 = 0.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -390,6 +392,8 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
         let p_alpha: f32 = 1.0
         let p_clip = ui.Rect.zero()
         let p_clip_radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let p_stretch: f32 = 1.0
+        let p_anchor_y: f32 = 0.0
         if p_node != ui.NO_NODE {
             if p_sp > 0u64 && p_stack[p_sp - 1u64].node == p_node {
                 let pc = p_stack[p_sp - 1u64]
@@ -398,26 +402,40 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
                 p_alpha = pc.alpha
                 p_clip = pc.clip
                 p_clip_radii = pc.radii
+                p_stretch = pc.stretch
+                p_anchor_y = pc.anchor_y
             } else {
                 let p_ix = p_node.to_u64()
                 let p_pres = shown.presented[p_ix]
                 p_dx = p_pres.x - laid.target[p_ix].x
                 p_dy = p_pres.y - laid.target[p_ix].y
-                if decl.kind[p_ix] is ui.engine.Kind.Scroll {
+                let is_scroll = decl.kind[p_ix] is ui.engine.Kind.Scroll
+                let is_list = decl.kind[p_ix] is ui.engine.Kind.List { at: _ }
+                if is_scroll {
                     p_dy = p_dy - eph.scroll_at(decl.id[p_ix], t_ns).x
                 }
                 p_alpha = shown.alpha[p_ix]
-                let clips = decl.clips_children(p_ix)
-                    || decl.kind[p_ix] is ui.engine.Kind.Scroll
-                    || decl.kind[p_ix] is ui.engine.Kind.List { at: _ }
+                let clips = decl.clips_children(p_ix) || is_scroll || is_list
+                let p_inner = p_pres
                 if clips {
                     let (inner, own_r) = inner_clip_box(shown.style[p_ix], p_pres)
+                    p_inner = inner
                     let (nc, nr) = clip_rounded_to(shown.clip[p_ix], shown.clip_radii_at(p_ix), inner, own_r)
                     p_clip = nc
                     p_clip_radii = nr
                 } else {
                     p_clip = shown.clip[p_ix]
                     p_clip_radii = shown.clip_radii_at(p_ix)
+                }
+                if (is_scroll || is_list) && decl.overscroll(p_ix) is ui.Overscroll.Stretch {
+                    let st = eph.stretch_at(decl.id[p_ix], t_ns)
+                    if st > 0.0 {
+                        p_stretch = 1.0 + st
+                        p_anchor_y = p_inner.y
+                    } else if st < 0.0 {
+                        p_stretch = 1.0 - st
+                        p_anchor_y = p_inner.y + p_inner.h
+                    }
                 }
                 let p_end = decl.end[p_ix]
                 if p_sp < PARENT_CACHE_CAP && p_end.to_u64() > i + 1u64 {
@@ -429,13 +447,15 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
                         alpha: p_alpha
                         clip: p_clip
                         radii: p_clip_radii
+                        stretch: p_stretch
+                        anchor_y: p_anchor_y
                     }
                     p_sp = p_sp + 1u64
                 }
             }
         }
         if restoring { motion.resume_row(decl, eph, i, l, p_dx, p_dy, t_ns) }
-        let dx = if tracked { motion.at(id, ui.Prop.X, t_ns).x } else { 0.0 }
+        let dx = if tracked { decl.style_of(i).direction.horizontal(motion.at(id, ui.Prop.X, t_ns).x) } else { 0.0 }
         let dy = if tracked { motion.at(id, ui.Prop.Y, t_ns).x } else { 0.0 }
         shown.id.push(id)
         shown.kind.push(decl.kind[i])
@@ -445,10 +465,50 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
             r.w = ui.nonneg_f32(l.w + motion.at(id, .OffsetW, t_ns).x)
             r.h = ui.nonneg_f32(l.h + motion.at(id, .OffsetH, t_ns).x)
         }
+        push_style_reserved(decl, i, mut shown.style)
+        // Transform local offsets (including scroll) around the parent's laid origin.
+        // Descendants inherit the composed scale, but their layout remains untouched.
+        let parent_scale = if p_node == ui.NO_NODE { 1.0f32 } else { shown.scale_at(p_node.to_u64()) }
+        let parent_scale_y = if p_node == ui.NO_NODE { 1.0f32 } else { shown.scale_y_at(p_node.to_u64()) }
+        if parent_scale != 1.0 {
+            r.x += (r.x - shown.presented[p_node.to_u64()].x) * (parent_scale - 1.0)
+        }
+        if parent_scale_y != 1.0 {
+            r.y += (r.y - shown.presented[p_node.to_u64()].y) * (parent_scale_y - 1.0)
+        }
+        if p_stretch != 1.0 {
+            // Pin the pulled viewport edge and keep the scroll container's own clip fixed.
+            r.y = p_anchor_y + (r.y - p_anchor_y) * p_stretch
+            parent_scale_y *= p_stretch
+        }
+        if shown.rotation_supported && shown.rotation_end == 0u64 {
+            let angle = shown.style[i].rotation
+            if tracked { angle = motion.value(id, .Rotation, angle, t_ns).x }
+            if angle != 0.0 && std.f32.is_finite(angle) {
+                shown.rotation_from = i
+                shown.rotation_end = decl.end[i].to_u64()
+                shown.style[i].rotation = angle
+            } else {
+                shown.style[i].rotation = 0.0
+            }
+        } else {
+            shown.style[i].rotation = 0.0
+        }
+        let local = shown.style[i].scale
+        let scale = if tracked { ui.nonneg_f32(motion.value(id, .Scale, local, t_ns).x) } else { local }
+        let total = parent_scale * scale
+        let total_y = parent_scale_y * scale
+        if scale != 1.0 {
+            r.x += r.w * parent_scale * (1.0 - scale) * shown.style[i].anchor_x
+            r.y += r.h * parent_scale_y * (1.0 - scale) * shown.style[i].anchor_y
+        }
+        r.w *= total
+        r.h *= total_y
+        shown.scales.push(total)
+        shown.scales_y.push(total_y)
         shown.presented.push(r)
         shown.clip.push(p_clip)
         shown.clip_radii.push(p_clip_radii)
-        push_style_reserved(decl, i, mut shown.style)
         let op = shown.style[i].opacity
         let cur_fade = shown.style[i].fade_exit
         let snap_fade = shown.style[i].transition is .Snap
@@ -466,7 +526,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
             }
         }
         let has_pad = decl.pad[i].specified
-        if tracked || motion.styling || inherit_ov || next_fade != cur_fade || has_pad {
+        if tracked || motion.styling || inherit_ov || next_fade != cur_fade || has_pad || total != 1.0 || total_y != 1.0 {
             let st = std.buf.slice_mut<ui.Style>(mut shown.style.items, i, i + 1u64)
             if tracked {
                 op = motion.opacity(id, op, t_ns).x
@@ -474,6 +534,21 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
             }
             if has_pad { st[0u64].pad = decl.pad[i] }
             if motion.styling { motion.surface_at(id, mut st[0u64], t_ns) }
+            if total != 1.0 {
+                st[0u64].shadow_blur *= total
+                st[0u64].radius *= total
+                st[0u64].border_w *= total
+                if st[0u64].radii is .Some(c) {
+                    st[0u64].radii = .Some(ui.CornerRadii.new(c.tl * total, c.tr * total, c.br * total, c.bl * total))
+                }
+                st[0u64].pad.left *= total
+                st[0u64].pad.right *= total
+            }
+            if total_y != 1.0 {
+                st[0u64].shadow_dy *= total_y
+                st[0u64].pad.top *= total_y
+                st[0u64].pad.bottom *= total_y
+            }
             if inherit_ov {
                 st[0u64].overlay = true
                 st[0u64].frost = 0.0
@@ -508,7 +583,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     for track in motion.items {
         if track.s.busy(t_ns) { shown.moving = true }
         else if !track.pin.is_settled()
-            && track.prop is .X | .Y | .Shared | .Width | .Height | .OffsetW | .OffsetH {
+            && track.prop is .X | .Y | .Shared | .Width | .Height | .OffsetW | .OffsetH | .Scale {
             shown.bounds_settled = true
         }
     }
@@ -542,7 +617,10 @@ priv fn emit_canvas_rec(decl: ui.engine.Decl, rec: ui.canvas.Rec, t_ns: u64, nod
     if alpha > 0.0 && visible_clip {
         for i in rec.from.to_u64()..rec.to.to_u64() {
             let moved = if rec.drifts { ui.canvas.drifted(decl.strokes[i], decl.drift[i], t_ns) } else { decl.strokes[i] }
-            let local = decl.canvas_clip[i]
+            let scale = shown.scale_at(node)
+            let scale_y = shown.scale_y_at(node)
+            if scale != 1.0 || scale_y != 1.0 { moved = ui.canvas.scaled(moved, scale, scale_y) }
+            let local = decl.canvas_clip[i].scaled_xy(scale, scale_y)
             let no_local = is_no_clip(local)
             let (eff, eff_r) = if no_local {
                 (clip, clip_r)
@@ -811,31 +889,28 @@ priv fn button_covered(d: Decl, s: Shown, i: u64, at: ui.Rect) -> bool {
     false
 }
 
-@budget(max_heap_allocs: 0)
-priv fn is_focusable_node(d: Decl, i: u64) -> bool {
-    d.kind[i] is .Button || (!(d.kind[i] is .Scroll) && d.has_routes && is_input_handler_node(d, i))
-}
-
 /// Choose a focus ring against the same clipped button and modal rules as
 /// projection. Do this before exposing the pose to any downstream reader.
 @budget(max_heap_allocs: 0)
 fn ring_visible(d: Decl, s: Shown, focus: ui.Id) -> bool {
     let .Some(node) = d.find(focus) else { return false }
     let i = node.to_u64()
-    if !is_focusable_node(d, i) || !(s.alpha[i] > 0.0) || !std.f32.is_finite(s.alpha[i]) { return false }
+    if !is_clickable(d, i, d.kind[i]) || !(s.alpha[i] > 0.0) || !std.f32.is_finite(s.alpha[i]) {
+        return false
+    }
     if has_any_disabled(d) && is_disabled_node(d, i) { return false }
     let at = clip_to(s.clip[i], s.presented[i])
     if !(at.w > 0.0 && at.h > 0.0) { return false }
     !button_covered(d, s, i, at)
 }
 
-/// Returns `Some(node)` when `focus` is a live, enabled, unclipped, non-occluded button
+/// Returns `Some(node)` when `focus` is a live, enabled, unclipped, non-occluded focusable node
 /// currently hidden only by zero alpha (for example on the first frame of `fade_enter`).
 @budget(max_heap_allocs: 0)
 fn focus_zero_alpha_node(d: Decl, s: Shown, focus: ui.Id) -> Option<u64> {
     let .Some(node) = d.find(focus) else { return .None }
     let i = node.to_u64()
-    if !is_focusable_node(d, i) || s.alpha[i] != 0.0 { return .None }
+    if !is_clickable(d, i, d.kind[i]) || s.alpha[i] != 0.0 { return .None }
     if has_any_disabled(d) && is_disabled_node(d, i) { return .None }
     let at = clip_to(s.clip[i], s.presented[i])
     if !(at.w > 0.0 && at.h > 0.0) || button_covered(d, s, i, at) { return .None }

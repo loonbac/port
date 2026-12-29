@@ -21,11 +21,7 @@ pub struct ResizeMap {
 }
 
 priv fn remap_row(row: u64, new_rows: u64, rmap: ResizeMap) -> u64 {
-    let cur_abs: u64 = if rmap.old_sb > 0xFFFF_FFFF_FFFF_FFFFu64 - row {
-        0xFFFF_FFFF_FFFF_FFFFu64
-    } else {
-        rmap.old_sb + row
-    }
+    let cur_abs = rmap.old_sb.saturating_add(row)
     if cur_abs < rmap.src_start {
         return 0u64
     }
@@ -1071,13 +1067,119 @@ priv fn op_carriage_return(mut s: Screen, modes: Modes) {
     s.cursor.pending_wrap = false
 }
 
-@inline(always)
-priv fn op_erase_clamped(mut s: Screen, row: u64, start: u64, stop: u64, left: u64, end_col: u64) {
-    let a: u64 = if start < left { left } else { start }
-    let b: u64 = if stop > end_col { end_col } else { stop }
-    if a < b {
-        screen_erase_row_range(mut s, row, a, b)
+@derive(Copy, Eq)
+priv enum EraseKind {
+    All,
+    Selective,
+}
+
+@derive(Copy, Eq)
+priv enum EraseWrap {
+    Keep,
+    ClearAtEnd,
+}
+
+/// Erase the unprotected cells in `[start_col..end_col)` on live row `row`, keeping its line size.
+/// `.ClearAtEnd` also ends the row's soft wrap when the clamped range reaches the last column.
+priv fn op_erase_unprotected(
+    mut s: Screen,
+    row: u64,
+    start_col: u64,
+    end_col: u64,
+    wrap: EraseWrap,
+) {
+    if row >= s.rows || start_col >= s.cols { return }
+    let ec: u64 = if end_col > s.cols { s.cols } else { end_col }
+    if start_col >= ec { return }
+    let abs_r: u64 = s.live_abs_row(row)
+    let loc: RowLoc = s.pages.locate(abs_r)
+    let pid: u64 = loc.page_id.to_u64()
+    if (wrap is .ClearAtEnd) && ec == s.cols {
+        clear_row_wide_head(mut s, row)
+        clear_abs_wrap(mut s, abs_r)
     }
+    let wrapped: bool = s.row_meta(abs_r).is_wrapped()
+    let col: u64 = start_col
+    while col < ec {
+        let run: u64 = col
+        while col < ec {
+            let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + col)
+            if (raw & CELL_PROTECTED_BIT) != 0u64 { break }
+            col += 1u64
+        }
+        if run < col { screen_erase_row_range(mut s, row, run, col) }
+        col += 1u64
+    }
+    if wrapped { set_row_flag(mut s, loc, ROW_WRAP) }
+}
+
+/// Full-width column range `[start, end)` for `EL`/`DECSEL` mode `0..=2` (ignores `DECSLRM`).
+priv fn op_erase_line_range(s: Screen, mode: u64) -> Option<(u64, u64)> {
+    match mode {
+        0u64 => .Some((s.cursor.col, s.cols)),
+        1u64 => .Some((0u64, s.cursor.col + 1u64)),
+        2u64 => .Some((0u64, s.cols)),
+        _ => .None,
+    }
+}
+
+/// `EL` (`CSI Ps K`) and `DECSEL` (`CSI ? Ps K`): erase across `[0, cols)`, ignoring `DECSLRM`.
+/// Unsupported `Ps` values are ignored without clearing `pending_wrap`.
+priv fn op_erase_line(mut s: Screen, mode: u64, kind: EraseKind) {
+    let .Some((start, end)) = op_erase_line_range(s, mode) else { return }
+    s.cursor.pending_wrap = false
+    match kind {
+        .All => { screen_erase_row_range(mut s, s.cursor.row, start, end) },
+        .Selective => {
+            let wrap: EraseWrap = if mode == 1u64 { .Keep } else { .ClearAtEnd }
+            op_erase_unprotected(mut s, s.cursor.row, start, end, wrap)
+        },
+    }
+}
+
+/// `ED` (`CSI Ps J`) and `DECSED` (`CSI ? Ps J`): erase across `[0, cols)`, ignoring `DECSLRM`.
+/// `DECSED` keeps line sizes and only clears the cursor row's soft wrap for `Ps = 0` (`Ps = 1, 2`
+/// and all other rows keep their soft wrap), matching `libghostty-vt`. `Ps = 3` erases scrollback;
+/// unsupported `Ps` values are ignored without clearing `pending_wrap`.
+priv fn op_erase_display(mut s: Screen, mode: u64, kind: EraseKind) {
+    if mode > 3u64 { return }
+    s.cursor.pending_wrap = false
+    if mode == 3u64 {
+        op_erase_scrollback(mut s)
+        return
+    }
+    if mode < 2u64 {
+        if (kind is .All) && mode == 0u64 && s.cursor.col == 0u64 {
+            screen_erase_row_reset_size(mut s, s.cursor.row, 0u64, s.cols)
+        } else {
+            op_erase_line(mut s, mode, kind)
+        }
+    }
+    let r: u64 = if mode == 0u64 { s.cursor.row + 1u64 } else { 0u64 }
+    let stop: u64 = if mode == 1u64 { s.cursor.row } else { s.rows }
+    while r < stop {
+        match kind {
+            .All => { screen_erase_row_reset_size(mut s, r, 0u64, s.cols) },
+            .Selective => { op_erase_unprotected(mut s, r, 0u64, s.cols, .Keep) },
+        }
+        r += 1u64
+    }
+}
+
+/// Erase scrollback (`CSI 3 J`), leaving the live screen alone.
+priv fn op_erase_scrollback(mut s: Screen) {
+    if !s.has_scrollback { return }
+    let sb_before: u64 = s.scrollback_len()
+    s.pages.drop_oldest(s.rows)
+    if sb_before > 0u64 {
+        s.evicted_rows = wrap_add_u64(s.evicted_rows, sb_before)
+        if s.marks.len() > 0u64 { s.marks.evict_before(sb_before) }
+        if s.selection is .Some(sel) { s.selection = selection_evict_before(sel, sb_before) }
+    }
+    s.scroll_offset = 0u64
+    s.invalidate_row_cache()
+    s.all_dirty = false
+    s.mark_all_dirty()
 }
 
 priv fn op_wrap_cursor_row(mut s: Screen, modes: Modes) {
@@ -1645,7 +1747,8 @@ priv fn op_attach_combining_mark(mut s: Screen, modes: Modes, cp: u32) {
     } else {
         return
     }
-    let nc: Cell = cell_grapheme_raw(new_gidx, WIDE_NARROW, c.style_id(), c.has_hyperlink()).with_semantic(c.semantic())
+    let base: Cell = cell_grapheme_raw(new_gidx, WIDE_NARROW, c.style_id(), c.has_hyperlink())
+    let nc: Cell = cell_with_pen(base, raw)
     std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + tc, nc.raw())
     s.mark_dirty_loc(s.cursor.row, loc, ROW_HAS_GRAPHEME, tc + 1u64)
 }
@@ -1686,7 +1789,7 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
     let old_wb: u64 = c.width_bits()
     let sid: u16 = c.style_id()
     let has_link: bool = c.has_hyperlink()
-    let sem: SemanticKind = c.semantic()
+    let pen: u64 = raw & CELL_PEN_MASK
     let method: ui.tokens.WidthMethod = modes.width_method()
     let need_width: bool = modes.grapheme_cluster && old_wb == WIDE_NARROW
     let new_w: u64 = 1u64
@@ -1760,8 +1863,8 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
                 tail_link = true
             }
         }
-        let nc: Cell = cell_grapheme_raw(new_gidx, WIDE_PRIMARY, sid, has_link).with_semantic(sem)
-        let tail: Cell = cell_codepoint_raw(0u32, WIDE_TAIL, sid, tail_link).with_semantic(sem)
+        let nc: Cell = cell_with_pen(cell_grapheme_raw(new_gidx, WIDE_PRIMARY, sid, has_link), pen)
+        let tail: Cell = cell_with_pen(cell_codepoint_raw(0u32, WIDE_TAIL, sid, tail_link), pen)
         std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + target_col, nc.raw())
         std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + target_col + 1u64, tail.raw())
         s.mark_dirty_loc(s.cursor.row, loc, ROW_HAS_GRAPHEME | ROW_HAS_WIDE, target_col + 2u64)
@@ -1798,7 +1901,8 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
             let can_advance: bool = s.cursor.row == s.scroll_bottom || s.cursor.row + 1u64 < s.rows
             if can_advance {
                 did_scroll = s.cursor.row == s.scroll_bottom
-                let spacer: Cell = cell_codepoint_raw(0u32, WIDE_HEAD, 0u16, false)
+                let spacer_base: Cell = cell_codepoint_raw(0u32, WIDE_HEAD, 0u16, false)
+                let spacer: Cell = cell_with_pen(spacer_base, pen & CELL_PROTECTED_BIT)
                 std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + last_c, spacer.raw())
                 s.mark_dirty_loc(s.cursor.row, loc, ROW_WRAP | ROW_HAS_WIDE, last_c + 1u64)
                 s.cursor.col = 0u64
@@ -1870,12 +1974,12 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
             }
         }
         let nc: Cell = if use_grapheme {
-            cell_grapheme_raw(dgidx, WIDE_PRIMARY, dsid, dhas_link).with_semantic(sem)
+            cell_with_pen(cell_grapheme_raw(dgidx, WIDE_PRIMARY, dsid, dhas_link), pen)
         } else {
             let fb: u32 = if saved_g.len() > 0u64 { saved_g[0u64] } else { 0xFFFDu32 }
-            cell_codepoint_raw(fb, WIDE_PRIMARY, dsid, dhas_link).with_semantic(sem)
+            cell_with_pen(cell_codepoint_raw(fb, WIDE_PRIMARY, dsid, dhas_link), pen)
         }
-        let tail: Cell = cell_codepoint_raw(0u32, WIDE_TAIL, dsid, dtail_link).with_semantic(sem)
+        let tail: Cell = cell_with_pen(cell_codepoint_raw(0u32, WIDE_TAIL, dsid, dtail_link), pen)
         std.buf.set<u64>(mut s.pages.pages[dpid].cells, dloc.cell_off + dcol, nc.raw())
         std.buf.set<u64>(mut s.pages.pages[dpid].cells, dloc.cell_off + dcol + 1u64, tail.raw())
         let dflags: u16 = ROW_HAS_WIDE | (if use_grapheme { ROW_HAS_GRAPHEME } else { 0u16 })
@@ -1890,7 +1994,7 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
             s.cursor.pending_wrap = false
         }
     } else {
-        let nc: Cell = cell_grapheme_raw(new_gidx, old_wb, sid, has_link).with_semantic(sem)
+        let nc: Cell = cell_with_pen(cell_grapheme_raw(new_gidx, old_wb, sid, has_link), pen)
         std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + target_col, nc.raw())
         let end_c: u64 = if old_wb == WIDE_PRIMARY { target_col + 2u64 } else { target_col + 1u64 }
         s.mark_dirty_loc(s.cursor.row, loc, ROW_HAS_GRAPHEME, end_c)
@@ -1908,7 +2012,9 @@ priv fn screen_put_scalar(mut s: Screen, modes: Modes, cp_in: u32) {
 /// explicit cell width (`0` uses the default Unicode scalar width).
 priv fn screen_put_scalar_width(mut s: Screen, modes: Modes, cp_in: u32, width_override: u64) {
     if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
-    let cp: u32 = if s.active_is_dec_graphics() && cp_in >= 0x5Fu32 && cp_in <= 0x7Eu32 {
+    let use_dec: bool = s.active_is_dec_graphics()
+    if s.has_single_shift() { s.single_shift = .None }
+    let cp: u32 = if use_dec && cp_in >= 0x5Fu32 && cp_in <= 0x7Eu32 {
         map_dec_graphics(cp_in)
     } else {
         cp_in
@@ -1979,7 +2085,9 @@ priv fn screen_put_scalar_width(mut s: Screen, modes: Modes, cp_in: u32, width_o
                 clear_cell_overlap(mut s, prev_loc, last_c)
                 let can_advance: bool = s.cursor.row == s.scroll_bottom || s.cursor.row + 1u64 < s.rows
                 if can_advance {
-                    let spacer: Cell = cell_codepoint_raw(0u32, WIDE_HEAD, 0u16, false)
+                    let spacer_base: Cell = cell_codepoint_raw(0u32, WIDE_HEAD, 0u16, false)
+                    let prot: u64 = screen_pen_bits(s) & CELL_PROTECTED_BIT
+                    let spacer: Cell = cell_with_pen(spacer_base, prot)
                     std.buf.set<u64>(mut s.pages.pages[ppid].cells, prev_loc.cell_off + last_c, spacer.raw())
                     s.mark_dirty_loc(s.cursor.row, prev_loc, ROW_WRAP | ROW_HAS_WIDE, row_right + 1u64)
                     s.cursor.col = 0u64
@@ -2043,10 +2151,11 @@ priv fn screen_put_scalar_width(mut s: Screen, modes: Modes, cp_in: u32, width_o
     let has_link: bool = if s.has_active_link() { bind_active_link(mut s, loc, col) } else { false }
     let flags: u16 = if sid != 0u16 { ROW_STYLED } else { 0u16 }
     if has_link { flags = flags | ROW_HAS_HYPERLINK }
+    let pen: u64 = screen_pen_bits(s)
     if eff_w == 2u64 {
-        let cell0: Cell = cell_codepoint_raw(cp, WIDE_PRIMARY, sid, has_link).with_semantic(s.semantic)
+        let cell0: Cell = cell_with_pen(cell_codepoint_raw(cp, WIDE_PRIMARY, sid, has_link), pen)
         let tail_link: bool = if has_link { bind_active_link(mut s, loc, col + 1u64) } else { false }
-        let cell1: Cell = cell_codepoint_raw(0u32, WIDE_TAIL, sid, tail_link).with_semantic(s.semantic)
+        let cell1: Cell = cell_with_pen(cell_codepoint_raw(0u32, WIDE_TAIL, sid, tail_link), pen)
         std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + col, cell0.raw())
         std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + col + 1u64, cell1.raw())
         s.mark_dirty_loc(s.cursor.row, loc, flags | ROW_HAS_WIDE, col + 2u64)
@@ -2057,7 +2166,7 @@ priv fn screen_put_scalar_width(mut s: Screen, modes: Modes, cp_in: u32, width_o
             s.cursor.col = col + 2u64
         }
     } else {
-        let cell0: Cell = cell_codepoint_raw(cp, WIDE_NARROW, sid, has_link).with_semantic(s.semantic)
+        let cell0: Cell = cell_with_pen(cell_codepoint_raw(cp, WIDE_NARROW, sid, has_link), pen)
         std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + col, cell0.raw())
         s.mark_dirty_loc(s.cursor.row, loc, flags, col + 1u64)
         if col + 1u64 > post_r {
@@ -2074,11 +2183,15 @@ priv fn save_cursor_into(s: Screen, modes: Modes) -> SavedCursor {
         row: s.cursor.row,
         col: s.cursor.col,
         style: s.style,
+        protected: s.protected,
         origin: modes.origin,
         pending_wrap: s.cursor.pending_wrap,
         g0: s.g0,
         g1: s.g1,
+        g2: s.g2,
+        g3: s.g3,
         active_charset: s.active_charset,
+        single_shift: s.single_shift,
     }
 }
 
@@ -2088,11 +2201,15 @@ priv fn restore_cursor_from(mut s: Screen, mut modes: Modes, saved: Option<Saved
         s.cursor.col = 0u64
         s.cursor.pending_wrap = false
         s.style = Style.default()
+        s.protected = false
         s.invalidate_style_cache()
         modes.origin = false
         s.g0 = .Ascii
         s.g1 = .Ascii
+        s.g2 = .Ascii
+        s.g3 = .Ascii
         s.active_charset = .G0
+        s.single_shift = .None
         s.invalidate_row_cache()
         return
     }
@@ -2115,11 +2232,15 @@ priv fn restore_cursor_from(mut s: Screen, mut modes: Modes, saved: Option<Saved
     }
     s.cursor.pending_wrap = sc.pending_wrap
     s.style = sc.style
+    s.protected = sc.protected
     s.invalidate_style_cache()
     modes.origin = sc.origin
     s.g0 = sc.g0
     s.g1 = sc.g1
+    s.g2 = sc.g2
+    s.g3 = sc.g3
     s.active_charset = sc.active_charset
+    s.single_shift = sc.single_shift
     s.invalidate_row_cache()
 }
 
@@ -2362,6 +2483,8 @@ priv fn screen_dispatch_esc(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
             },
             'H' => { s.set_tab(s.cursor.col) },
             'M' => { screen_reverse_index(mut s, modes) },
+            'N' => { s.single_shift = .Some(.G2) },
+            'O' => { s.single_shift = .Some(.G3) },
             'c' => { sink.action = .HardReset },
             _ => {},
         }
@@ -2371,6 +2494,10 @@ priv fn screen_dispatch_esc(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
             s.g0 = if final_b == '0' { .DecSpecial } else { .Ascii }
         } else if inter == ')' {
             s.g1 = if final_b == '0' { .DecSpecial } else { .Ascii }
+        } else if inter == '*' {
+            s.g2 = if final_b == '0' { .DecSpecial } else { .Ascii }
+        } else if inter == '+' {
+            s.g3 = if final_b == '0' { .DecSpecial } else { .Ascii }
         } else if inter == '#' && final_b == '8' {
             // DECALN: clear SGR attributes/underline/underline_color (keeping fg/bg and active
             // hyperlink, matching `libghostty-vt` 1.1.0), reset margins and cursor, and fill the
@@ -2609,6 +2736,7 @@ priv fn op_rep(mut s: Screen, modes: Modes, raw_n: u64, width_override: u64) {
         return
     }
     let cp: u32 = s.last_cp
+    let had_single_shift = s.has_single_shift()
     let cp_eff: u32 = if s.active_is_dec_graphics() && cp >= 0x5Fu32 && cp <= 0x7Eu32 {
         map_dec_graphics(cp)
     } else {
@@ -2659,6 +2787,9 @@ priv fn op_rep(mut s: Screen, modes: Modes, raw_n: u64, width_override: u64) {
         return
     }
     let rh: u64 = s.scroll_bottom - s.scroll_top + 1u64
+    // When entering with a pending SS2/SS3 and wrapping on iteration 0, the shifted first cell
+    // lands on the first newly scrolled row, so one extra scroll is needed before modulo-skipping.
+    let min_scrolls = if had_single_shift { rh + 1 } else { rh }
     let cost: u64 = if has_lr {
         rh * s.cols
     } else {
@@ -2681,7 +2812,7 @@ priv fn op_rep(mut s: Screen, modes: Modes, raw_n: u64, width_override: u64) {
             && s.cursor.col <= cur_right
             && (s.cursor.pending_wrap || (eff_w == 2u64 && cur_rw >= 2u64 && s.cursor.col + 1u64 > cur_right))
         if will_scroll {
-            if non_joining && rect_scrolls >= rh && s.cursor.col >= left && step > 0u64 && rem >= step {
+            if non_joining && rect_scrolls >= min_scrolls && s.cursor.col >= left && step > 0u64 && rem >= step {
                 rem = rem % step
                 if rem == 0u64 {
                     break
@@ -2722,13 +2853,17 @@ priv fn screen_soft_reset(mut s: Screen, mut modes: Modes) {
     s.scroll_left = 0u64
     s.scroll_right = s.cols - 1u64
     s.style = Style.default()
+    s.protected = false
     s.semantic = .None
     s.active_link = .None
     s.invalidate_style_cache()
     s.saved = .None
     s.g0 = .Ascii
     s.g1 = .Ascii
+    s.g2 = .Ascii
+    s.g3 = .Ascii
     s.active_charset = .G0
+    s.single_shift = .None
     s.cursor.pending_wrap = false
 }
 
@@ -2758,6 +2893,10 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
                 }
                 i += 1u64
             }
+        } else if csi.inter_len == 0u8 && final_b == 'J' {
+            op_erase_display(mut s, csi.primary_val(0u64, 0u64), .Selective)
+        } else if csi.inter_len == 0u8 && final_b == 'K' {
+            op_erase_line(mut s, csi.primary_val(0u64, 0u64), .Selective)
         } else if csi.inter_len == 0u8 && final_b == 'n' {
             if csi.primary_val(0u64, 0u64) == 996u64 {
                 let rep: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -2845,6 +2984,13 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
                 _ => {},
             }
             modes.cursor_blink = s.cursor.blink
+        } else if inter == '"' && final_b == 'q' {
+            // DECSCA: 1 protects printed cells from DECSED/DECSEL; 0 and 2 stop protecting.
+            let ps: u64 = csi.primary_val(0u64, 0u64)
+            if ps <= 2u64 {
+                s.protected = ps == 1u64
+                s.invalidate_style_cache()
+            }
         } else if inter == '!' && final_b == 'p' {
             screen_soft_reset(mut s, mut modes)
             sink.action = .ResetInactiveMargins { include_vertical: true }
@@ -2887,17 +3033,21 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
             s.cursor.pending_wrap = false
         },
         'B' | 'e' => {
+            // VPR ('e') clamps to screen bottom outside origin mode (not DECSTBM scroll_bottom).
             let n: u64 = csi.primary_nz(0u64, 1u64)
-            let limit: u64 = if s.cursor.row <= s.scroll_bottom { s.scroll_bottom } else { s.rows - 1u64 }
+            let clamp_bottom = if final_b == 'e' { modes.origin } else { s.cursor.row <= s.scroll_bottom }
+            let limit: u64 = if clamp_bottom { s.scroll_bottom } else { s.rows - 1u64 }
             let nr: u64 = if s.cursor.row + n < limit { s.cursor.row + n } else { limit }
             if nr != s.cursor.row { s.cursor.row = nr; s.invalidate_row_cache() }
             if s.has_double_width { s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col) }
             s.cursor.pending_wrap = false
         },
         'C' | 'a' => {
+            // HPR ('a') clamps to right screen edge outside origin mode (not DECSLRM right margin).
             let n: u64 = csi.primary_nz(0u64, 1u64)
             let right: u64 = s.effective_right(modes)
-            let limit: u64 = if s.cursor.col <= right { right } else { s.cols - 1u64 }
+            let clamp_right = if final_b == 'a' { modes.origin } else { s.cursor.col <= right }
+            let limit: u64 = if clamp_right { right } else { s.cols - 1u64 }
             if s.has_double_width { limit = screen_clamp_col_dw(s, s.cursor.row, limit) }
             s.cursor.col = if s.cursor.col + n < limit { s.cursor.col + n } else { limit }
             s.cursor.pending_wrap = false
@@ -2950,9 +3100,10 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
             }
         },
         'Z' => {
+            // CBT: stops at left margin only in origin mode; otherwise column 0.
             let n: u64 = csi.primary_nz(0u64, 1u64)
             s.cursor.pending_wrap = false
-            let left: u64 = s.effective_left(modes)
+            let left: u64 = if modes.origin { s.effective_left(modes) } else { 0u64 }
             let limit: u64 = if s.cursor.col >= left { left } else { 0u64 }
             let k: u64 = 0u64
             while k < n && s.cursor.col > limit {
@@ -2975,69 +3126,21 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
             s.cursor.pending_wrap = false
         },
         'J' => {
-            s.cursor.pending_wrap = false
-            let mode: u64 = csi.primary_val(0u64, 0u64)
-            let left: u64 = s.effective_left(modes)
-            let end_col: u64 = s.effective_right(modes) + 1u64
-            if mode == 0u64 {
-                if s.cursor.col == 0u64 && left == 0u64 && end_col == s.cols {
-                    screen_erase_row_reset_size(mut s, s.cursor.row, 0u64, s.cols)
-                } else {
-                    op_erase_clamped(mut s, s.cursor.row, s.cursor.col, end_col, left, end_col)
-                }
-                let r: u64 = s.cursor.row + 1u64
-                while r < s.rows {
-                    screen_erase_row_reset_size(mut s, r, left, end_col)
-                    r += 1u64
-                }
-            } else if mode == 1u64 {
-                let r: u64 = 0u64
-                while r < s.cursor.row {
-                    screen_erase_row_reset_size(mut s, r, left, end_col)
-                    r += 1u64
-                }
-                op_erase_clamped(mut s, s.cursor.row, left, s.cursor.col + 1u64, left, end_col)
-            } else if mode == 2u64 {
-                let r: u64 = 0u64
-                while r < s.rows {
-                    screen_erase_row_reset_size(mut s, r, left, end_col)
-                    r += 1u64
-                }
-            } else if mode == 3u64 && s.has_scrollback {
-                let sb_before: u64 = s.scrollback_len()
-                s.pages.drop_oldest(s.rows)
-                if sb_before > 0u64 {
-                    s.evicted_rows = wrap_add_u64(s.evicted_rows, sb_before)
-                    if s.marks.len() > 0u64 { s.marks.evict_before(sb_before) }
-                    if s.selection is .Some(sel) { s.selection = selection_evict_before(sel, sb_before) }
-                }
-                s.scroll_offset = 0u64
-                s.invalidate_row_cache()
-                s.all_dirty = false
-                s.mark_all_dirty()
-            }
+            op_erase_display(mut s, csi.primary_val(0u64, 0u64), .All)
         },
         'K' => {
-            s.cursor.pending_wrap = false
-            let mode: u64 = csi.primary_val(0u64, 0u64)
-            let left: u64 = s.effective_left(modes)
-            let end_col: u64 = s.effective_right(modes) + 1u64
-            if mode == 0u64 {
-                op_erase_clamped(mut s, s.cursor.row, s.cursor.col, end_col, left, end_col)
-            } else if mode == 1u64 {
-                op_erase_clamped(mut s, s.cursor.row, left, s.cursor.col + 1u64, left, end_col)
-            } else if mode == 2u64 {
-                screen_erase_row_range(mut s, s.cursor.row, left, end_col)
-            }
+            op_erase_line(mut s, csi.primary_val(0u64, 0u64), .All)
         },
         'X' => {
+            // ECH ignores DECSLRM horizontal margins and erases [col, min(col + n, end)).
             s.cursor.pending_wrap = false
             let n: u64 = csi.primary_nz(0u64, 1u64)
-            let left: u64 = s.effective_left(modes)
-            let right: u64 = s.effective_right(modes)
+            let right: u64 = s.cols - 1u64
             if s.has_double_width { right = screen_clamp_col_dw(s, s.cursor.row, right) }
-            if s.cursor.col >= left && s.cursor.col <= right {
-                op_erase_clamped(mut s, s.cursor.row, s.cursor.col, s.cursor.col + n, left, right + 1u64)
+            let end_col: u64 = right + 1u64
+            let stop: u64 = if s.cursor.col + n > end_col { end_col } else { s.cursor.col + n }
+            if s.cursor.col < stop {
+                screen_erase_row_range(mut s, s.cursor.row, s.cursor.col, stop)
             }
         },
         'L' => {
@@ -3205,15 +3308,6 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
     }
 }
 
-priv fn find_byte(bs: [u8], start: u64, needle: u8) -> u64 {
-    let i: u64 = start
-    while i < bs.len() {
-        if bs[i] == needle { return i }
-        i += 1u64
-    }
-    bs.len()
-}
-
 /// Extract `id=<value>` from an OSC 8 colon-separated parameter slice.
 priv fn parse_osc8_id(params: [u8]) -> str {
     let n: u64 = params.len()
@@ -3232,27 +3326,13 @@ priv fn parse_osc8_id(params: [u8]) -> str {
     ""
 }
 
-@inline(always)
-priv fn op_hex_val(b: u8) -> u64 {
-    if b >= '0' && b <= '9' {
-        (b - '0').to_u64()
-    } else if b >= 'a' && b <= 'f' {
-        (b - 'a').to_u64() + 10u64
-    } else if b >= 'A' && b <= 'F' {
-        (b - 'A').to_u64() + 10u64
-    } else {
-        255u64
-    }
-}
-
 priv fn op_parse_hex_comp(bs: [u8]) -> Option<u8> {
     let n: u64 = bs.len()
     if n == 0u64 || n > 4u64 { return .None }
     let acc: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        let d: u64 = op_hex_val(bs[i])
-        if d > 15u64 { return .None }
+        let d = std.enc.hex_nibble(bs[i])?.to_u64()
         acc = (acc << 4u64) | d
         i += 1u64
     }
@@ -3309,47 +3389,14 @@ priv fn op_parse_u8_dec(tok: [u8]) -> Option<u8> {
     .Some(acc.to_u8())
 }
 
-priv fn op_parse_i32(tok: [u8]) -> Option<i32> {
-    let n: u64 = tok.len()
-    if n == 0u64 { return .None }
-    let neg: bool = tok[0u64] == '-'
-    let i: u64 = if neg { 1u64 } else { 0u64 }
-    if i >= n { return .None }
-    let limit: u64 = if neg { 2147483648u64 } else { 2147483647u64 }
-    let acc: u64 = 0u64
-    while i < n {
-        let b: u8 = tok[i]
-        if b < '0' || b > '9' { return .None }
-        let d: u64 = (b - '0').to_u64()
-        if acc > (limit - d) / 10u64 { return .None }
-        acc = acc * 10u64 + d
-        i += 1u64
-    }
-    if neg {
-        if acc == 2147483648u64 {
-            .Some(-2147483647i32 - 1i32)
-        } else {
-            .Some(0i32 - acc.to_i32())
-        }
-    } else {
-        .Some(acc.to_i32())
-    }
-}
-
-@inline(always)
-priv fn op_push_hex_nibble(mut b: std.bytes.Bytes, n: u8) {
-    let ch: u8 = if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
-    b.push_byte(ch)
-}
-
 @inline(always)
 priv fn op_push_hex_u8_doubled(mut b: std.bytes.Bytes, v: u8) {
-    let hi: u8 = (v >> 4u8) & 0x0Fu8
-    let lo: u8 = v & 0x0Fu8
-    op_push_hex_nibble(mut b, hi)
-    op_push_hex_nibble(mut b, lo)
-    op_push_hex_nibble(mut b, hi)
-    op_push_hex_nibble(mut b, lo)
+    let hi = std.enc.hex_digit_lower((v >> 4).to_u64())
+    let lo = std.enc.hex_digit_lower(v.to_u64())
+    b.push_byte(hi)
+    b.push_byte(lo)
+    b.push_byte(hi)
+    b.push_byte(lo)
 }
 
 priv fn op_push_rgb_spec(mut b: std.bytes.Bytes, c: Rgb) {
@@ -3492,7 +3539,7 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
     } else if kind == 'D' {
         let exit_code: Option<i32> = if semi2 < n {
             let semi3: u64 = find_byte(rest, semi2 + 1u64, ';')
-            op_parse_i32(rest[semi2 + 1u64..semi3])
+            parse_ascii_i32(rest[semi2 + 1..semi3])
         } else {
             .None
         }
@@ -3553,14 +3600,18 @@ priv fn screen_dispatch_osc(mut s: Screen, modes: Modes, mut sink: TermSink, mut
         }
     } else if cmd == 9u64 {
         if !has_rest { return }
-        let semi2: u64 = find_byte(rest, 0u64, ';')
-        if semi2 == 1u64 && rest[0u64] == '9' && semi2 < rest.len() {
-            let path_bytes: [u8] = rest[semi2 + 1u64..rest.len()]
-            let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path_bytes.len())
-            tmp.push_bytes(path_bytes)
-            let text: str = tmp.to_str() ?? ""
-            sink.cwd_str = text.clone()
-            sink.push_event(.Cwd(text))
+        if rest.len() >= 2 && rest[0] == '9' && rest[1] == ';' {
+            let path_bytes = rest[2..]
+            if !std.bytes.eq(sink.cwd_str[..], path_bytes) {
+                sink.cwd_str = std.bytes.to_str(path_bytes) ?? ""
+            }
+            if sink.other_count < MAX_QUEUED_OTHER {
+                sink.push_event(.Cwd(sink.cwd_str.clone()))
+            }
+        } else if sink.other_count < MAX_QUEUED_OTHER {
+            if parse_osc9(rest) is .Some(ev) {
+                sink.push_event(.OscExt(move ev))
+            }
         }
     } else if cmd == 10u64 || cmd == 11u64 || cmd == 12u64 {
         if has_rest { op_dispatch_osc_dynamic(mut sink, mut palette, term, cmd, rest) }
@@ -3601,6 +3652,9 @@ priv fn op_kitty_color_target(key: KittyColorKey) -> Option<ColorTarget> {
 
 @cold
 priv fn op_dispatch_osc_ext(mut sink: TermSink, mut palette: Palette, cmd: u64, term: OscTerminator, rest: [u8]) {
+    if (cmd == 22 || cmd == 52 || cmd == 777) && sink.other_count >= MAX_QUEUED_OTHER {
+        return
+    }
     let .Some(ev) = osc_ext_parse(cmd, rest, term) else { return }
     match move ev {
         .KittyColor { ops, term: kt } => {
@@ -3670,6 +3724,18 @@ priv fn op_dispatch_osc_ext(mut sink: TermSink, mut palette: Palette, cmd: u64, 
         },
         .Font { op, term: ft } => {
             sink.push_event(.OscExt(.Font { op: move op, term: ft }))
+        },
+        .Clipboard { selection, data, term: ct } => {
+            sink.push_event(.OscExt(.Clipboard { selection, data: move data, term: ct }))
+        },
+        .Progress { state, progress } => {
+            sink.push_event(.OscExt(.Progress { state, progress }))
+        },
+        .Notification { title, body } => {
+            sink.push_event(.OscExt(.Notification { title, body }))
+        },
+        .PointerShape(name) => {
+            sink.push_event(.OscExt(.PointerShape(name)))
         },
     }
 }
@@ -4051,9 +4117,13 @@ priv fn term_apply_action(mut t: Terminal) {
                 t.alt.cursor.col = screen_clamp_col_dw(t.alt, t.alt.cursor.row, t.alt.cursor.col)
             }
             t.alt.style = t.primary.style
+            t.alt.protected = t.primary.protected
             t.alt.g0 = t.primary.g0
             t.alt.g1 = t.primary.g1
+            t.alt.g2 = t.primary.g2
+            t.alt.g3 = t.primary.g3
             t.alt.active_charset = t.primary.active_charset
+            t.alt.single_shift = t.primary.single_shift
             t.alt.last_cp = t.primary.last_cp
             t.primary.active_link = .None
             t.primary.invalidate_style_cache()
@@ -4095,9 +4165,13 @@ priv fn term_apply_action(mut t: Terminal) {
                     t.primary.cursor.col = screen_clamp_col_dw(t.primary, t.primary.cursor.row, t.primary.cursor.col)
                 }
                 t.primary.style = t.alt.style
+                t.primary.protected = t.alt.protected
                 t.primary.g0 = t.alt.g0
                 t.primary.g1 = t.alt.g1
+                t.primary.g2 = t.alt.g2
+                t.primary.g3 = t.alt.g3
                 t.primary.active_charset = t.alt.active_charset
+                t.primary.single_shift = t.alt.single_shift
             }
             t.primary.cursor.shape = alt_shape
             t.primary.cursor.visible = t.modes.cursor_visible
@@ -4169,6 +4243,14 @@ priv fn term_hard_reset(mut t: Terminal) {
     t.modes = Modes { color_scheme: scheme, ..Modes.default() }
     if t.palette.fg_override is .Some(_) {
         t.sink.push_event(.PaletteChanged { target: .Foreground, color: .None })
+    }
+    // Mirror fg_override: emit reset events in wire order only when an override was delivered.
+    // TermSink.push_event clears each flag only when queued, so a full queue retries on a later RIS.
+    if t.sink.has_progress {
+        t.sink.push_event(.OscExt(.Progress { state: .Hidden, progress: .None }))
+    }
+    if t.sink.has_pointer_shape {
+        t.sink.push_event(.OscExt(.PointerShape(.None)))
     }
     t.palette.reset_all()
     t.parser.reset()

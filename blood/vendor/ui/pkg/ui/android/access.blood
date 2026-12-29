@@ -58,22 +58,46 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
     let bytes: Vec<u8> = []
     append_id(mut bytes, w.focused().bits)
     append_u32(mut bytes, depth)
+    let tree = w.a11y.curr
+    // Propagate each node's nearest emitted ancestor through skipped nodes in
+    // preorder; ancestors outside start..end are never visited and stay 0.
+    // SemTree keeps ids and nodes in lockstep, so find indices stay < a11y_count().
+    let resolved = Vec.filled(w.a11y_count(), ui.Id.none().bits)
     for i in start..end {
         let id = shown.id[i]
+        let .Some(sem_index) = tree.find(id) else { continue }
+        // SemTree.nodes is private to ui, so fetch the entry through Access.node.
         let .Some(sem) = w.a11y.node(id) else { continue }
+        let parent_bits = if !sem.parent.is_none()
+            && tree.find(sem.parent) is .Some(parent_index) {
+            resolved[parent_index]
+        } else {
+            ui.Id.none().bits
+        }
+        resolved[sem_index] = parent_bits
         if shown.alpha[i] <= 0.0 { continue }
         let r = ui.engine.clip_to(shown.clip[i], shown.presented[i])
         if r.w <= 0.0 || r.h <= 0.0 { continue }
         if sem.label_len == 0u32 && !(sem.role is .ScrollView) && !(sem.role is .List) && !(sem.role is .TextField) { continue }
+        resolved[sem_index] = id.bits
         append_id(mut bytes, id.bits)
         append_u32(mut bytes, sem.role.raw().to_u32())
         append_u32(mut bytes, sem.flags.to_u32())
+        append_id(mut bytes, parent_bits)
+        if sem.role is .ScrollView || sem.role is .List {
+            let most = 0.0
+            for range in w.routing.displayed.scrolls {
+                if range.key == id.bits { most = range.most; break }
+            }
+            append_u32(mut bytes, std.f32.to_bits(w.scroll_of(id)))
+            append_u32(mut bytes, std.f32.to_bits(most))
+        }
         append_u32(mut bytes, std.f32.to_bits(r.x))
         append_u32(mut bytes, std.f32.to_bits(r.y))
         append_u32(mut bytes, std.f32.to_bits(r.w))
         append_u32(mut bytes, std.f32.to_bits(r.h))
         append_u32(mut bytes, sem.label_len)
-        let names = w.a11y.curr.name_bytes()
+        let names = tree.name_bytes()
         for j in 0u64..sem.label_len.to_u64() { bytes.push(names[sem.label_at.to_u64() + j]) }
         append_u32(mut bytes, sem.value_len)
         for j in 0u64..sem.value_len.to_u64() { bytes.push(names[sem.value_at.to_u64() + j]) }

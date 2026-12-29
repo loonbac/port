@@ -151,7 +151,8 @@ fn field_line_width(decl: ui.engine.Decl, laid: Laid, f: ui.engine.FieldBinding,
         laid.line[i]
     } else if i < decl.text_at.len() && i < decl.font.len() {
         let clusters = field_cluster_pos(decl.bytes.view_of(), decl.text_at[i], f.value_len, f.value_len).1
-        clusters.to_f32() * decl.font[i].effective_pt() * 0.6
+        let font = decl.font[i]
+        clusters.to_f32() * std.num.max<f32>(0.0, font.effective_pt() * 0.6 + font.letter_spacing)
     } else {
         0.0
     }
@@ -465,22 +466,60 @@ fn field_busy_local<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> bool {
     captured || composing
 }
 
+@derive(Copy)
+priv enum DeferredSelectionStep {
+    Absent
+    Keep
+    Discard
+    Apply { selection: ui.FieldSelection }
+}
+
+/// Decides whether `scene.eph.deferred_selection` stays pending (while locally busy), is
+/// discarded (stale focus, owner, kind, or revision), or applies to the focused field.
+priv fn deferred_selection_step<Msg>(scene: ui.Scene<Msg>) -> DeferredSelectionStep {
+    let .Some(deferred) = scene.eph.deferred_selection else { return .Absent }
+    let id = scene.eph.focus
+    if id.is_none() || deferred.owner.key != id.bits { return .Discard }
+    if field_busy_local(scene, id) { return .Keep }
+    let .Some(field) = current_field(scene, id) else { return .Discard }
+    if !(field.kind is .SingleLine) || field.read_only { return .Discard }
+    if field_owner(scene, id) != deferred.owner || field.text_rev != deferred.text_rev {
+        return .Discard
+    }
+    let raw = ui.FieldSelection { anchor: deferred.anchor, caret: deferred.caret }
+    .Apply { selection: clamp_field_selection(scene, id, raw) }
+}
+
 /// Applies a selection-only model request once pointer capture and IME preedit have ended.
 @budget(max_heap_allocs: 0)
 fn flush_deferred_selection<Msg>(mut w: ui.Scene<Msg>) -> bool {
-    let .Some(def) = w.eph.deferred_selection else { return false }
-    let id = w.eph.focus
-    if id.is_none() || def.owner.key != id.bits {
-        w.eph.deferred_selection = .None
-        return false
+    match deferred_selection_step(w) {
+        .Absent | .Keep => false
+        .Discard => {
+            w.eph.deferred_selection = .None
+            false
+        }
+        .Apply { selection } => {
+            let id = w.eph.focus
+            w.eph.deferred_selection = .None
+            sync_field_eph(mut w, id, selection)
+        }
     }
-    if field_busy_local(w, id) { return false }
-    w.eph.deferred_selection = .None
-    let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) || f.read_only { return false }
-    if field_owner(w, id) != def.owner || f.text_rev != def.text_rev { return false }
-    let clamped = clamp_field_selection(w, id, ui.FieldSelection { anchor: def.anchor, caret: def.caret })
-    sync_field_eph(mut w, id, clamped)
+}
+
+/// Reports whether the focused `field` (`field.id == scene.eph.focus`) has a non-empty
+/// UTF-8-snapped selection after any flushable deferred selection, sharing
+/// `deferred_selection_step` with `flush_deferred_selection` without mutating `scene` or
+/// allocating.
+priv fn focused_field_has_selection<Msg>(scene: ui.Scene<Msg>, field: FieldBinding) -> bool {
+    if current_span(scene, field.id) is .None { return false }
+    let selection = match deferred_selection_step(scene) {
+        .Apply { selection } => selection
+        .Absent | .Keep | .Discard => {
+            clamp_field_selection(scene, field.id, input_selection(scene, field.id, field))
+        }
+    }
+    !selection.empty()
 }
 
 /// Compares the focused field's fresh declared selection against the last acknowledged
@@ -688,18 +727,45 @@ fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
     .Some(std.text.from_utf8_lossy(bytes[base + lo..base + hi]))
 }
 
-pub fn host_clipboard_read(host: u64) -> Option<str> needs { ui.WindowHost } {
-    if host == 0u64 { return .None }
-    provide { std.mem.Arena } {
-        let empty: [u8] = std.slice.new<u8>(0, 0)
-        let n = ui.WindowHost.clipboard_read(host, mut empty)
-        if n == 0u64 || n > ui.FIELD_HISTORY_BYTES { return .None }
-        let out: [u8] = std.slice.new<u8>(n, 0)
-        let got = ui.WindowHost.clipboard_read(host, mut out)
-        // Reject empty, oversized, or truncated reads if the clipboard changed between calls.
-        if got != n { return .None }
-        .Some(std.text.from_utf8_lossy(out[0u64..n]))
+/// Upper bound on a single `host_clipboard_read` allocation (64 MiB, matching
+/// `ui.desktop.MAX_CLIPBOARD_PNG_BYTES`). Kept separate from `ui.FIELD_HISTORY_BYTES` (the 1 MiB
+/// single-line undo-retention limit) so larger pastes succeed without allocating an unbounded
+/// host-reported length before a caller-budgeted clipboard API exists.
+priv const MAX_CLIPBOARD_TEXT_BYTES: u64 = 67_108_864u64
+priv const CLIPBOARD_READ_ATTEMPTS: u64 = 3u64
+
+priv service ClipboardReadHost {
+    fn read(host: u64, mut out: [u8]) -> u64
+}
+
+priv layer ClipboardReadHost.Live: ClipboardReadHost needs { ui.WindowHost } {
+    fn read(host: u64, mut out: [u8]) -> u64 {
+        ui.WindowHost.clipboard_read(host, mut out)
     }
+}
+
+priv fn read_clipboard_text(host: u64) -> Option<str> needs { ClipboardReadHost } {
+    if host == 0u64 { return .None }
+    for _attempt in 0u64..CLIPBOARD_READ_ATTEMPTS {
+        // Scope the arena per attempt so a discarded buffer is released before retrying.
+        provide { std.mem.Arena } {
+            let empty: [u8] = std.slice.new<u8>(0, 0)
+            let needed = ClipboardReadHost.read(host, mut empty)
+            if needed == 0u64 || needed > MAX_CLIPBOARD_TEXT_BYTES { return .None }
+            let out: [u8] = std.slice.new<u8>(needed, 0)
+            let got = ClipboardReadHost.read(host, mut out)
+            if got == needed {
+                return .Some(std.text.from_utf8_lossy(out[0u64..needed]))
+            }
+        }
+    }
+    .None
+}
+
+/// Reads UTF-8 text from `host`'s native pasteboard (up to 64 MiB), making up to three attempts
+/// if the reported byte length changes between the size probe and the copy.
+pub fn host_clipboard_read(host: u64) -> Option<str> needs { ui.WindowHost } {
+    provide { ClipboardReadHost.Live } { read_clipboard_text(host) }
 }
 
 pub fn host_clipboard_write(host: u64, text: str) -> bool needs { ui.WindowHost } {
@@ -724,19 +790,22 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
     if host == 0u64 { return }
     let raw = if ev.kind == ui.engine.EV_KEY { ev.a } else if ev.kind == ui.engine.EV_TEXT { ev.b } else { return }
     if raw <= 0 { return }
-    let mods = ui.engine.mac_mods(ev.mods)
-    if !mods.cmd || mods.opt || mods.ctrl || mods.shift { return }
-    if ui.bound_key_slot(w, ui.engine.mac_key(raw), mods) is .Some(_) { return }
+    let key = mac_key(raw)
+    let mods = mac_mods(ev.mods)
+    let edit = ui.edit_key(key, mods)
+    if !(edit is .Copy | .Cut | .Paste) { return }
+    if ui.bound_key_slot(w, key, mods) is .Some { return }
     let .Some(f) = focused_single_field(w) else { return }
-    let ch = if raw >= 65 && raw <= 90 { raw + 32 } else { raw }
-    if ch == 118 {
-        w.clipboard_dirty = false
-        match host_clipboard_read(host) {
-            .Some(sys_text) => { w.clipboard = move sys_text; w.host_clip = .Read }
-            .None => { w.clipboard = ""; w.host_clip = .Rejected }
+    match edit {
+        .Paste => {
+            w.clipboard_dirty = false
+            match host_clipboard_read(host) {
+                .Some(sys_text) => { w.clipboard = move sys_text; w.host_clip = .Read }
+                .None => { w.clipboard = ""; w.host_clip = .Rejected }
+            }
         }
-    } else if ch == 99 || ch == 120 {
-        w.host_clip = host_write_selection(mut w, host, f.id)
+        .Copy | .Cut => { w.host_clip = host_write_selection(mut w, host, f.id) }
+        .Pass | .Move | .Delete | .SelectAll | .Undo | .Redo => ()
     }
 }
 

@@ -29,12 +29,20 @@ export const QUAD_KIND = Object.freeze({
   gradient: 5,
 })
 
+export const STROKE_KIND = Object.freeze({
+  line: 0,
+  bezier: 1,
+  arc: 2,
+})
+
 export const QUAD_OVERLAY = 4
 export const QUAD_FROST = 16
 export const QUAD_CLIP_INDEX = 32
 export const QUAD_FIELD_MARK = 64
 export const QUAD_OVERLAY_BAND_SHIFT = 8
 export const QUAD_OVERLAY_BAND_MASK = 0xff00
+export const CAP_ROUND = 1
+export const CAP_DASH = 16
 export const RUN_BANDED = 8
 export const RUN_CLIP_INDEX = 64
 export const RUN_OVERLAY = 128
@@ -117,6 +125,14 @@ export const RUN = Object.freeze({
   shift: 48,
   loose: 56,
   fadeY: 60,
+})
+
+export const STROKE = Object.freeze({
+  ctrl: 0,
+  endW: 16,
+  arc: 32,
+  ink: 40,
+  meta: 48,
 })
 
 export const CLIP = Object.freeze({

@@ -10,7 +10,6 @@ pub struct ByteSpan { start: u64 = 0, end: u64 = 0 }
 
 /// Byte length of `span` (`0` when empty or inverted).
 @inline
-@budget(max_heap_allocs: 0)
 pub fn ByteSpan.len(span: ByteSpan) -> u64 {
     if span.end > span.start { span.end - span.start } else { 0u64 }
 }
@@ -83,12 +82,10 @@ pub fn Document.apply(mut doc: Document, base_rev: u64, edit: Edit) -> Option<Ed
 }
 
 /// Clamp to the document, then round arbitrary bytes to an extended grapheme edge.
-@budget(max_heap_allocs: 0)
 pub fn boundary(text: str, at: u64, edge: Edge) -> u64 { snap(text, at, edge) }
 
 /// Right-biased byte transform, preserving direction. A splice can join neighboring
 /// clusters: use EditorSession.remap to publish the result against the new text.
-@budget(max_heap_allocs: 0)
 pub fn remap_selection(sel: Selection, delta: EditDelta) -> Selection {
     Selection { anchor: map_offset(sel.anchor, delta), caret: map_offset(sel.caret, delta) }
 }
@@ -99,7 +96,6 @@ pub fn remap_selection(sel: Selection, delta: EditDelta) -> Selection {
 /// Returns `.None` when `span` is empty/inverted or collapses to empty/inverted (including
 /// `u64` saturation). A splice can join neighboring clusters: snap endpoints with `boundary`
 /// against the post-edit text when grapheme alignment is required.
-@budget(max_heap_allocs: 0)
 pub fn remap_span(span: ByteSpan, delta: EditDelta, start_edge: Edge, end_edge: Edge) -> Option<ByteSpan> {
     if span.start >= span.end { return .None }
     let lo: u64 = map_offset_biased(span.start, delta, start_edge)
@@ -119,7 +115,6 @@ pub struct EditorSession<Key> {
 /// Consume the document's latest committed delta once when it is the exact revision
 /// after the pane's, without writing the document or changing owner or scroll. Reject
 /// gaps, stale deltas, replays and mismatched splices without moving the pane.
-@budget(max_heap_allocs: 0)
 pub fn EditorSession.remap<Key>(mut pane: EditorSession<Key>, doc: Document, delta: EditDelta) -> bool {
     let .Some(sel) = reconcile(pane.selection, pane.rev, doc, delta) else { return false }
     pane.selection = sel

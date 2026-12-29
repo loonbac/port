@@ -233,14 +233,26 @@ pub fn Parser.osc_push(mut p: Parser, b: u8) {
 
 priv const PARSER_STR_SHRINK_CAP: u64 = 65_536u64
 
-/// Reset shared DCS/APC capture state, releasing backing storage above 64 KiB.
+/// Clear `p.str_buf`, releasing backing storage above 64 KiB.
 @inline(always)
-pub fn Parser.str_clear(mut p: Parser) {
+priv fn parser_reset_str_buf(mut p: Parser) {
     if p.str_buf.cap() > PARSER_STR_SHRINK_CAP {
         p.str_buf = std.bytes.Bytes.new()
     } else {
         p.str_buf.clear()
     }
+}
+
+@inline(always)
+priv fn Parser.mark_str_overflow(mut p: Parser) {
+    p.str_overflow = true
+    parser_reset_str_buf(mut p)
+}
+
+/// Reset shared DCS/APC capture state, releasing backing storage above 64 KiB.
+@inline(always)
+pub fn Parser.str_clear(mut p: Parser) {
+    parser_reset_str_buf(mut p)
     p.str_overflow = false
     p.str_kind = 0u8
     p.dcs_kind = .Ignore
@@ -252,15 +264,22 @@ pub fn Parser.str_clear(mut p: Parser) {
 pub fn Parser.str_push(mut p: Parser, b: u8, limit: u64) {
     if p.str_overflow { return }
     if p.str_buf.len() >= limit {
-        p.str_overflow = true
-        if p.str_buf.cap() > PARSER_STR_SHRINK_CAP {
-            p.str_buf = std.bytes.Bytes.new()
-        } else {
-            p.str_buf.clear()
-        }
+        p.mark_str_overflow()
         return
     }
     p.str_buf.push_byte(b)
+}
+
+/// Append `chunk` into `p.str_buf`, latching `str_overflow` without copying if it would exceed `limit`.
+@inline(always)
+priv fn parser_str_push_bytes(mut p: Parser, chunk: [u8], limit: u64) {
+    if p.str_overflow { return }
+    let clen = chunk.len()
+    if clen > limit || p.str_buf.len() > limit - clen {
+        p.mark_str_overflow()
+        return
+    }
+    p.str_buf.push_bytes(chunk)
 }
 
 /// Map a byte in `0x60..=0x7E` through DEC Special Graphics when active.
@@ -300,4 +319,44 @@ pub fn map_dec_graphics(cp: u32) -> u32 {
         0x7Eu32 => 0x00B7u32,
         _ => cp,
     }
+}
+
+/// Parses a non-empty ASCII decimal byte slice as `u32`, rejecting signs, trailing non-digits,
+/// and values above `std.u32.MAX`.
+priv fn parse_ascii_u32(bytes: [u8]) -> Option<u32> {
+    let at: u64 = 0
+    let value = try {
+        std.bytes.parse_u64(bytes, 10, mut at)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    if at != bytes.len() || value > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(value.to_u32())
+}
+
+/// Parses a non-empty ASCII decimal byte slice with an optional leading `'-'` as `i32`,
+/// rejecting leading `'+'`, trailing non-digits, and values outside `std.i32.MIN..=std.i32.MAX`.
+priv fn parse_ascii_i32(bytes: [u8]) -> Option<i32> {
+    if bytes.is_empty() || bytes[0] == '+' {
+        return .None
+    }
+    let value = try {
+        std.num.parse_i64_bytes(bytes)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() {
+        return .None
+    }
+    .Some(value.to_i32())
+}
+
+/// Returns the first index `>= start` where `bytes[index] == needle`, or `bytes.len()` if absent.
+@inline(always)
+priv fn find_byte(bytes: [u8], start: u64, needle: u8) -> u64 {
+    let len = bytes.len()
+    if start >= len { return len }
+    std.bytes.find_byte(bytes, start, len, needle)
 }

@@ -6,6 +6,12 @@ namespace ui
 pub struct FieldFont {
     size: f32 = 13.0
     face: u8 = 0
+    letter_spacing: f32 = 0.0
+    tabular_digits: bool = false
+}
+
+fn FieldFont.text_font(font: FieldFont) -> ui.Font {
+    ui.Font { tabular_digits: font.tabular_digits, letter_spacing: font.letter_spacing, ..ui.Font.sized(font.size, font.face) }
 }
 
 struct FieldLine {
@@ -20,8 +26,15 @@ struct FieldLine {
 }
 
 fn FieldLine.shape(mut line: FieldLine, text: str, host: u64, font: FieldFont) needs { ui.WindowHost } {
-    let clean = FieldFont { size: ui.nonneg_f32(font.size), ..font }
-    if !line.dirty && line.host == host && line.font.size == clean.size && line.font.face == clean.face { return }
+    // Ignore non-finite spacing (and normalize -0.0) like Font.feature_bits, while keeping valid
+    // negative tracking.
+    let letter_spacing = if std.f32.is_finite(font.letter_spacing) && font.letter_spacing != 0.0 {
+        font.letter_spacing
+    } else {
+        0.0
+    }
+    let clean = FieldFont { size: ui.nonneg_f32(font.size), letter_spacing, ..font }
+    if !line.dirty && line.host == host && line.font.size == clean.size && line.font.face == clean.face && line.font.letter_spacing == clean.letter_spacing && line.font.tabular_digits == clean.tabular_digits { return }
     line.host = host
     line.font = clean
     line.dirty = false
@@ -38,7 +51,7 @@ fn FieldLine.shape(mut line: FieldLine, text: str, host: u64, font: FieldFont) n
     let count = line.bytes.len()
     if host != 0 && text.len > 0 && clean.size > 0.0 {
         let xs: Vec<f32> = []
-        if ui.host_field_offsets(host, std.bytes.of_str(text), clean.size, clean.face.to_u64(), line.bytes, mut xs) == count {
+        if ui.host_field_offsets(host, std.bytes.of_str(text), clean.size, clean.text_font().measure_key().to_u64(), line.bytes, mut xs) == count {
             for i in 0..count {
                 if xs[i] < line.width { line.ordered = false }
                 if xs[i] > line.width { line.width = xs[i] }
@@ -51,7 +64,7 @@ fn FieldLine.shape(mut line: FieldLine, text: str, host: u64, font: FieldFont) n
     line.x.push(0.0)
     for i in 1..count {
         let cells = std.text.grapheme_width(text[line.bytes[i - 1]..line.bytes[i]])
-        line.width += cells.to_f32() * clean.size * 0.55
+        line.width += ui.nonneg_f32(cells.to_f32() * clean.size * 0.55 + clean.letter_spacing)
         line.x.push(line.width)
     }
 }
@@ -177,8 +190,11 @@ fn field_run_text(mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>, text: str,
     if text.len == 0 { return }
     let at = bytes.len()
     for i in 0..text.len { bytes.push(text.byte(i)) }
-    fb.runs.push(ui.engine.text_run(r, clip, at.to_u32(), text.len.to_u32(), font.size, font.face, 0,
-        ui.linear_to_srgb_u8(ink.r), ui.linear_to_srgb_u8(ink.g), ui.linear_to_srgb_u8(ink.b), ui.engine.alpha_u8(ink.a)))
+    let run = ui.engine.text_run(r, clip, at.to_u32(), text.len.to_u32(), font.size, font.face, 0,
+        ui.linear_to_srgb_u8(ink.r), ui.linear_to_srgb_u8(ink.g), ui.linear_to_srgb_u8(ink.b), ui.engine.alpha_u8(ink.a))
+    let style = font.text_font().run_style()
+    if style != 0u32 { run = ui.engine.apply_run_clip_and_band(run, clip, [0.0; 4], 0u32, mut fb, 1.0, style) }
+    fb.runs.push(run)
 }
 
 /// Bound draw-time work and glyph-atlas usage even if a pasted line is

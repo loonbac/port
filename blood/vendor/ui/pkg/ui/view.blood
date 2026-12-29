@@ -361,7 +361,7 @@ pub fn View.measure_bytes<Msg>(mut v: ui.View<Msg>, text: [u8], font: ui.Font) -
     let size_pt = font.effective_pt()
     if !(sc > 0.0) || !(size_pt > 0.0) { return 0.0 }
     v.reads_measure = true
-    let (w, missed) = v.measure.lookup_or_queue(text, size_pt, sc, font.face)
+    let (w, missed) = v.measure.lookup_or_queue(text, size_pt, sc, font.face, font.feature_bits())
     if missed { v.measure_miss = true }
     w
 }
@@ -554,10 +554,32 @@ priv fn put_id<Msg>(mut v: ui.View<Msg>, id: ui.Id, kind: ui.engine.Kind, w: ui.
     put_id_styled(mut v, id, kind, w, h, gap, msg, text, font, 0u32)
 }
 
+/// The current container's direction, for custom gestures and directional artwork.
+pub fn View.rtl<Msg>(v: ui.View<Msg>) -> bool {
+    if v.open.len() == 0 { return false }
+    let parent = v.open[v.open.len() - 1].to_u64()
+    v.decl.styles[v.decl.style[parent].to_u64()].direction == .RightToLeft
+}
+
+// Resolve when attaching a style: the same StyleId can appear under either direction.
+priv fn directed_slot<Msg>(mut v: ui.View<Msg>, slot: u32, leaf: bool, font: ui.Font) -> u32 {
+    let dir = v.decl.styles[slot.to_u64()].direction
+    if dir == .LeftToRight || (dir == .Inherit && !v.rtl()) { return slot }
+    let st = v.decl.styles[slot.to_u64()]
+    st.direction = .RightToLeft
+    if leaf {
+        // Containers mirror their children's boxes in grow_w. Leaves inset the ink here.
+        st.pad = ui.Insets { left: st.pad.right, right: st.pad.left, ..st.pad }
+        if st.text_align == .None && font.align == .Left { st.text_align = .Some(.Right) }
+    }
+    v.decl.intern_style(ui.engine.NO_SLOT, st)
+}
+
 priv fn put_id_styled<Msg>(mut v: ui.View<Msg>, id: ui.Id, kind: ui.engine.Kind, w: ui.Sizing, h: ui.Sizing, gap: f32, msg: Option<u32>, text: str, font: ui.Font, style_slot: u32) -> u32 {
     let ix = v.decl.id.len()
     let depth = v.open.len()
     let parent = if depth > 0 { v.open[depth - 1] } else { ui.NO_NODE }
+    let resolved = directed_slot(mut v, style_slot, true, font)
     v.decl.id.push(id)
     v.decl.kind.push(kind)
     v.decl.w.push(w)
@@ -565,7 +587,7 @@ priv fn put_id_styled<Msg>(mut v: ui.View<Msg>, id: ui.Id, kind: ui.engine.Kind,
     v.decl.gap.push(gap)
     v.decl.parent.push(parent)
     v.decl.end.push((ix + 1).to_u32())
-    v.decl.style.push(style_slot)
+    v.decl.style.push(resolved)
     v.decl.justify.push(ui.Justify.Start)
     v.decl.min_w.push(0.0)
     v.decl.max_w.push(0.0)
@@ -589,7 +611,8 @@ priv fn open_box_id<Msg>(mut v: ui.View<Msg>, id: ui.Id, kind: ui.engine.Kind, g
     let ix = v.decl.id.len()
     let depth = v.open.len()
     let parent = if depth > 0 { v.open[depth - 1] } else { ui.NO_NODE }
-    let slot = resolve_style_slot(v.decl, b.style)
+    let raw = resolve_style_slot(v.decl, b.style)
+    let slot = directed_slot(mut v, raw, false, ui.Font.body())
     v.decl.id.push(id)
     v.decl.kind.push(kind)
     v.decl.w.push(b.w)
@@ -1719,10 +1742,12 @@ pub struct InputEvent {
 /// Buttons and drag handles keep their own visual hover and left-button actions.
 /// A `Down` returning `.Send` or `.Take` captures the pointer until `Up` or `Cancel` and moves
 /// keyboard focus to the node. Non-left presses never click or drag a control and go to the
-/// nearest node with `on_input`. Key order is `on_key`, then `on_input`, then `key`, then the
-/// toolkit's own keys; named keys (including `KeyIn.Space` for a plain space bar press) and
-/// shortcut chords arrive as `InputKind.Key`, while printable characters and IME commits arrive as
-/// `InputKind.Text`. If called more than once on the same node, the first handler wins.
+/// nearest node with `on_input`. Key order is `on_key`, then non-`Hotkey` `on_input` (unless it
+/// returns `.Pass`), then eligible focused editable single-line field keys (see `View.key`), then
+/// `key`, then remaining toolkit defaults; named keys (including `KeyIn.Space` for a plain space
+/// bar press) and shortcut chords arrive as `InputKind.Key`, while printable characters and IME
+/// commits arrive as `InputKind.Text`. If called more than once on the same node, the first handler
+/// wins.
 /// End matches on `e.kind` with `_ => .Pass` so future variants stay source-compatible.
 /// During scratch input probes, container `body` closures outside this target's ancestor path
 /// (or after the request is answered) are skipped, and the target container's own `body` is
@@ -1789,7 +1814,16 @@ pub struct FieldBinding {
     kind: ui.authority.FieldKind
     value_len: u32 = 0
     read_only: bool = false
+    pub input_owner: FieldBinding.InputOwner = .Scene
     editor: Option<EditorTarget> = .None
+}
+
+/// Whether a declared field is edited by `Scene` (`View.field` / `View.text_field`) or by a
+/// native platform editor (`View.platform_field`).
+@derive(Copy, Eq, Show)
+pub enum FieldBinding.InputOwner {
+    Scene
+    Platform
 }
 
 pub struct FieldRequest {
@@ -2347,12 +2381,21 @@ fn View.sync_simple_field_owners<Msg>(mut v: View<Msg>, a: ui.authority.ControlR
 
 priv fn declare_field_styled<Msg>(mut v: View<Msg>, key: str, label: str, w: Sizing, h: Sizing, font: Font, style_slot: u32, text: str,
     selection: ui.FieldSelection, rev: u64, kind: ui.authority.FieldKind, read_only: bool) {
+    declare_field_with_hint(
+        mut v, key, label, label, w, h, font, style_slot, text, selection, rev, kind, read_only,
+        .Scene,
+    )
+}
+
+priv fn declare_field_with_hint<Msg>(mut v: View<Msg>, key: str, label: str, hint: str, w: Sizing, h: Sizing, font: Font, style_slot: u32, text: str,
+    selection: ui.FieldSelection, rev: u64, kind: ui.authority.FieldKind, read_only: bool,
+    input_owner: ui.engine.FieldBinding.InputOwner) {
     v.decl.has_routes = true
     let id = scope_id(v).child(key)
-    // An empty editable field displays its label as placeholder text; read-only empties stay blank.
+    // An empty editable field displays its hint; read-only empties stay blank.
     // Branch directly around `put_id_styled` so a >23-byte heap `str` is borrowed instead of copied into a local.
     let node = if text.len == 0 && !read_only {
-        put_id_styled(mut v, id, .Button, w, h, 0.0, .None, label, font, style_slot)
+        put_id_styled(mut v, id, .Button, w, h, 0.0, .None, hint, font, style_slot)
     } else {
         put_id_styled(mut v, id, .Button, w, h, 0.0, .None, text, font, style_slot)
     }
@@ -2365,7 +2408,10 @@ priv fn declare_field_styled<Msg>(mut v: View<Msg>, key: str, label: str, w: Siz
         value_at: v.decl.text_at[node.to_u64()], value_len
     })
     let first_stop = v.field_stops.len().to_u32()
-    v.fields.push(ui.engine.FieldBinding { node, id, selection, text_rev: rev, kind, value_len, read_only, first_stop, stop_count: 0 })
+    v.fields.push(ui.engine.FieldBinding {
+        node, id, selection, text_rev: rev, kind, value_len, read_only, input_owner,
+        first_stop, stop_count: 0,
+    })
 }
 
 /// Flat `Copy` layout and styling descriptor passed to [[View.field]] and [[View.text_field]].
@@ -2395,9 +2441,15 @@ priv fn resolve_field_slot_font(d: ui.engine.Decl, spec: ui.FieldSpec) -> (u32, 
 /// The scene still paints its text while it is not focused.
 pub fn View.platform_field<Msg>(mut v: View<Msg>, key: str, label: str, value: str,
     selection: ui.FieldSelection, rev: u64, multiline: bool, spec: ui.FieldSpec) {
+    v.platform_field_with_hint(key, label, label, value, selection, rev, multiline, spec)
+}
+
+/// Keep the accessible field name separate from its empty-state example.
+pub fn View.platform_field_with_hint<Msg>(mut v: View<Msg>, key: str, label: str, hint: str, value: str,
+    selection: ui.FieldSelection, rev: u64, multiline: bool, spec: ui.FieldSpec) {
     let (slot, font) = resolve_field_slot_font(v.decl, spec)
-    declare_field_styled(mut v, key, label, spec.w, spec.h, font, slot, value, selection, rev,
-        if multiline { .MultiLine } else { .SingleLine }, false)
+    declare_field_with_hint(mut v, key, label, hint, spec.w, spec.h, font, slot, value, selection, rev,
+        if multiline { .MultiLine } else { .SingleLine }, false, .Platform)
 }
 
 priv fn text_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextField, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
@@ -2570,6 +2622,10 @@ pub fn View.style<Msg>(mut v: ui.View<Msg>, s: ui.Style) -> ui.StyleId {
         pad
         radius: ui.nonneg_f32(s.radius)
         border_w: ui.nonneg_f32(s.border_w)
+        scale: ui.nonneg_f32(s.scale)
+        rotation: if std.f32.is_finite(s.rotation) { s.rotation } else { 0.0 }
+        anchor_x: ui.clamp01(s.anchor_x)
+        anchor_y: ui.clamp01(s.anchor_y)
         opacity: ui.clamp01(s.opacity)
         hover_opacity: match s.hover_opacity { .Some(a) => .Some(ui.clamp01(a)), .None => .None }
         pressed_opacity: match s.pressed_opacity { .Some(a) => .Some(ui.clamp01(a)), .None => .None }
@@ -2885,10 +2941,16 @@ pub fn View.system_symbol_styled<Msg>(mut v: ui.View<Msg>, key: str, symbol: str
 
 
 
-/// Sends `msg` when `key` is pressed with exactly `mods` held. Bindings are matched before the
-/// window's own keys (Tab moves focus, Enter or Space presses, Left and Right move the caret).
-/// Window/scope shortcuts are gated by active modal barriers, prefer the topmost overlay over
-/// base bindings, and lose to a matching `View.on_key` binding on the currently focused node.
+/// Sends `msg` when `key` is pressed with exactly `mods` held. Key order is matching `View.on_key`
+/// on the focused node, then non-`Hotkey` `View.on_input` (unless it returns `.Pass`), then an
+/// admitted, unoccluded, focused scene-edited single-line field's typing and editing keys (not
+/// behind a full-viewport modal, and excluding `View.platform_field`), then `View.key`, then the
+/// remaining toolkit defaults (`Tab` focus traversal, `Enter` or `Space` button activation,
+/// `Escape` selection collapse, and caret keys on non-editable text). Claimed field keys are
+/// unmodified or shifted `Space` and non-function-key `Char`, `ui.edit_key` move, delete,
+/// select-all, paste, undo, and redo, copy and cut when text is selected, and `Up`/`Down` on
+/// macOS; empty-selection copy and cut fall through to `View.key`. Window/scope shortcuts are
+/// gated by active modal barriers and prefer the topmost overlay over base bindings.
 /// Scoped shortcuts whose enclosing scope node is fully covered by a non-enclosing active modal
 /// backdrop in front of it (when the scope node has positive presented bounds) are gated by that
 /// backdrop, while window-wide modal key isolation (including enclosing ancestor
@@ -2937,6 +2999,7 @@ pub struct Mark {
     node: u32
     is_switch: bool = false
     is_dialog: bool = false
+    is_heading: bool = false
     multiline_field: bool = false
     field_label: Option<(u32, u32)> = Option.None
     decorative: bool = false
@@ -2956,6 +3019,16 @@ pub fn View.decorative<Msg>(mut v: ui.View<Msg>) {
     let .Some(node) = last_scoped_node(v) else { return }
     ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
         node, decorative: true, flags: 0u8, value_at: 0u32, value_len: 0u32
+    })
+    v.memo_edit(node.to_u64())
+}
+
+/// Mark the preceding text as a screen reader heading without changing its style.
+pub fn View.describe_heading<Msg>(mut v: ui.View<Msg>) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    if !(v.decl.kind[node.to_u64()] is ui.engine.Kind.Text) { return }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node, is_heading: true, flags: 0u8, value_at: 0u32, value_len: 0u32
     })
     v.memo_edit(node.to_u64())
 }

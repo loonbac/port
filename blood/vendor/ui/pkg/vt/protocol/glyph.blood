@@ -494,22 +494,6 @@ priv fn gp_parse_hex_u21(bs: [u8]) -> Option<u32> {
     .Some(acc)
 }
 
-priv fn gp_parse_dec_u32(bs: [u8]) -> Option<u32> {
-    let n: u64 = bs.len()
-    if n == 0u64 { return .None }
-    let acc: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let b: u8 = bs[i]
-        if b < 48u8 || b > 57u8 { return .None }
-        let next: u64 = acc * 10u64 + (b - 48u8).to_u64()
-        if next > std.u32.MAX.to_u64() { return .None }
-        acc = next
-        i += 1u64
-    }
-    .Some(acc.to_u32())
-}
-
 priv fn gp_parse_fraction(bs: [u8]) -> Option<f64> {
     let n: u64 = bs.len()
     if n == 0u64 { return .None }
@@ -664,7 +648,7 @@ priv fn gp_normalize_pad(pad: GlyphPad) -> Option<GlyphPad> {
     .Some(pad)
 }
 
-priv fn gp_opt_parse<T>(opts: [u8], key: str, parse: fn([u8]) -> Option<T>, mut invalid: bool) -> Option<T> {
+priv fn gp_opt_parse<T>(opts: [u8], key: str, parse: [u8] -> Option<T>, mut invalid: bool) -> Option<T> {
     let .Some(sp) = gp_option_span(opts, key) else { return .None }
     let res: Option<T> = parse(opts[sp.start..sp.end])
     if res is .None { invalid = true }
@@ -687,9 +671,9 @@ priv fn gp_parse_register(after_prefix: [u8]) -> Option<GlyphRequest> {
     } else {
         GlyphReplyMode.All
     }
-    let upm: u32 = gp_opt_parse<u32>(opts, "upm", gp_parse_dec_u32, mut invalid_options) ?? GP_DEFAULT_UPM
-    let advance_width: u32 = gp_opt_parse<u32>(opts, "aw", gp_parse_dec_u32, mut invalid_options) ?? upm
-    let line_height: u32 = gp_opt_parse<u32>(opts, "lh", gp_parse_dec_u32, mut invalid_options) ?? upm
+    let upm = gp_opt_parse(opts, "upm", parse_ascii_u32, mut invalid_options) ?? GP_DEFAULT_UPM
+    let advance_width = gp_opt_parse(opts, "aw", parse_ascii_u32, mut invalid_options) ?? upm
+    let line_height = gp_opt_parse(opts, "lh", parse_ascii_u32, mut invalid_options) ?? upm
     let cell_width: u8 = gp_opt_parse<u8>(opts, "width", gp_parse_width, mut invalid_options) ?? 1u8
     let size: GlyphSizeMode = gp_opt_parse<GlyphSizeMode>(opts, "size", gp_parse_size, mut invalid_options) ?? GlyphSizeMode.Height
     let align: GpAlign = gp_opt_parse<GpAlign>(opts, "align", gp_parse_align, mut invalid_options) ?? GpAlign { x: GlyphAlignX.Center, y: GlyphAlignY.Center }

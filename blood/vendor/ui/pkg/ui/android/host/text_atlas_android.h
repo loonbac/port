@@ -1,4 +1,5 @@
-// C23 shelf-packed R8 text-run atlas, collision-free run cache, and `TextRun` quad emitter.
+// C23 shelf-packed text-run atlas (R8 mask and lazy RGBA8), collision-free run cache, and
+// `TextRun` quad emitter.
 //
 // Shapes single-line `TextRun` entries into normalized textured quads backed by an R8 mask
 // and a lazy RGBA8 atlas (1 px outer zero-alpha border and 1 px gutter between packed
@@ -25,7 +26,7 @@
 extern "C" {
 #endif
 
-#define BLOOD_ANDROID_ATLAS_DEFAULT_DIM 2048u
+#define BLOOD_ANDROID_ATLAS_DEFAULT_DIM 4096u
 #define BLOOD_ANDROID_ATLAS_MIN_DIM     256u
 #define BLOOD_ANDROID_ATLAS_MAX_DIM     4096u
 #define BLOOD_ANDROID_ATLAS_MAX_RUNS    262144u
@@ -36,8 +37,8 @@ typedef struct BloodAndroidTextAtlas BloodAndroidTextAtlas;
 typedef struct BloodAndroidTextSource {
     void *ctx;
     // Rasterize `text[0..text_len)` at `size_pt` (logical dp) and `scale` (px/dp) into
-    // `*out` (zeroed on entry). Returning `true` transfers `out->argb` ownership until
-    // `free_bitmap(out)` is called.
+    // `*out` (zeroed on entry). Returning `true` transfers ownership of whichever pixel
+    // buffer is set (`out->alpha` or `out->argb`) until `free_bitmap(out)` is called.
     bool (*rasterize)(
         void *ctx,
         const uint8_t *text,
@@ -52,6 +53,7 @@ typedef struct BloodAndroidTextSource {
     bool (*font_metrics)(void *ctx, float size_pt, uint32_t face, float out[4]);
     // Release a bitmap returned by a successful `rasterize` call.
     void (*free_bitmap)(BloodAndroidTextBitmap *bmp);
+    bool encoded;
 } BloodAndroidTextSource;
 
 typedef struct BloodAndroidTextQuad {
@@ -71,7 +73,7 @@ typedef struct BloodAndroidTextQuad {
 // `BLOOD_ANDROID_ATLAS_DEFAULT_DIM`; otherwise `dim` must be a power of two in
 // `[BLOOD_ANDROID_ATLAS_MIN_DIM, BLOOD_ANDROID_ATLAS_MAX_DIM]`. `scale` must be finite
 // and `> 0`. `src`, `src->rasterize`, and `src->free_bitmap` are required; `*src` is
-// copied. The initial pixel buffer is zeroed, marked dirty over `[0, dim)`, and assigned
+// copied. The initial pixel buffer is zeroed, marked dirty over `[0, 1)`, and assigned
 // generation 1. Returns `NULL` on invalid arguments or allocation failure.
 BLOOD_ANDROID_EXPORT BloodAndroidTextAtlas *blood_android_text_atlas_create(
     uint32_t dim,
@@ -82,8 +84,9 @@ BLOOD_ANDROID_EXPORT BloodAndroidTextAtlas *blood_android_text_atlas_create(
 BLOOD_ANDROID_EXPORT void blood_android_text_atlas_destroy(BloodAndroidTextAtlas *a);
 
 // Zero the pixel buffer, reset shelf packing, evict all cached runs and font metrics,
-// mark `[0, dim)` dirty, and increment the atlas generation. Safe to call with `NULL`.
+// mark `[0, 1)` dirty, and increment the atlas generation. Safe to call with `NULL`.
 BLOOD_ANDROID_EXPORT void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a);
+void blood_android_text_atlas_set_encoded(BloodAndroidTextAtlas *a, bool encoded);
 
 // Update the display scale (px/dp). If `scale` differs from the current scale (and is
 // finite and `> 0`), calls `blood_android_text_atlas_clear` and returns `true`. Returns

@@ -199,10 +199,9 @@ pub struct ShrinkReport {
     pub stopped: bool,
 }
 
-/// Rendered counterexample input carried by property and differential tape witnesses.
+/// Rendered counterexample input carried by differential tape witnesses.
 @derive(Eq)
 pub enum RenderedInput {
-    Value(str),
     Diff { input: str, fast: str, oracle: str },
 }
 
@@ -302,7 +301,6 @@ pub enum RefusalKind {
     Overflow,
     Drifted,
     DrawLimit,
-    Rejected,
 }
 
 /// Outcome of strictly replaying a saved witness token.
@@ -526,13 +524,6 @@ priv fn trial_from_tape(move t: std.Tape, planned: u64, len_slot: u64) -> Trial 
 /// (including `0` for initial-state-only trials and `std.u64.MAX` for the full `u64` range).
 priv fn trial_fresh(seed: u64, max_steps: u64) -> Trial {
     let t: std.Tape = std.tape.fresh(seed)
-    let planned: u64 = t.uint_span(0u64, max_steps)
-    Trial { tape: Option.Some(t), frames: [], planned }
-}
-
-/// Replays a recorded trial deterministically, drawing past its record from seed 0 if needed.
-priv fn trial_replaying(draws: Vec<u64>, max_steps: u64) -> Trial {
-    let t: std.Tape = std.Tape.replaying(draws)
     let planned: u64 = t.uint_span(0u64, max_steps)
     Trial { tape: Option.Some(t), frames: [], planned }
 }

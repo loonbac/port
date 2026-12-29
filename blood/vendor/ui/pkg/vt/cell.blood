@@ -29,6 +29,9 @@ pub const CELL_SEMANTIC_MASK: u64 = 3u64
 pub const CELL_STYLE_SHIFT: u64 = 32u64
 pub const CELL_STYLE_MASK: u64 = 0xFFFFu64
 
+/// Bits a printed cell takes from the pen besides its style: OSC 133 semantic kind and DECSCA protection.
+priv const CELL_PEN_MASK: u64 = CELL_PROTECTED_BIT | (CELL_SEMANTIC_MASK << CELL_SEMANTIC_SHIFT)
+
 pub const TAG_CODEPOINT: u64 = 0u64
 pub const TAG_GRAPHEME: u64 = 1u64
 pub const TAG_BG_PALETTE: u64 = 2u64
@@ -162,6 +165,12 @@ pub fn Cell.with_semantic(c: Cell, kind: SemanticKind) -> Cell {
     Cell { raw: cleared | (kind.to_bits() << CELL_SEMANTIC_SHIFT) }
 }
 
+/// Replace the `CELL_PEN_MASK` bits of `c` with those of `pen`.
+@inline(always)
+priv fn cell_with_pen(c: Cell, pen: u64) -> Cell {
+    Cell { raw: (c.raw & ~CELL_PEN_MASK) | (pen & CELL_PEN_MASK) }
+}
+
 @inline(always)
 pub fn Cell.raw(c: Cell) -> u64 {
     c.raw
@@ -282,10 +291,10 @@ pub fn ascii_cell_base(style_id: u16, has_link: bool) -> u64 {
     (style_id.to_u64() << CELL_STYLE_SHIFT) | link_bit
 }
 
-/// Precomputed high bits including the active OSC 133 `SemanticKind`.
+/// Precomputed high bits including the `CELL_PEN_MASK` bits from `screen_pen_bits`.
 @inline(always)
-pub fn ascii_cell_base_semantic(style_id: u16, has_link: bool, kind: SemanticKind) -> u64 {
-    ascii_cell_base(style_id, has_link) | (kind.to_bits() << CELL_SEMANTIC_SHIFT)
+priv fn ascii_cell_base_pen(style_id: u16, has_link: bool, pen: u64) -> u64 {
+    ascii_cell_base(style_id, has_link) | (pen & CELL_PEN_MASK)
 }
 
 /// Monotonic logical row identifier (disjoint between primary/alternate screens and resets).

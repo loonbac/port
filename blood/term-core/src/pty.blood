@@ -180,7 +180,9 @@ pub fn Pty.spawn(
     let cwd_str = if config.cwd is .Some(c) { c.clone() } else { "" }
     let opts = pty.SpawnOptions {
         cwd: cwd_str,
-        env: .Overlay(env_pairs),
+        // Requires the v0.0.23 vendored pty (named-field Overlay variant),
+        // vendored in the previous commit of this branch.
+        env: .Overlay { set: env_pairs, unset: [] },
         size: win,
         raw_win_args: .None,
     }

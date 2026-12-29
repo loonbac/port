@@ -10,12 +10,18 @@ static void view_check_trap(void) {
     __android_log_assert(NULL, BLOOD_ANDROID_LOG_TAG, "%s", message ? message : "Blood trap");
 }
 
-static jlong view_open(JNIEnv *env, jclass cls, jobject context, jbyteArray state) {
+static _Thread_local jobject g_view_open_context = NULL;
+jobject blood_android_open_context(void) { return g_view_open_context; }
+
+static jlong view_open(JNIEnv *env, jclass cls, jobject context, jbyteArray state,
+                       jboolean encoded, jboolean translucent) {
     (void)cls;
     BloodAndroidHost *s = calloc(1, sizeof(*s));
     if (!s) return 0;
     s->ui_thread = pthread_self();
     s->renderer_ops = *blood_android_vulkan_renderer_ops();
+    s->encoded = encoded;
+    s->translucent = translucent;
     s->frame_token = blood_android_slot_alloc(s);
     if (!s->frame_token) {
         free(s);
@@ -24,7 +30,9 @@ static jlong view_open(JNIEnv *env, jclass cls, jobject context, jbyteArray stat
     jsize len = state ? (*env)->GetArrayLength(env, state) : 0;
     jbyte *bytes = len ? (*env)->GetByteArrayElements(env, state, NULL) : NULL;
     if (bytes || !len) {
+        g_view_open_context = context;
         s->handle = blood_android_open((const uint8_t *)bytes, len);
+        g_view_open_context = NULL;
         view_check_trap();
     }
     if (bytes) (*env)->ReleaseByteArrayElements(env, state, bytes, JNI_ABORT);
@@ -78,7 +86,7 @@ static jboolean view_window(JNIEnv *env, jclass cls, jlong token, jobject surfac
     } else {
         view_release_window(s);
         s->window = window;
-        s->renderer = s->renderer_ops.create(window, width, height, density);
+        s->renderer = blood_android_vulkan_create_view(window, width, height, density, s->encoded, s->translucent);
         if (!s->renderer) {
             view_release_window(s);
             return JNI_FALSE;
@@ -182,7 +190,7 @@ int32_t blood_android_register_view(uint64_t java_vm) {
     jclass cls = (*env)->FindClass(env, "org/bloodlang/ui/BloodView");
     if (!cls) return JNI_ERR;
     const JNINativeMethod methods[] = {
-        {"open", "(Landroid/content/Context;[B)J", view_open},
+        {"open", "(Landroid/content/Context;[BZZ)J", view_open},
         {"typeface", "(JI)Landroid/graphics/Typeface;", view_typeface},
         {"close", "(J)V", view_close},
         {"window", "(JLandroid/view/Surface;IIF)Z", view_window},

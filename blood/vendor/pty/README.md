@@ -25,7 +25,7 @@ behind a structurally linear `Pty` handle.
   (`RawNoEcho`).
 - `EchoState` — `Enabled`, `Disabled`, or `Unknown`. Line-discipline echo state returned by
   `Pty.echo_state` (derived from `LineMode`).
-- `EnvPolicy` — `Inherit`, `Overlay(Vec<(str, str)>)` (later duplicate keys win), or
+- `EnvPolicy` - `Inherit`, `Overlay { set = [], unset = [] }` (`unset` drops inherited keys; `set` applies after, so `set` wins on overlap and later duplicate keys win), or
   `Clear(Vec<(str, str)>)` (empty baseline).
 - `SpawnOptions { cwd = "", env = .Inherit, size = WinSize.new(24, 80), raw_win_args = .None }` —
   `SpawnOptions.new(size)`.

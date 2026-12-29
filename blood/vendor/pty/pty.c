@@ -73,9 +73,24 @@ static int env_has_key(char *const *list, size_t from, size_t count, const char 
     return 0;
 }
 
-static int build_env(char *const *base, char *const *over, size_t over_n, char ***out_env) {
+static int env_key_in_names(char *const *names, size_t count, const char *key, size_t klen) {
+    for (size_t i = 0; i < count; ++i) {
+        if (strlen(names[i]) == klen && memcmp(names[i], key, klen) == 0) return 1;
+    }
+    return 0;
+}
+
+static int build_env(
+    char *const *base,
+    char *const *over, size_t over_n,
+    char *const *unset, size_t unset_n,
+    char ***out_env
+) {
     for (size_t i = 0; i < over_n; ++i) {
         if (env_key_len(over[i]) == 0) return EINVAL;
+    }
+    for (size_t i = 0; i < unset_n; ++i) {
+        if (unset[i][0] == '\0' || strchr(unset[i], '=') != NULL) return EINVAL;
     }
     size_t base_n = 0;
     if (base != NULL) {
@@ -87,7 +102,8 @@ static int build_env(char *const *base, char *const *over, size_t over_n, char *
     size_t w = 0;
     for (size_t i = 0; i < base_n; ++i) {
         size_t klen = env_key_len(base[i]);
-        if (klen == 0 || !env_has_key(over, 0, over_n, base[i], klen)) {
+        if (klen == 0 || (!env_has_key(over, 0, over_n, base[i], klen)
+                          && !env_key_in_names(unset, unset_n, base[i], klen))) {
             merged[w++] = base[i];
         }
     }
@@ -668,6 +684,7 @@ int32_t blood_pty_spawn(
     const uint8_t *argv_ptr, uint64_t argv_len,
     const uint8_t *cwd_ptr, uint64_t cwd_len,
     const uint8_t *env_ptr, uint64_t env_len,
+    const uint8_t *unset_ptr, uint64_t unset_len,
     int32_t clear_env,
     uint32_t size_cells, uint32_t size_pixels,
     int32_t *out_fd, int32_t *out_pid
@@ -689,9 +706,11 @@ int32_t blood_pty_spawn(
 
     char **argv = NULL;
     char **over = NULL;
+    char **unset = NULL;
     char **merged_env = NULL;
     size_t argc = 0;
     size_t over_n = 0;
+    size_t unset_n = 0;
     int master_fd = -1;
     int err_pipe[2] = { -1, -1 };
     int err = 0;
@@ -703,13 +722,15 @@ int32_t blood_pty_spawn(
     }
     err = parse_nul_list(env_ptr, env_len, &over, &over_n);
     if (err != 0) goto fail;
+    err = parse_nul_list(unset_ptr, unset_len, &unset, &unset_n);
+    if (err != 0) goto fail;
 
     char *const *envp = empty_env;
     if (clear_env != 0) {
         /* Never read `environ` / `_NSGetEnviron()` on the Clear path so worker spawns cannot
          * race a concurrent foreign `setenv`. */
         if (over_n > 0) {
-            err = build_env(NULL, over, over_n, &merged_env);
+            err = build_env(NULL, over, over_n, NULL, 0, &merged_env);
             if (err != 0) goto fail;
             envp = merged_env;
         }
@@ -719,8 +740,8 @@ int32_t blood_pty_spawn(
 #else
         char **cur_env = environ;
 #endif
-        if (over_n > 0) {
-            err = build_env(cur_env, over, over_n, &merged_env);
+        if (over_n > 0 || unset_n > 0) {
+            err = build_env(cur_env, over, over_n, unset, unset_n, &merged_env);
             if (err != 0) goto fail;
             envp = merged_env;
         } else if (cur_env != NULL) {
@@ -814,6 +835,7 @@ int32_t blood_pty_spawn(
     close(err_pipe[0]);
     free(merged_env);
     free(over);
+    free(unset);
     free(argv);
 
     if (got > 0) {
@@ -832,6 +854,7 @@ fail:
     if (master_fd >= 0) close(master_fd);
     free(merged_env);
     free(over);
+    free(unset);
     free(argv);
     return err > 0 ? (int32_t)err : EIO;
 }

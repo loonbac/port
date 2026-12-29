@@ -30,25 +30,9 @@ pub fn HtmlFormatOptions.default(max_scrollback: u64) -> HtmlFormatOptions {
     }
 }
 
-@inline(always)
-priv fn fh_ascii_lower(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
 priv fn fh_starts_with_ascii_ci(data: [u8], prefix: str) -> bool {
-    let pb: [u8] = prefix[0u64..prefix.len()]
-    let pn: u64 = pb.len()
-    if data.len() < pn {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < pn {
-        if fh_ascii_lower(data[i]) != pb[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
+    let len = prefix.len()
+    data.len() >= len && std.bytes.eq_ignore_ascii_case(data, 0, len, prefix)
 }
 
 /// Return `true` when `uri` uses an allowlisted scheme for an HTML `href` attribute.

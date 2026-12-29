@@ -14,9 +14,9 @@ pub struct Spring { duration: f32, bounce: f32 }
 @derive(Eq, Show, Copy)
 pub struct Token { enter: Spring, exit: Spring }
 
-pub const TAU: f32 = 6.2831855;
+pub const TAU: f32 = 6.2831855
 
-priv const MAX_DURATION: f32 = 1.0e6;
+priv const MAX_DURATION: f32 = 1.0e6
 
 pub fn omega(s: Spring) -> f32 {
     let d: f32 = if !std.f32.is_finite(s.duration) || !(s.duration > 0.01) {

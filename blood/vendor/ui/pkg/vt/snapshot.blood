@@ -772,7 +772,7 @@ priv fn sn_append_cell_text(
 
 @cold
 priv fn sn_push_ascii(cells: [u64], start: u64, n: u64, mut out: std.bytes.Bytes) {
-    let _: u64 = out.write_spare(n, |mut w: std.bytes.SpareWriter| -> () {
+    let _ = out.write_spare(n, { mut w =>
         let i: u64 = 0u64
         while i < n {
             let cp: u64 = cells[start + i] & 0x7Fu64

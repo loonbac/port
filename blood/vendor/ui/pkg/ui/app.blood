@@ -48,19 +48,16 @@ pub struct Cmds<Msg> {
 }
 
 /// Create an empty command sink without allocating.
-@budget(max_heap_allocs: 0)
 pub fn Cmds.new<Msg>() -> ui.Cmds<Msg> {
     ui.Cmds<Msg> {}
 }
 
 /// Number of effects pushed in the current `App.on` frame.
-@budget(max_heap_allocs: 0)
 pub fn Cmds.len<Msg>(c: ui.Cmds<Msg>) -> u64 {
     c.items.len()
 }
 
 /// Whether the current `App.on` frame has pushed no effects.
-@budget(max_heap_allocs: 0)
 pub fn Cmds.is_empty<Msg>(c: ui.Cmds<Msg>) -> bool {
     c.items.is_empty()
 }
@@ -71,7 +68,6 @@ pub fn Cmds.push<Msg>(mut c: ui.Cmds<Msg>, move effect: ui.Effect<Msg>) {
 }
 
 /// Remove and return the most recently pushed effect, or `.None` when empty.
-@budget(max_heap_allocs: 0)
 pub fn Cmds.pop<Msg>(mut c: ui.Cmds<Msg>) -> Option<ui.Effect<Msg>> {
     try { .Some(c.items.pop()?) } catch { NotFound {} => .None }
 }

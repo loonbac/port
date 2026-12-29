@@ -884,6 +884,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
     for i in 0..decl.len() {
         let k = decl.kind[i]
         let is_switch = false
+        let is_heading = false
         let is_dialog = false
         let is_draggable = false
         let is_input_handler = false
@@ -899,6 +900,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                     if end > deco_until { deco_until = end }
                 }
                 is_switch = is_switch || mk.is_switch
+                is_heading = is_heading || mk.is_heading
                 is_dialog = is_dialog || mk.is_dialog
                 is_draggable = is_draggable || mk.draggable
                 is_input_handler = is_input_handler || mk.input_handler
@@ -966,7 +968,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         }
         if i < disabled_until { flags |= ui.DISABLED }
         else if (flags & ui.DISABLED) != 0 { disabled_until = decl.end[i].to_u64() }
-        let seat: Seat = if a.seat.len() == 0 { .Plain } else { a.seat[i] }
+        let seat: Seat = if is_heading { .Header } else if a.seat.len() == 0 { .Plain } else { a.seat[i] }
         let clickable = !(k is ui.engine.Kind.Scroll) && decl.has_routes && (decl.msg[i] is .Some(_) || is_draggable)
         let action_click = !(k is ui.engine.Kind.Scroll) && decl.has_routes && (decl.msg[i] is .Some(_))
         let is_interactive = clickable
@@ -1201,6 +1203,7 @@ fn mark_signature(decl: Decl) -> u64 {
             | (if mark.field_label is .Some(_) { 16u64 } else { 0u64 })
             | (if mark.draggable { 32u64 } else { 0u64 })
             | (if mark.input_handler { 64u64 } else { 0u64 })
+            | (if mark.is_heading { 128u64 } else { 0u64 })
         h = (h ^ mark.node.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
         h = (h ^ ((mark.flags.to_u64() << 8u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
         if mark.field_label is .Some((lat, llen)) {

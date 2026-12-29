@@ -56,13 +56,6 @@ pub fn is_multiline_field(decl: ui.engine.Decl, i: u64) -> bool {
     is_ml
 }
 
-/// True for any single-line or multiline editable field (matching `gpu_encode`'s `RUN_TRIM_CAP` gate).
-@budget(max_heap_allocs: 0)
-priv fn is_any_field(decl: ui.engine.Decl, i: u64) -> bool {
-    let (_, any) = field_flags(decl, i)
-    any
-}
-
 /// First baseline below the top of node `j` at height `h`, matching painted text runs.
 @budget(max_heap_allocs: 0)
 pub fn resolved_base(decl: ui.engine.Decl, laid: ui.engine.Laid, j: u64, h: f32) -> f32 {
@@ -83,7 +76,10 @@ priv fn resolved_base_at(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui
             else { ui.Rect.new(0.0, ui.nonneg_f32(pad.top), 0.0, ui.nonneg_f32(h - pad_y(pad))) }
         if cap > 0.0 { return tr.y + (tr.h + cap) * 0.5 }
         let size_pt = decl.font[j].effective_pt()
-        let single = (size_pt > 0.0 && tr.h <= size_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO) || (text_trim == ui.TextTrim.Cap && !(is_btn && is_any_field(decl, j)))
+        let (is_ml, is_field) = if is_btn { field_flags(decl, j) } else { (false, false) }
+        let single = (is_field && !is_ml)
+            || (size_pt > 0.0 && tr.h <= size_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO)
+            || (text_trim == .Cap && !is_field)
         return if single { laid.base[j] + (tr.h - lh) * 0.5 } else { laid.base[j] }
     }
     let end = decl.end[j].to_u64()
@@ -751,6 +747,16 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             }
         }
         ui.engine.Kind.Spacer | ui.engine.Kind.Icon | ui.engine.Kind.Surface { slot: _ } => ()
+    }
+    // Reflect direct children before descending. Each child's own direction controls
+    // its contents, including an LTR island in an RTL row.
+    if decl.styles[decl.style[i].to_u64()].direction == .RightToLeft {
+        loop (j: u64 = i + 1) {
+            if j >= end { break }
+            let child = laid.target[j]
+            laid.target[j].x = r.x + (r.w - child.w) - (child.x - r.x)
+            continue(decl.end[j].to_u64())
+        }
     }
 }
 

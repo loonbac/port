@@ -56,7 +56,7 @@ priv struct RfCursorPos {
     pending_wrap: bool,
 }
 
-priv const RF_MEASURE_KEEP_FROM: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const RF_MEASURE_KEEP_FROM: u64 = std.u64.MAX
 /// Style and tag bits; zero guarantees a default-styled `TAG_CODEPOINT` (or empty) cell.
 priv const RF_PLAIN_STYLED_MASK: u64 = (CELL_STYLE_MASK << CELL_STYLE_SHIFT)
     | (CELL_TAG_MASK << CELL_TAG_SHIFT)
@@ -906,7 +906,11 @@ priv fn rf_reflow_line(
                             if w.cur_col == dst_cols - 1u64 {
                                 if w.cur_live {
                                     let dp_s: u64 = w.cur_loc.page_id.to_u64()
-                                    let spacer: u64 = Cell.codepoint_styled(0u32, .WideHead, 0u16, false).raw()
+                                    let base: Cell = Cell.codepoint_styled(
+                                        0u32, .WideHead, 0u16, false,
+                                    )
+                                    let prot: u64 = raw & CELL_PROTECTED_BIT
+                                    let spacer: u64 = cell_with_pen(base, prot).raw()
                                     std.buf.set<u64>(mut dst.pages[dp_s].cells, w.cur_loc.cell_off + w.cur_col, spacer)
                                 }
                                 w.cur_flags = w.cur_flags | ROW_HAS_WIDE
@@ -949,8 +953,10 @@ priv fn rf_reflow_line(
                                 } else {
                                     false
                                 }
-                                let synth_tail: Cell = Cell.codepoint_styled(0u32, .WideTail, dsid, tail_link)
-                                    .with_semantic(dcell.semantic())
+                                let tail_base: Cell = Cell.codepoint_styled(
+                                    0u32, .WideTail, dsid, tail_link,
+                                )
+                                let synth_tail: Cell = cell_with_pen(tail_base, dst_raw)
                                 std.buf.set<u64>(mut dst.pages[dp].cells, w.cur_loc.cell_off + emit_col + 1u64, synth_tail.raw())
                             }
                         }

@@ -159,6 +159,8 @@ pub fn reserve_shown(mut s: ui.engine.Shown, cap: u64) {
     grow_vec(mut s.kind, rows)
     grow_vec(mut s.laid, rows)
     grow_vec(mut s.presented, rows)
+    grow_vec(mut s.scales, rows)
+    grow_vec(mut s.scales_y, rows)
     grow_vec(mut s.clip, rows)
     grow_vec(mut s.clip_radii, rows)
     grow_vec(mut s.alpha, rows)
@@ -467,8 +469,7 @@ pub fn ensure_track_capacity(
                     let st = d.styles[d.style[i].to_u64()]
                     if !(st.transition is .Snap) {
                         if st.animate || st.transition is .Curve(_) {
-                            // X, Y, Alpha, Radius, Border, Red, Green, Blue, FillAlpha.
-                            add = ui.sat_add_u64(add, 9u64)
+                            add = ui.sat_add_u64(add, OPTED_NODE_LANES.len())
                         } else {
                             if st.fade_enter { add = ui.sat_add_u64(add, 1u64) }
                             if st.enter_dy != 0.0 { add = ui.sat_add_u64(add, 1u64) }
@@ -483,11 +484,10 @@ pub fn ensure_track_capacity(
                     let .Some(i) = t.now.find(d.id, id) else { continue }
                     let next = d.style_of(i)
                     if next.animate || next.transition is .Curve(_) || next.transition is .Snap { continue }
-                    let old = prev.style[j]
-                    if !t.has_track(id, ui.Prop.Alpha) { add = ui.sat_add_u64(add, 1u64) }
-                    if old.radius != next.radius && !t.has_track(id, ui.Prop.Radius) { add = ui.sat_add_u64(add, 1u64) }
-                    if old.border_w != next.border_w && !t.has_track(id, ui.Prop.Border) { add = ui.sat_add_u64(add, 1u64) }
-                    if old.bg != next.bg { add = ui.sat_add_u64(add, 4u64) }
+                    let ghost_add = returning_style_track_need(
+                        t, id, prev.style[j], prev.scale_at(j), next,
+                    )
+                    add = ui.sat_add_u64(add, ghost_add)
                 }
             }
         }

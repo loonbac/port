@@ -2,7 +2,7 @@
 ///
 /// Each trial seeds a fresh `std.Tape` (SplitMix64 via `std.tape.fresh`) and runs the caller's
 /// single closure `|mut std.Tape| -> bool`. The first false answer replays on `StrictReplay` and
-/// shrinks through `verify.ShrinkCursor` in ShortLex order (marked element spans, ddmin chunks,
+/// shrinks through `std.tape.ShrinkCursor` in ShortLex order (marked element spans, ddmin chunks,
 /// zero, halve, swap, scan) until reaching the smallest tape that still fails or exhausting
 /// `shrink_replays`.
 ///
@@ -100,6 +100,14 @@ priv fn resolve_trial_seed(seed: u64, suite: str) -> u64 {
     if h == 0u64 { 1u64 } else { h }
 }
 
+/// Derives a per-attempt `std.Tape` seed from a campaign `seed` and 0-based `attempt`. Mixing
+/// `seed` first removes systematic overlap across consecutive and `SPLITMIX_GAMMA`-spaced campaign
+/// seeds (each fixed-seed stream is a permutation of `u64`, so cross-seed collisions remain
+/// possible in general, only negligible over small ranges).
+priv fn derive_trial_seed(seed: u64, attempt: u64) -> u64 {
+    std.rand.splitmix_word(std.rand.splitmix_mix(seed), attempt)
+}
+
 /// Formats `; seed <seed>` plus `; replay <tok>` when `token` is non-empty.
 priv fn format_seed_tail(seed: u64, token: Option<str>) -> str {
     match token {
@@ -177,7 +185,7 @@ priv fn pbt_trace_tape_for_runner(r: PbtRunner) -> Option<(std.Tape, u64)> {
         .Some(PbtOutcome.Failed { failure }) => .Some(pbt_make_trace_tape(failure.draws)),
         .Some(PbtOutcome.Held { .. }) | .Some(PbtOutcome.Undecided { .. }) => .None,
         .None => if r.trials.failed_at is .Some {
-            .Some(pbt_make_trace_tape(ShrinkCursor.best(r.trials.cursor).draws))
+            .Some(pbt_make_trace_tape(std.tape.ShrinkCursor.best(r.trials.cursor).draws))
         } else {
             .None
         },
@@ -309,10 +317,8 @@ priv struct PbtTrials {
     priv rejected: u64,
     priv failed_at: Option<u64>,
     priv found: u64,
-    priv cursor: ShrinkCursor,
+    priv cursor: std.tape.ShrinkCursor,
     priv cand: Vec<u64>,
-    priv fixes: u64,
-    priv extended: bool,
     priv retry: bool,
 }
 
@@ -327,10 +333,8 @@ priv fn pbt_trials_new(seed: u64, trials: u64, shrink_replays: u64) -> PbtTrials
         rejected: 0u64,
         failed_at: .None,
         found: 0u64,
-        cursor: ShrinkCursor.new(std.Tape.replaying_strict([]), 0u64),
+        cursor: std.tape.ShrinkCursor.new(std.Tape.replaying_strict([]), 0),
         cand: [],
-        fixes: 0u64,
-        extended: false,
         retry: false,
     }
 }
@@ -342,22 +346,20 @@ priv fn pbt_trials_next(mut c: PbtTrials) -> Option<std.Tape> {
                 c.phase = PbtPhase.Done
                 return .None
             }
-            let t: std.Tape = std.tape.fresh(c.seed.wrapping_add(c.started))
+            let t: std.Tape = std.tape.fresh(derive_trial_seed(c.seed, c.started))
             c.started = c.started + 1u64;
             .Some(t)
         },
         PbtPhase.Shrink => {
             if !c.retry {
-                let .Some(cand) = ShrinkCursor.next_candidate(mut c.cursor) else {
+                let .Some(cand) = std.tape.ShrinkCursor.next_candidate(mut c.cursor) else {
                     c.phase = PbtPhase.Done
                     return .None
                 }
                 c.cand = cand.draws
-                c.fixes = 0u64
-                c.extended = false
             }
             c.retry = false
-            let best_len: u64 = ShrinkCursor.best(c.cursor).draws.len()
+            let best_len = std.tape.ShrinkCursor.best(c.cursor).draws.len()
             let t: std.Tape = strict_replay_bounded(c.cand, best_len);
             .Some(t)
         },
@@ -378,26 +380,27 @@ priv fn pbt_trials_record(mut c: PbtTrials, t: std.Tape, held: bool) {
                     c.found = found.len()
                     let initial: std.Tape = std.Tape.replaying_strict(found)
                     initial.spans = t.spans.clone()
-                    c.cursor = ShrinkCursor.new(initial, c.shrink_replays)
+                    c.cursor = std.tape.ShrinkCursor.new(initial, c.shrink_replays)
                     c.phase = PbtPhase.Shrink
                 }
             }
         },
         PbtPhase.Shrink => {
-            let best_len: u64 = ShrinkCursor.best(c.cursor).draws.len()
+            let best_len = std.tape.ShrinkCursor.best(c.cursor).draws.len()
             if t.rejected || t.draw_limit_triggered || held || t.at > best_len {
-                ShrinkCursor.record_reject(mut c.cursor)
+                std.tape.ShrinkCursor.record_reject(mut c.cursor)
             } else if t.bad is .Some(drift) {
-                if repair_drift(mut c.cursor, drift, mut c.cand, t.draws, mut c.fixes, mut c.extended) {
+                if std.tape.ShrinkCursor.repair_drift(mut c.cursor, drift, mut c.cand, t.draws.view_of()) {
                     c.retry = true
                 } else {
-                    ShrinkCursor.record_reject(mut c.cursor)
+                    std.tape.ShrinkCursor.record_reject(mut c.cursor)
                 }
             } else {
                 let acc: std.Tape = std.Tape.replaying_strict(t.used_draws())
+                acc.at = acc.draws.len()
                 // `record_tape` takes ownership of `acc` while `t` is borrowed from the caller.
                 acc.spans = t.spans.clone()
-                let _kept: bool = ShrinkCursor.record_tape(mut c.cursor, acc)
+                let _kept = std.tape.ShrinkCursor.record_tape(mut c.cursor, acc)
             }
         },
         PbtPhase.Done => (),
@@ -408,11 +411,11 @@ priv fn pbt_trials_finish(c: PbtTrials) -> PbtSearch {
     let .Some(trial) = c.failed_at else {
         return PbtSearch.Held { trials: c.ran, rejected: c.rejected }
     }
-    let stats: ShrinkStats = ShrinkCursor.stats(c.cursor)
+    let stats = std.tape.ShrinkCursor.stats(c.cursor)
     PbtSearch.Found {
         failure: PbtFailure {
             trial,
-            trial_seed: c.seed.wrapping_add(trial),
+            trial_seed: derive_trial_seed(c.seed, trial),
             rejected: c.rejected,
             found: c.found,
             draws: cursor_best_draws(c.cursor),
@@ -532,7 +535,7 @@ priv fn pbt_runner_skip_judge(r: PbtRunner, t: std.Tape) -> bool {
     match r.stage {
         PbtRunnerStage.SingleReplay | PbtRunnerStage.Regress => strict_replay_drift(t, r.active_limit) is .Some,
         PbtRunnerStage.Fresh => match r.trials.phase {
-            PbtPhase.Shrink => t.draw_limit_triggered || t.at > ShrinkCursor.best(r.trials.cursor).draws.len(),
+            PbtPhase.Shrink => t.draw_limit_triggered || t.at > std.tape.ShrinkCursor.best(r.trials.cursor).draws.len(),
             PbtPhase.Trials | PbtPhase.Done => false,
         },
         PbtRunnerStage.Done => true,

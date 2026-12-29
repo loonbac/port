@@ -22,15 +22,12 @@ priv const CYCLE_MAX_F32: f32 = 0.99999994
 @derive(Eq, Show, Copy)
 pub struct Pt { x: f32, y: f32 }
 
-@budget(max_heap_allocs: 0)
 pub fn Pt.new(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
 
-@budget(max_heap_allocs: 0)
 pub fn Pt.mid(a: ui.canvas.Pt, b: ui.canvas.Pt) -> ui.canvas.Pt {
     ui.canvas.Pt { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Pt.dist(a: ui.canvas.Pt, b: ui.canvas.Pt) -> f32 {
     let dx = a.x - b.x
     let dy = a.y - b.y
@@ -38,13 +35,11 @@ pub fn Pt.dist(a: ui.canvas.Pt, b: ui.canvas.Pt) -> f32 {
 }
 
 /// Shifts `p` by `(dx, dy)`.
-@budget(max_heap_allocs: 0)
 pub fn Pt.translate(p: ui.canvas.Pt, dx: f32, dy: f32) -> ui.canvas.Pt {
     ui.canvas.Pt { x: p.x + dx, y: p.y + dy }
 }
 
 /// Rotates `p` around `center` by `rad` radians (matching `Ctx.arc`'s `(cos, sin)` orientation).
-@budget(max_heap_allocs: 0)
 pub fn Pt.rotate(p: ui.canvas.Pt, center: ui.canvas.Pt, rad: f32) -> ui.canvas.Pt {
     let dx: f32 = p.x - center.x
     let dy: f32 = p.y - center.y
@@ -54,7 +49,6 @@ pub fn Pt.rotate(p: ui.canvas.Pt, center: ui.canvas.Pt, rad: f32) -> ui.canvas.P
 }
 
 /// Scales `p` about `center` by `(sx, sy)`.
-@budget(max_heap_allocs: 0)
 pub fn Pt.scale(p: ui.canvas.Pt, center: ui.canvas.Pt, sx: f32, sy: f32) -> ui.canvas.Pt {
     ui.canvas.Pt { x: center.x + (p.x - center.x) * sx, y: center.y + (p.y - center.y) * sy }
 }
@@ -78,7 +72,6 @@ pub struct Time {
 
 /// Elapsed nanoseconds since `t.origin_ns`, saturating at `0` when `now_ns < origin_ns`.
 /// Reports honest elapsed time regardless of `t.reduced`.
-@budget(max_heap_allocs: 0)
 pub fn Time.elapsed_ns(t: ui.canvas.Time) -> u64 {
     t.now_ns.saturating_sub(t.origin_ns)
 }
@@ -86,20 +79,17 @@ pub fn Time.elapsed_ns(t: ui.canvas.Time) -> u64 {
 /// Elapsed seconds since `t.origin_ns`. Reports honest elapsed time regardless of `t.reduced`;
 /// inspect `t.reduced` or use `cycle` / `progress` / `ping_pong` when reduced motion should hold
 /// or snap the animation.
-@budget(max_heap_allocs: 0)
 pub fn Time.seconds(t: ui.canvas.Time) -> f32 {
     (ui.canvas.Time.elapsed_ns(t).to_f64() / NS_PER_SEC_F64).to_f32()
 }
 
 /// Frame delta `t.dt_ns` in seconds. Reports honest delta time regardless of `t.reduced`.
-@budget(max_heap_allocs: 0)
 pub fn Time.dt(t: ui.canvas.Time) -> f32 {
     (t.dt_ns.to_f64() / NS_PER_SEC_F64).to_f32()
 }
 
 /// Repeating phase in `[0.0, 1.0)` over `period_ns`. Returns `0.0` when `period_ns == 0` or
 /// `t.reduced` is true.
-@budget(max_heap_allocs: 0)
 pub fn Time.cycle(t: ui.canvas.Time, period_ns: u64) -> f32 {
     if t.reduced || period_ns == 0 { return 0.0 }
     let rem: u64 = ui.canvas.Time.elapsed_ns(t) % period_ns
@@ -109,7 +99,6 @@ pub fn Time.cycle(t: ui.canvas.Time, period_ns: u64) -> f32 {
 
 /// One-shot progress clamped to `[0.0, 1.0]` over `duration_ns`. Returns `1.0` when
 /// `duration_ns == 0` or `t.reduced` is true.
-@budget(max_heap_allocs: 0)
 pub fn Time.progress(t: ui.canvas.Time, duration_ns: u64) -> f32 {
     if t.reduced || duration_ns == 0 { return 1.0 }
     let elapsed: u64 = ui.canvas.Time.elapsed_ns(t)
@@ -119,7 +108,6 @@ pub fn Time.progress(t: ui.canvas.Time, duration_ns: u64) -> f32 {
 
 /// Triangle wave moving `0.0 -> 1.0 -> 0.0` over `period_ns`. Returns `0.0` when
 /// `period_ns == 0` or `t.reduced` is true.
-@budget(max_heap_allocs: 0)
 pub fn Time.ping_pong(t: ui.canvas.Time, period_ns: u64) -> f32 {
     if t.reduced || period_ns == 0 { return 0.0 }
     let u: f32 = ui.canvas.Time.cycle(t, period_ns)
@@ -127,12 +115,10 @@ pub fn Time.ping_pong(t: ui.canvas.Time, period_ns: u64) -> f32 {
 }
 
 /// True when `t.reduced` is set or `elapsed_ns >= duration_ns`.
-@budget(max_heap_allocs: 0)
 pub fn Time.done(t: ui.canvas.Time, duration_ns: u64) -> bool {
     t.reduced || ui.canvas.Time.elapsed_ns(t) >= duration_ns
 }
 
-@budget(max_heap_allocs: 0)
 priv fn lerp_f32(a: f32, b: f32, f: f32) -> f32 {
     if a == b || !(f > 0.0) { a }
     else if f >= 1.0 { b }
@@ -145,7 +131,6 @@ pub struct Stop { at: f32, value: f32 }
 
 /// Piecewise-linear lookup across evenly spaced `samples` spanning `[0.0, 1.0]`.
 /// Clamps `t` to `[0.0, 1.0]` (`NaN` maps to `0.0`); returns `0.0` for an empty slice.
-@budget(max_heap_allocs: 0)
 pub fn sample_uniform(samples: [f32], t: f32) -> f32 {
     let n: u64 = samples.len()
     if n == 0 { return 0.0 }
@@ -164,7 +149,6 @@ pub fn sample_uniform(samples: [f32], t: f32) -> f32 {
 /// Clamps `t` to `[0.0, 1.0]` (`NaN` maps to `0.0`) and holds the nearest endpoint outside
 /// `[stops[0].at, stops[last].at]`. Duplicate `at` entries are right-continuous (at the step,
 /// the last matching stop wins). Returns `0.0` for an empty slice.
-@budget(max_heap_allocs: 0)
 pub fn sample_stops(stops: [ui.canvas.Stop], t: f32) -> f32 {
     let n: u64 = stops.len()
     if n == 0 { return 0.0 }
@@ -219,11 +203,9 @@ pub struct StrokeStyle {
     drift: ui.canvas.Drift = ui.canvas.Drift.Still
 }
 
-@budget(max_heap_allocs: 0)
 pub fn StrokeStyle.plain(ink: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { ink } }
 
 /// `st` showing only the `s0`..`s1` slice of its arc length: a progress ring, a draw-on, a pulse.
-@budget(max_heap_allocs: 0)
 pub fn StrokeStyle.sliced(st: ui.canvas.StrokeStyle, s0: f32, s1: f32) -> ui.canvas.StrokeStyle {
     ui.canvas.StrokeStyle { s0, s1, ..st }
 }
@@ -264,7 +246,6 @@ pub struct Ctx {
     priv tri_n: u64 = 0u64
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Ctx.new(bounds: ui.Rect, t_ns: u64) -> ui.canvas.Ctx {
     ui.canvas.Ctx {
         bounds
@@ -278,15 +259,16 @@ pub fn Ctx.new(bounds: ui.Rect, t_ns: u64) -> ui.canvas.Ctx {
 }
 
 /// How many strokes the painter emitted.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.len(c: ui.canvas.Ctx) -> u64 { c.n }
 
 /// How many triangles the painter emitted.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.tri_len(c: ui.canvas.Ctx) -> u64 { c.tri_n }
 
+/// How many unculled strokes and triangles were dropped past `CTX_STROKES` and `CTX_TRIS`
+/// (reset by `Ctx.begin`).
+pub fn Ctx.dropped(c: ui.canvas.Ctx) -> u64 { c.dropped }
+
 /// Resets stroke/triangle counts and clip/alpha/overlay state for reuse with zero allocations.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.begin(mut c: ui.canvas.Ctx) {
     c.clip = ui.Rect.zero()
     c.alpha = 1.0
@@ -300,7 +282,6 @@ pub fn Ctx.begin(mut c: ui.canvas.Ctx) {
 /// and phase 3 intersects it with the node's inherited clip before interning the GPU rect.
 /// Any non-positive or non-finite rect (including `Rect.new(0.0, 0.0, 0.0, 0.0)`) maps to
 /// `ui.engine.empty_clip()` so a 0% wipe never matches `is_no_clip` and flashes unclipped.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.set_clip(mut c: ui.canvas.Ctx, clip: ui.Rect) {
     c.clip = if ui.engine.finite_rect(clip) && clip.w > 0.0 && clip.h > 0.0 {
         clip
@@ -310,27 +291,22 @@ pub fn Ctx.set_clip(mut c: ui.canvas.Ctx, clip: ui.Rect) {
 }
 
 /// Removes the local clip state on `c`.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.clear_clip(mut c: ui.canvas.Ctx) {
     c.clip = ui.Rect.zero()
 }
 
 /// Sets the opacity multiplier (clamped to `[0, 1]`) for subsequent strokes.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.set_alpha(mut c: ui.canvas.Ctx, alpha: f32) {
     c.alpha = ui.clamp01(alpha)
 }
 
 /// Marks subsequent strokes as belonging to the modal overlay layer when `overlay` is true.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.set_overlay(mut c: ui.canvas.Ctx, overlay: bool) {
     c.overlay = overlay
 }
 
-@budget(max_heap_allocs: 0)
 priv fn duty_q8(duty: f32) -> u32 { (ui.clamp01(duty) * 255.0 + 0.5).to_u32() }
 
-@budget(max_heap_allocs: 0)
 priv fn put(mut c: ui.canvas.Ctx, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, len_pt: f32, kind: u32, st: ui.canvas.StrokeStyle) {
     let alpha_mul: f32 = ui.clamp01(c.alpha)
     if alpha_mul <= 0.0 || !ink_finite_half(st.ink, alpha_mul) { return }
@@ -358,7 +334,6 @@ priv fn put(mut c: ui.canvas.Ctx, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.c
 
 /// Emits a Gouraud-shaded triangle in canvas coordinates, respecting `c.clip`, `c.alpha`, and `c.overlay`.
 /// Past `CTX_TRIS` (128) unculled triangles in one canvas, draws nothing and increments `Rec.dropped`.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.tri(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, p: ui.canvas.Pt, ink_a: ui.Color, ink_b: ui.Color, ink_c: ui.Color, flags: u32) {
     let alpha_mul: f32 = ui.clamp01(c.alpha)
     if alpha_mul <= 0.0 { return }
@@ -375,18 +350,15 @@ pub fn Ctx.tri(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, p: ui.can
 }
 
 /// Emits a flat-colored triangle sharing `ink` across all three vertices.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.tri_solid(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, p: ui.canvas.Pt, ink: ui.Color, flags: u32) {
     c.tri(a, b, p, ink, ink, ink, flags)
 }
 
 /// True when `t` carries `ui.QUAD_OVERLAY` in `t.meta[1]`.
-@budget(max_heap_allocs: 0)
 pub fn tri_is_overlay(t: ui.engine.TriInst) -> bool {
     (std.simd.u32x4.to_array(t.meta)[1u64] & ui.engine.QUAD_OVERLAY) != 0u32
 }
 
-@budget(max_heap_allocs: 0)
 priv fn scale_half4(v: simd<f16, 4>, k: f32) -> simd<f16, 4> {
     if k >= 1.0 { return v }
     if k <= 0.0 {
@@ -404,7 +376,6 @@ priv fn scale_half4(v: simd<f16, 4>, k: f32) -> simd<f16, 4> {
 }
 
 /// Scales all three linear-premultiplied vertex inks of `t` by `alpha` clamped to `[0, 1]`.
-@budget(max_heap_allocs: 0)
 pub fn tri_scale_alpha(t: ui.engine.TriInst, alpha: f32) -> ui.engine.TriInst {
     let k: f32 = ui.clamp01(alpha)
     if k >= 1.0 { return t }
@@ -412,7 +383,6 @@ pub fn tri_scale_alpha(t: ui.engine.TriInst, alpha: f32) -> ui.engine.TriInst {
 }
 
 /// Stamps `clip_ix`, `alpha`, and optional `overlay` onto `t`.
-@budget(max_heap_allocs: 0)
 pub fn tri_styled(t: ui.engine.TriInst, clip_ix: u32, alpha: f32, overlay: bool) -> ui.engine.TriInst {
     let m = std.simd.u32x4.to_array(t.meta)
     let next_flags: u32 = if overlay { m[1u64] | ui.engine.QUAD_OVERLAY } else { m[1u64] }
@@ -425,7 +395,6 @@ pub fn tri_styled(t: ui.engine.TriInst, clip_ix: u32, alpha: f32, overlay: bool)
 }
 
 /// Translates `t`'s three vertices by `(dx, dy)`.
-@budget(max_heap_allocs: 0)
 pub fn tri_shifted(t: ui.engine.TriInst, dx: f32, dy: f32) -> ui.engine.TriInst {
     let a = std.simd.f32x2.to_array(t.a)
     let b = std.simd.f32x2.to_array(t.b)
@@ -439,7 +408,6 @@ pub fn tri_shifted(t: ui.engine.TriInst, dx: f32, dy: f32) -> ui.engine.TriInst 
 }
 
 /// True when `t` shifted by `(dx, dy)` may touch `clip` (`Rect.zero()` is unclipped).
-@budget(max_heap_allocs: 0)
 pub fn tri_in_clip(t: ui.engine.TriInst, dx: f32, dy: f32, clip: ui.Rect) -> bool {
     let a = std.simd.f32x2.to_array(t.a)
     let b = std.simd.f32x2.to_array(t.b)
@@ -469,29 +437,24 @@ pub fn tri_in_clip(t: ui.engine.TriInst, dx: f32, dy: f32, clip: ui.Rect) -> boo
         && lo_y.to_f64() < clip.y.to_f64() + clip.h.to_f64()
 }
 /// A straight stroke from `a` to `b`.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.line(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, st: ui.canvas.StrokeStyle) {
     put(mut c, a, ui.canvas.Pt.mid(a, b), b, ui.canvas.Pt.dist(a, b), ui.engine.STROKE_LINE, st)
 }
 
 /// The quadratic Bézier `p0` -> `ctrl` -> `p1`, with its arc length measured by an 8-step walk.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.quad_bezier(mut c: ui.canvas.Ctx, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, st: ui.canvas.StrokeStyle) {
     put(mut c, p0, ctrl, p1, quad_len(p0, ctrl, p1), ui.engine.STROKE_BEZIER, st)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn pt_finite(p: ui.canvas.Pt) -> bool {
     std.f32.is_finite(p.x) && std.f32.is_finite(p.y)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn half_nonneg(v: f32) -> f32 {
     let n: f32 = ui.nonneg_f32(v)
     if n > ui.PAINT_HALF_MAX { ui.PAINT_HALF_MAX } else { n }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ink_finite_half(ink: ui.Color, alpha_mul: f32) -> bool {
     if !std.f32.is_finite(ink.r) || !std.f32.is_finite(ink.g)
         || !std.f32.is_finite(ink.b) || !std.f32.is_finite(ink.a) {
@@ -504,7 +467,6 @@ priv fn ink_finite_half(ink: ui.Color, alpha_mul: f32) -> bool {
         && (ink.b * a).abs() <= ui.PAINT_HALF_MAX
 }
 
-@budget(max_heap_allocs: 0)
 priv fn put_finite_quad(mut c: ui.canvas.Ctx, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, len_pt: f32, st: ui.canvas.StrokeStyle) {
     if pt_finite(p0) && pt_finite(ctrl) && pt_finite(p1) {
         put(mut c, p0, ctrl, p1, len_pt, ui.engine.STROKE_BEZIER, st)
@@ -522,7 +484,6 @@ priv fn put_finite_quad(mut c: ui.canvas.Ctx, p0: ui.canvas.Pt, ctrl: ui.canvas.
 /// segment whose lowered points overflow `f32` is skipped. Segments still obey `CTX_STROKES`
 /// (overflow increments `c.dropped`). Because each segment is an independent `StrokeInst`,
 /// `Drift.Slide`, `Drift.Fill`, `tail_feather_px`, and `CAP_DASH` act per segment.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.cubic_bezier(
     mut c: ui.canvas.Ctx,
     p0: ui.canvas.Pt,
@@ -663,7 +624,6 @@ pub fn Ctx.cubic_bezier(
 }
 
 /// A quadratic Bézier whose arc-length window slides: the wire a speech-trigger pulse runs along.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.pulse(mut c: ui.canvas.Ctx, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, s0: f32, s1: f32, feather_px: f32, st: ui.canvas.StrokeStyle) {
     let lit = ui.canvas.StrokeStyle { tail_feather_px: feather_px, s0, s1, ..st }
     put(mut c, p0, ctrl, p1, quad_len(p0, ctrl, p1), ui.engine.STROKE_BEZIER, lit)
@@ -671,7 +631,6 @@ pub fn Ctx.pulse(mut c: ui.canvas.Ctx, p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1:
 
 /// An arc of the circle at `center` sweeping monotonically from `a0_rad` to `a1_rad` by
 /// `a1_rad - a0_rad` radians. `st.s0`..`st.s1` slices its arc length.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.arc(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, a0_rad: f32, a1_rad: f32, st: ui.canvas.StrokeStyle) {
     if !std.f32.is_finite(a0_rad) || !std.f32.is_finite(a1_rad) { return }
     let span = (a1_rad - a0_rad).abs()
@@ -681,14 +640,12 @@ pub fn Ctx.arc(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, a0_rad: 
 }
 
 /// A progress ring: `level` of the arc from `a0_rad` to `a1_rad`, filled from its start.
-@budget(max_heap_allocs: 0)
 pub fn Ctx.ring(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, a0_rad: f32, a1_rad: f32, level: f32, st: ui.canvas.StrokeStyle) {
     arc(mut c, center, radius, a0_rad, a1_rad, StrokeStyle.sliced(st, 0.0, ui.clamp01(level)))
 }
 
 /// The arc length of a quadratic Bézier, walked in 8 steps: within a fifth of a point for a curve
 /// under 400 points, which is under the feather of every tail drawn on it.
-@budget(max_heap_allocs: 0)
 pub fn quad_len(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt) -> f32 {
     let total: f32 = 0.0
     let prev = p0
@@ -727,17 +684,14 @@ pub struct Rec {
 }
 
 /// The GPU clip-buffer index recorded in `st.meta[0]` (`ui.NO_CLIP` when unclipped).
-@budget(max_heap_allocs: 0)
 pub fn stroke_clip_ix(st: ui.engine.StrokeInst) -> u32 { std.simd.u32x4.to_array(st.meta)[META_CLIP] }
 
 /// True when `st` carries `STROKE_OVERLAY` in `st.meta[2]`.
-@budget(max_heap_allocs: 0)
 pub fn stroke_is_overlay(st: ui.engine.StrokeInst) -> bool {
     (std.simd.u32x4.to_array(st.meta)[META_CAPS] & ui.canvas.STROKE_OVERLAY) != 0u32
 }
 
 /// Scales `st`'s linear-premultiplied ink by `alpha` clamped to `[0, 1]`.
-@budget(max_heap_allocs: 0)
 pub fn scale_alpha(st: ui.engine.StrokeInst, alpha: f32) -> ui.engine.StrokeInst {
     let k: f32 = ui.clamp01(alpha)
     if k >= 1.0 { return st }
@@ -746,7 +700,6 @@ pub fn scale_alpha(st: ui.engine.StrokeInst, alpha: f32) -> ui.engine.StrokeInst
 
 /// Stamps resolved clip `clip_ix` (`ui.NO_CLIP` for none), opacity `alpha`, and `overlay` onto
 /// `st`; the index is the stroke's own, already intersected with the node's inherited clip.
-@budget(max_heap_allocs: 0)
 pub fn styled(st: ui.engine.StrokeInst, clip_ix: u32, alpha: f32, overlay: bool) -> ui.engine.StrokeInst {
     let m = std.simd.u32x4.to_array(st.meta)
     let next_caps: u32 = if overlay { m[META_CAPS] | ui.canvas.STROKE_OVERLAY } else { m[META_CAPS] }
@@ -759,7 +712,6 @@ pub fn styled(st: ui.engine.StrokeInst, clip_ix: u32, alpha: f32, overlay: bool)
 }
 
 /// Padded axis-aligned bounding box `(lo_x, lo_y, hi_x, hi_y)` of `st` shifted by `(dx, dy)`.
-@budget(max_heap_allocs: 0)
 pub fn stroke_bounds(st: ui.engine.StrokeInst, dx: f32, dy: f32) -> (f32, f32, f32, f32) {
     let kind: u32 = std.simd.u32x4.to_array(st.meta)[META_KIND]
     let c = std.simd.f32x4.to_array(st.ctrl)
@@ -787,7 +739,6 @@ pub fn stroke_bounds(st: ui.engine.StrokeInst, dx: f32, dy: f32) -> (f32, f32, f
 
 /// True when `st` shifted by `(dx, dy)` may touch `clip` (`Rect.zero()` is unclipped; any other
 /// zero-area or non-finite clip hides everything; non-finite stroke bounds are culled under a clip).
-@budget(max_heap_allocs: 0)
 pub fn in_clip(st: ui.engine.StrokeInst, dx: f32, dy: f32, clip: ui.Rect) -> bool {
     if ui.engine.is_no_clip(clip) { return true }
     if !ui.engine.finite_rect(clip) || !(clip.w > 0.0 && clip.h > 0.0) {
@@ -805,13 +756,11 @@ pub fn in_clip(st: ui.engine.StrokeInst, dx: f32, dy: f32, clip: ui.Rect) -> boo
 }
 
 /// Where `t_ns` falls in a cycle of `period_ns`, from 0 up to (not including) 1.
-@budget(max_heap_allocs: 0)
 priv fn cycle(t_ns: u64, period_ns: u64) -> f32 {
     if period_ns == 0u64 { 0.0 } else { (t_ns % period_ns).to_f32() / period_ns.to_f32() }
 }
 
 /// `st` as `d` moves it at present time `t_ns`.
-@budget(max_heap_allocs: 0)
 pub fn drifted(st: ui.engine.StrokeInst, d: ui.canvas.Drift, t_ns: u64) -> ui.engine.StrokeInst {
     let a = std.simd.f16x4.to_array(st.arc)
     let s0: f32 = a[0u64].to_f32()
@@ -851,14 +800,12 @@ pub fn drifted(st: ui.engine.StrokeInst, d: ui.canvas.Drift, t_ns: u64) -> ui.en
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn with_window(st: ui.engine.StrokeInst, s0: f32, s1: f32) -> ui.engine.StrokeInst {
     let a = std.simd.f16x4.to_array(st.arc)
     ui.engine.StrokeInst { arc: std.simd.f16x4.from_array([s0.to_f16(), s1.to_f16(), a[2u64], a[3u64]]), ..st }
 }
 
 /// `st` moved by `dx, dy`: a curve moves all three of its points, an arc only its centre.
-@budget(max_heap_allocs: 0)
 pub fn shifted(st: ui.engine.StrokeInst, dx: f32, dy: f32) -> ui.engine.StrokeInst {
     let kind: u32 = std.simd.u32x4.to_array(st.meta)[META_KIND]
     let c = std.simd.f32x4.to_array(st.ctrl)
@@ -888,25 +835,21 @@ pub struct Time {
 }
 
 /// Wraps a monotonic nanosecond timestamp as `ui.Time`.
-@budget(max_heap_allocs: 0)
 pub fn Time.from_ns(ns: u64) -> ui.Time {
     ui.Time { ns }
 }
 
 /// Converts `t` to fractional seconds.
-@budget(max_heap_allocs: 0)
 pub fn Time.seconds(t: ui.Time) -> f64 {
     t.ns.to_f64() / TIME_NS_PER_SEC_F64
 }
 
 /// Converts `t` to fractional milliseconds.
-@budget(max_heap_allocs: 0)
 pub fn Time.millis(t: ui.Time) -> f64 {
     t.ns.to_f64() / TIME_NS_PER_MS_F64
 }
 
 /// Repeating phase in `[0.0, 1.0)` over `period_ns`. Returns `0.0` when `period_ns == 0`.
-@budget(max_heap_allocs: 0)
 pub fn Time.cycle_ns(t: ui.Time, period_ns: u64) -> f32 {
     if period_ns == 0u64 { return 0.0 }
     let rem: u64 = t.ns % period_ns
@@ -916,8 +859,44 @@ pub fn Time.cycle_ns(t: ui.Time, period_ns: u64) -> f32 {
 
 /// Repeating phase in `[0.0, 1.0)` over `period_ms`, saturating to `u64.MAX` ns on overflow.
 /// Returns `0.0` when `period_ms == 0`.
-@budget(max_heap_allocs: 0)
 pub fn Time.cycle_ms(t: ui.Time, period_ms: u64) -> f32 {
     if period_ms == 0u64 { return 0.0 }
     ui.Time.cycle_ns(t, std.u64.saturating_mul(period_ms, 1_000_000u64))
+}
+
+
+namespace ui.canvas
+
+fn scaled(st: ui.engine.StrokeInst, kx: f32, ky: f32 = 0.0) -> ui.engine.StrokeInst {
+    let sy = if ky > 0.0 { ky } else { kx }
+    let c = std.simd.f32x4.to_array(st.ctrl)
+    let e = std.simd.f32x4.to_array(st.end_w)
+    let a = std.simd.f16x4.to_array(st.arc)
+    // An arc stores angles in the control point and its radius in end_w.x.
+    let is_arc = std.simd.u32x4.to_array(st.meta)[META_KIND] == ui.engine.STROKE_ARC
+    let mx = if is_arc { 1.0 } else { kx }
+    let my = if is_arc { 1.0 } else { sy }
+    let ey = if is_arc { kx } else { sy }
+    ui.engine.StrokeInst {
+        ctrl: std.simd.f32x4.from_array([c[0] * kx, c[1] * sy, c[2] * mx, c[3] * my])
+        end_w: std.simd.f32x4.from_array([e[0] * kx, e[1] * ey, e[2] * kx, e[3] * kx])
+        // arc.xy is the normalized [0, 1] trim window and arc.z is feather in pixels;
+        // only arc.w (dash period in points) scales spatially.
+        arc: std.simd.f16x4.from_array([a[0], a[1], a[2], half_nonneg(a[3].to_f32() * kx).to_f16()])
+        ..st
+    }
+}
+
+fn tri_scaled(t: ui.engine.TriInst, kx: f32, ky: f32 = 0.0) -> ui.engine.TriInst {
+    let sy = if ky > 0.0 { ky } else { kx }
+    if kx == 1.0 && sy == 1.0 { return t }
+    let a = std.simd.f32x2.to_array(t.a)
+    let b = std.simd.f32x2.to_array(t.b)
+    let c = std.simd.f32x2.to_array(t.c)
+    ui.engine.TriInst {
+        a: std.simd.f32x2.from_array([a[0] * kx, a[1] * sy])
+        b: std.simd.f32x2.from_array([b[0] * kx, b[1] * sy])
+        c: std.simd.f32x2.from_array([c[0] * kx, c[1] * sy])
+        ..t
+    }
 }

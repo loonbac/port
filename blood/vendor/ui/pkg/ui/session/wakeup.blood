@@ -14,7 +14,6 @@ pub enum Wakeup {
 }
 
 /// Returns the earlier of two wakeups (`Now` < earlier `At` < later `At` < `Idle`).
-@budget(max_heap_allocs: 0)
 pub fn Wakeup.join(a: ui.Wakeup, b: ui.Wakeup) -> ui.Wakeup {
     match a {
         .Now => .Now
@@ -29,7 +28,6 @@ pub fn Wakeup.join(a: ui.Wakeup, b: ui.Wakeup) -> ui.Wakeup {
 
 /// Converts a wakeup into a poll timeout in milliseconds (rounded up so deadlines never wake
 /// early and busy-spin), clamped to `idle_ms`.
-@budget(max_heap_allocs: 0)
 pub fn Wakeup.wait_ms(w: ui.Wakeup, now_ns: u64, idle_ms: u64) -> u64 {
     match w {
         .Now => 0u64

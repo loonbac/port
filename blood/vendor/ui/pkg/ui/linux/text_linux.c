@@ -27,17 +27,21 @@ UI_LINUX_DEP_LIB("freetype");
 // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
 #define GLYPH_BITS   14u
 #define GLYPH_CAP    (1u << GLYPH_BITS)
-#define SHAPE_CAP    4096u
+#define SHAPE_INIT_CAP 4096u
 #define SHAPE_CACHE_SETS       128u
 #define SHAPE_CACHE_WAYS       4u
 #define SHAPE_CACHE_CAP        (SHAPE_CACHE_SETS * SHAPE_CACHE_WAYS)
 #define SHAPE_CACHE_MAX_BYTES  512u
 #define SHAPE_CACHE_MAX_GLYPHS 256u
 _Static_assert((SHAPE_CACHE_SETS & (SHAPE_CACHE_SETS - 1u)) == 0u, "SHAPE_CACHE_SETS must be power of two");
-_Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_CAP");
+_Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_INIT_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_INIT_CAP");
 #define MAX_LINES    64u
 #define PATH_CAP     1024u
-#define GLYPH_MAX_PX 256u
+// Largest glyph that fits an empty atlas with its 1 px border under `shelf + dim + 1 < UI_ATLAS_DIM`,
+// so an oversized glyph is cached empty instead of triggering an atlas_full reset every frame.
+#define GLYPH_MAX_PX        (UI_ATLAS_DIM - 3u)
+// Above 128 px, keep one raster per glyph instead of four subpixel bins (matches metal_mac.m).
+#define GLYPH_SINGLE_BIN_PX 128u
 // The fallback face takes the slot after the last registrable one.
 #define FALLBACK_SLOT UI_FACE_SLOTS
 
@@ -112,7 +116,8 @@ struct UiText {
     // Set when a glyph did not fit: ui_text_begin_frame starts the atlas over.
     bool         atlas_full;
     hb_buffer_t *buf;
-    Shaped       shaped[SHAPE_CAP];
+    Shaped      *shaped;
+    uint32_t     shaped_cap;
     ShapeEntry   shapes[SHAPE_CACHE_CAP];
 };
 
@@ -219,6 +224,7 @@ void ui_text_destroy(UiText *t) {
     }
     if (t->buf) hb_buffer_destroy(t->buf);
     if (t->ft) FT_Done_FreeType(t->ft);
+    free(t->shaped);
     free(t->atlas);
     forget_shapes(t);
     free(t);
@@ -383,36 +389,41 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     uint32_t gw = err ? 0u : bm->width;
     uint32_t gh = err ? 0u : bm->rows;
     size_t stride = bm->pitch >= 0 ? (size_t)bm->pitch : (size_t)(-(ptrdiff_t)bm->pitch);
-    if (gw == 0 || gh == 0 || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX || !bm->buffer || stride < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY) {
-        // Nothing to draw (a space, a colour bitmap): remember that, so it is not loaded again.
+    FT_Int bl = err ? 0 : f->ft->glyph->bitmap_left;
+    FT_Int bt = err ? 0 : f->ft->glyph->bitmap_top;
+    if (gw == 0 || gh == 0 || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX ||
+        bl < INT16_MIN || bl > INT16_MAX || bt < INT16_MIN || bt > INT16_MAX ||
+        !bm->buffer || stride < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY) {
+        // Nothing to draw (a space, a colour bitmap, or larger than the atlas): remember that, so it is not loaded again.
         *e = (GlyphEntry){ .key = key, .used = true };
         return e;
     }
-    if (t->shelf_x + gw + 1u >= UI_ATLAS_DIM) {
-        t->shelf_x = 1u;
-        t->shelf_y += t->shelf_h + 1u;
-        t->shelf_h = 0u;
+    uint32_t ax = t->shelf_x, ay = t->shelf_y, sh = t->shelf_h;
+    if (ax + gw + 1u >= UI_ATLAS_DIM) {
+        ax = 1u;
+        ay += sh + 1u;
+        sh = 0u;
     }
-    if (t->shelf_y + gh + 1u >= UI_ATLAS_DIM) {
+    if (ay + gh + 1u >= UI_ATLAS_DIM) {
         // Never wipe here: glyphs this frame already placed name these texels.
         t->atlas_full = true;
         return NULL;
     }
-    uint32_t ax = t->shelf_x, ay = t->shelf_y;
     for (uint32_t r = 0; r < gh; r++) {
         // A negative pitch is FreeType's bottom-up flow: the buffer holds the last row first, so
         // top row r sits (gh - 1 - r) rows of |pitch| bytes past the buffer, never before it.
         size_t row = (size_t)(bm->pitch >= 0 ? r : gh - 1u - r) * stride;
         memcpy(t->atlas + (size_t)(ay + r) * UI_ATLAS_DIM + ax, bm->buffer + row, gw);
     }
-    t->shelf_x += gw + 1u;
-    if (gh > t->shelf_h) t->shelf_h = gh;
+    t->shelf_x = ax + gw + 1u;
+    t->shelf_y = ay;
+    t->shelf_h = gh > sh ? gh : sh;
     if (ay < t->dirty_y0) t->dirty_y0 = ay;
     if (ay + gh > t->dirty_y1) t->dirty_y1 = ay + gh;
     *e = (GlyphEntry){
         .key = key,
         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)gw, .h = (uint16_t)gh,
-        .bx = (int16_t)f->ft->glyph->bitmap_left, .by = (int16_t)f->ft->glyph->bitmap_top,
+        .bx = (int16_t)bl, .by = (int16_t)bt,
         .used = true,
     };
     return e;
@@ -433,6 +444,24 @@ static uint64_t hash_shape_key(uint32_t font_key, uint32_t fb_key, const uint8_t
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9uLL;
     h = (h ^ (h >> 27)) * 0x94d049bb133111ebuLL;
     return h ^ (h >> 31);
+}
+
+// Grows the reusable shaped-glyph scratch buffer to hold at least 'need' glyphs.
+// On allocation failure or overflow, keeps the existing buffer and returns its capacity.
+static uint32_t ensure_shaped(UiText *t, uint32_t need) {
+    if (need <= t->shaped_cap) return need;
+    if ((size_t)need > SIZE_MAX / sizeof(Shaped)) return t->shaped_cap;
+    uint32_t next = t->shaped_cap ? t->shaped_cap : SHAPE_INIT_CAP;
+    while (next < need) {
+        if (next > UINT32_MAX / 2u) { next = need; break; }
+        next *= 2u;
+    }
+    if ((size_t)next > SIZE_MAX / sizeof(Shaped)) next = need;
+    Shaped *grown = realloc(t->shaped, (size_t)next * sizeof(Shaped));
+    if (!grown) return t->shaped_cap;
+    t->shaped = grown;
+    t->shaped_cap = next;
+    return need;
 }
 
 // Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback face. Answers the glyph count
@@ -475,7 +504,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
-    uint32_t n = count < SHAPE_CAP ? (uint32_t)count : SHAPE_CAP;
+    uint32_t n = ensure_shaped(t, (uint32_t)count);
     float w = 0.0f;
     for (uint32_t i = 0; i < n; i++) {
         Shaped g = {
@@ -494,7 +523,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
         w += g.adv;
     }
     *width_px = w;
-    if (cacheable && victim && count <= SHAPE_CACHE_MAX_GLYPHS) {
+    if (cacheable && victim && count <= SHAPE_CACHE_MAX_GLYPHS && n == count) {
         size_t glyph_bytes = (size_t)n * sizeof(Shaped);
         size_t total = glyph_bytes + (size_t)len;
         void *raw = malloc(total);
@@ -523,13 +552,14 @@ typedef struct {
     uint32_t    n;
     uint32_t    cap;
     // The run's TextRun.shift in pixels and its TextRun.loose: zero for a run at rest.
-    float       shift_x, shift_y, loose;
+    float       shift_x, shift_y, loose, zoom, zoom_y;
 } Emit;
 
 static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
-    float fl = floorf(gx);
-    uint32_t subbin = (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
+    bool single_bin = (f->key & 0xFFFFu) > GLYPH_SINGLE_BIN_PX * 4u;
+    float fl = single_bin ? roundf(gx) : floorf(gx);
+    uint32_t subbin = single_bin ? 0u : ((uint32_t)floorf((gx - fl) * 4.0f) & 3u);
     const GlyphEntry *e = raster(t, f, gid, subbin);
     if (!e || e->w == 0 || e->h == 0) return;
     float inv = 1.0f / (float)UI_ATLAS_DIM;
@@ -545,8 +575,11 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
             g->pos[1] + em->shift_y + em->loose * (base_px - dy - snap_y),
         };
     }
+    if (em->zoom != 1.0f || em->zoom_y != 1.0f) {
+        g->pos = (blood_f32x2){ g->pos[0] * em->zoom, g->pos[1] * em->zoom_y };
+    }
     g->color = em->color;
-    g->size = (blood_f16x2){ (_Float16)e->w, (_Float16)e->h };
+    g->size = (blood_f16x2){ (_Float16)(e->w * em->zoom), (_Float16)(e->h * em->zoom_y) };
     g->uv_pos = (blood_f16x2){ (_Float16)((float)e->x * inv), (_Float16)((float)e->y * inv) };
     g->uv_size = (blood_f16x2){ (_Float16)((float)e->w * inv), (_Float16)((float)e->h * inv) };
     g->clip_ix = em->clip_ix;
@@ -744,6 +777,16 @@ uint32_t ui_text_shape_band(
         if (fb && !fb->used) fb = get_font(t, FALLBACK_SLOT, tr->size_milli);
         if (fb == f) fb = NULL;
         const uint8_t *s = text_bytes + tr->byte_off;
+        em.zoom = ui_run_scale(tr);
+        em.zoom_y = ui_run_scale_y(tr, em.zoom);
+        TextRun natural;
+        if (em.zoom != 1.0f || em.zoom_y != 1.0f) {
+            natural = ui_natural_run_xy(tr, em.zoom, em.zoom_y);
+            tr = &natural;
+            em.loose = 1.0f;
+            em.shift_x /= em.zoom;
+            em.shift_y /= em.zoom_y;
+        }
         float size_pt = (float)tr->size_milli / 16.0f;
         if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) emit_wrapped(t, &em, f, fb, s, tr->byte_len, tr);
         else emit_line(t, &em, f, fb, s, tr->byte_len, tr);

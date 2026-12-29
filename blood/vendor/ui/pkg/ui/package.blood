@@ -27,12 +27,12 @@ Package {
         // Optional Linux desktop libraries emitted via ELF `.deplibs` (`UI_LINUX_DEP_LIB`) only
         // when their headers exist via `__has_include`. `optional=<lib>` allowlists `.deplibs`
         // entries without forcing `-l<lib>` on headless builds where the headers/libs are absent.
-        // Vendored dev headers (wayland/xcb/xkbcommon/freetype/fontconfig/harfbuzz/webgpu) live
-        // under linux/third_party/headers/ and linker .so names under linux/third_party/libs/ so
-        // Blood's C compile sandbox can see them (nix store paths are outside the package root;
-        // recorded in L20/L24).
         linux: Link {
             c_sources: ["linux/wayland_stubs.c", "linux/shell_linux.c", "linux/wgpu_linux.c", "linux/text_linux.c", "linux/a11y_linux.c", "linux/protocols_linux.c"]
+            // Vendored dev headers (wayland/xcb/xkbcommon/freetype/fontconfig/harfbuzz/webgpu) live
+            // under linux/third_party/headers/ and linker .so names under linux/third_party/libs/ so
+            // Blood's C compile sandbox can see them (nix store paths are outside the package root;
+            // recorded in L20/L24).
             include_dirs: ["linux", "linux/third_party", "linux/third_party/headers", "linux/third_party/headers/freetype2", "mac"]
             c_flags: ["-std=c23"]
             libs: [

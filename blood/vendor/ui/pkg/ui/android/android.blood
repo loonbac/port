@@ -29,8 +29,8 @@ pub const REQ_HANDLED: u32 = 8u32
 pub const REQ_DRAGGING: u32 = ui.ios.REQ_DRAGGING
 /// Maximum UTF-8 byte budget packed into the upper 24 bits of `Surface.requests`.
 pub const MAX_EDITOR_BYTES: u32 = 0xFF_FFFFu32
-/// Maximum physical-pixel width of one emitted `TextRun` (half of
-/// `BLOOD_ANDROID_ATLAS_DEFAULT_DIM = 2048` px, leaving margin for glyph overhang).
+/// Maximum physical-pixel width of one emitted `TextRun` (a quarter of
+/// `BLOOD_ANDROID_ATLAS_DEFAULT_DIM = 4096` px, leaving margin for glyph overhang).
 pub const MAX_TEXT_RUN_PX: f32 = 1024.0
 /// Maximum expanded `TextRun`s emitted per frame (matches `BLOOD_ANDROID_ATLAS_MAX_RUNS`).
 pub const MAX_TEXT_RUNS: u64 = 262_144u64
@@ -95,9 +95,12 @@ pub struct Surface<Msg> {
 
 /// Create a surface pre-sized for `capacity` live nodes with the given theme.
 pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
-    Surface<Msg> {
-        inner: ui.ios.Surface.new<Msg>(capacity, theme)
-    }
+    let inner = ui.ios.Surface.new<Msg>(capacity, theme)
+    inner.path_breaks = true
+    inner.window.escape_keeps_pointer_focus = true
+    inner.window.slab.shown.rotation_supported = true
+    inner.window.slab.prev.rotation_supported = true
+    Surface<Msg> { inner: move inner }
 }
 
 /// Replace the active system-bar/IME insets (normalized via `ui.nonneg_f32`, clamping negative,

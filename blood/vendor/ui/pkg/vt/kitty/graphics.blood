@@ -25,9 +25,6 @@ pub const KITTY_MAX_PLACEMENTS: u64 = 32_768u64
 priv const KG_DEFAULT_GAP_MS: i32 = 40i32
 /// Maximum relative-placement parent links (matches Kitty `PARENT_DEPTH_LIMIT` and Ghostty `parent_chain_limit`).
 priv const KG_PARENT_DEPTH_LIMIT: u64 = 8
-priv const KG_U32_MAX_U64: u64 = 4294967295u64
-priv const KG_I32_MAX_U64: u64 = 2147483647u64
-priv const KG_I32_MIN_MAG: u64 = 2147483648u64
 
 /// Primary action selected by the `a=` key (`t` when omitted).
 @derive(Copy, Eq, Hash, Show)
@@ -311,7 +308,7 @@ pub struct KittyGraphicsStore {
 }
 
 @derive(Copy, Eq, Show)
-priv enum KgErr {
+priv enum KgError {
     UnsupportedMedium,
     InvalidFormat,
     InvalidBase64,
@@ -383,7 +380,7 @@ priv struct KgOutcome {
     priv dirty: bool,
 }
 
-priv fn kg_err_code(e: KgErr) -> str {
+priv fn kg_err_code(e: KgError) -> str {
     match e {
         .UnsupportedMedium => "ENOTSUP",
         .PngComposeUnsupported => "ENOTSUP",
@@ -421,7 +418,7 @@ priv fn kg_err_code(e: KgErr) -> str {
     }
 }
 
-priv fn kg_err_message(e: KgErr) -> str {
+priv fn kg_err_message(e: KgError) -> str {
     match e {
         .UnsupportedMedium => "unsupported transmission medium",
         .InvalidFormat => "unsupported image format",
@@ -459,7 +456,7 @@ priv fn kg_err_message(e: KgErr) -> str {
     }
 }
 
-priv fn kg_transfer_err_to_kg(e: KittyTransferError) -> KgErr {
+priv fn kg_transfer_err_to_kg(e: KittyTransferError) -> KgError {
     match e {
         .Unsupported => .UnsupportedMedium,
         .NotFound => .NotFound,
@@ -584,49 +581,6 @@ priv fn kg_kv_u32_or(kv: KgKv, k: u8, fallback: u32) -> u32 {
     if kg_kv_get(kv, k) is .Some(v) { v } else { fallback }
 }
 
-priv fn kg_parse_u32(tok: [u8]) -> Option<u32> {
-    let n: u64 = tok.len()
-    if n == 0u64 { return .None }
-    let i: u64 = 0u64
-    let acc: u64 = 0u64
-    while i < n {
-        let b: u8 = tok[i]
-        if b < '0' || b > '9' { return .None }
-        let d: u64 = (b - '0').to_u64()
-        if acc > (KG_U32_MAX_U64 - d) / 10u64 { return .None }
-        acc = acc * 10u64 + d
-        i += 1u64
-    }
-    .Some(acc.to_u32())
-}
-
-priv fn kg_parse_i32(tok: [u8]) -> Option<i32> {
-    let n: u64 = tok.len()
-    if n == 0u64 { return .None }
-    let neg: bool = tok[0u64] == '-'
-    let i: u64 = if neg { 1u64 } else { 0u64 }
-    if i >= n { return .None }
-    let limit: u64 = if neg { KG_I32_MIN_MAG } else { KG_I32_MAX_U64 }
-    let acc: u64 = 0u64
-    while i < n {
-        let b: u8 = tok[i]
-        if b < '0' || b > '9' { return .None }
-        let d: u64 = (b - '0').to_u64()
-        if acc > (limit - d) / 10u64 { return .None }
-        acc = acc * 10u64 + d
-        i += 1u64
-    }
-    if neg {
-        if acc == KG_I32_MIN_MAG {
-            .Some(-2147483647i32 - 1i32)
-        } else {
-            .Some(0i32 - acc.to_i32())
-        }
-    } else {
-        .Some(acc.to_i32())
-    }
-}
-
 priv fn kg_is_u32_key(k: u8) -> bool {
     match k {
         'f' => true,
@@ -739,10 +693,7 @@ pub fn kitty_parse_command(raw: [u8]) -> Option<KittyCommand> {
                 kv.values[idx] = val[0u64].to_u32()
                 kv.present |= 1u64 << idx
             } else if key == 'z' || key == 'H' || key == 'V' {
-                let sv: i32 = match kg_parse_i32(val) {
-                    .Some(v) => v,
-                    .None => return .None,
-                }
+                let sv = parse_ascii_i32(val)?
                 if key == 'z' {
                     kv.val_z = sv
                 } else if key == 'H' {
@@ -752,11 +703,7 @@ pub fn kitty_parse_command(raw: [u8]) -> Option<KittyCommand> {
                 }
                 kv.present |= 1u64 << idx
             } else if kg_is_u32_key(key) {
-                let uv: u32 = match kg_parse_u32(val) {
-                    .Some(v) => v,
-                    .None => return .None,
-                }
-                kv.values[idx] = uv
+                kv.values[idx] = parse_ascii_u32(val)?
                 kv.present |= 1u64 << idx
             }
             if comma == semi { break }
@@ -932,18 +879,15 @@ priv fn kg_parse_continuation(raw: [u8]) -> Option<KgCont> {
             if key == 'a' {
                 out.is_delete = val.len() == 1u64 && val[0u64] == 'd'
             } else if key == 'm' {
-                if kg_parse_u32(val) is .Some(mv) { out.more = mv > 0u32 } else { return .None }
+                out.more = parse_ascii_u32(val)? > 0
             } else if key == 'q' {
-                if kg_parse_u32(val) is .Some(qv) {
-                    out.has_quiet = true
-                    out.quiet = kg_quiet_from_u32(qv)
-                } else {
-                    return .None
-                }
+                let qv = parse_ascii_u32(val)?
+                out.has_quiet = true
+                out.quiet = kg_quiet_from_u32(qv)
             } else if key == 'i' {
-                if kg_parse_u32(val) is .Some(iv) { out.image_id = iv } else { return .None }
+                out.image_id = parse_ascii_u32(val)?
             } else if key == 'I' {
-                if kg_parse_u32(val) is .Some(iv) { out.image_number = iv } else { return .None }
+                out.image_number = parse_ascii_u32(val)?
             }
             if comma == semi { break }
             pos = comma + 1u64
@@ -1055,7 +999,7 @@ priv fn kg_make_ok_result(cmd: KittyCommand, outcome: KgOutcome) -> KittyExecRes
     }
 }
 
-priv fn kg_make_err_result(cmd: KittyCommand, err: KgErr) -> KittyExecResult {
+priv fn kg_make_err_result(cmd: KittyCommand, err: KgError) -> KittyExecResult {
     let reply: Option<std.bytes.Bytes> = if kg_should_reply(cmd.quiet, false, cmd.image_id, cmd.image_number) {
         let rep: std.bytes.Bytes = kitty_format_reply(KittyReply {
             image_id: cmd.image_id,
@@ -1095,28 +1039,60 @@ priv fn kg_base64_check_padding(raw: [u8]) -> bool {
     true
 }
 
-priv fn kg_base64_decode(raw: [u8]) -> Vec<u8> fails { KgErr } {
-    if raw.len() == 0u64 { return Vec.new<u8>() }
-    if !kg_base64_check_padding(raw) { fail .InvalidBase64 }
+/// Copy `raw` without bytes `>= 0x80`, given the first non-ASCII offset `first < raw.len()`.
+priv fn strip_non_ascii_from(raw: [u8], first: u64) -> std.bytes.Bytes {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n - 1)
+    if first > 0 {
+        out.push_bytes(raw[0..first])
+    }
+    let i = first + 1
+    while i < n {
+        let next = std.bytes.find_non_ascii(raw, i, n)
+        if next > i {
+            out.push_bytes(raw[i..next])
+        }
+        if next >= n { break }
+        i = next + 1
+    }
+    out
+}
+
+priv fn decode_ascii_base64(ascii: [u8]) -> Option<Vec<u8>> {
+    if ascii.len() == 0 { return .Some(Vec.new<u8>()) }
+    if !kg_base64_check_padding(ascii) { return .None }
     try {
-        std.enc.base64_decode_vec_with(raw, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
+        .Some(std.enc.base64_decode_vec_with(ascii, .Standard, .Lenient)?)
     } catch {
-        std.Malformed { .. } => fail .InvalidBase64,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Decode a Kitty base64 payload, ignoring non-ASCII bytes (`>= 0x80`) that a tty may echo
+/// inside an APC sequence while still rejecting invalid ASCII bytes and malformed padding.
+priv fn decode_kitty_base64(raw: [u8]) -> Option<Vec<u8>> {
+    let n = raw.len()
+    if n == 0 { return .Some(Vec.new<u8>()) }
+    let first = std.bytes.find_non_ascii(raw, 0, n)
+    if first == n {
+        return decode_ascii_base64(raw)
+    }
+    let filtered = strip_non_ascii_from(raw, first)
+    decode_ascii_base64(filtered.view_of())
+}
+
+priv fn kg_base64_decode(raw: [u8]) -> Vec<u8> fails { KgError } {
+    match decode_kitty_base64(raw) {
+        .Some(decoded) => decoded,
+        .None => fail .InvalidBase64,
     }
 }
 
 priv fn kg_base64_valid(raw: [u8]) -> bool {
-    if raw.len() == 0u64 { return true }
-    if !kg_base64_check_padding(raw) { return false }
-    try {
-        let _ = std.enc.base64_decode_vec_with(raw, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
-        true
-    } catch {
-        std.Malformed { .. } => false,
-    }
+    decode_kitty_base64(raw) is .Some(_)
 }
 
-priv fn kg_inflate_zlib(input: [u8], max_out: u64, oom_is_nospc: bool) -> Vec<u8> fails { KgErr } {
+priv fn kg_inflate_zlib(input: [u8], max_out: u64, oom_is_nospc: bool) -> Vec<u8> fails { KgError } {
     try {
         std.compress.deflate.inflate_zlib(
             input,
@@ -1149,7 +1125,7 @@ priv fn kg_decode_raw_payload(
     move decoded_in: Vec<u8>,
     max_bytes: u64,
     is_query: bool,
-) -> KgDecoded fails { KgErr } {
+) -> KgDecoded fails { KgError } {
     if cmd.format_unknown {
         fail .InvalidFormat
     }
@@ -1232,7 +1208,7 @@ priv fn kg_decode_payload(
     raw_b64: [u8],
     max_bytes: u64,
     is_query: bool,
-) -> KgDecoded fails { KgErr } {
+) -> KgDecoded fails { KgError } {
     if !(cmd.medium is .Direct) {
         fail .UnsupportedMedium
     }
@@ -1247,7 +1223,7 @@ priv fn kg_decode_frame_raw_payload(
     cmd: KittyCommand,
     move decoded_in: Vec<u8>,
     max_bytes: u64,
-) -> KgDecoded fails { KgErr } {
+) -> KgDecoded fails { KgError } {
     if cmd.format_unknown {
         fail .InvalidFormat
     }
@@ -1266,7 +1242,7 @@ priv fn kg_decode_frame_payload(
     cmd: KittyCommand,
     raw_b64: [u8],
     max_bytes: u64,
-) -> KgDecoded fails { KgErr } {
+) -> KgDecoded fails { KgError } {
     if !(cmd.medium is .Direct) {
         fail .UnsupportedMedium
     }
@@ -1336,7 +1312,7 @@ priv fn kg_rgb_to_rgba(src: [u8]) -> std.bytes.Bytes {
     out
 }
 
-priv fn kg_data_clone_rgba(d: KittyImageData) -> std.bytes.Bytes fails { KgErr } {
+priv fn kg_data_clone_rgba(d: KittyImageData) -> std.bytes.Bytes fails { KgError } {
     match d {
         .Rgba(b) => kg_clone_bytes(b.view_of()),
         .Rgb(b) => kg_rgb_to_rgba(b.view_of()),
@@ -1352,7 +1328,7 @@ priv fn kg_data_into_rgba_raw(move d: KittyImageData) -> std.bytes.Bytes {
     }
 }
 
-priv fn kg_img_frame_clone_rgba(img: KittyImage, frame_num: u32) -> std.bytes.Bytes fails { KgErr } {
+priv fn kg_img_frame_clone_rgba(img: KittyImage, frame_num: u32) -> std.bytes.Bytes fails { KgError } {
     if frame_num == 1u32 {
         kg_data_clone_rgba(img.root)?
     } else {
@@ -1997,7 +1973,7 @@ priv fn KittyGraphicsStore.eviction_slots(st: KittyGraphicsStore, keep_id: u32, 
     (move image_at, move placement_at)
 }
 
-priv fn kg_evict_except(mut st: KittyGraphicsStore, keep_id: u32, extra: u64) fails { KgErr } {
+priv fn kg_evict_except(mut st: KittyGraphicsStore, keep_id: u32, extra: u64) fails { KgError } {
     if extra > st.max_bytes { fail .NoSpace }
     let allowed = st.max_bytes - extra
     if st.used <= allowed { return }
@@ -2073,7 +2049,7 @@ priv fn kg_evict_except(mut st: KittyGraphicsStore, keep_id: u32, extra: u64) fa
     if remaining > 0 { fail .NoSpace }
 }
 
-priv fn kg_resolve_image(st: KittyGraphicsStore, image_id: u32, image_number: u32) -> u64 fails { KgErr } {
+priv fn kg_resolve_image(st: KittyGraphicsStore, image_id: u32, image_number: u32) -> u64 fails { KgError } {
     if image_id != 0u32 {
         if st.get_image(image_id) is .Some(idx) {
             return idx
@@ -2091,7 +2067,7 @@ priv fn kg_resolve_image(st: KittyGraphicsStore, image_id: u32, image_number: u3
     fail .MissingId
 }
 
-priv fn kg_require_image_idx(st: KittyGraphicsStore, image_id: u32) -> u64 fails { KgErr } {
+priv fn kg_require_image_idx(st: KittyGraphicsStore, image_id: u32) -> u64 fails { KgError } {
     if st.get_image(image_id) is .Some(idx) {
         idx
     } else {
@@ -2103,7 +2079,7 @@ priv fn kg_promote_frame_to_rgba(
     mut st: KittyGraphicsStore,
     target_id: u32,
     frame_num: u32,
-) -> u64 fails { KgErr } {
+) -> u64 fails { KgError } {
     let idx: u64 = kg_require_image_idx(st, target_id)?
     let rgb_len: u64 = if frame_num == 1u32 {
         match st.images[idx].root {
@@ -2139,7 +2115,7 @@ priv fn kg_alloc_image_id(mut st: KittyGraphicsStore) -> u32 {
     if start == reserved || st.get_image(start) is .Some(_) {
         // At most n image IDs and one pending ID can be occupied. Mark only that many
         // candidates plus one, in cyclic order from start; rebuild from the public vector.
-        let ring = KG_U32_MAX_U64
+        let ring = std.u32.MAX.to_u64()
         let n = st.images.len()
         let span = std.num.min(ring, n.saturating_add(if reserved == 0 { 1u64 } else { 2u64 }))
         let occupied = Vec.filled((span + 63) / 64, 0u64)
@@ -2172,7 +2148,7 @@ priv fn kg_alloc_image_id(mut st: KittyGraphicsStore) -> u32 {
 priv fn kg_ceil_div_u32(num: u32, den: u64) -> u32 {
     if num == 0u32 || den == 0u64 { return 0u32 }
     let q: u64 = (num.to_u64() - 1u64) / den + 1u64
-    if q > KG_U32_MAX_U64 { std.u32.MAX } else { q.to_u32() }
+    if q > std.u32.MAX.to_u64() { std.u32.MAX } else { q.to_u32() }
 }
 
 priv fn kg_ceil_scale_u32(
@@ -2198,7 +2174,7 @@ priv fn kg_ceil_scale_u32(
         } else {
             q
         }
-        if res > KG_U32_MAX_U64 { std.u32.MAX } else { res.to_u32() }
+        if res > std.u32.MAX.to_u64() { std.u32.MAX } else { res.to_u32() }
     } catch {
         std.DivByZero { .. } => 0u32,
         std.Overflow { .. } => std.u32.MAX,
@@ -2234,7 +2210,7 @@ priv fn kg_validate_parent_chain(
     start_idx: u64,
     child_image_id: u32,
     child_placement_id: u32,
-) -> u64 fails { KgErr } {
+) -> u64 fails { KgError } {
     let cur_idx = start_idx
     let depth: u64 = 1
     loop {
@@ -2320,7 +2296,7 @@ priv fn kg_place_image(
     alt_screen: bool,
     grid: GridSize,
     pixel_size: Option<PixelSize>,
-) -> (u32, u32) fails { KgErr } {
+) -> (u32, u32) fails { KgError } {
     if cmd.is_virtual && cmd.parent_image_id != 0u32 {
         fail .VirtualRelative
     }
@@ -2435,7 +2411,7 @@ priv fn kg_exec_transmit_decoded(
     alt_screen: bool,
     grid: GridSize,
     pixel_size: Option<PixelSize>,
-) -> KgOutcome fails { KgErr } {
+) -> KgOutcome fails { KgError } {
     let KgDecoded { width, height, data, byte_size } = move dec
     if byte_size > st.max_bytes {
         fail .NoSpace
@@ -2471,7 +2447,7 @@ priv fn kg_exec_transmit_decoded(
     // stays bounded by `st.max_bytes` (avoiding `u64` overflow near `std.u64.MAX`).
     // `kg_place_image` neither reads `st.used` nor drops images, and `keep_id = id` protects
     // the uncharged new record during eviction.
-    let placed: Result<(u32, u32), KgErr> = if display {
+    let placed: Result<(u32, u32), KgError> = if display {
         try kg_place_image(
             mut st,
             id,
@@ -2507,7 +2483,7 @@ priv fn kg_exec_place(
     alt_screen: bool,
     grid: GridSize,
     pixel_size: Option<PixelSize>,
-) -> KgOutcome fails { KgErr } {
+) -> KgOutcome fails { KgError } {
     let idx: u64 = kg_resolve_image(st, cmd.image_id, cmd.image_number)?
     let id: u32 = st.images[idx].id
     let w: u32 = st.images[idx].width
@@ -2770,7 +2746,7 @@ priv fn kg_exec_frame_decoded(
     mut st: KittyGraphicsStore,
     cmd: KittyCommand,
     move dec: KgDecoded,
-) -> KgOutcome fails { KgErr } {
+) -> KgOutcome fails { KgError } {
     let KgDecoded { width: fw, height: fh, data: fdata, byte_size: fbytes } = move dec
     let idx: u64 = kg_resolve_image(st, cmd.image_id, cmd.image_number)?
     let target_id: u32 = st.images[idx].id
@@ -2886,7 +2862,7 @@ priv fn kg_exec_frame_decoded(
     KgOutcome { reply_id: target_id, reply_number: cmd.image_number, frame: num, cursor_dx: 0u32, cursor_dy: 0u32, dirty: true }
 }
 
-priv fn kg_exec_animate(mut st: KittyGraphicsStore, cmd: KittyCommand) -> KgOutcome fails { KgErr } {
+priv fn kg_exec_animate(mut st: KittyGraphicsStore, cmd: KittyCommand) -> KgOutcome fails { KgError } {
     let idx: u64 = kg_resolve_image(st, cmd.image_id, cmd.image_number)?
     let id: u32 = st.images[idx].id
     let total: u32 = (1u64 + st.images[idx].frames.len()).to_u32()
@@ -2918,7 +2894,7 @@ priv fn kg_exec_animate(mut st: KittyGraphicsStore, cmd: KittyCommand) -> KgOutc
     KgOutcome { reply_id: id, reply_number: cmd.image_number, frame: 0u32, cursor_dx: 0u32, cursor_dy: 0u32, dirty: true }
 }
 
-priv fn kg_exec_compose(mut st: KittyGraphicsStore, cmd: KittyCommand) -> KgOutcome fails { KgErr } {
+priv fn kg_exec_compose(mut st: KittyGraphicsStore, cmd: KittyCommand) -> KgOutcome fails { KgError } {
     let idx: u64 = kg_resolve_image(st, cmd.image_id, cmd.image_number)?
     let target_id: u32 = st.images[idx].id
     let iw: u32 = st.images[idx].width
@@ -2975,7 +2951,7 @@ priv fn kg_dispatch_inner(
     alt_screen: bool,
     grid: GridSize,
     pixel_size: Option<PixelSize>,
-) -> KgOutcome fails { KgErr } {
+) -> KgOutcome fails { KgError } {
     if !kg_is_transmission_action(cmd.action) && !kg_base64_valid(raw_b64) {
         fail .InvalidBase64
     }
@@ -3065,7 +3041,7 @@ priv fn kg_dispatch_raw_inner(
     alt_screen: bool,
     grid: GridSize,
     pixel_size: Option<PixelSize>,
-) -> KgOutcome fails { KgErr } {
+) -> KgOutcome fails { KgError } {
     match cmd.action {
         .Query => {
             let _ = kg_decode_raw_payload(cmd, move raw_bytes, st.max_bytes, true)?
@@ -3124,7 +3100,7 @@ priv fn kg_dispatch_raw(
     }
 }
 
-priv fn kg_decode_transfer_path(raw_b64: [u8]) -> str fails { KgErr } {
+priv fn kg_decode_transfer_path(raw_b64: [u8]) -> str fails { KgError } {
     if raw_b64.len() == 0u64 || raw_b64.len() > 8192u64 {
         fail .InvalidPath
     }
@@ -3487,7 +3463,7 @@ pub fn KittyGraphicsStore.placements_sorted(st: KittyGraphicsStore, alt_screen: 
         }
         i += 1u64
     }
-    out.sort_by(|a: KittyPlacement, b: KittyPlacement| -> std.Ordering {
+    out.sort_by({ a, b =>
         if a.z_index < b.z_index { .Less }
         else if a.z_index > b.z_index { .Greater }
         else if a.image_id < b.image_id { .Less }

@@ -152,6 +152,7 @@ typedef struct BloodAndroidHost {
     // The app used the current Back press, so its repeats and UP stay away from Android too.
     bool                        back_captured;
 #ifdef BLOOD_ANDROID_VIEW
+    bool                        encoded, translucent;
     // Local references borrowed only during the JNI tick call.
     JNIEnv                     *view_env;
     jbooleanArray               surface_live;

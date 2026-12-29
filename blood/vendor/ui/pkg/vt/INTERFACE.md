@@ -15,13 +15,13 @@ Depends only on `std` and `ui.tokens` (for `ATTR_*`, `COLOR_TAG_*`, `MOD_*`, `KE
 - `feed.blood` keeps the `u8x32` SIMD printable-ASCII fast path (`widen_ascii_cells`) and zero-alloc
   steady-state page recycling (`vt_warm_feed_zero_alloc` budget: `max_heap_allocs: 0`).
   - `feed_active` falls back to `feed_one_byte` whenever `!(p.state is .Ground)`, `utf8_need != 0`,
-    `modes.insert_mode`, `modes.left_right_margin`, or `s.active_is_dec_graphics()`. When
+    `modes.insert_mode`, `modes.left_right_margin`, `s.has_single_shift()`, or `s.active_is_dec_graphics()`. When
     `s.has_active_link()` is true, `emit_linked_ascii` batches printable ASCII runs when the target
     row has no `ROW_HAS_HYPERLINK` overlap at or past `s.cursor.col` (`col >= meta.used_cols`),
     `try_fast_osc` handles fast-path OSC sequences, and everything else falls back to `feed_one_byte`.
   - `try_fast_csi` returns `0` immediately when `modes.left_right_margin` is true.
-  - `Screen.cached_ascii_base` embeds `s.semantic` via `ascii_cell_base_semantic(sid, has_link, s.semantic)`,
-    so OSC 133 semantic tagging keeps the SIMD fast path active.
+  - `Screen.cached_ascii_base` embeds `screen_pen_bits(s)` (`s.semantic` and the `DECSCA` flag `s.protected`) via
+    `ascii_cell_base_pen(sid, has_link, screen_pen_bits(s))`, so OSC 133 tagging and cell protection keep the SIMD fast path active.
 - `row_budget_bytes(cols)` returns `size_of<RowMeta>() + size_of<Cell>() * min(cols, MAX_COLS)` (`16 + 8 * cols`), used by `default_scrollback_bytes` and byte-capped `PageList` sizing.
 - `default_scrollback_lines()` (used by `Config`'s default, `Config.new`, and `Terminal.new`) returns `DEFAULT_SCROLLBACK_LINES_WASM` (`2,000`) when `std.os.target_os() == 3` (`wasm32`) and `DEFAULT_SCROLLBACK_LINES` (`10,000`) on all other targets.
 - `Palette.default_dark()` and `PromptMarks.new()` perform zero heap allocations until `Palette.set(.Palette(_), _)`
@@ -109,20 +109,33 @@ pub fn screen_reflow_resize(
   trim trailing blank rows below the cursor and retain the last `new_rows` emitted rows so `scrollback_len() == 0`).
 
 ### 3.2 `marks` (`pkg/vt/protocol/marks.blood`)
-- `MAX_PROMPT_MARKS = 2000`. Entries stay sorted in ascending `(abs_row, col, seq)` order so navigation
-  stays exact after backward cursor motion, while insertion sequence `seq` tracks chronological age.
-- `PromptMarks.record(mut m, mark)`: inserts `mark` in sorted order, replacing an existing mark with the same
-  `(abs_row, col)` and phase kind in place (keeping distinct phase kinds); if `len() == MAX_PROMPT_MARKS`,
-  drops the chronologically oldest `seq` entry first.
+- `MAX_PROMPT_MARKS = 2000`. Entries live in a ring buffer sorted in ascending `(abs_row, col, seq)` order (prior to `u64`
+  rollover) so navigation stays exact after backward cursor motion, while nonzero insertion sequence `seq` (starting at `1`,
+  skipping `0` on `u64` rollover) tracks chronological age. Eviction and `remap` sorting compare unsigned `seq` values, and
+  `record` places new or replaced marks at the end of their `(abs_row, col)` group, so chronological eviction and ascending
+  `seq` order at equal coordinates are not guaranteed across `u64` rollover.
+- `PromptMarks.record(mut m, mark)`: inserts `mark` in sorted order. When an entry with the same `(abs_row, col)` and phase
+  kind already exists, replaces it at the end of its `(abs_row, col)` group (keeping distinct phase kinds and clearing its
+  associated exit code) without evicting; only a new insertion when `len() == MAX_PROMPT_MARKS` drops the entry with the
+  smallest unsigned `seq` first (chronologically oldest prior to rollover). Recording `.Output { exit_code: .Some(code) }`
+  also attaches `code` as the latest explicit exit code on the most recently recorded `.Prompt` entry if it is still
+  retained, before any insertion or eviction (matching by `seq`; guaranteed prior to `u64` rollover).
 - `PromptMarks.evict_before(mut m, evicted_rows)`: called automatically by `ops.blood` (`screen_scroll_up_ext`, `ED 3`)
   and `Terminal.clear_scrollback` whenever rows are evicted from the front of `PageList` (only when `len() > 0`).
   No-op when `evicted_rows == 0` or empty. Drops entries with `abs_row < evicted_rows`; subtracts `evicted_rows` from survivors.
 - `PromptMarks.remap(mut m, targets: [Option<MarkTarget>])`: `targets.len() == m.len()` (if shorter, treat missing as `.None`).
-  Replaces `(abs_row, col, row_id)` for `.Some(t)`, drops `.None` entries, preserves `phase`, and re-sorts
-  into ascending `(abs_row, col, seq)` order if remapping reordered any entries.
-- `PromptMarks.get(m, idx)`: returns `m.entries.get_cloned(idx)`.
+  Replaces `(abs_row, col, row_id)` for `.Some(t)`, drops `.None` entries, preserves `phase`, `seq`, and associated
+  prompt exit codes, and re-sorts into ascending `(abs_row, col, seq)` order if remapping reordered any entries.
+- `PromptMarks.get(m, idx)`: returns the `PromptMark` at sorted `(abs_row, col, seq)` index `idx`, or `.None` if out of bounds.
+- `PromptMarks.exit_code_at(m, index)`: returns the latest explicit `OSC 133 ; D ; <code>` exit code associated
+  chronologically (prior to `u64` rollover) with the `.Prompt` entry at sorted `index`, or `.None` for non-`.Prompt` entries (including `.Output`,
+  whose own code lives on `PromptPhase.Output`), unfinished prompts, and out-of-bounds `index`.
+- `PromptMarks.sequence_at(m, index)`: returns the emission sequence number `seq` of the mark at sorted `index`, or `.None`
+  if out of bounds.
 - `PromptMarks.prev_prompt(m, abs_row)`: returns the largest `e.abs_row < abs_row` where `e.phase is .Prompt`, else `.None`.
 - `PromptMarks.next_prompt(m, abs_row)`: returns the smallest `e.abs_row > abs_row` where `e.phase is .Prompt`, else `.None`.
+- `Terminal.prompt_marks(t) -> view PromptMarks from { t }`: borrows the active screen's `PromptMarks` in sorted
+  `(abs_row, col, seq)` order.
 
 ### 3.3 `snapshot` (`pkg/vt/snapshot.blood`)
 ```blood
@@ -138,14 +151,25 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - Else `.Visible { row: s.cursor.row + s.scroll_offset, col: s.cursor.col, shape: s.cursor.shape, blink: s.cursor.blink }`.
 - Incremental reuse: `Terminal.instance_id()` returns a process-unique nonzero `u64` (via `std.sync.next_unique_id()`,
   preserved across `RIS`) so callers reusing `out` across terminals cannot alias cached rows.
+  Callers reusing `out` must leave its cached `RowSnapshot` contents unmodified (or pass
+  `Snapshot.empty()`).
   If `out.size == size && out.screen == screen && out.rows.len() == rows` (and `instance_id` matches),
-  for each row `r`, compare `s.row_meta(abs_r).key()` with `out.rows[r].key`.
-  - If equal (and `out.dirty` wasn't invalidated by a resize/screen switch), keep `bg_spans`/`runs`/`links` untouched
-    and set `out.rows[r].dirty = false`.
+  first check for a full-viewport scroll (`rows >= 2`): when slot `0` kept neither its exact
+  `RowKey` nor its nonzero `RowId`, look for an exact `RowKey` match (with a nonzero `RowId`) for
+  the first visible row in `out.rows[1..rows]`, or else (when slot `rows - 1` kept neither its exact
+  `RowKey` nor its nonzero `RowId`) for the last visible row in `out.rows[0..rows - 1]`. When one
+  matches, every visible page is non-cold, and every slot changed `RowKey`, `out.rows` is rotated in
+  place before matching; otherwise rotation is skipped (for example on cold pages or partial scrolls
+  where any slot kept its `RowKey`). Then, for each row `r`, compare the row's `RowKey` with
+  `out.rows[r].key`:
+  - If equal (and, after rotation, the row has a nonzero `RowId`), keep `bg_spans`/`runs`/`links`
+    untouched, refresh `wrapped` and `line_size`, and set `out.rows[r].dirty = true` when rotated or
+    `false` otherwise.
   - Otherwise rebuild `bg_spans`, `runs`, `links` in place (clearing and reusing existing `Vec` capacity),
-    update `key` and `wrapped`, and set `dirty = true`.
-- `out.dirty`: `.Clean` if zero rows rebuilt and cursor/scroll/size/screen/generation match; `.Full` if size/screen changed
-  or all rows rebuilt (or `out.rows` was empty); otherwise `.Partial`.
+    update `key`, `wrapped`, and `line_size`, and set `dirty = true`.
+- `out.dirty`: `.Clean` if zero rows were dirtied and cursor/scroll/size/screen/generation match;
+  `.Full` if `instance_id`/size/screen changed, `out.rows` was empty, or all rows were dirtied
+  (including after a scroll rotation); otherwise `.Partial`.
 - `bg_spans`: merge adjacent columns with identical non-default background `Color` (from `resolve_cell_style`).
   Does not emit a separate span for `ATTR_REVERSE` when the cell's foreground is `Color.Default`
   (renderers inspect `ATTR_REVERSE` on `CellRun.style` and swap against the theme fg/bg).
@@ -266,7 +290,7 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
 - Preserve zero-alloc steady feed (`vt_warm_feed_zero_alloc`) and chunk-boundary equivalence!
 - Implement:
   1. `DECLRMM` (`CSI ? 69 h/l`) and `DECSLRM` (`CSI Pl ; Pr s`, disambiguated from `SCOSC` when `modes.left_right_margin` is true),
-     plus horizontal margin clamping on cursor move, `CR`/`BS`/`HT`, `DECOM`, wrap, `IL`/`DL`/`SU`/`SD`, `ICH`/`DCH`, `DECIC`/`DECDC`, `BI`/`FI`, and `ED`/`EL`.
+     plus horizontal margin clamping on `CUF`/`CUB`, `CR`/`BS`/`HT`, `DECOM`, wrap, `IL`/`DL`/`SU`/`SD`, `ICH`/`DCH`, `DECIC`/`DECDC`, and `BI`/`FI`. `ED`/`EL`/`ECH` ignore horizontal margins and erase across `[0, s.cols)` (`ECH` still stops at the effective row width on `DECDWL`/`DECDHL` rows), `VPR`/`HPR` clamp to screen bounds outside `DECOM`, and `CBT` stops at `0` outside `DECOM`, matching `libghostty-vt`.
      Reset `scroll_left = 0; scroll_right = s.cols - 1` on both primary and alternate screens when disabling `?69` or on
      `DECSTR` (`DECSTR` also resets `scroll_top..scroll_bottom` on both screens), and on the active screen for `DECALN`
      (`DECALN` also clears `s.style.attrs`, `underline`, and `underline_color` while keeping `fg`/`bg` and `active_link`,
@@ -327,7 +351,19 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `Terminal.allocated_cell_bytes` sums `cells.len() * 8` across `primary` and `alt` (drops when cold or pruned free-list pages release their cell slabs).
 - `BVTP` v1 binary codec (`cm_` prefix):
   - 46-byte header: magic `BVTP`, version `1u8`, reserved `0u8`, little-endian `cols`, `rows_cap`, `start_row`, `row_count`, `epoch`.
-  - Followed by live cells (`start_row..row_count`, raw `u64` LE), live `RowMeta` (`id`, `gen`, `flags`, `used_cols`), `StyleTable.entries` (buckets rebuilt on decode), `GraphemePool` (`scalars` + `spans`), and `LinkPool` (`epoch`, entries with UTF-8 validation, refcounts, and aggregate byte cap `MAX_PAGE_LINK_BYTES` matching `LinkPool.intern_and_bind`, `free_ids`, and strictly ascending sparse `(cell_off: u16, link_id: u16)` bindings with refcount reconciliation; buckets rebuilt on decode).
+  - Followed by live cells (`start_row..row_count`, raw `u64` LE), live `RowMeta` (`id`, `gen`,
+    `flags`, `used_cols`), `StyleTable.entries` (at most `MAX_STYLE_ID + 1` entries; rejecting
+    non-canonical `PackedColor` encodings via `PackedColor.from_canonical_raw`, `attrs` bits outside
+    `STYLE_ATTR_MASK`, invalid underline tags, a non-default entry at index `0` or any default style
+    at index `>= 1`, and duplicate entries in `1..len` when rebuilding buckets via
+    `StyleTable.rebuild_buckets`), `GraphemePool` (`scalars` + `spans`, at most
+    `MAX_PAGE_GRAPHEMES * MAX_GRAPHEME_SCALARS` scalars and `MAX_PAGE_GRAPHEMES` spans; rejecting
+    nonzero `pad`, zero-length spans, `len > MAX_GRAPHEME_SCALARS`, and out-of-bounds spans), and
+    `LinkPool` (`epoch`, entries with
+    UTF-8 validation, refcounts, and aggregate byte cap `MAX_PAGE_LINK_BYTES` matching
+    `LinkPool.intern_and_bind`, `free_ids`, and strictly ascending sparse
+    `(cell_off: u16, link_id: u16)` bindings with refcount reconciliation; buckets rebuilt via
+    `LinkPool.rebuild_buckets`, rejecting duplicate live hyperlinks sharing `(id, uri)`).
   - Compressed with `std.compress.zstd.compress_with_scratch_into` (checksummed RFC 8878 frame: single-segment up to 4 MiB, or windowed with an exact 4 MiB `Window_Descriptor` when `live_bytes > 4 MiB`) into an exact-sized `std.bytes.Bytes`. When `compressed.len() >= live_bytes`, the page stays resident and is marked `PageStorage.Incompressible` (`pages_skipped += 1`) so future ticks skip it.
   - Decoded with `scan_frame` (single frame, exact EOF, `dict_id == 0`, checksum present, `single_segment == true` — including previously encoded frames above 4 MiB — or `!single_segment` only when `live_bytes > 4 MiB` and `window == 4 MiB`, `content_size == Some(live_bytes)`), `DecodeOptions.strict_window(live_bytes, max(live_bytes, 128 KiB))`, `live_bytes <= 16 MiB`, and `decompress_with_scratch_into(..., live_bytes, ...)`, followed by strict structural validation, exact EOF, and owner verification (`cols == PageList.cols`, `rows_cap == PageList.rows_cap`, and `bump_link_epoch(decoded.links.epoch)` equal to the retained hollow `Page.links.epoch`).
 - Eligibility & transparent access:

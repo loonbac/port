@@ -3,7 +3,7 @@
 /// against the live host between draw passes before presentation.
 namespace ui.engine
 
-/// Maximum distinct `(size_pt, face, text)` entries retained in a `TextMeasureCache`.
+/// Maximum distinct `(size_pt, slot, features, text)` entries retained in a `TextMeasureCache`.
 const MAX_MEASURE_ENTRIES: u64 = 1024u64
 /// Maximum total UTF-8 bytes stored across all retained `TextMeasureCache` entries.
 const MAX_MEASURE_BYTES: u64 = 65536u64
@@ -24,20 +24,22 @@ priv const DEFAULT_MEASURE_FALLBACK: f32 = 7.8
 /// Internal to `pkg/ui` (bare visibility because `priv` is `(package, namespace)`-scoped while callers in `pkg/ui` span `ui` and test namespaces).
 /// Abstraction over `WindowHost.measure_text` so `TextMeasureCache` resolution can be tested
 /// deterministically alongside the live `WindowHost` layer (matching `HostTextOps`).
+/// `face` packs the low-byte `ui.FACE_*` slot with `Font.feature_bits` in `face >> 8`.
 service MeasureTextHost {
-    fn measure(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32
+    fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32
 }
 
-/// Calls `ui.WindowHost.measure_text` with an empty family slice so the host resolves `ui.FACE_*` (shared within `ui.engine`).
-priv fn measure_host_text(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32 needs { ui.WindowHost } {
+/// Calls `ui.WindowHost.measure_text` with an empty family slice so the host resolves the packed
+/// `face` key (low-byte `ui.FACE_*` slot plus `Font.feature_bits` shifted by 8).
+priv fn measure_host_text(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32 needs { ui.WindowHost } {
     let empty: [u8] = text[0u64..0u64]
     ui.WindowHost.measure_text(handle, text, size_pt, face.to_u64(), empty)
 }
 
 /// Internal to `pkg/ui` (bare visibility because `priv` is `(package, namespace)`-scoped): live `MeasureTextHost` backed directly by `ui.WindowHost.measure_text`
-/// with an empty family slice so the host resolves the `ui.FACE_*` slot `face`.
+/// with an empty family slice so the host resolves the packed `face` key (slot and feature bits).
 layer LiveMeasureTextHost: MeasureTextHost needs { ui.WindowHost } {
-    fn measure(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32 {
+    fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32 {
         measure_host_text(handle, text, size_pt, face)
     }
 }
@@ -50,7 +52,7 @@ priv struct MeasureEntry {
     size_bits: u32
     width: f32
     last_frame: u32
-    face: u8
+    face: u32
 }
 
 @derive(Copy)
@@ -60,7 +62,7 @@ priv struct MeasurePending {
     len: u32
     size_pt: f32
     sc: f32
-    face: u8
+    face: u32
 }
 
 /// Internal to `pkg/ui`: per-`Scene` cache transferred between `w.slab.v`, `w.draft`, and
@@ -91,8 +93,8 @@ fn TextMeasureCache.empty() -> TextMeasureCache {
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-priv fn measure_key_hash(size_bits: u32, face: u8, text: [u8]) -> u64 {
-    let meta: u64 = size_bits.to_u64() | (face.to_u64() << 32u64) | (text.len() << 40u64)
+priv fn measure_key_hash(size_bits: u32, face: u32, text: [u8]) -> u64 {
+    let meta: u64 = size_bits.to_u64() | (face.to_u64() << 32u64) | (text.len() << 51u64)
     std.hash.mix64(std.hash.fnv1a_from(std.hash.FNV_BASIS, text) ^ std.hash.mix64(meta))
 }
 
@@ -121,7 +123,7 @@ priv fn find_entry(
     bytes: Vec<u8>,
     hash: u64,
     size_bits: u32,
-    face: u8,
+    face: u32,
     text: [u8],
 ) -> Option<u64> {
     if buckets.len() == 0u64 { return .None }
@@ -148,7 +150,7 @@ priv fn has_pending_key(
     bytes: Vec<u8>,
     hash: u64,
     size_bits: u32,
-    face: u8,
+    face: u32,
     text: [u8],
 ) -> bool {
     if buckets.len() == 0u64 { return false }
@@ -300,7 +302,8 @@ fn TextMeasureCache.advance_frame(mut c: TextMeasureCache) {
     }
 }
 
-/// Looks up `(size_pt, face, text)` in `c`. On a warm hit, returns `(width, false)` with zero
+/// Looks up `(size_pt, slot, features, text)` in `c`, packing `slot | (features << 8)` as the
+/// `face` key. On a warm hit, returns `(width, false)` with zero
 /// heap allocations. On a live-host miss within bounds, queues the key (deduplicated) and returns
 /// `(fallback, true)`. Assumes `text.len() > 0`, `size_pt > 0.0`, and `sc > 0.0`.
 fn TextMeasureCache.lookup_or_queue(
@@ -308,11 +311,13 @@ fn TextMeasureCache.lookup_or_queue(
     text: [u8],
     size_pt: f32,
     sc: f32,
-    face: u8,
+    slot: u8,
+    features: u32 = 0u32,
 ) -> (f32, bool) {
+    let face = slot.to_u32() | (features << 8u32)
     let n = text.len()
     if c.handle == 0u64 || n > MAX_MEASURE_SINGLE_STR {
-        return (host_fallback_width(c.fallback_adv, sc, text), false)
+        return (host_fallback_width(c.fallback_adv, sc, text, face), false)
     }
     let size_bits = size_pt.to_bits()
     let hash = measure_key_hash(size_bits, face, text)
@@ -320,7 +325,7 @@ fn TextMeasureCache.lookup_or_queue(
         c.entries[i].last_frame = c.frame_id
         return (c.entries[i].width, false)
     }
-    let fb = host_fallback_width(c.fallback_adv, sc, text)
+    let fb = host_fallback_width(c.fallback_adv, sc, text, face)
     if c.pending.len() < MAX_MEASURE_PENDING
         && c.pending_bytes.len() + n <= MAX_MEASURE_PENDING_BYTES
         && !has_pending_key(c.pending, c.pending_buckets, c.pending_bytes, hash, size_bits, face, text) {
@@ -341,7 +346,7 @@ priv fn insert_resolved(
     mut bytes: Vec<u8>,
     hash: u64,
     size_bits: u32,
-    face: u8,
+    face: u32,
     frame_id: u32,
     width: f32,
     text: [u8],
@@ -402,7 +407,7 @@ fn TextMeasureCache.resolve_pending(mut c: TextMeasureCache) -> u64 needs { Meas
             if std.f32.is_finite(raw) && raw > 0.0 {
                 ui.nonneg_f32(raw)
             } else {
-                host_fallback_width(c.fallback_adv, p.sc, sub)
+                host_fallback_width(c.fallback_adv, p.sc, sub, p.face)
             }
         }
         let added = {

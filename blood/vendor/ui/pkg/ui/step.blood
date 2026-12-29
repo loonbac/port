@@ -38,6 +38,7 @@ pub enum KeyIn {
     Escape
     Backspace
     Space
+    Insert
     Delete
     Home
     End
@@ -126,9 +127,11 @@ pub const LATER_RESERVE: u64 = 32
 
 namespace ui
 
-/// Per-event `WindowHost` clipboard outcome so Cut never erases on write failure and Paste never uses stale cache.
+/// Per-event `WindowHost` clipboard state and outcome so Cut never erases on write failure and
+/// Paste never uses stale cache. `Deferred` marks a clipboard chord waiting for focus-sync and any
+/// focused `View.on_input` key probe to pass before `RouteDriver` syncs the host clipboard.
 @derive(Eq, Copy)
-enum HostClip { Local, Wrote, Read, Rejected }
+enum HostClip { Local, Deferred, Wrote, Read, Rejected }
 
 /// One window: its slab, its `Ephemera`, its moving values, and the frame its inputs have
 /// asked for so far. `now_ns` is the next frame's present time; `shown_ns` the last painted one's.
@@ -161,6 +164,8 @@ pub struct Scene<Msg> {
     /// True iff the latest `Input.Key` ran a binding, was taken by an `on_input` handler or did
     /// something built in, so a host can leave a key nobody wanted (such as Android's Back) to the system.
     pub key_handled: bool = false
+    /// Hosts that map system Back to Escape can dismiss without switching to keyboard focus.
+    pub escape_keeps_pointer_focus: bool = false
     /// Set when an effect asked to enter or leave full screen; the next step hands it to the shell.
     fullscreen: bool
     /// Field clipboard last written by Cmd+C/Cmd+X and read by Cmd+V.
@@ -278,7 +283,20 @@ pub fn Scene.prefer<Msg>(mut w: ui.Scene<Msg>, pref: ui.MotionPref) {
         }
         w.pending = w.pending.join(.Paint)
     }
+    if !(pref is .Full) && w.eph.stretch_finish_all(w.now_ns) {
+        w.scroll_moved = true
+        w.pending = w.pending.join(.Paint)
+    }
     w.motion.restrict(pref)
+}
+
+/// Sets the backing display pixel scale (physical pixels per logical point/dp) used by
+/// `Overscroll.Stretch` thresholds and its release spring. Non-positive or non-finite values are ignored.
+@budget(max_heap_allocs: 0)
+pub fn Scene.set_pixel_scale<Msg>(mut w: ui.Scene<Msg>, scale: f32) {
+    if std.f32.is_finite(scale) && scale > 0.0 {
+        w.eph.pixel_scale = scale
+    }
 }
 
 /// Returns a copy of the scene's motion clock, driven by `Input.Tick` and anchored by
@@ -1330,6 +1348,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
     }
     w.surfaces_dirty = false
     if paint {
+        if w.eph.advance_stretches(w.now_ns) { w.scroll_moved = true }
         let projects_paint = S.projects_paint()
         let quiescent_same_pose = hover_only
             && can_reuse_shown_pose(w, kind, build, layout, flushed_deferred_selection, did_fullscreen)
@@ -1720,6 +1739,7 @@ priv enum InputPhase {
     AfterFieldEditDraw
     AfterDragDraw
     AfterInputProbe
+    AwaitKeyClipboard
 }
 
 @derive(Copy, Eq)
@@ -1857,6 +1877,45 @@ fn InputDriver.preserves_edit(d: InputDriver) -> bool {
     (d.flags & DRV_KEEP_EDIT) != 0u8
 }
 
+/// Reports whether `driver` paused before `ui.input_begin` so `RouteDriver` can sync the host
+/// clipboard after focus-sync and any focused `View.on_input` key probe have passed.
+priv fn awaits_key_clipboard(driver: InputDriver) -> bool {
+    driver.phase is .AwaitKeyClipboard
+}
+
+/// Resumes a key event paused by `begin_key_or_defer_clipboard` once `RouteDriver` has called
+/// `sync_field_clipboard_in`.
+priv fn resume_key_clipboard<Msg: std.Clone>(
+    mut driver: InputDriver,
+    mut scene: ui.Scene<Msg>,
+) -> Pump<Msg> {
+    if !(driver.phase is .AwaitKeyClipboard) { return .Done }
+    driver.phase = .Done
+    let stashed = std.mem.replace(mut scene.input_stashed, .None)
+    if stashed is .Some(event) {
+        let plan = ui.input_begin(mut scene, event, driver.input_serial)
+        return apply_input_plan(mut driver, mut scene, move plan)
+    }
+    if (driver.flags & DRV_SKIP) == 0u8 { ui.input_finish(mut scene, driver.need) }
+    .Done
+}
+
+/// Dispatches `event` through `ui.input_begin`, or pauses in `AwaitKeyClipboard` when
+/// `RouteDriver` deferred host clipboard I/O for a clipboard key chord.
+priv fn begin_key_or_defer_clipboard<Msg: std.Clone>(
+    mut driver: InputDriver,
+    mut scene: ui.Scene<Msg>,
+    event: ui.Input,
+) -> Pump<Msg> {
+    if scene.host_clip is .Deferred && event is .Key {
+        scene.input_stashed = .Some(clone_input(event))
+        driver.phase = .AwaitKeyClipboard
+        return .Done
+    }
+    let plan = ui.input_begin(mut scene, event, driver.input_serial)
+    apply_input_plan(mut driver, mut scene, move plan)
+}
+
 priv fn restore_live_hover<Msg>(mut w: ui.Scene<Msg>, prev: Option<InputTarget>) {
     match prev {
         .Some(t) => if input_owner_live(w.authority, w.members, t) { w.eph.input_hover = .Some(t) } else { w.eph.input_hover = .None }
@@ -1888,6 +1947,10 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
     let was_drag_start = phase is .AfterDragDraw && (d.flags & DRV_DRAG_START) != 0u8
     let pending_drag = if was_drag_start { w.eph.drag } else { d.next_drag }
     let had_cancel_stashed = (d.input_flags & INP_RESUME_STASHED) != 0u8 && w.input_stashed is .Some(ui.Input.Cancel)
+    let had_wheel_end_stashed = match w.input_stashed {
+        .Some(ui.Input.Wheel { phase: wp, momentum_phase: mp, .. }) => wheel_ends_stretch(wp, mp)
+        _ => false
+    }
     if (d.input_flags & INP_PROV_FOCUS_SET) != 0u8 {
         w.eph.input_focused = d.prev_input_focused
         w.eph.input_focused_rect = d.prev_input_focused_rect
@@ -1948,14 +2011,17 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
         let released = w.eph.press_to(ui.Id.none())
         let left = w.eph.hover_to(ui.Id.none())
         let flushed = flush_deferred_selection(mut w)
+        let unstretched = w.eph.stretch_release_all(w.now_ns)
         w.eph.input_hover = .None
         w.eph.input_ancestors.clear()
         w.eph.input_clicks.reset()
         if left && ui.scene_reads_hover(w) {
             ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
         } else {
-            ui.paint_if(released || left || flushed)
+            ui.paint_if(released || left || flushed || unstretched)
         }
+    } else if had_wheel_end_stashed {
+        ui.paint_if(w.eph.stretch_release_all(w.now_ns))
     } else {
         ui.engine.FrameKind.Idle
     }
@@ -1975,6 +2041,11 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
     }
     if was_drag_start { w.eph.drag = .None }
     ui.abort_dispatch_state(mut w, d.floor, (d.flags & DRV_SKIP) == 0u8, need.join(cancel_need))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wheel_ends_stretch(phase: ui.ScrollPhase, momentum_phase: ui.ScrollPhase) -> bool {
+    (phase is .Ended | .Cancelled) || (phase is .None && momentum_phase is .Ended | .Cancelled)
 }
 
 priv fn clone_input(ev: ui.Input) -> ui.Input {
@@ -2300,7 +2371,7 @@ priv fn finish_or_continue_input<Msg: std.Clone>(mut d: InputDriver, mut w: ui.S
         let st = std.mem.replace(mut w.input_stashed, .None)
         if st is .Some(ev) {
             let p = route_input_after_prefix(mut d, mut w, ev)
-            if !(p is .Done) { return .Some(move p) }
+            if !(p is .Done) || d.phase is .AwaitKeyClipboard { return .Some(move p) }
         }
     }
     if !(d.pending_extra is .None) {
@@ -2536,8 +2607,7 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
                     return start_probe(mut d, mut w, tgt.owner.key, .Key, make_focus_ev(move kind, rect, mods, meta.time_ns))
                 }
             }
-            let plan = ui.input_begin(mut w, ev, d.input_serial)
-            return apply_input_plan(mut d, mut w, move plan)
+            return begin_key_or_defer_clipboard(mut d, mut w, ev)
         }
         ui.Input.Preedit { text, cursor_end, .. } => {
             if focused_input_target(w) is .Some((tgt, rect)) {
@@ -2684,8 +2754,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             ui.input_finish(mut w, .Idle)
             return (InputDriver {}, .Done)
         }
-        let plan = ui.input_begin(mut w, ev, serial)
-        let p = apply_input_plan(mut d, mut w, move plan)
+        let p = begin_key_or_defer_clipboard(mut d, mut w, ev)
         return (move d, move p)
     }
     match ev {
@@ -3021,7 +3090,7 @@ fn InputDriver.begin_mods<Msg>(mut w: ui.Scene<Msg>, mods: ui.Mods, time_ns: u64
 /// and for the `refresh_live` draw triggered immediately after `on` + `dispatch_commit`).
 fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Pump<Msg> {
     match d.phase {
-        .Done => .Done
+        .Done | .AwaitKeyClipboard => .Done
         .AfterFieldEditDraw => {
             if ui.retry_unpruned_probe(mut w) { return .Draw }
             match ui.finish_edit_field_draft(mut w) {
@@ -3230,7 +3299,12 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                 }
                 .Wheel { x, y } => {
                     if handled {
-                        w.input_stashed = .None
+                        let st = std.mem.replace(mut w.input_stashed, .None)
+                        if st is .Some(ui.Input.Wheel { phase: wp, momentum_phase: mp, .. }) && wheel_ends_stretch(wp, mp) {
+                            if w.eph.stretch_release_all(w.now_ns) {
+                                d.need = d.need.join(ui.engine.FrameKind.Paint)
+                            }
+                        }
                         w.eph.pointer_x = x
                         w.eph.pointer_y = y
                         if reply is .Some(msg) {
@@ -3247,10 +3321,12 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                 }
                 .Key => {
                     if handled {
+                        if w.host_clip is .Deferred { w.host_clip = .Local }
                         w.key_handled = true
-                        w.input_stashed = .None
-                        let reveal = w.eph.pointer_focus
-                        w.eph.pointer_focus = false
+                        let st = std.mem.replace(mut w.input_stashed, .None)
+                        let is_escape = w.escape_keeps_pointer_focus && st is .Some(ui.Input.Key { key: ui.KeyIn.Escape, .. })
+                        let reveal = !is_escape && w.eph.pointer_focus
+                        if !is_escape { w.eph.pointer_focus = false }
                         if reveal { d.need = d.need.join(ui.engine.FrameKind.Paint) }
                         if reply is .Some(msg) {
                             d.phase = .AfterDraw
@@ -3259,8 +3335,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                     } else {
                         let st = std.mem.replace(mut w.input_stashed, .None)
                         if st is .Some(ev) {
-                            let plan = ui.input_begin(mut w, ev, d.input_serial)
-                            return apply_input_plan(mut d, mut w, move plan)
+                            return begin_key_or_defer_clipboard(mut d, mut w, ev)
                         }
                     }
                 }
@@ -3687,6 +3762,7 @@ priv fn shown_prop_pose(shown: ui.engine.Shown, id: ui.Id, prop: ui.Prop) -> ui.
         .Some(row) => match prop {
             .Width => shown.presented[row].w
             .Height => shown.presented[row].h
+            .Rotation => shown.style[row].rotation
             .Alpha => ui.clamp01(shown.style[row].opacity)
             .Radius => ui.nonneg_f32(shown.style[row].radius)
             .Border => ui.nonneg_f32(shown.style[row].border_w)
@@ -3717,10 +3793,7 @@ fn bound_owned_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Option<(u
         // A disabled or later duplicate-id binding never shadows another binding or the default.
         let .Some(target) = k.target else { continue }
         let layer = layers[i]
-        let behind = match top_modal {
-            .None => false
-            .Some(m) => layer.node == ui.NO_NODE || !layer.overlay || layer.node < m
-        }
+        let behind = is_behind_modal(top_modal, layer)
         if k.binding.owner.is_none() { continue }
         if k.binding.owner != focus || focus_occluded || layer.node == ui.NO_NODE || behind { continue }
         let p = ui.authority.Pick { stamp, target }
@@ -3745,10 +3818,7 @@ priv fn bound_scope_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Opti
         // A disabled or later duplicate-id binding never shadows another binding or the default.
         let .Some(target) = k.target else { continue }
         let layer = layers[i]
-        let behind = match top_modal {
-            .None => false
-            .Some(m) => layer.node == ui.NO_NODE || !layer.overlay || layer.node < m
-        }
+        let behind = is_behind_modal(top_modal, layer)
         if !k.binding.owner.is_none() { continue }
         if behind || layer.occluded { continue }
         let p = ui.authority.Pick { stamp, target }
@@ -3774,9 +3844,60 @@ priv fn bound_scope_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Opti
     .None
 }
 
+/// Reports whether a displayed node layer sits behind an active full-viewport modal backdrop.
+priv fn is_behind_modal(top_modal: Option<u32>, layer: ui.engine.DisplayedKey) -> bool {
+    match top_modal {
+        .None => false
+        .Some(modal_node) => {
+            layer.node == ui.NO_NODE || !layer.overlay || layer.node < modal_node
+        }
+    }
+}
+
+/// AppKit function-key private-use scalars (such as unmapped F13+) are never typed text.
+priv fn is_function_key_scalar(scalar: u32) -> bool {
+    scalar >= 0xF700u32 && scalar <= 0xF8FFu32
+}
+
+namespace ui.engine
+
+/// Reports whether an admitted, unoccluded, focused scene-edited single-line field (not behind a
+/// displayed full-viewport modal, and excluding `View.platform_field`) claims `(key, mods)` ahead
+/// of window and scope `View.key` shortcuts (after focus-owned `View.on_key` and non-`Hotkey`
+/// `View.on_input`). Mirrors `own_key` and `own_edit`, leaving `Tab`, `Enter`, `Escape`, and
+/// empty-selection copy/cut to `View.key`.
+priv fn focused_field_claims_key<Msg>(scene: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let .Some(field) = focused_single_field(scene) else { return false }
+    if !(field.input_owner is .Scene) { return false }
+    if scene.routing.displayed.is_occluded(field.id) { return false }
+    let .Some(route) = scene.field_route(field.id) else { return false }
+    if !(route.kind is .SingleLine) { return false }
+    let layer = displayed_field_layer(scene.routing.displayed, route.target)
+    if ui.is_behind_modal(scene.routing.displayed.top_modal, layer) { return false }
+    match ui.edit_key(key, mods) {
+        .Move | .Delete | .SelectAll | .Paste | .Undo | .Redo => true
+        .Copy | .Cut => focused_field_has_selection(scene, field)
+        .Pass => {
+            if mods.cmd || mods.ctrl || mods.opt { return false }
+            match key {
+                .Space => true
+                .Char { ch } => !ui.is_function_key_scalar(ch)
+                .Up | .Down => std.os.macos()
+                .Tab | .Enter | .Escape | .Backspace | .Insert | .Delete
+                    | .Home | .End | .PageUp | .PageDown | .Left | .Right
+                    | .F | .Hotkey => false
+            }
+        }
+    }
+}
+
+namespace ui
+
 fn bound_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Option<(u64, u32)> {
     if bound_owned_key_slot(w, key, mods) is .Some(slot) { return .Some(slot) }
-    bound_scope_key_slot(w, key, mods)
+    let slot = bound_scope_key_slot(w, key, mods)?
+    if ui.engine.focused_field_claims_key(w, key, mods) { return .None }
+    .Some(slot)
 }
 
 enum InputAction<Msg> {
@@ -3854,6 +3975,9 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (ui.engine.FrameKind.Idle, .Done)
         }
         ui.KeyIn.Char { ch } => {
+            if is_function_key_scalar(ch) {
+                return (ui.engine.FrameKind.Idle, .Done)
+            }
             if ui.engine.focused_single_field(w) is .Some {
                 let field = w.eph.focus
                 let text = std.text.from_scalar(ch)
@@ -3888,7 +4012,7 @@ priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.Fram
         ui.EditKey.SelectAll => ui.engine.field_select_all(w, field)
         ui.EditKey.Undo => ui.engine.field_undo(mut w, field, false)
         ui.EditKey.Redo => ui.engine.field_undo(mut w, field, true)
-        ui.EditKey.Copy => { let _ = ui.engine.field_copy(mut w, field); .None }
+        .Copy => { w.key_handled = ui.engine.field_copy(mut w, field); .None }
         ui.EditKey.Cut => ui.engine.field_cut(mut w, field)
         ui.EditKey.Paste => ui.engine.field_paste(mut w, field)
         ui.EditKey.Delete { unit, right } => ui.engine.delete_field(mut w, field, right, unit)
@@ -3922,6 +4046,12 @@ pub fn Scene.rebase_clock<Msg>(mut w: ui.Scene<Msg>, now_ns: u64) {
             sc.y.start_ns = now_ns
             sc.y.end_ns = sat_add_u64(sc.y.end_ns, now_ns)
         }
+        if sc.stretch.top.is_active() && sc.stretch.top.last_ns == 0u64 {
+            sc.stretch.top.last_ns = now_ns
+        }
+        if sc.stretch.bottom.is_active() && sc.stretch.bottom.last_ns == 0u64 {
+            sc.stretch.bottom.last_ns = now_ns
+        }
     }
     w.now_ns = now_ns
     let was_paused = w.clock.is_paused()
@@ -3952,20 +4082,73 @@ priv fn sync_hover_state(mut shown: ui.engine.Shown, mut out: ui.engine.Projecte
 }
 
 @budget(max_heap_allocs: 0)
-fn on_wheel<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameKind {
+priv fn on_wheel<Msg>(
+    mut w: Scene<Msg>,
+    x: f32,
+    y: f32,
+    dy: f32,
+    phase: ui.ScrollPhase,
+    momentum_phase: ui.ScrollPhase,
+    precise: bool,
+) -> ui.engine.FrameKind {
     w.hover_only_paint = false
     w.eph.pointer_x = x
     w.eph.pointer_y = y
-    if !std.f32.is_finite(dy) || dy == 0.0 { return .Idle }
-    let cursor = w.pointer_routes_len()
+    let is_end = (phase is .Ended | .Cancelled) || (phase is .None && momentum_phase is .Ended | .Cancelled)
+    let is_direct = precise && (phase is .Began | .Changed | .Stationary) && (momentum_phase is .None)
+    let is_fling = !(momentum_phase is .None)
+    let allow_stretch = w.motion.pref is .Full
+    let has_dy = std.f32.is_finite(dy) && dy != 0.0
     let moved = false
-    loop {
-        let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
-        if s.most > 0.0 && w.eph.scroll_by(ui.Id { bits: s.key }, dy, s.most, w.now_ns) {
-            moved = true
-            break ()
+    if has_dy || (is_direct && phase is .Began) {
+        let rem = if has_dy { dy } else { 0.0 }
+        let cursor = w.pointer_routes_len()
+        let stretch_target: Option<ui.engine.ScrollRange> = .None
+        loop {
+            let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
+            let id = ui.Id { bits: s.key }
+            let can_stretch = s.overscroll is ui.Overscroll.Stretch && s.height > 0.0
+            if can_stretch && allow_stretch && is_direct && phase is .Began {
+                if w.eph.stretch_catch(id, s.height, w.now_ns) { moved = true }
+            }
+            if can_stretch && rem != 0.0 {
+                let (used_relax, relaxed) = w.eph.stretch_relax(id, rem, s.height, is_fling, w.now_ns, is_direct)
+                if relaxed { moved = true }
+                rem = rem - used_relax
+            }
+            if rem != 0.0 && s.most > 0.0 {
+                let before = w.eph.scroll_at(id, w.now_ns).x
+                if w.eph.scroll_by(id, rem, s.most, w.now_ns) {
+                    moved = true
+                    let after = w.eph.scroll_at(id, w.now_ns).x
+                    let used = after - before
+                    if can_stretch && w.eph.stretch_active(id) {
+                        // Content moved while an edge was stretched (e.g. new rows arrived); release it.
+                        let _ = w.eph.stretch_release(id, w.now_ns)
+                    }
+                    if !(s.overscroll is ui.Overscroll.Stretch) {
+                        rem = 0.0
+                        break ()
+                    }
+                    rem = rem - used
+                }
+            }
+            if can_stretch && s.most > 0.0 && stretch_target is .None {
+                stretch_target = .Some(s)
+            }
+            if rem == 0.0 && !(is_direct && phase is .Began) { break () }
+            cursor = idx
         }
-        cursor = idx
+        if is_direct && allow_stretch && rem.abs() * w.eph.pixel_scale > ui.engine.STRETCH_MIN_PULL_PX {
+            if stretch_target is .Some(st) {
+                if w.eph.stretch_pull(ui.Id { bits: st.key }, rem, st.height, w.now_ns) {
+                    moved = true
+                }
+            }
+        }
+    }
+    if is_end && w.eph.stretch_release_all(w.now_ns) {
+        moved = true
     }
     if moved { w.scroll_moved = true }
     paint_if(moved)
@@ -4137,11 +4320,13 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             w.eph.drag = .None
             let released = w.eph.press_to(ui.Id.none())
             let left = w.eph.hover_to(ui.Id.none())
+            let unstretched = w.eph.stretch_release_all(w.now_ns)
+            if unstretched { w.scroll_moved = true }
             let flushed = ui.engine.flush_deferred_selection(mut w)
             let need = if left && scene_reads_hover(w) {
                 ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
             } else {
-                paint_if(released || left || flushed)
+                paint_if(released || left || flushed || unstretched)
             }
             if active_drag is .Some(dg) && ui.engine.drag_grip_live(w.authority, w.members, dg) {
                 let (px, py) = finite_drag_pt(w.eph.pointer_x, w.eph.pointer_y, dg.start_x, dg.start_y, dg)
@@ -4155,17 +4340,19 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             }
             (need, .Done)
         }
-        ui.Input.Wheel { x, y, dy } => (on_wheel(mut w, x, y, dy), .Done)
+        ui.Input.Wheel { x, y, dy, phase, momentum_phase, precise, .. } => (on_wheel(mut w, x, y, dy, phase, momentum_phase, precise), .Done)
         ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
         ui.Input.Key { key, mods } => {
-            let reveal = w.eph.pointer_focus
-            w.eph.pointer_focus = false
+            let is_escape = w.escape_keeps_pointer_focus && key is ui.KeyIn.Escape
+            let reveal = !is_escape && w.eph.pointer_focus
+            if !is_escape { w.eph.pointer_focus = false }
+            w.key_handled = false
             let (kn, act): (ui.engine.FrameKind, InputAction<Msg>) = if bound_key_slot(w, key, mods) is .Some((b, i)) {
                 (.Idle, .Send { msg: w.bindings[b].msgs[i.to_u64()].clone() })
             } else {
                 own_key(mut w, key, mods)
             }
-            w.key_handled = !(kn is .Idle && act is .Done)
+            w.key_handled = w.key_handled || !(kn is .Idle && act is .Done)
             (kn.join(paint_if(reveal)), move act)
         }
         ui.Input.Preedit { text, cursor_start, cursor_end } => {

@@ -85,7 +85,9 @@ fn emit_paint_rect(p: ui.PaintRect, i: u64, s: ui.engine.Shown, own_clip: bool, 
     let alpha = s.alpha[i]
     if !(box.w > 0.0 && box.h > 0.0 && alpha > 0.0 && alpha <= 1.0) { return }
     if !ui.paint_bounds_ok(box) || !ui.paint_bounds_ok(s.clip[i]) { return }
-    let rect = p.at.offset(box.x + p.pin_x.offset(box.w - p.at.w), box.y + p.pin_y.offset(box.h - p.at.h))
+    let scale = s.scale_at(i)
+    let local = p.at.scaled_xy(scale, s.scale_y_at(i))
+    let rect = local.offset(box.x + p.pin_x.offset(box.w - local.w), box.y + p.pin_y.offset(box.h - local.h))
     let base_r = s.clip_radii_at(i)
     let (clip, clip_r) = if own_clip {
         ui.engine.clip_rounded_to(s.clip[i], base_r, box, resolve_corner_radii(s.style[i], box))
@@ -102,7 +104,7 @@ fn emit_paint_rect(p: ui.PaintRect, i: u64, s: ui.engine.Shown, own_clip: bool, 
     let flags = quad_band_flags(mut bands, s.style[i].overlay, rect, clip, !own_clip)
         | (if own_clip { ui.engine.QUAD_FIELD_MARK } else { 0u32 })
     let kind = if p.material > 0u32 { QUAD_MATERIAL_BASE + p.material } else { QUAD_RECT }
-    let q = quad(rect, clip, kind, flags, p.radius, border_w, p.fill, border_col, 0.0, 0.0, 0.0, alpha)
+    let q = quad(rect, clip, kind, flags, p.radius * scale, border_w * scale, p.fill, border_col, 0.0, 0.0, 0.0, alpha)
     fb.quads.push(apply_quad_clip(q, clip, clip_r, mut fb))
 }
 

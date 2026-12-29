@@ -14,7 +14,6 @@ pub enum LayoutRule {
 }
 
 /// Canonical wire slug for `LayoutRule`.
-@budget(max_heap_allocs: 0)
 pub fn LayoutRule.slug(r: ui.LayoutRule) -> str {
     match r {
         ui.LayoutRule.PillPadAsymmetry => "pill_pad_asymmetry"
@@ -82,7 +81,6 @@ pub struct LayoutLintConfig {
 
 /// Strict lint preset enabling `ViewportRead`, `TextBelow6pt`, `SquircleClip`, and `RedundantOverdraw`.
 /// `LINT_CONCENTRIC_RADIUS` and `LINT_FOCUS_IN_HIDDEN_FADE` remain opt-in.
-@budget(max_heap_allocs: 0)
 pub fn LayoutLintConfig.strict() -> ui.LayoutLintConfig {
     ui.LayoutLintConfig {
         check_viewport_read: true,
@@ -125,7 +123,6 @@ priv fn ll_push(mut out: Vec<ui.LayoutFinding>, rule: ui.LayoutRule, node: u64, 
     out.push(ui.LayoutFinding { rule, node: node.to_u32(), other: other.to_u32(), detail, rect, target_rect, measured, limit })
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_visible_rect(r: ui.Rect, clip: ui.Rect) -> ui.Rect {
     if ui.engine.is_no_clip(clip) { r } else { ui.engine.clip_to(clip, r) }
 }
@@ -153,25 +150,21 @@ priv fn ll_inherited_marks(d: ui.engine.Decl, n: u64) -> Vec<u8> {
     flags
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_is_field(fields: [ui.engine.FieldBinding], node: u64) -> bool {
     for f in fields { if f.node.to_u64() == node { return true } }
     false
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_is_image(d: ui.engine.Decl, node: u64) -> bool {
     for im in d.images { if im.node.to_u64() == node { return true } }
     false
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_is_canvas(d: ui.engine.Decl, node: u64) -> bool {
     for cv in d.canvases { if cv.node.to_u64() == node { return true } }
     false
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_in_scroll_or_list(d: ui.engine.Decl, node: u64) -> bool {
     let p = d.parent[node]
     while p != ui.NO_NODE {
@@ -182,7 +175,6 @@ priv fn ll_in_scroll_or_list(d: ui.engine.Decl, node: u64) -> bool {
     false
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_has_surface(st: ui.Style, k: ui.engine.Kind) -> bool {
     if !(k is ui.engine.Kind.Row { align: _ } | ui.engine.Kind.Col { align: _ } | ui.engine.Kind.Stack | ui.engine.Kind.Button) { return false }
     if st.gradient is .Some(_) || st.border_w > 0.0 || ui.engine.is_glass_style(st) { return true }
@@ -192,7 +184,6 @@ priv fn ll_has_surface(st: ui.Style, k: ui.engine.Kind) -> bool {
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_is_rounded(st: ui.Style) -> bool {
     if st.corners is ui.CornerShape.Capsule | ui.CornerShape.Circle { return true }
     if st.corners is ui.CornerShape.Sharp { return false }
@@ -202,7 +193,6 @@ priv fn ll_is_rounded(st: ui.Style) -> bool {
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_text_span_x(d: ui.engine.Decl, node: u64, r: ui.Rect, pad: ui.Insets, is_btn: bool, cell: bool, line_w: f32, align: ui.TextAlign) -> (f32, f32, ui.Rect) {
     let ir = if is_btn {
         if ui.engine.is_multiline_field(d, node) { ui.engine.editor_text_rect_in(r, pad, cell) }
@@ -231,7 +221,6 @@ priv fn ll_parse_node_ref(ref_id: str) -> u64 {
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn LayoutLintConfig.is_left_row(cfg: ui.LayoutLintConfig, w: f32, lp: f32) -> bool {
     w >= cfg.left_row_min_w_pt && lp >= 6.0 && lp <= 16.0
 }
@@ -292,7 +281,6 @@ priv fn ll_check_pills(d: ui.engine.Decl, l: ui.engine.Laid, s: ui.engine.Shown,
 }
 
 /// True when horizontal row `row` begins with a full-height leading vertical rail (e.g. a blockquote bar).
-@budget(max_heap_allocs: 0)
 fn ll_has_leading_rail(d: ui.engine.Decl, s: ui.engine.Shown, row: u64, r: ui.Rect) -> bool {
     let first = row + 1u64
     if first >= d.end[row].to_u64() { return false }
@@ -375,7 +363,6 @@ priv fn ll_check_rows_and_leaves(d: ui.engine.Decl, l: ui.engine.Laid, s: ui.eng
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn viewport_read_finding(vp: ui.Rect) -> ui.LayoutFinding {
     ui.LayoutFinding {
         rule: .ViewportRead, node: 0u32, other: 0u32, detail: ui.VIEWPORT_READ_DETAIL,
@@ -385,14 +372,12 @@ priv fn viewport_read_finding(vp: ui.Rect) -> ui.LayoutFinding {
 
 /// Returns `true` iff `w`'s latest declared frame read the viewport (`View.width`, `View.height`,
 /// or `View.list`), which forces resizes to rebuild instead of running synchronous relayout.
-@budget(max_heap_allocs: 0)
 pub fn Scene.reads_viewport<Msg>(w: ui.Scene<Msg>) -> bool {
     w.slab.v.reads_viewport
 }
 
 /// Checks only whether `w`'s latest declared frame read the viewport, without encoding GPU buffers
 /// or running the full layout audit. Allocates nothing.
-@budget(max_heap_allocs: 0)
 pub fn lint_viewport_read<Msg>(w: ui.Scene<Msg>) -> Option<ui.LayoutFinding> {
     if !w.slab.v.reads_viewport { return .None }
     let vp = ui.Rect.new(0.0, 0.0, w.slab.v.vw, w.slab.v.vh)
@@ -526,7 +511,6 @@ pub fn lint_layout_frame<Msg>(w: ui.Scene<Msg>, fb: ui.engine.FrameBuffers, cfg:
     out
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_clamp_radii(rads: [f32; 4], r: ui.Rect) -> [f32; 4] {
     let mh = ui.nonneg_f32(std.num.min<f32>(r.w, r.h) * 0.5)
     [
@@ -537,22 +521,18 @@ priv fn ll_clamp_radii(rads: [f32; 4], r: ui.Rect) -> [f32; 4] {
     ]
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_abs(x: f32) -> f32 {
     if x < 0.0 { -x } else { x }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_point_in(r: ui.Rect, x: f32, y: f32) -> bool {
     r.w > 0.0 && r.h > 0.0 && x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom()
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_luma(r: f32, g: f32, b: f32) -> f32 {
     0.2126 * ui.clamp01(r) + 0.7152 * ui.clamp01(g) + 0.0722 * ui.clamp01(b)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_contrast_ratio(l1: f32, l2: f32) -> f32 {
     let hi = std.num.max<f32>(l1, l2)
     let lo = std.num.min<f32>(l1, l2)
@@ -721,7 +701,6 @@ priv fn ll_check_focus_node_fade(d: ui.engine.Decl, s: ui.engine.Shown, id: ui.I
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_has_complex_bg(st: ui.Style, alpha: f32) -> bool {
     st.vibrancy || st.gradient is .Some(_) || ui.engine.is_glass_style(st) || (st.overlay && st.frost * alpha > 0.0)
 }
@@ -796,12 +775,10 @@ priv struct BandCursors {
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn ll_point_in_aabb(x0: f32, y0: f32, x1: f32, y1: f32, px: f32, py: f32) -> bool {
     px >= x0 && px <= x1 && py >= y0 && py <= y1
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_tri_alpha_at(tr: ResolvedTri, px: f32, py: f32) -> f32 {
     if !ll_point_in_aabb(tr.x0, tr.y0, tr.x1, tr.y1, px, py) { return 0.0 }
     if tr.aa <= 0.02 && tr.ab <= 0.02 && tr.ac <= 0.02 { return 0.0 }
@@ -831,7 +808,6 @@ priv fn ll_tri_alpha_at(tr: ResolvedTri, px: f32, py: f32) -> f32 {
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn ll_bezier_point(p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, t: f64) -> (f64, f64) {
     let u = 1.0 - t
     let w0 = u * u
@@ -841,12 +817,10 @@ priv fn ll_bezier_point(p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn ll_clamp01_f64(v: f64) -> f64 {
     if v < 0.0 || !std.f64.is_finite(v) { 0.0 } else if v > 1.0 { 1.0 } else { v }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_bezier_t(px: f64, py: f64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64) -> f64 {
     let t: f64 = 0.5
     for _ in 0u64..5u64 {
@@ -860,7 +834,6 @@ priv fn ll_bezier_t(px: f64, py: f64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2
     t
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_bezier_speed_int(x: f64, d2: f64, eps: f64) -> f64 {
     let r = std.f64.sqrt(x * x + d2)
     let lt: f64 = if d2 > eps {
@@ -875,7 +848,6 @@ priv fn ll_bezier_speed_int(x: f64, d2: f64, eps: f64) -> f64 {
     0.5 * (x * r + lt)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_bezier_arc_len(ax: f64, ay: f64, bx: f64, by: f64, t: f64) -> f64 {
     let c2 = ax * ax + ay * ay
     let a2 = bx * bx + by * by
@@ -894,7 +866,6 @@ priv fn ll_bezier_arc_len(ax: f64, ay: f64, bx: f64, by: f64, t: f64) -> f64 {
     if out > 0.0 { out } else { 0.0 }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_bezier_t_for_s(ax: f64, ay: f64, bx: f64, by: f64, total: f64, target: f64) -> f64 {
     if target <= 0.0 || target >= 1.0 || total <= 1.0e-6 { return target }
     let goal = target * total
@@ -916,7 +887,6 @@ priv fn ll_bezier_t_for_s(ax: f64, ay: f64, bx: f64, by: f64, total: f64, target
     t
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_stroke_alpha_at(st: ui.engine.StrokeInst, ox: f32, oy: f32, base_alpha: f32, px: f32, py: f32, scale: f64) -> f32 {
     let meta = std.simd.u32x4.to_array(st.meta)
     let duty_q8 = meta[1u64]
@@ -1094,7 +1064,6 @@ priv fn ll_stroke_alpha_at(st: ui.engine.StrokeInst, ox: f32, oy: f32, base_alph
     ui.clamp01(eff.to_f32())
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_hit_key(ov: bool, band: u32, rank: u8, order: u64) -> u64 {
     ((if ov { 1u64 } else { 0u64 }) << 60u64)
         | ((band.to_u64() & 0xFFu64) << 52u64)
@@ -1103,7 +1072,6 @@ priv fn ll_hit_key(ov: bool, band: u32, rank: u8, order: u64) -> u64 {
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn ll_ink_color(st: ui.Style, s: ui.engine.Shown, idx: u64, fallback: ui.Color) -> ui.Color {
     let bits: u8 = if idx < s.state.len() { s.state[idx] } else { 0u8 }
     match ui.engine.resolve_ink_color(st, ui.engine.paint_state(bits, s.focus_visible)) {
@@ -1115,7 +1083,6 @@ priv fn ll_ink_color(st: ui.Style, s: ui.engine.Shown, idx: u64, fallback: ui.Co
 /// Paint rect, clipped visible rect, and safe clip of a `decl.paints` mark attached to node `i`,
 /// matching `emit_paint_rect`'s offset, border-inset clip, and visibility gates. Returns
 /// `Rect.zero()` for the visible rect when the mark cannot paint.
-@budget(max_heap_allocs: 0)
 priv fn ll_paint_rects(pt: ui.PaintRect, i: u64, s: ui.engine.Shown) -> (ui.Rect, ui.Rect, ui.Rect) {
     if i >= s.presented.len() || i >= s.alpha.len() || i >= s.clip.len() || i >= s.style.len() {
         return (ui.Rect.zero(), ui.Rect.zero(), ui.Rect.zero())
@@ -1144,7 +1111,6 @@ priv fn ll_paint_rects(pt: ui.PaintRect, i: u64, s: ui.engine.Shown) -> (ui.Rect
 /// paint rect/clip and border-only marks whose transparent interior does not cover the point.
 /// Valid custom material marks return the node's `alpha` because a procedural fragment shader may
 /// paint opaque pixels even when `fill` is transparent.
-@budget(max_heap_allocs: 0)
 priv fn ll_paint_effective_alpha(pt: ui.PaintRect, nd: u64, s: ui.engine.Shown, cx: f32, cy: f32) -> f32 {
     if !(nd < s.alpha.len() && nd < s.presented.len() && nd < s.clip.len() && nd < s.style.len()) {
         return 0.0
@@ -1519,6 +1485,11 @@ priv fn ll_compute_bands(d: ui.engine.Decl, s: ui.engine.Shown, pal: ui.Theme, t
                         dy = fs.dy
                         field_slide_cur += 1u64
                     }
+                    if has_field && !is_ml {
+                        run_tr = single_line_field_text_band(
+                            run_tr, size_pt, s.scale_at(i), s.scale_y_at(i),
+                        )
+                    }
                     let tr = ui.Rect.new(run_tr.x + dx, run_tr.y + dy, run_tr.w, run_tr.h)
                     let run_clip = if has_field || is_ml {
                         let (own, own_r) = ui.engine.clip_rounded_to(clip, s.clip_radii_at(i), at, ui.engine.resolve_corner_radii(st, at))
@@ -1624,7 +1595,6 @@ priv fn ll_compute_bands(d: ui.engine.Decl, s: ui.engine.Shown, pal: ui.Theme, t
     bands
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_sample_px(pixels: [u8], grid: ui.PixelGrid, px: u32, py: u32, bg: ui.Color) -> Option<(f32, f32, f32)> {
     if px >= grid.width || py >= grid.height { return .None }
     let min_stride = grid.width.to_u64() * 4u64
@@ -1644,7 +1614,6 @@ priv fn ll_sample_px(pixels: [u8], grid: ui.PixelGrid, px: u32, py: u32, bg: ui.
     .Some((pr + bg.r * inv, pg + bg.g * inv, pb + bg.b * inv))
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_in_bounds_px(v: f64, dim: u32) -> Option<u32> {
     if !std.f64.is_finite(v) { return .None }
     let fl = std.f64.floor(v)
@@ -1652,7 +1621,6 @@ priv fn ll_in_bounds_px(v: f64, dim: u32) -> Option<u32> {
     .Some(fl.to_u32())
 }
 
-@budget(max_heap_allocs: 0)
 priv fn ll_sample_bg_corners(pixels: [u8], grid: ui.PixelGrid, vis: ui.Rect, bg: ui.Color) -> Option<(f32, f32, f32)> {
     if grid.width == 0u32 || grid.height == 0u32 || !ui.engine.finite_rect(vis)
         || !std.f32.is_finite(grid.px_per_pt) || !(grid.px_per_pt > 0.0) {

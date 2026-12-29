@@ -23,13 +23,11 @@ pub struct Histo {
 }
 
 /// Returns a zeroed `Histo`.
-@budget(max_heap_allocs: 0)
 pub fn Histo.empty() -> ui.Histo {
     ui.Histo {}
 }
 
 /// Maps `value` to its bucket index in `0..=15`.
-@budget(max_heap_allocs: 0)
 pub fn Histo.bucket_index(value: u64) -> u64 {
     if value == 0u64 { return 0u64 }
     let idx = 64u64 - std.u64.leading_zeros(value)
@@ -37,7 +35,6 @@ pub fn Histo.bucket_index(value: u64) -> u64 {
 }
 
 /// Inclusive `(low, high)` value range covered by `bucket` (indices `>= 15` clamp to `15`).
-@budget(max_heap_allocs: 0)
 pub fn Histo.bucket_bounds(bucket: u64) -> (u64, u64) {
     if bucket == 0u64 { return (0u64, 0u64) }
     if bucket >= ui.HISTO_MAX_BUCKET { return (1u64 << (ui.HISTO_MAX_BUCKET - 1u64), std.u64.MAX) }
@@ -47,14 +44,12 @@ pub fn Histo.bucket_bounds(bucket: u64) -> (u64, u64) {
 }
 
 /// Records one sample in `h`, saturating at `std.u32.MAX`.
-@budget(max_heap_allocs: 0)
 pub fn Histo.record(mut h: ui.Histo, value: u64) {
     let idx = ui.Histo.bucket_index(value)
     h.buckets[idx] = std.u32.saturating_add(h.buckets[idx], 1u32)
 }
 
 /// Total number of recorded samples across all 16 buckets.
-@budget(max_heap_allocs: 0)
 pub fn Histo.total(h: ui.Histo) -> u64 {
     let sum: u64 = 0u64
     for i in 0u64..ui.HISTO_BUCKETS {
@@ -64,14 +59,12 @@ pub fn Histo.total(h: ui.Histo) -> u64 {
 }
 
 /// Returns `true` iff no samples have been recorded in `h`.
-@budget(max_heap_allocs: 0)
 pub fn Histo.is_empty(h: ui.Histo) -> bool {
     h.total() == 0u64
 }
 
 /// Inclusive upper bound of the bucket containing the `permille` quantile (`500` = p50, `950` = p95,
 /// `990` = p99, clamped to `0..=1000`), or `.None` when `h` is empty.
-@budget(max_heap_allocs: 0)
 pub fn Histo.percentile_upper(h: ui.Histo, permille: u64) -> Option<u64> {
     let total = h.total()
     if total == 0u64 { return .None }
@@ -92,7 +85,6 @@ pub fn Histo.percentile_upper(h: ui.Histo, permille: u64) -> Option<u64> {
 }
 
 /// Adds `src`'s bucket counts into `dst` with `u32` saturation.
-@budget(max_heap_allocs: 0)
 pub fn Histo.merge(mut dst: ui.Histo, src: ui.Histo) {
     for i in 0u64..ui.HISTO_BUCKETS {
         dst.buckets[i] = std.u32.saturating_add(dst.buckets[i], src.buckets[i])
@@ -100,7 +92,6 @@ pub fn Histo.merge(mut dst: ui.Histo, src: ui.Histo) {
 }
 
 /// Clears all bucket counts in `h` to zero.
-@budget(max_heap_allocs: 0)
 pub fn Histo.reset(mut h: ui.Histo) {
     for i in 0u64..ui.HISTO_BUCKETS {
         h.buckets[i] = 0u32
@@ -136,13 +127,11 @@ pub struct Metrics {
 }
 
 /// Returns a zeroed `Metrics` accumulator.
-@budget(max_heap_allocs: 0)
 pub fn Metrics.new() -> ui.Metrics {
     ui.Metrics {}
 }
 
 /// Total recorded non-idle frames (`rebuilds + relayouts + paints`), saturating at `u64.MAX`.
-@budget(max_heap_allocs: 0)
 pub fn Metrics.active_frames(m: ui.Metrics) -> u64 {
     std.u64.saturating_add(std.u64.saturating_add(m.rebuilds, m.relayouts), m.paints)
 }
@@ -152,7 +141,6 @@ pub fn Metrics.active_frames(m: ui.Metrics) -> u64 {
 /// `Idle` steps increment `frames` and `idles` and still charge `allocs` to `heap_allocs`, but do
 /// not record `frame_us` into the frame-latency histogram or advance the `WARM_FRAME_START`
 /// threshold used to accumulate `warm_heap_allocs` (active frames `>= 3`).
-@budget(max_heap_allocs: 0)
 pub fn Metrics.record_frame(
     mut m: ui.Metrics,
     kind: ui.engine.FrameKind,
@@ -187,7 +175,6 @@ pub fn Metrics.record_frame(
 }
 
 /// Samples node and unique-style counts from `w` and records the step via `Metrics.record_frame`.
-@budget(max_heap_allocs: 0)
 pub fn Metrics.sample_scene<Msg>(
     mut m: ui.Metrics,
     w: ui.Scene<Msg>,
@@ -199,7 +186,6 @@ pub fn Metrics.sample_scene<Msg>(
 }
 
 /// Records build, layout, and paint phase durations in microseconds.
-@budget(max_heap_allocs: 0)
 pub fn Metrics.record_phases(mut m: ui.Metrics, build_us: u64, layout_us: u64, paint_us: u64) {
     m.build_us.record(build_us)
     m.layout_us.record(layout_us)
@@ -207,7 +193,6 @@ pub fn Metrics.record_phases(mut m: ui.Metrics, build_us: u64, layout_us: u64, p
 }
 
 /// Records style-interning lookup count, probe count, peak unique palette size, and duration (us).
-@budget(max_heap_allocs: 0)
 pub fn Metrics.record_intern(mut m: ui.Metrics, interns: u64, probes: u64, unique_styles: u64, intern_us: u64) {
     m.style_interns = std.u64.saturating_add(m.style_interns, interns)
     m.style_probes = std.u64.saturating_add(m.style_probes, probes)
@@ -216,21 +201,18 @@ pub fn Metrics.record_intern(mut m: ui.Metrics, interns: u64, probes: u64, uniqu
 }
 
 /// Records keyed-memo hits and misses.
-@budget(max_heap_allocs: 0)
 pub fn Metrics.record_memo(mut m: ui.Metrics, hits: u64, misses: u64) {
     m.memo_hits = std.u64.saturating_add(m.memo_hits, hits)
     m.memo_misses = std.u64.saturating_add(m.memo_misses, misses)
 }
 
 /// Records accessibility sync node count and duration (us).
-@budget(max_heap_allocs: 0)
 pub fn Metrics.record_a11y(mut m: ui.Metrics, nodes_synced: u64, a11y_us: u64) {
     m.a11y_nodes_synced = std.u64.saturating_add(m.a11y_nodes_synced, nodes_synced)
     m.a11y_us.record(a11y_us)
 }
 
 /// Merges `src` into `dst` (saturating counters, max peaks, bucket-wise histogram sums).
-@budget(max_heap_allocs: 0)
 pub fn Metrics.merge(mut dst: ui.Metrics, src: ui.Metrics) {
     dst.frames = std.u64.saturating_add(dst.frames, src.frames)
     dst.rebuilds = std.u64.saturating_add(dst.rebuilds, src.rebuilds)
@@ -257,7 +239,6 @@ pub fn Metrics.merge(mut dst: ui.Metrics, src: ui.Metrics) {
 }
 
 /// Resets every counter and histogram in `m` to zero.
-@budget(max_heap_allocs: 0)
 pub fn Metrics.reset(mut m: ui.Metrics) {
     m.frames = 0u64
     m.rebuilds = 0u64

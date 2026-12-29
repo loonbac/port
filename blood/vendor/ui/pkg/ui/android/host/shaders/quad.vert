@@ -43,6 +43,14 @@ const uint TRIANGLE = 100u;
 const uint IMAGE = 101u;
 const uint STROKE = 102u;
 
+// Convert straight color before interpolation. Coverage and alpha stay linear.
+vec4 encoded(vec4 c) {
+    if (c.a <= 0.0) return vec4(0.0);
+    vec3 l = max(c.rgb / c.a, vec3(0.0));
+    vec3 rgb = mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, greaterThan(l, vec3(0.0031308)));
+    return vec4(rgb * c.a, c.a);
+}
+
 void main() {
     v_rect = in_rect;
     v_clip = in_clip;
@@ -60,14 +68,25 @@ void main() {
         pt = gl_VertexIndex == 0 ? in_rect.xy : gl_VertexIndex == 1 ? in_rect.zw : in_radii.xy;
         v_fill = gl_VertexIndex == 0 ? in_fill : gl_VertexIndex == 1 ? in_second_ink : in_shadow;
     } else if (kind == STROKE) {
-        vec2 pad = vec2(in_radii.z + 2.0);
-        vec2 lo = min(in_rect.xy, min(in_rect.zw, in_radii.xy)) - pad;
-        vec2 hi = max(in_rect.xy, max(in_rect.zw, in_radii.xy)) + pad;
-        if (in_shadow.y == 2.0) {
-            lo = in_rect.xy - in_radii.x - pad;
-            hi = in_rect.xy + in_radii.x + pad;
+        float pad = in_radii.z + 1.5 / max(pc.scale, 1.0);
+        vec2 c = k_corners[gl_VertexIndex];
+        if (in_shadow.y == 0.0) {
+            vec2 ab = in_radii.xy - in_rect.xy;
+            float l2 = dot(ab, ab);
+            if (l2 > 1e-8) {
+                vec2 dir = ab * inversesqrt(l2);
+                vec2 nrm = vec2(-dir.y, dir.x);
+                pt = mix(in_rect.xy - dir * pad, in_radii.xy + dir * pad, c.x) + nrm * ((c.y * 2.0 - 1.0) * pad);
+            } else {
+                pt = mix(in_rect.xy - pad, in_rect.xy + pad, c);
+            }
+        } else if (in_shadow.y == 2.0) {
+            pt = mix(in_rect.xy - in_radii.x - pad, in_rect.xy + in_radii.x + pad, c);
+        } else {
+            vec2 lo = min(in_rect.xy, min(in_rect.zw, in_radii.xy)) - pad;
+            vec2 hi = max(in_rect.xy, max(in_rect.zw, in_radii.xy)) + pad;
+            pt = mix(lo, hi, c);
         }
-        pt = mix(lo, hi, k_corners[gl_VertexIndex]);
     } else {
         if (!(in_rect.z > 0.0 && in_rect.w > 0.0) || kind == 1u) {
             v_pt = vec2(0.0);
@@ -79,6 +98,10 @@ void main() {
             pad = in_shadow.x * 2.4 + abs(in_shadow.y) + max(in_shadow.z, 0.0) + 2.0;
         }
         pt = mix(in_rect.xy - pad, in_rect.xy + in_rect.zw + pad, k_corners[gl_VertexIndex]);
+    }
+    if ((pc.flags & 4u) != 0u) {
+        v_fill = encoded(v_fill);
+        v_second_ink = encoded(v_second_ink);
     }
     vec2 vp = max(pc.viewport_dp, vec2(1.0));
 
