@@ -172,7 +172,11 @@
                 chroot \"\$R\" bash -c '
                   set -e
                   export HOME=/tmp
-                  export BLOOD_PKG_CACHE=${bloodPkgCache}
+                  # La caché del store es read-only y de otro usuario; Blood
+                  # 0.0.26 la rechaza por ownership. Copia local:
+                  cp -r ${bloodPkgCache} /tmp/pkgcache
+                  chmod -R u+w /tmp/pkgcache
+                  export BLOOD_PKG_CACHE=/tmp/pkgcache
                   export BLOOD_STD_STORE=${bloodToolchain}/std-store
                   export BLOOD_CC=${pkgs.clang}/bin/clang
                   export PATH="${lib.makeBinPath [ pkgs.lld pkgs.clang ]}:/bin"

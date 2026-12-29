@@ -99,7 +99,7 @@ resolve_lib() {
     fi
   done
   # 2) Sistema vía ldconfig.
-  candidate="$(ldconfig -p 2>/dev/null | awk -v s="$soname" '$1 == s || (s == "libbz2.so.1" && $1 == "libbz2.so.1.0") {print $NF; exit}')"
+  candidate="$(ldconfig -p 2>/dev/null | awk -v s="$soname" '($1 == s || (s == "libbz2.so.1" && $1 == "libbz2.so.1.0")) && $2 ~ /x86-64/ {print $NF; exit}')"
   if [ -n "$candidate" ]; then
     echo "$candidate"
     return 0
@@ -206,8 +206,17 @@ for f in "$PKG"/lib/*.so*; do
 done
 
 # --- Autochequeo: sin LD_LIBRARY_PATH no debe faltar ninguna librería ----------
-LDD_OUT="$(env -u LD_LIBRARY_PATH ldd "$PKG/bin/port" "$PKG/lib/libwgpu_native.so" 2>/dev/null || true)"
-if [ -z "$LDD_OUT" ]; then echo "error: ldd no pudo analizar el binario empaquetado" >&2; exit 1; fi
+LDD_BIN="$(env -u LD_LIBRARY_PATH ldd "$PKG/bin/port" 2>/dev/null || true)"
+LDD_WGPU="$(env -u LD_LIBRARY_PATH ldd "$PKG/lib/libwgpu_native.so" 2>/dev/null || true)"
+if [ -z "$LDD_BIN" ] || [ -z "$LDD_WGPU" ]; then echo "error: ldd no pudo analizar el binario o libwgpu_native.so empaquetados" >&2; exit 1; fi
+LDD_OUT="$LDD_BIN
+$LDD_WGPU"
+# libvulkan entra por dlopen de libwgpu_native (no aparece en ldd del binario):
+# se verifica por presencia + SONAME dentro del bundle.
+if [ ! -f "$PKG/lib/libvulkan.so.1" ] || [ "$(readelf -d "$PKG/lib/libvulkan.so.1" 2>/dev/null | grep SONAME | sed -n 's/.*\[\(.*\)\].*/\1/p' | head -1)" != "libvulkan.so.1" ]; then
+  echo "error: libvulkan.so.1 ausente o con SONAME incorrecto en el bundle" >&2
+  exit 1
+fi
 if printf '%s\n' "$LDD_OUT" | grep -q "not found"; then
   echo "error: quedan librerías sin resolver tras empaquetar:" >&2
   printf '%s\n' "$LDD_OUT" | grep "not found" >&2 || true
