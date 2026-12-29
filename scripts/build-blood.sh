@@ -8,23 +8,18 @@
 #       SALIDA por defecto: dist/port-blood
 #
 # Se compila sobre una copia temporal de `blood/` para no dejar `.blood/` en el
-# repo. clang y lld salen de `nix shell nixpkgs#clang nixpkgs#lld` si no están
-# ya en el PATH (`BLOOD_CC` apunta al clang encontrado).
+# repo. clang/lld se toman del sistema (o de `$BLOOD_CC` si está fijado); si
+# faltan y hay nix, se usa `nix shell nixpkgs#clang nixpkgs#lld` como comodidad.
 #
-# Entorno en runtime (el binario enlaza contra las libs vendorizadas de
-# `blood/vendor/ui/pkg/ui/linux/third_party/libs` y libs de nix):
-#   LD_LIBRARY_PATH=<repo>/blood/vendor/ui/pkg/ui/linux/third_party/libs:
-#     $(nix eval --raw nixpkgs#wayland)/lib:
-#     $(nix eval --raw nixpkgs#libxkbcommon)/lib:
-#     $(nix eval --raw nixpkgs#libxcb)/lib:
-#     $(nix eval --raw nixpkgs#harfbuzz)/lib:
-#     $(nix eval --raw nixpkgs#fontconfig.lib)/lib:
-#     $(nix eval --raw nixpkgs#freetype)/lib:
-#     $(nix eval --raw nixpkgs#vulkan-loader)/lib:
-#     $(nix eval --raw nixpkgs#stdenv.cc.cc.lib)/lib
-#   VK_ICD_FILENAMES=/run/current-system/sw/share/vulkan/icd.d/lvp_icd.x86_64.json
-#   WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000
-# (Un ICD de Vulkan es obligatorio; lavapipe sirve en las máquinas de prueba.)
+# Runtime: la vía recomendada es el tarball portable auto-contenido
+# (`scripts/package-portable.sh`), que no necesita instalar nada del sistema
+# salvo un ICD de Vulkan. Para correr este binario suelto hacen falta las libs
+# del sistema (Debian/Ubuntu: `sudo apt install libwayland-client0
+# libxkbcommon0 libxkbcommon-x11-0 libxcb1 libxcb-randr0 libharfbuzz0b
+# libfontconfig1 libfreetype6 libvulkan1`) y, solo para `libwgpu_native.so`:
+#   LD_LIBRARY_PATH=<repo>/blood/vendor/ui/pkg/ui/linux/third_party/libs
+# Un ICD de Vulkan del sistema es obligatorio (los del sistema viven en
+# `/usr/share/vulkan/icd.d/*.json`; sin GPU, lavapipe sirve para probar).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,18 +31,27 @@ case "$OUT" in
   *) OUT="$ROOT/$OUT" ;;
 esac
 
-# clang/lld vía nix shell si no están instalados en el sistema.
-if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+# clang/lld del sistema (o $BLOOD_CC); nix shell solo como comodidad si hay nix.
+have_clang=0; have_lld=0
+command -v clang >/dev/null 2>&1 && have_clang=1
+if [ -n "${BLOOD_CC:-}" ] && [ -x "${BLOOD_CC}" ]; then have_clang=1; fi
+command -v ld.lld >/dev/null 2>&1 && have_lld=1
+if [ "$have_clang" -eq 0 ] || [ "$have_lld" -eq 0 ]; then
   if [ "${BLOOD_BUILD_REEXEC:-0}" = "1" ]; then
     echo "falta clang o ld.lld en PATH (nix shell no los expuso)" >&2
     exit 1
   fi
-  if ! command -v nix >/dev/null 2>&1; then
-    echo "falta clang/ld.lld y nix no está instalado" >&2
-    exit 1
+  if command -v nix >/dev/null 2>&1; then
+    export BLOOD_BUILD_REEXEC=1
+    exec nix shell nixpkgs#clang nixpkgs#lld -c "$0" "$OUT"
   fi
-  export BLOOD_BUILD_REEXEC=1
-  exec nix shell nixpkgs#clang nixpkgs#lld -c "$0" "$OUT"
+  echo "falta clang o ld.lld en PATH; instalalos con tu gestor de paquetes:" >&2
+  echo "  Debian/Ubuntu: sudo apt install clang lld" >&2
+  echo "    (hace falta clang >= 19 por #embed C23; Ubuntu 24.04 trae clang 18:" >&2
+  echo "     instala clang-20 desde apt.llvm.org como en .github/workflows/ci-blood.yml)" >&2
+  echo "  Fedora:        sudo dnf install clang lld" >&2
+  echo "  Arch:          sudo pacman -S clang lld" >&2
+  exit 1
 fi
 
 BLOOD_BIN="${BLOOD:-}"
@@ -69,7 +73,7 @@ cp -a "$ROOT/blood" "$WORK/blood"
 chmod -R u+w "$WORK/blood"
 
 export HOME="${HOME:-$WORK}"
-export BLOOD_CC="$(command -v clang)"
+export BLOOD_CC="${BLOOD_CC:-$(command -v clang)}"
 mkdir -p "$(dirname "$OUT")"
 TMP_OUT="$OUT.tmp.$$"
 trap 'chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"; rm -f "$TMP_OUT"' EXIT
