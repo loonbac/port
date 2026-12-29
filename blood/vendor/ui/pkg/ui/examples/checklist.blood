@@ -17,8 +17,6 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(28.0) })
     let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let pill = ui.Style { corners: .Capsule, bg: .Some(t.border), clip_children: true }
-    let fill = v.style(ui.Style { bg: .Some(t.accent), ..pill })
     let card = v.style(ui.Style {
         radius: 12.0, corners: .Squircle, bg: .Some(t.surface)
         border_w: 1.0, border: .Some(t.border), clip_children: true
@@ -28,7 +26,6 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         disabled: done < 4 || s.published
     }
     let label = if s.published { "Published" } else { "Publish" }
-    let bar_w = 344.0 * done.to_f32() / 4.0
     v.col("root", ui.Box { h: .Fill, gap: 20.0, style: root }) { mut v =>
         v.col("top", ui.Box { gap: 10.0 }) { mut v =>
             v.row("head", ui.Box { align: .Center }) { mut v =>
@@ -36,10 +33,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 v.space()
                 v.text("count", "${done} of 4", muted)
             }
-            v.col("bar", ui.Box { h: .Fixed(6.0), style: v.style(pill) }) { mut v =>
-                v.rect("fill", ui.Box { w: .Fixed(bar_w), h: .Fill, style: fill })
-                v.spring_size()
-            }
+            let progress = v.spring("progress", done.to_f32() / 4.0, motion.REFLOW)
+            ui.kit.progress_bar(mut v, "bar", progress, 0.0, .Dark)
         }
         v.col("card", ui.Box { style: card }) { mut v =>
             for i in 0..4u64 {

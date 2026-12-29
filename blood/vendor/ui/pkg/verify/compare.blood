@@ -40,25 +40,8 @@ pub fn check_compare<I: std.Show, O: std.Eq + std.Show>(
             let detail: str = "compare: ${suite} diverged at trial ${failure.trial + 1u64} of ${options.trials}${rej}: smallest diverging input found ${input}: fast ${a}, oracle ${b} (${draws_after} draws, ${failure.replays} shrink replays)${budget}${tail}"
             let id: FailureId = FailureId.in_suite(suite, "compare", FailureKind.DiffDiverge)
             let rendered: RenderedInput = RenderedInput.Diff { input, fast: a, oracle: b }
-            let witness: TapeWitness = make_tape_witness(
-                WitnessOrigin.Trial {
-                    attempt: failure.trial,
-                    trial_seed: failure.trial_seed,
-                    campaign_seed: resolved_seed,
-                    rejected_before: failure.rejected,
-                    draws: failure.draws,
-                    token,
-                    steps: .None,
-                },
-                ShrinkReport {
-                    draws_before: failure.found,
-                    draws_after,
-                    replays: failure.replays,
-                    stopped: failure.stopped,
-                },
-                0u64,
-                .Some(rendered),
-                TapeProtocol.Compare,
+            let witness: TapeWitness = pbt_failure_witness(
+                move failure, resolved_seed, move token, .Some(rendered), TapeProtocol.Compare,
             )
             Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
         },
@@ -72,25 +55,8 @@ pub fn check_compare<I: std.Show, O: std.Eq + std.Show>(
             let detail: str = "compare: ${prefix}diverged on ${label}: input ${input}: fast ${a}, oracle ${b} (${draws_len} draws)${tail}"
             let id: FailureId = FailureId.in_suite(rp_suite, "compare", FailureKind.DiffDiverge)
             let rendered: RenderedInput = RenderedInput.Diff { input, fast: a, oracle: b }
-            let witness: TapeWitness = make_tape_witness(
-                WitnessOrigin.Trial {
-                    attempt: index,
-                    trial_seed: rp_seed,
-                    campaign_seed: rp_seed,
-                    rejected_before: 0u64,
-                    draws,
-                    token,
-                    steps: .None,
-                },
-                ShrinkReport {
-                    draws_before: draws_len,
-                    draws_after: draws_len,
-                    replays: 0u64,
-                    stopped: false,
-                },
-                0u64,
-                .Some(rendered),
-                TapeProtocol.Compare,
+            let witness: TapeWitness = pbt_replay_witness(
+                index, rp_seed, move draws, move token, .Some(rendered), TapeProtocol.Compare,
             )
             Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
         },

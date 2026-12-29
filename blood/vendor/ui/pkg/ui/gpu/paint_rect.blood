@@ -66,6 +66,13 @@ fn PaintRect.valid(p: PaintRect) -> bool {
 
 namespace ui.engine
 
+/// Scales origin and size independently; placed here so `resolve_paint_rect` (in `namespace ui`)
+/// and `ui.engine` siblings share one private helper until child-namespace privacy lands.
+@inline
+priv fn scale_rect_xy(r: ui.Rect, kx: f32, ky: f32) -> ui.Rect {
+    ui.Rect.new(r.x * kx, r.y * ky, r.w * kx, r.h * ky)
+}
+
 /// True when `kind` addresses a valid custom fragment material slot (`1..=MAX_MATERIALS`).
 @inline(always)
 @budget(max_heap_allocs: 0)
@@ -78,7 +85,7 @@ pub fn is_material_kind(kind: u32) -> bool {
 /// corners) and tags the quad with `QUAD_FIELD_MARK` for `Shown.field_paints`. Clipped group marks
 /// (`clip_children` without `own_clip`) inset by `border_w` via `inner_clip_box`.
 @budget(max_heap_allocs: 0)
-fn emit_paint_rect(p: ui.PaintRect, i: u64, s: ui.engine.Shown, own_clip: bool, mut bands: DrawBands, mut fb: FrameBuffers) {
+priv fn emit_paint_rect(p: ui.PaintRect, i: u64, s: ui.engine.Shown, own_clip: bool, mut bands: DrawBands, mut fb: FrameBuffers) {
     let (border_w, border_col) = ui.normalized_border(p)
     if !p.emits(border_w) { return }
     let box = s.presented[i]
@@ -97,10 +104,11 @@ fn emit_paint_rect(p: ui.PaintRect, i: u64, s: ui.engine.Shown, own_clip: bool, 
         (s.clip[i], base_r)
     }
     if !ui.paint_bounds_ok(rect) || !touches_clip(rect, clip, 1.5) { return }
-    // `own_clip` marks come from `Shown.field_paints` (selection/caret) and paint over the field's
-    // background and behind its own `TextRun` (already recorded at node `i`), so stay in node `i`'s
-    // current band instead of bumping subsequent text runs past band 0.
-    let flags = quad_band_flags(mut bands, s.style[i].overlay, rect, clip, !own_clip)
+    // `own_clip` marks come from `Shown.field_paints` (selection/caret) and are emitted after the
+    // field's surface and before its own `TextRun`, so advancing the band lifts them (and the
+    // field's text) above any earlier overlapping image or higher-rank primitive without clashing
+    // with the field's own glyphs.
+    let flags = quad_band_flags(mut bands, s.style[i].overlay, rect, clip, true)
         | (if own_clip { ui.engine.QUAD_FIELD_MARK } else { 0u32 })
     let kind = if p.material > 0u32 { QUAD_MATERIAL_BASE + p.material } else { QUAD_RECT }
     let q = quad(rect, clip, kind, flags, p.radius * scale, border_w * scale, p.fill, border_col, 0.0, 0.0, 0.0, alpha)
@@ -116,12 +124,13 @@ namespace ui
 /// Scales `p.at` by `(sx, sy)` and pins it inside `box`, shared by GPU emission and contrast lint.
 @inline
 priv fn resolve_paint_rect(p: ui.PaintRect, box: ui.Rect, sx: f32, sy: f32) -> ui.Rect {
-    let local = p.at.scaled_xy(sx, sy)
+    let local = ui.engine.scale_rect_xy(p.at, sx, sy)
     local.offset(box.x + p.pin_x.offset(box.w - local.w), box.y + p.pin_y.offset(box.h - local.h))
 }
 
-/// Draw on the open row, column or stack, over its background
-/// and before its children. The group owns picking and semantics.
+/// Draw on the open row, column, or stack, over its background and before its children.
+/// Must be called before emitting any child node of the enclosing group; returns `false`
+/// otherwise (or when `mark` is invalid). The group owns picking and semantics.
 pub fn View.paint_rect<Msg>(mut v: View<Msg>, mark: ui.PaintRect) -> bool {
     let .Some(node) = v.paint_group() else { return false }
     if !mark.valid() { return false }

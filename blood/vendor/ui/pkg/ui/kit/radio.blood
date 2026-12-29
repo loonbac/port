@@ -12,12 +12,14 @@ pub fn radio_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool,
     let t = kit_theme(theme)
     let ring = t.subtle.with_alpha(0.80)
     let active = t.accent
+    let ink = t.text
     let dot = ui.Color.from_rgb(0xffffff, 1.0)
     let inset = (RADIO_SIZE - RADIO_DOT) * 0.5
     v.stack(key, ui.Box { h: .Fixed { pt: RADIO_ROW_H } }, |mut v| {
         let action_st = v.style(ui.Style {
-            pad: ui.Insets { left: RADIO_SIZE + RADIO_GAP, top: 6.0, right: 8.0, bottom: 6.0 }
+            pad: ui.Insets { left: RADIO_SIZE + RADIO_GAP, top: 4.0, right: 8.0, bottom: 4.0 }
             bg: .Some(ui.Color.clear())
+            color: .Some(ink)
         })
         v.button_box("action", label, .Fill, .Fill, action_st, move msg)
         let owner = v.last_id()

@@ -12,6 +12,11 @@ pub const QUIT_APP: u32 = 1u32
 /// `mods` bit 0 and `a` are `1` when visible windows exist, `0` otherwise.
 pub const EV_REOPEN: u32 = 19u32
 
+/// Host-initiated hide event kind (`UI_EV_HIDDEN` in `ui_host_abi.h`), emitted when the host or
+/// compositor unmaps a previously visible window without closing it (for example, Wayland
+/// `layer_closed`). `mods` and `a` are `0`.
+pub const EV_HIDDEN: u32 = 20u32
+
 /// Generic haptic patterns (`UI_HAPTIC_*` in `ui_host_abi.h`).
 pub const HAPTIC_ALIGNMENT: u32 = 0u32
 pub const HAPTIC_LEVEL_CHANGE: u32 = 1u32
@@ -156,6 +161,7 @@ pub const UI_SCALE_MAX_MILLI: u64 = 1600u64
 /// `Capabilities.bits` flags matching `UI_CAP_*` in `ui_host_abi.h`.
 pub const CAP_TRIS: u64 = 1u64
 pub const CAP_ICONS: u64 = 2u64
+/// Whole-window native backdrop via `Window.set_glass` (separate from per-quad `CAP_QUAD_FROST`).
 pub const CAP_GLASS: u64 = 4u64
 pub const CAP_HAPTICS: u64 = 8u64
 pub const CAP_HOTKEYS: u64 = 16u64
@@ -169,9 +175,11 @@ pub const CAP_DOCK_ICON: u64 = 2048u64
 pub const CAP_HIDE_TO_APP: u64 = 4096u64
 pub const CAP_A11Y: u64 = 8192u64
 pub const CAP_IME: u64 = 16384u64
+/// Per-quad `ui.engine.QUAD_FROST` overlay backdrop blur (bit 18; bits `15..=17` are reserved in `pkg/ui/window/caps.blood`).
+pub const CAP_QUAD_FROST: u64 = 262144
 
-/// Full capability mask reported by the macOS Metal host (`bits 0..=14`, including `A11Y` and `IME`).
-pub const CAP_MAC_ALL: u64 = 0x7FFFu64
+/// Full capability mask reported by the macOS Metal host (`bits 0..=14` and `18`, skipping reserved `15..=17`).
+pub const CAP_MAC_ALL: u64 = 0x47FFF
 
 /// Bitmask of optional native host capabilities reported by `WindowHost.capabilities()` (8 bytes, align 8).
 @repr(C, nopad) @derive(Eq, Show, std.Default, abi.C, Copy)
@@ -497,7 +505,13 @@ pub extern service WindowHost {
     fn a11y_update(host: u64, nodes: [ui.engine.A11yNode], removed: [u64], text_bytes: [u8], focus_id: u64, focus_changed: u64) -> u64 = "blood_ui_a11y_update"
     fn a11y_announce(host: u64, text: [u8], polite: u64) -> u64 = "blood_ui_a11y_announce"
     fn set_ime_cursor(host: u64, cursor: [ui.ImeCursor]) -> u64 = "blood_ui_set_ime_cursor"
+    /// Returns `0` when empty/invalid, bytes written when `1..=out.len()`, or required UTF-8 byte
+    /// length (`> out.len()`, including `out.len() == 0` probe) leaving `out` untouched. Excludes
+    /// any trailing NUL; `out` is not NUL-terminated when the return equals `out.len()`.
     fn ime_preedit(host: u64, mut out: [u8]) -> u64 = "blood_ui_ime_preedit"
+    /// Pops the oldest queued UTF-8 commit into `out`. Returns `0` when empty/invalid, bytes
+    /// written when `1..=out.len()`, or required length (`> out.len()`, including empty probe)
+    /// leaving `out` untouched and the commit queued. Excludes trailing NUL; no NUL at exact fit.
     fn ime_commit(host: u64, mut out: [u8]) -> u64 = "blood_ui_ime_commit"
 
     // --- FD/socket wake (macOS GCD dispatch source, Linux poll; returns 0 when unsupported) ---
@@ -519,6 +533,13 @@ pub extern service WindowHost {
 /// and library callers pay `Cap.Unsafe` unless explicitly handed `ui.MacUnsafeHost`.
 pub extern service MacUnsafeHost {
     fn set_external_texture(host: u64, slot: u64, kind: u64, object: u64, flags: u64) -> u64 = "blood_mac_set_external_texture"
+}
+
+/// Optional `BloodView` side-channel for delayed timer wakeups and refresh-rate hints.
+/// Kept separate from `WindowHost` so the pinned 59-symbol cross-platform header stays unchanged.
+pub extern service AndroidViewHost {
+    fn set_wake_delay(host: u64, delay_ns: i64) = "blood_android_set_wake_delay"
+    fn set_frame_rate(host: u64, kind: u32, hz_milli: u32) = "blood_android_set_frame_rate"
 }
 
 /// Queries the linked platform host's capability bitmask without opening a window.

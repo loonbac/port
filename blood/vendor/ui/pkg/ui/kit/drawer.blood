@@ -61,18 +61,7 @@ priv fn drawer_panel<Msg>(
         shadow_alpha: 0.24
     })
     v.col("panel", ui.Box { style: panel_st, w, h, gap: 14.0 }, |mut v| {
-        v.describe_dialog()
-        match move on_escape {
-            .Some(msg) => v.key(.Escape, ui.Mods {}, move msg)
-            .None => ()
-        }
-        if title != "" {
-            let title_st = v.style(ui.Style {
-                font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
-                color: .Some(t.text)
-            })
-            v.text("title", title, title_st)
-        }
+        dialog_panel_header(mut v, title, t.text, move on_escape)
         body(mut v)
     })
 }
@@ -101,25 +90,12 @@ pub fn drawer<Msg: std.Clone>(
         return
     }
     let t = kit_theme(theme)
-    let scrim_alpha: f32 = if theme is .Dark { 0.56 } else { 0.36 }
     let scrim_base = if theme is .Dark { t.bg } else { t.text }
-    let scrim = scrim_base.with_alpha(scrim_alpha)
     let sheet_size = drawer_size(spec.size)
-    let stack_st = v.style(ui.Style {
-        overlay: true
-        blocks_input: true
-        bg: .Some(scrim)
-    })
+    let stack_st = modal_scrim_style(mut v, scrim_base, theme)
     v.stack(key, ui.Box { style: stack_st, w: .Fill, h: .Fill }, |mut v| {
-        let backdrop_st = v.style(ui.Style {
-            bg: .Some(ui.Color.clear())
-            pad: ui.Insets.zero()
-        })
-        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
-        if spec.dismiss_on_scrim {
-            v.on_click(on_close.clone())
-        }
-        v.decorative()
+        let scrim_msg: Option<Msg> = if spec.dismiss_on_scrim { .Some(on_close.clone()) } else { .None }
+        overlay_backdrop(mut v, move scrim_msg)
         let esc_msg: Option<Msg> = if spec.dismiss_on_escape { .Some(on_close.clone()) } else { .None }
         match spec.edge {
             DrawerEdge.Left => {

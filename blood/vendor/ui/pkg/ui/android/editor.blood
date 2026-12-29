@@ -11,11 +11,117 @@ pub const EV_EDITOR_READY: u32 = 269u32
 /// Native editor requested focus dismissal (for example, a downward swipe) for
 /// the field id packed in `(a, b)` (low/high 32-bit halves).
 pub const EV_EDITOR_DISMISS: u32 = 270u32
+/// Native multiline editor observed a quick single-finger tap. Payload is 56
+/// little-endian bytes: `field: u64`, `revision: u64`, `local_x: f32`,
+/// `local_y: f32`, `field_w: f32`, `viewport_h: f32` (dp), `began_ms: u64`,
+/// `ended_ms: u64` (uptime ms), `utf8_offset: u32`, `flags: u32`.
+pub const EV_EDITOR_TAP: u32 = 271u32
+/// Bit 0 of `EV_EDITOR_TAP`'s `flags`: the tap landed on the last visible line.
+pub const EDITOR_TAP_LAST_VISIBLE_LINE: u32 = 1u32
+/// Exact byte length of an `EV_EDITOR_TAP` payload.
+pub const EDITOR_TAP_BYTES: u64 = 56u64
+
+/// Decoded `EV_EDITOR_TAP` payload from a focused multiline native editor.
+@derive(Copy, Eq)
+pub struct EditorTap {
+    pub field: ui.Id
+    pub revision: u64
+    pub local_x: f32
+    pub local_y: f32
+    pub field_w: f32
+    pub viewport_h: f32
+    pub began_ms: u64
+    pub ended_ms: u64
+    pub utf8_offset: u32
+    pub on_last_visible_line: bool
+}
+
+/// Decode a 56-byte `EV_EDITOR_TAP` payload. Rejects wrong lengths, zero field
+/// ids, non-finite coordinates, non-positive viewport sizes, inverted times,
+/// and non-zero reserved flag bits.
+pub fn EditorTap.decode(data: [u8]) -> Option<EditorTap> {
+    if data.len() != EDITOR_TAP_BYTES { return .None }
+    let field_bits = std.bytes.load_u64_le(data, 0u64)
+    if field_bits == 0u64 { return .None }
+    let revision = std.bytes.load_u64_le(data, 8u64)
+    let local_x = std.f32.from_bits(std.bytes.load_u32_le(data, 16u64))
+    let local_y = std.f32.from_bits(std.bytes.load_u32_le(data, 20u64))
+    let field_w = std.f32.from_bits(std.bytes.load_u32_le(data, 24u64))
+    let viewport_h = std.f32.from_bits(std.bytes.load_u32_le(data, 28u64))
+    if !std.f32.is_finite(local_x) || !std.f32.is_finite(local_y)
+        || !std.f32.is_finite(field_w) || !std.f32.is_finite(viewport_h)
+        || field_w <= 0.0 || viewport_h <= 0.0 {
+        return .None
+    }
+    let began_ms = std.bytes.load_u64_le(data, 32u64)
+    let ended_ms = std.bytes.load_u64_le(data, 40u64)
+    if ended_ms < began_ms { return .None }
+    let utf8_offset = std.bytes.load_u32_le(data, 48u64)
+    let flags = std.bytes.load_u32_le(data, 52u64)
+    if (flags & (0xFFFF_FFFFu32 ^ EDITOR_TAP_LAST_VISIBLE_LINE)) != 0u32 { return .None }
+    .Some(EditorTap {
+        field: ui.Id { bits: field_bits },
+        revision,
+        local_x,
+        local_y,
+        field_w,
+        viewport_h,
+        began_ms,
+        ended_ms,
+        utf8_offset,
+        on_last_visible_line: (flags & EDITOR_TAP_LAST_VISIBLE_LINE) != 0u32,
+    })
+}
 
 @derive(Copy, Eq)
 pub enum Keyboard { Text, Message, Password, Link, Number, Plain }
 @derive(Copy, Eq)
 pub enum ReturnKey { Done, Next, Send, Newline, Search, Go }
+
+/// Quantization scale for `ImeFollow.Follow` on the editor wire (`0..=10000`).
+pub const IME_FOLLOW_SCALE: u32 = 10000u32
+
+/// Interactive IME inset control. `Follow` and `HideWhileHeld` drive or hide the IME only while
+/// `hold_ime` is set. When `hold_ime` is false, `FinishHidden` and `FinishShown` still release
+/// any active control; other variants cancel it for the same field (switching fields first
+/// releases the previous controller, finishing hidden for `FinishHidden` and `HideWhileHeld`).
+@derive(Copy, Eq)
+pub enum ImeFollow {
+    /// Drive the IME to the given shown fraction (`0.0` hidden, `1.0` shown).
+    Follow(f32),
+    /// Release any active IME control with the keyboard hidden.
+    FinishHidden,
+    /// Release any active IME control with the keyboard shown.
+    FinishShown,
+    /// Release any active IME control hidden and hide the IME without dropping focus.
+    HideWhileHeld,
+}
+
+/// Encode `ImeFollow` as the trailing 4-byte LE `u32` after `top_inset`:
+/// bits `0..7` mode (`1..=4`; mode `0` is omitted because `Editor.ime_follow = .None`
+/// writes no trailing word), bits `8..15` reserved (`0`), bits `16..31`
+/// quantized fraction (`0..=10000` for `Follow`, `0` otherwise).
+/// Non-finite and out-of-range fractions clamp safely (`NaN`/`-Inf` -> `0`, `+Inf` -> `10000`).
+pub fn ImeFollow.encode(f: ImeFollow) -> u32 {
+    match f {
+        .Follow(shown) => {
+            let q = if !std.f32.is_finite(shown) {
+                if shown > 0.0 { IME_FOLLOW_SCALE } else { 0u32 }
+            } else if shown <= 0.0 {
+                0u32
+            } else if shown >= 1.0 {
+                IME_FOLLOW_SCALE
+            } else {
+                let r = std.f32.round(shown * 10000.0).to_u32()
+                if r > IME_FOLLOW_SCALE { IME_FOLLOW_SCALE } else { r }
+            }
+            1u32 | (q << 16)
+        },
+        .FinishHidden => 2u32,
+        .FinishShown => 3u32,
+        .HideWhileHeld => 4u32,
+    }
+}
 
 pub const EDITOR_SPAN_MEDIUM: u32 = 1u32
 
@@ -33,7 +139,7 @@ pub struct EditorSpan {
 /// several edits arrive before the next frame while rejecting stale IME writes.
 pub struct Editor {
     pub value: str = ""
-    pub selection: ui.FieldSelection = ui.FieldSelection {}
+    pub selection: ui.doc.Selection = ui.doc.Selection {}
     pub placeholder: str = ""
     pub hint_rgb: u32 = 0x888888u32
     pub keyboard: Keyboard = .Text
@@ -44,12 +150,22 @@ pub struct Editor {
     pub size: f32 = 16.0
     pub face: u8 = 0u8
     pub rgb: u32 = 0xFFFFFFu32
+    /// Optional `0xRRGGBB` tint for the native caret, selection highlight, and
+    /// selection handles (Android API 29+; ignored on older API levels).
     pub caret_rgb: Option<u32> = .None
     pub spans: Vec<EditorSpan> = []
-    /// Shift the native overlay with keyboard inset progress on the same vsync.
+    /// Sets bit 31 (`0x80000000`) of the editor action word (offset 76). Currently
+    /// ignored by `BloodView` and `BloodEditor`, which instead suspend native
+    /// overlay painting during non-instant IME animations (API 30+).
     pub dock_to_ime: bool = false
     /// Keep the native overlay focused and the IME open while hidden, passing
-    /// touches through and suppressing live edit and submit events.
+    /// touches through and suppressing live edit and submit events. Callers must
+    /// still pass a non-zero `editor_bytes` (e.g. `1`) to `Surface.requests` so
+    /// `REQ_WANTS_KEYBOARD` stays set even when `Surface.overlay` returns `false`,
+    /// and skip `Surface.overlay` while held if a focused field's painted text
+    /// should remain visible (this also leaves `QUAD_FIELD_MARK` caret and
+    /// selection quads on single-line fields). Call `Scene.invalidate` if
+    /// toggled outside `on`.
     pub hold_ime: bool = false
     /// Omit sentence auto-capitalization on multiline message keyboards.
     pub no_cap_sentences: bool = false
@@ -65,6 +181,16 @@ pub struct Editor {
     pub follow_caret: bool = false
     /// Smooth unanimated docked IME height steps (0.5 < |step| <= 80 dp) while focused.
     pub smooth_ime_step: bool = false
+    /// Suppress native text, hint, and caret painting while keeping focus, the
+    /// IME connection, edits, submits, and touches active.
+    pub hide_paint: bool = false
+    /// Interactive IME inset control, included whenever set in an emitted editor record (see
+    /// `ImeFollow` for behavior when `hold_ime` is false). `.None` emits no extra wire bytes.
+    pub ime_follow: Option<ImeFollow> = .None
+    /// Optional opaque RGB fill painted behind the resting text rect while visible
+    /// so the native editor occludes the canvas field during handoff.
+    /// `.None` emits no extra wire bytes and leaves the background transparent.
+    pub bg_rgb: Option<u32> = .None
     pub revision: u64 = 0u64
 }
 
@@ -75,7 +201,7 @@ priv fn boundary(value: str, pos: u64) -> u64 {
 }
 
 pub fn Editor.set(mut e: Editor, move value: str, anchor: u64, caret: u64) {
-    e.selection = ui.FieldSelection { anchor: boundary(value, anchor), caret: boundary(value, caret) }
+    e.selection = ui.doc.Selection { anchor: boundary(value, anchor), caret: boundary(value, caret) }
     e.value = move value
     e.revision += 1u64
 }
@@ -84,7 +210,7 @@ pub fn Editor.set(mut e: Editor, move value: str, anchor: u64, caret: u64) {
 pub enum EditResult {
     Ignored
     Applied
-    Conflict { revision: u64, value: str, selection: ui.FieldSelection }
+    Conflict { revision: u64, value: str, selection: ui.doc.Selection }
 }
 
 /// Call before routing common events. A true result needs a fresh frame.
@@ -106,7 +232,7 @@ pub fn Editor.receive_checked(mut e: Editor, id: ui.Id, ev: ui.engine.HostEvent,
     }
     if ev.a < 0 || ev.b < 0 { return .Ignored }
     let text = try { std.text.from_utf8_slice(data[16u64..data.len()])? } catch { std.Malformed => return .Ignored }
-    let selection = ui.FieldSelection { anchor: boundary(text, ev.a.to_u64()), caret: boundary(text, ev.b.to_u64()) }
+    let selection = ui.doc.Selection { anchor: boundary(text, ev.a.to_u64()), caret: boundary(text, ev.b.to_u64()) }
     if revision != e.revision {
         return .Conflict { revision, value: move text, selection }
     }
@@ -226,7 +352,9 @@ pub fn Editor.write<Msg>(e: Editor, s: Surface<Msg>, id: ui.Id, mut out: [u8]) -
         return 0u64
     }
     let has_top_inset = top_inset > 0.0
-    let tail = if has_top_inset { 4u64 } else { 0u64 }
+    let has_ime_follow = e.ime_follow is .Some(_)
+    let has_bg_rgb = e.bg_rgb is .Some(_)
+    let tail = (if has_top_inset { 4u64 } else { 0u64 }) + (if has_ime_follow { 4u64 } else { 0u64 }) + (if has_bg_rgb { 4u64 } else { 0u64 })
     let span_count = e.spans.len()
     let size = 96u64 + e.placeholder.len + e.value.len + span_count * 16u64 + tail
     if out.len() < size { return size }
@@ -253,6 +381,9 @@ pub fn Editor.write<Msg>(e: Editor, s: Surface<Msg>, id: ui.Id, mut out: [u8]) -
     if swipe_dismiss { action_word = action_word | 0x02000000u32 }
     if follow_caret { action_word = action_word | 0x01000000u32 }
     if smooth_ime_step { action_word = action_word | 0x00800000u32 }
+    if e.hide_paint { action_word = action_word | 0x00400000u32 }
+    if has_ime_follow { action_word = action_word | 0x00200000u32 }
+    if has_bg_rgb { action_word = action_word | 0x00100000u32 }
     std.bytes.store_u32_le_slice(mut out, 76u64, action_word)
     std.bytes.store_u32_le_slice(mut out, 80u64, e.hint_rgb)
     std.bytes.store_u32_le_slice(mut out, 84u64, e.placeholder.len.to_u32())
@@ -271,8 +402,17 @@ pub fn Editor.write<Msg>(e: Editor, s: Surface<Msg>, id: ui.Id, mut out: [u8]) -
         std.bytes.store_u32_le_slice(mut out, at + 8u64, sp.rgb)
         std.bytes.store_u32_le_slice(mut out, at + 12u64, sp.flags)
     }
+    let tail_at = span_at + span_count * 16u64
     if has_top_inset {
-        std.bytes.store_u32_le_slice(mut out, span_at + span_count * 16u64, std.f32.to_bits(top_inset))
+        std.bytes.store_u32_le_slice(mut out, tail_at, std.f32.to_bits(top_inset))
+        tail_at += 4u64
+    }
+    if e.ime_follow is .Some(follow) {
+        std.bytes.store_u32_le_slice(mut out, tail_at, follow.encode())
+        tail_at += 4u64
+    }
+    if e.bg_rgb is .Some(rgb) {
+        std.bytes.store_u32_le_slice(mut out, tail_at, rgb & 0x00FFFFFFu32)
     }
     size
 }

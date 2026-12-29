@@ -97,11 +97,28 @@ pub fn MenuState.clamp(mut s: MenuState, entries: [MenuEntry]) {
     }
 }
 
-/// Highlights the first selectable entry in `entries`. Returns `false` and clears `highlighted`
-/// when `entries` is empty or has no enabled action.
-pub fn MenuState.move_first(mut s: MenuState, entries: [MenuEntry]) -> bool {
+@derive(Copy)
+priv enum MenuDir { Forward, Backward }
+
+/// Scans `entries` cyclically in direction `dir`, starting one step past `from` when in bounds or
+/// at the leading/trailing edge otherwise, storing the first selectable index in `s.highlighted`.
+priv fn menu_step(mut s: MenuState, entries: [MenuEntry], from: Option<u32>, dir: MenuDir) -> bool {
     let n = menu_scan_len(entries)
-    for i in 0..n {
+    if n == 0u64 {
+        s.highlighted = .None
+        return false
+    }
+    let forward = dir is .Forward
+    let edge = if forward { 0u64 } else { n - 1u64 }
+    let start: u64 = match from {
+        .Some(ix) => {
+            let cur = ix.to_u64()
+            if cur >= n { edge } else if forward { (cur + 1u64) % n } else { (cur + n - 1u64) % n }
+        }
+        .None => edge
+    }
+    for step in 0..n {
+        let i = if forward { (start + step) % n } else { (start + n - step) % n }
         if entries[i].is_selectable() {
             s.highlighted = .Some(i.to_u32())
             return true
@@ -111,19 +128,16 @@ pub fn MenuState.move_first(mut s: MenuState, entries: [MenuEntry]) -> bool {
     false
 }
 
+/// Highlights the first selectable entry in `entries`. Returns `false` and clears `highlighted`
+/// when `entries` is empty or has no enabled action.
+pub fn MenuState.move_first(mut s: MenuState, entries: [MenuEntry]) -> bool {
+    menu_step(mut s, entries, .None, .Forward)
+}
+
 /// Highlights the last selectable entry in `entries`. Returns `false` and clears `highlighted`
 /// when `entries` is empty or has no enabled action.
 pub fn MenuState.move_last(mut s: MenuState, entries: [MenuEntry]) -> bool {
-    let n = menu_scan_len(entries)
-    for step in 0..n {
-        let i = n - 1u64 - step
-        if entries[i].is_selectable() {
-            s.highlighted = .Some(i.to_u32())
-            return true
-        }
-    }
-    s.highlighted = .None
-    false
+    menu_step(mut s, entries, .None, .Backward)
 }
 
 /// Advances highlight to the next selectable entry, wrapping around from the end.
@@ -131,27 +145,8 @@ pub fn MenuState.move_last(mut s: MenuState, entries: [MenuEntry]) -> bool {
 /// Terminates in at most `entries.len()` steps; returns `false` and clears `highlighted` when no
 /// entry is selectable.
 pub fn MenuState.move_next(mut s: MenuState, entries: [MenuEntry]) -> bool {
-    let n = menu_scan_len(entries)
-    if n == 0u64 {
-        s.highlighted = .None
-        return false
-    }
-    let start: u64 = match s.highlighted {
-        .Some(ix) => {
-            let cur = ix.to_u64()
-            if cur < n { (cur + 1u64) % n } else { 0u64 }
-        }
-        .None => 0u64
-    }
-    for step in 0..n {
-        let i = (start + step) % n
-        if entries[i].is_selectable() {
-            s.highlighted = .Some(i.to_u32())
-            return true
-        }
-    }
-    s.highlighted = .None
-    false
+    let from = s.highlighted
+    menu_step(mut s, entries, from, .Forward)
 }
 
 /// Moves highlight to the previous selectable entry, wrapping around from the start.
@@ -159,27 +154,8 @@ pub fn MenuState.move_next(mut s: MenuState, entries: [MenuEntry]) -> bool {
 /// Terminates in at most `entries.len()` steps; returns `false` and clears `highlighted` when no
 /// entry is selectable.
 pub fn MenuState.move_prev(mut s: MenuState, entries: [MenuEntry]) -> bool {
-    let n = menu_scan_len(entries)
-    if n == 0u64 {
-        s.highlighted = .None
-        return false
-    }
-    let start: u64 = match s.highlighted {
-        .Some(ix) => {
-            let cur = ix.to_u64()
-            if cur < n { (cur + n - 1u64) % n } else { n - 1u64 }
-        }
-        .None => n - 1u64
-    }
-    for step in 0..n {
-        let i = (start + n - step) % n
-        if entries[i].is_selectable() {
-            s.highlighted = .Some(i.to_u32())
-            return true
-        }
-    }
-    s.highlighted = .None
-    false
+    let from = s.highlighted
+    menu_step(mut s, entries, from, .Backward)
 }
 
 /// Returns the highlighted entry index only when the menu is `open` and `highlighted` currently

@@ -5,8 +5,9 @@
 /// `copy_*`. Neither the wire boundary nor `ui.Scene` imposes a fixed item cap (both grow on
 /// demand while keeping warm frames zero-allocation; callers may still pre-size with
 /// `open_with_capacity` or `reserve`). `QUAD_CLIP_INDEX` and `RUN_CLIP_INDEX` stay intact for rounded
-/// clipping, spliced `fb.text` (IME preedit) is preferred when non-empty, and `ui.Wakeup`
-/// (`Idle | At | Now`) tells the host whether to sleep, wait for a timer, or draw next vsync.
+/// clipping, spliced `fb.text` (IME preedit or `fade_exit` ghost bytes) is preferred when
+/// non-empty, and `ui.Wakeup` (`Idle | At | Now`) tells the host whether to sleep, wait for a
+/// timer, or draw next vsync.
 namespace ui.web
 
 /// Wire version written to `header[0]`.
@@ -201,10 +202,7 @@ priv fn has_active_modal_dialog<Msg>(win: ui.Scene<Msg>) -> bool {
     let decl = win.slab.v.decl
     if !decl.has_overlay { return false }
     let shown = win.slab.shown
-    let n = std.num.min<u64>(
-        std.num.min<u64>(decl.len(), shown.exiting_from.to_u64()),
-        std.num.min<u64>(shown.alpha.len(), std.num.min<u64>(shown.id.len(), shown.presented.len())),
-    )
+    let n = std.num.min<u64>(decl.len(), shown.live_row_len())
     let k = 0u64
     while k < n {
         if ui.engine.modal_backdrop_cover(decl, shown, k) is .None {
@@ -741,7 +739,7 @@ pub fn Surface.edit<A: ui.App<Msg>, Msg: std.Clone>(
     let text = try { std.text.from_utf8_slice(data)? } catch { std.Malformed => return false }
     let ok = s.win.edit_field(mut app, target, ui.FieldChange {
         operation: op, text: move text, time_ns
-        selection: ui.FieldSelection { anchor: sa, caret: sc }
+        selection: ui.doc.Selection { anchor: sa, caret: sc }
         basis: .Some(basis)
     })
     settle_field_edit(mut s, target, command, ok, had_focus, owner_before)
@@ -766,7 +764,7 @@ pub fn Surface.edit_with<A, Msg: std.Clone + std.Storable>(
     let text = try { std.text.from_utf8_slice(data)? } catch { std.Malformed => return false }
     let ok = s.win.edit_field_with(mut app, target, ui.FieldChange {
         operation: op, text: move text, time_ns
-        selection: ui.FieldSelection { anchor: sa, caret: sc }
+        selection: ui.doc.Selection { anchor: sa, caret: sc }
         basis: .Some(basis)
     }, draw, on)
     settle_field_edit(mut s, target, command, ok, had_focus, owner_before)

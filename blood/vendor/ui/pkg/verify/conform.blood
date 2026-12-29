@@ -658,7 +658,7 @@ priv fn verify_restores<T: Sut<I, A> + Snapshot<Snap>, A, I: std.Eq, Snap: std.C
 ///   cap returns `Proof.Unknown` naming which limit was hit, never a false `Proof.Proved`.
 /// - Verifies `Snapshot.restore` restores both `observe(sut)` and `Snapshot.save(sut)` cleanly
 ///   (`conform.restore` on drift).
-priv fn refine_in<M: Model<S, A> + Named<A>, T: Sut<I, A> + Snapshot<Snap>, S: std.Clone + std.Eq + std.Hash, A: std.Clone + std.Eq, I: std.Clone + std.Eq, Snap: std.Clone + std.Eq>(
+priv fn refine_in<M: Model<S, A> + Named<A>, T: Sut<I, A> + Snapshot<Snap>, S: std.Clone + std.Eq + std.Hash, A: std.Clone + std.Eq + std.Storable, I: std.Clone + std.Eq + std.Storable, Snap: std.Clone + std.Eq + std.Storable>(
     name: str,
     m: M,
     g: Space<S, A, Exact<M, S>>,
@@ -837,9 +837,9 @@ pub fn Spec.try_refine<
     M: Model<S, A> + Named<A>,
     T: Sut<I, A> + Snapshot<Snap>,
     S: std.Clone + std.Eq + std.Hash,
-    A: std.Clone + std.Eq,
-    I: std.Clone + std.Eq,
-    Snap: std.Clone + std.Eq,
+    A: std.Clone + std.Eq + std.Storable,
+    I: std.Clone + std.Eq + std.Storable,
+    Snap: std.Clone + std.Eq + std.Storable,
 >(
     s: Spec<M, S, A, Exact<M, S>>,
     g: Space<S, A, Exact<M, S>>,
@@ -856,9 +856,9 @@ pub fn Spec.refine<
     M: Model<S, A> + Named<A>,
     T: Sut<I, A> + Snapshot<Snap>,
     S: std.Clone + std.Eq + std.Hash,
-    A: std.Clone + std.Eq,
-    I: std.Clone + std.Eq,
-    Snap: std.Clone + std.Eq,
+    A: std.Clone + std.Eq + std.Storable,
+    I: std.Clone + std.Eq + std.Storable,
+    Snap: std.Clone + std.Eq + std.Storable,
 >(
     s: Spec<M, S, A, Exact<M, S>>,
     g: Space<S, A, Exact<M, S>>,
@@ -882,9 +882,9 @@ pub fn Spec.try_refine_out<
     M: Model<S, A> + Named<A>,
     T: Sut<I, A> + Snapshot<Snap>,
     S: std.Clone + std.Eq + std.Hash,
-    A: std.Clone + std.Eq,
-    I: std.Clone + std.Eq,
-    Snap: std.Clone + std.Eq,
+    A: std.Clone + std.Eq + std.Storable,
+    I: std.Clone + std.Eq + std.Storable,
+    Snap: std.Clone + std.Eq + std.Storable,
 >(
     s: Spec<M, S, A, Exact<M, S>>,
     g: Space<S, A, Exact<M, S>>,
@@ -902,9 +902,9 @@ pub fn Spec.refine_out<
     M: Model<S, A> + Named<A>,
     T: Sut<I, A> + Snapshot<Snap>,
     S: std.Clone + std.Eq + std.Hash,
-    A: std.Clone + std.Eq,
-    I: std.Clone + std.Eq,
-    Snap: std.Clone + std.Eq,
+    A: std.Clone + std.Eq + std.Storable,
+    I: std.Clone + std.Eq + std.Storable,
+    Snap: std.Clone + std.Eq + std.Storable,
 >(
     s: Spec<M, S, A, Exact<M, S>>,
     g: Space<S, A, Exact<M, S>>,

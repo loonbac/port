@@ -116,14 +116,11 @@ priv fn zeroize_entries(mut entries: Vec<CredentialEntry>) {
     }
 }
 
-priv fn release_credential_state(move state: std.sync.Shared<std.sync.Mutex<MemoryCredentialState>>) {
-    std.sync.Shared.release_mutex_with<MemoryCredentialState>(
-        move state,
-        |move st: MemoryCredentialState| {
-            let MemoryCredentialState { entries, next_error: _ } = move st
-            zeroize_entries(mut entries)
-        },
-    )
+priv fn release_credential_state(move state: Shared<Mutex<MemoryCredentialState>>) {
+    Shared.release_mutex_with(move state) { move st =>
+        let MemoryCredentialState { entries, next_error: _ } = move st
+        zeroize_entries(mut entries)
+    }
 }
 
 /// Pure, deterministic `CredentialHost` layer for cross-platform unit tests.
@@ -131,68 +128,47 @@ priv fn release_credential_state(move state: std.sync.Shared<std.sync.Mutex<Memo
 /// Overwritten, deleted, reset, and scope-exiting secret buffers are zeroized in place before
 /// being dropped.
 pub layer CredentialHost.Memory: CredentialHost, MemoryCredentialCtrl {
-    let state: std.sync.Shared<std.sync.Mutex<MemoryCredentialState>> =
-        std.sync.Shared.new_mutex<MemoryCredentialState>(empty_memory_credential_state())
+    let state: Shared<Mutex<MemoryCredentialState>> =
+        Shared.new_mutex(empty_memory_credential_state())
     defer release_credential_state(move state)
 
     fn set_next_error(err: Option<CredentialError>) {
-        std.sync.Shared.with_mutex<MemoryCredentialState, ()>(state, |mut st: MemoryCredentialState| {
-            st.next_error = err
-        })
+        state.with_mutex { mut st => st.next_error = err }
     }
 
     fn count() -> u64 {
-        std.sync.Shared.with_mutex<MemoryCredentialState, u64>(state, |mut st: MemoryCredentialState| -> u64 {
-            st.entries.len()
-        })
+        state.with_mutex { mut st => st.entries.len() }
     }
 
     fn contains(service_name: str, account: str) -> bool {
-        std.sync.Shared.with_mutex<MemoryCredentialState, bool>(state, |mut st: MemoryCredentialState| -> bool {
+        state.with_mutex { mut st =>
             find_credential_index(st.entries, service_name, account) is .Some(_)
-        })
+        }
     }
 
     fn reset() {
-        std.sync.Shared.with_mutex<MemoryCredentialState, ()>(state, |mut st: MemoryCredentialState| {
+        state.with_mutex { mut st =>
             zeroize_entries(mut st.entries)
             st = empty_memory_credential_state()
-        })
+        }
     }
 
     fn get(service_name: str, account: str) -> Vec<u8> fails { CredentialError } {
         validate_credential_key(service_name, account)?
-        let err_out: Option<CredentialError> = .None
-        let found: Vec<u8> = []
-        std.sync.Shared.with_mutex<MemoryCredentialState, ()>(state, |mut st: MemoryCredentialState| {
-            if st.next_error is .Some(err) {
-                st.next_error = .None
-                err_out = .Some(err)
-                return
-            }
+        state.with_mutex { mut st =>
+            if st.next_error.take() is .Some(err) { fail err }
             match find_credential_index(st.entries, service_name, account) {
-                .Some(idx) => {
-                    found = st.entries[idx].secret.clone()
-                }
-                .None => {
-                    err_out = .Some(.NotFound)
-                }
+                .Some(idx) => st.entries[idx].secret.clone()
+                .None => fail .NotFound
             }
-        })
-        if err_out is .Some(err) { fail err }
-        found
+        }
     }
 
     fn set(service_name: str, account: str, secret: [u8]) fails { CredentialError } {
         validate_credential_key(service_name, account)?
         validate_credential_secret(secret)?
-        let err_out: Option<CredentialError> = .None
-        std.sync.Shared.with_mutex<MemoryCredentialState, ()>(state, |mut st: MemoryCredentialState| {
-            if st.next_error is .Some(err) {
-                st.next_error = .None
-                err_out = .Some(err)
-                return
-            }
+        state.with_mutex { mut st =>
+            if st.next_error.take() is .Some(err) { fail err }
             let copy: Vec<u8> = Vec.with_capacity_u8(secret.len())
             copy.push_bytes(secret)
             match find_credential_index(st.entries, service_name, account) {
@@ -200,37 +176,24 @@ pub layer CredentialHost.Memory: CredentialHost, MemoryCredentialCtrl {
                     zeroize_secret(mut st.entries[idx].secret)
                     st.entries[idx].secret = move copy
                 }
-                .None => {
-                    st.entries.push(CredentialEntry {
-                        service_name: service_name.clone(),
-                        account: account.clone(),
-                        secret: move copy,
-                    })
-                }
+                .None => st.entries.push(CredentialEntry {
+                    service_name: service_name.clone(),
+                    account: account.clone(),
+                    secret: move copy,
+                })
             }
-        })
-        if err_out is .Some(err) { fail err }
+        }
     }
 
     fn delete(service_name: str, account: str) fails { CredentialError } {
         validate_credential_key(service_name, account)?
-        let err_out: Option<CredentialError> = .None
-        std.sync.Shared.with_mutex<MemoryCredentialState, ()>(state, |mut st: MemoryCredentialState| {
-            if st.next_error is .Some(err) {
-                st.next_error = .None
-                err_out = .Some(err)
-                return
+        state.with_mutex { mut st =>
+            if st.next_error.take() is .Some(err) { fail err }
+            let .Some(idx) = find_credential_index(st.entries, service_name, account) else {
+                fail .NotFound
             }
-            match find_credential_index(st.entries, service_name, account) {
-                .Some(idx) => {
-                    zeroize_secret(mut st.entries[idx].secret)
-                    try { let _ = st.entries.swap_remove(idx)? } catch { std.NotFound => { err_out = .Some(.NotFound) } }
-                }
-                .None => {
-                    err_out = .Some(.NotFound)
-                }
-            }
-        })
-        if err_out is .Some(err) { fail err }
+            zeroize_secret(mut st.entries[idx].secret)
+            try { let _ = st.entries.swap_remove(idx)? } catch { std.NotFound => fail .NotFound }
+        }
     }
 }

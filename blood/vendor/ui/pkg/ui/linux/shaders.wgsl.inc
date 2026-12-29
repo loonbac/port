@@ -77,6 +77,7 @@ struct ClipRect {
 @group(0) @binding(5) var<storage, read> images: array<ImageInst>;
 @group(0) @binding(6) var atlas: texture_2d<f32>;
 @group(0) @binding(7) var atlas_samp: sampler;
+@group(0) @binding(9) var<uniform> target_px: vec2<f32>;
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_samp: sampler;
 
@@ -89,10 +90,28 @@ fn to_ndc(pt: vec2<f32>) -> vec4<f32> {
     return vec4<f32>((pt.x / vp.x) * 2.0 - 1.0, 1.0 - (pt.y / vp.y) * 2.0, 0.0, 1.0);
 }
 
-// Per-instance scissor clip in points: all-zero is none, and one with no area hides the instance.
+// Derive logical point coordinates from the rasterized fragment position instead of
+// barycentrically interpolated vertex attributes, matching mac/shaders.metal.inc so
+// every primitive sharing a pixel center evaluates the exact same pt.
+fn frag_pt(pos: vec2<f32>) -> vec2<f32> {
+    let s = max(u.scale, 1e-4);
+    let vp = max(u.viewport_pt, vec2<f32>(1.0));
+    let px = max(target_px, vec2<f32>(1.0));
+    return select((pos * vp) / px, pos / s, px == vp * s);
+}
+
+// Direct half-open corner bounds [x0, x1) x [y0, y1) for sharp axis-aligned quads,
+// avoiding center +/- half_sz rounding drift and 1px overlap or gap seams.
+fn sharp_fill_cov(r: vec4<f32>, pt: vec2<f32>) -> f32 {
+    let inside = pt.x >= r.x && pt.x < r.x + r.z && pt.y >= r.y && pt.y < r.y + r.w;
+    return select(0.0, 1.0, inside);
+}
+
+// Per-instance scissor clip in points: all-zero is none; half-open prevents boundary overlap.
 fn clipped(c: vec4<f32>, pt: vec2<f32>) -> bool {
     if (all(c == vec4<f32>(0.0))) { return false; }
-    return !(c.z > 0.0) || !(c.w > 0.0) || pt.x < c.x || pt.x > c.x + c.z || pt.y < c.y || pt.y > c.y + c.w;
+    return !(c.z > 0.0) || !(c.w > 0.0) ||
+        pt.x < c.x || pt.x >= c.x + c.z || pt.y < c.y || pt.y >= c.y + c.w;
 }
 
 // Exact 4-corner CSG intersection clip coverage in [0, 1].
@@ -115,7 +134,7 @@ fn clip_coverage(cr: ClipRect, pt: vec2<f32>, aa: f32) -> f32 {
     let br = select(0.0, cr.radii.z, cr.radii.z > 0.01 && cr.radii.z < 1e9);
     let bl = select(0.0, cr.radii.w, cr.radii.w > 0.01 && cr.radii.w < 1e9);
     let max_r = max(max(tl, tr), max(br, bl));
-    if (max_r <= 0.01) { return 1.0; }
+    if (max_r <= 0.01) { return select(0.0, 1.0, pt.x < x1 && pt.y < y1); }
     let qbox = vec2<f32>(max(x0 - pt.x, pt.x - x1), max(y0 - pt.y, pt.y - y1));
     var d = length(max(qbox, vec2<f32>(0.0))) + min(max(qbox.x, qbox.y), 0.0);
     if (tl > 0.0 && pt.x < x0 + tl && pt.y < y0 + tl) { d = max(d, length(pt - vec2<f32>(x0 + tl, y0 + tl)) - tl); }
@@ -245,26 +264,25 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
     let fill = f16x4(q.fill);
     let aa = 0.5 / max(u.scale, 1.0);
+    let pt = frag_pt(in.pos.xy);
     var clip_cov = 1.0;
     if ((q.flags & 32u) != 0u) {
         let cslot = q.flags >> 16u;
         if (cslot >= arrayLength(&clips)) { discard; }
-        clip_cov = clip_coverage(clips[cslot], in.pt, aa);
+        clip_cov = clip_coverage(clips[cslot], pt, aa);
         if (clip_cov <= 0.0005) { discard; }
-    } else if (clipped(q.clip, in.pt)) {
+    } else if (clipped(q.clip, pt)) {
         discard;
     }
     let half_sz = q.rect.zw * 0.5;
-    let p = in.pt - (q.rect.xy + half_sz);
+    let p = pt - (q.rect.xy + half_sz);
     let r4 = f16x4(q.radii);
     let rad = quad_corner_radius(p, r4);
     let max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
     let d = sdf_rrect(p, half_sz, rad, (q.flags & 1u) != 0u);
-    // Sharp axis-aligned rectangles (panes, 1px hairlines, scrims) use exact coverage so adjacent
-    // opaque panes keep alpha 1.0 with no translucent AA seams.
     var fill_cov = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
     if (max_rad <= 0.01) {
-        fill_cov = select(0.0, 1.0, abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y);
+        fill_cov = sharp_fill_cov(q.rect, pt);
     }
     // Vibrancy hole (kind 1): handled via vibrancy_fs + vibrancy_pso; discard zero-cov fallback here.
     if (q.kind == 1u) {
@@ -314,7 +332,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         if (lit.z > 0.0005) {
             // Cap the e-fold in points so a tall sheet is lit no deeper than a button.
             let wash_span = min(max(q.rect.w, 1.0) / 5.2, 6.0);
-            let sheen = exp(-max(in.pt.y - q.rect.y, 0.0) / wash_span) * lit.z * fill_cov;
+            let sheen = exp(-max(pt.y - q.rect.y, 0.0) / wash_span) * lit.z * fill_cov;
             col = vec4<f32>(col.rgb + hi * sheen, clamp(col.a + sheen * 0.4, 0.0, 1.0));
         }
         if (rim.z > 0.0005) {
@@ -345,8 +363,8 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         if (fill_cov <= 0.0005) { discard; }
         let gsh = f16x4(q.shadow);
         let gb = f16x4(q.border);
-        let tx = clamp((in.pt.x - q.rect.x) / max(q.rect.z, 1.0), 0.0, 1.0);
-        let ty = clamp((in.pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
+        let tx = clamp((pt.x - q.rect.x) / max(q.rect.z, 1.0), 0.0, 1.0);
+        let ty = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
         let t = select(tx, ty, gsh.x > 0.5);
         let grad = mix(fill, f16x4(q.second_ink), t);
         var ra = 0.0;
@@ -358,16 +376,16 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         if (gcol.a <= 0.0005) { discard; }
         return vec4<f32>(ign_dither_srgb(in.pos.xy, gcol), gcol.a);
     }
-    // 1. Wallace analytical Gaussian box shadow (drawn outside and behind the box).
+    // 1. Wallace analytical Gaussian box shadow (exterior only; box covers its own shadow).
     var out_col = vec4<f32>(0.0);
     let shadow = f16x4(q.shadow);
-    let has_shadow = shadow.x > 0.01 && shadow.w > 0.001;
+    let has_shadow = shadow.x > 0.01 && shadow.w > 0.001 && fill_cov < 1.0;
     if (has_shadow) {
         let sp = p - vec2<f32>(0.0, shadow.y);
         out_col = vec4<f32>(0.0, 0.0, 0.0, shadow_rounded_box(sp, half_sz, shadow_corner_radius(sp, r4, shadow.x), shadow.x, max_rad <= 0.01) * shadow.w);
     }
-    // 2. Partition the shared outer SDF coverage between inner border ring and interior fill
-    //    so outer AA is never double-counted, then composite once over the shadow.
+    // 2. Partition the shared outer SDF coverage between border ring, interior fill, and exterior
+    //    shadow so outer AA is never double-counted and translucent fills stay unshadowed.
     var bc = vec4<f32>(0.0);
     let bw = f16x4(q.border).x;
     let ink = f16x4(q.second_ink);
@@ -376,11 +394,11 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         bc = ink * clamp(fill_cov - inner_cov, 0.0, 1.0);
     }
     let quad_col = bc + fill * max(fill_cov - bc.a, 0.0);
-    out_col = quad_col + out_col * (1.0 - clamp(quad_col.a, 0.0, 1.0));
+    out_col = quad_col + out_col * (1.0 - fill_cov);
     out_col = out_col * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
     // A constant fill has no ramp to band; dither only where the shadow ramp is visible.
-    if (has_shadow && quad_col.a < 1.0) {
+    if (has_shadow) {
         out_col = vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), out_col.a);
     }
     return out_col;
@@ -391,25 +409,26 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
 @fragment
 fn vibrancy_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
+    let pt = frag_pt(in.pos.xy);
     let aa = 0.5 / max(u.scale, 1.0);
     var clip_cov = 1.0;
     if ((q.flags & 32u) != 0u) {
         let cslot = q.flags >> 16u;
         if (cslot >= arrayLength(&clips)) { discard; }
-        clip_cov = clip_coverage(clips[cslot], in.pt, aa);
+        clip_cov = clip_coverage(clips[cslot], pt, aa);
         if (clip_cov <= 0.0005) { discard; }
-    } else if (clipped(q.clip, in.pt)) {
+    } else if (clipped(q.clip, pt)) {
         discard;
     }
     let half_sz = q.rect.zw * 0.5;
-    let p = in.pt - (q.rect.xy + half_sz);
+    let p = pt - (q.rect.xy + half_sz);
     let r4 = f16x4(q.radii);
     let rad = quad_corner_radius(p, r4);
     let max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
     let d = sdf_rrect(p, half_sz, rad, (q.flags & 1u) != 0u);
     var fill_cov = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
     if (max_rad <= 0.01) {
-        fill_cov = select(0.0, 1.0, abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y);
+        fill_cov = sharp_fill_cov(q.rect, pt);
     }
     fill_cov = fill_cov * clip_cov;
     if (fill_cov <= 0.0005) { discard; }
@@ -492,14 +511,15 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     let pol = in.clip_ix >> 30u;
     let slot = in.clip_ix & 0xFFFFu;
     if (slot < arrayLength(&clips)) {
+        let pt = frag_pt(in.pos.xy);
         let cr = clips[slot];
-        let cc = clip_coverage(cr, in.pt, 0.5 / max(u.scale, 1.0));
+        let cc = clip_coverage(cr, pt, 0.5 / max(u.scale, 1.0));
         if (cc <= 0.0005) { discard; }
         coverage_scale = cc;
         let box = cr.rect;
         let feather = (in.clip_ix >> 16u) & 0x3FFFu;
         if (feather != 0u) {
-            let edge = min(in.pt.y - box.y, box.y + box.w - in.pt.y);
+            let edge = min(pt.y - box.y, box.y + box.w - pt.y);
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
     }
@@ -627,11 +647,12 @@ fn stroke_fs(in: StrokeVOut) -> @location(0) vec4<f32> {
     let aa = 0.75 / max(u.scale, 1.0);
     var clip_cov = 1.0;
     let cix = s.info.x;
+    let pt = frag_pt(in.pos.xy);
     if (cix != 0xFFFFFFFFu && cix < arrayLength(&clips)) {
-        clip_cov = clip_coverage(clips[cix], in.pt, 0.5 / max(u.scale, 1.0));
+        clip_cov = clip_coverage(clips[cix], pt, 0.5 / max(u.scale, 1.0));
         if (clip_cov <= 0.0005) { discard; }
     }
-    let p = in.pt;
+    let p = pt;
     let arc = f16x4(s.arc);
     let s0 = arc.x;
     let s1 = arc.y;
@@ -777,12 +798,13 @@ fn image_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
 fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     let m = images[in.iid];
     var clip_cov = 1.0;
+    let pt = frag_pt(in.pos.xy);
     if ((m.flags & 32u) != 0u) {
         let cslot = m.flags >> 16u;
         if (cslot >= arrayLength(&clips)) { discard; }
-        clip_cov = clip_coverage(clips[cslot], in.pt, 0.5 / max(u.scale, 1.0));
+        clip_cov = clip_coverage(clips[cslot], pt, 0.5 / max(u.scale, 1.0));
         if (clip_cov <= 0.0005) { discard; }
-    } else if (clipped(m.clip, in.pt)) {
+    } else if (clipped(m.clip, pt)) {
         discard;
     }
     let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
@@ -812,7 +834,7 @@ fn tri_fs(in: TriVOut) -> @location(0) vec4f {
     let slot = in.clip_ix & 0xffffu;
     var clip_cov = 1.0;
     if (in.clip_ix != 0xffffffffu && slot < arrayLength(&clips)) {
-        clip_cov = clip_coverage(clips[slot], in.pt, 0.5 / max(u.scale, 1.0));
+        clip_cov = clip_coverage(clips[slot], frag_pt(in.pos.xy), 0.5 / max(u.scale, 1.0));
         if (clip_cov <= 0.0005) { discard; }
     }
     return in.color * clip_cov;

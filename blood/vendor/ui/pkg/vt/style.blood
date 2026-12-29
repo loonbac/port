@@ -81,12 +81,6 @@ pub fn Underline.from_sgr(code: u64) -> Underline {
     }
 }
 
-/// Terminal color packed into a `u32` (high byte = tag, low 24 bits = index or RGB).
-@derive(Copy, Eq, Hash, Show)
-pub struct PackedColor {
-    priv raw: u32,
-}
-
 /// Unpacked color representation for callers inspecting styles.
 @derive(Copy, Eq, Hash, Show)
 pub enum Color {
@@ -95,59 +89,31 @@ pub enum Color {
     Rgb { r: u8, g: u8, b: u8 },
 }
 
-@inline(always)
-pub fn PackedColor.default() -> PackedColor {
-    PackedColor { raw: 0u32 }
-}
-
-@inline(always)
-pub fn PackedColor.from_raw(raw: u32) -> PackedColor {
-    PackedColor { raw }
-}
-
-@inline(always)
-pub fn PackedColor.raw(c: PackedColor) -> u32 {
-    c.raw
-}
-
-@inline(always)
-pub fn PackedColor.indexed(idx: u8) -> PackedColor {
-    let tag: u32 = if idx < 16u8 { COLOR_TAG_ANSI } else { COLOR_TAG_PALETTE }
-    PackedColor { raw: (tag << 24u32) | idx.to_u32() }
-}
-
-@inline(always)
-pub fn PackedColor.rgb(r: u8, g: u8, b: u8) -> PackedColor {
-    let raw: u32 = (COLOR_TAG_RGB << 24u32) | (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
-    PackedColor { raw }
-}
-
-@inline(always)
-pub fn PackedColor.from_color(c: Color) -> PackedColor {
+/// Encodes `c` into the canonical 32-bit `ui.tokens.PackedColor` lane.
+@inline
+pub fn Color.to_packed(c: Color) -> ui.tokens.PackedColor {
     match c {
-        .Default => PackedColor.default(),
-        .Indexed(idx) => PackedColor.indexed(idx),
-        .Rgb { r, g, b } => PackedColor.rgb(r, g, b),
+        .Default => ui.tokens.PackedColor.default(),
+        .Indexed(idx) => ui.tokens.PackedColor.indexed(idx),
+        .Rgb { r, g, b } => ui.tokens.PackedColor.rgb(r, g, b),
     }
 }
 
-@inline(always)
-pub fn PackedColor.is_default(c: PackedColor) -> bool {
-    c.raw == 0u32
-}
-
-@inline(always)
-pub fn PackedColor.to_color(c: PackedColor) -> Color {
-    let tag: u32 = c.raw >> 24u32
-    if tag == COLOR_TAG_DEFAULT {
-        .Default
+/// Decodes a `ui.tokens.PackedColor` into `Color`; default and unknown tags (`>= 4`) yield
+/// `.Default`.
+@inline
+pub fn Color.from_packed(c: ui.tokens.PackedColor) -> Color {
+    let raw: u32 = c.raw()
+    let tag: u32 = c.tag()
+    if tag == COLOR_TAG_ANSI || tag == COLOR_TAG_PALETTE {
+        .Indexed((raw & 0xFFu32).to_u8())
     } else if tag == COLOR_TAG_RGB {
-        let r: u8 = ((c.raw >> 16u32) & 0xFFu32).to_u8()
-        let g: u8 = ((c.raw >> 8u32) & 0xFFu32).to_u8()
-        let b: u8 = (c.raw & 0xFFu32).to_u8()
+        let r: u8 = ((raw >> 16u32) & 0xFFu32).to_u8()
+        let g: u8 = ((raw >> 8u32) & 0xFFu32).to_u8()
+        let b: u8 = (raw & 0xFFu32).to_u8()
         .Rgb { r, g, b }
     } else {
-        .Indexed((c.raw & 0xFFu32).to_u8())
+        .Default
     }
 }
 
@@ -157,9 +123,9 @@ pub fn PackedColor.to_color(c: PackedColor) -> Color {
 /// `underline` is the sole source of truth for underline state.
 @derive(Copy, Eq, Hash, Show)
 pub struct Style {
-    pub fg: PackedColor = PackedColor.default(),
-    pub bg: PackedColor = PackedColor.default(),
-    pub underline_color: PackedColor = PackedColor.default(),
+    pub fg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub bg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub underline_color: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
     pub attrs: u16 = 0u16,
     pub underline: Underline = .None,
 }
@@ -167,9 +133,9 @@ pub struct Style {
 @inline(always)
 pub fn Style.default() -> Style {
     Style {
-        fg: PackedColor.default(),
-        bg: PackedColor.default(),
-        underline_color: PackedColor.default(),
+        fg: ui.tokens.PackedColor.default(),
+        bg: ui.tokens.PackedColor.default(),
+        underline_color: ui.tokens.PackedColor.default(),
         attrs: 0u16,
         underline: .None,
     }
@@ -182,17 +148,17 @@ pub fn Style.is_default(s: Style) -> bool {
 
 @inline(always)
 pub fn Style.fg(s: Style) -> Color {
-    s.fg.to_color()
+    Color.from_packed(s.fg)
 }
 
 @inline(always)
 pub fn Style.bg(s: Style) -> Color {
-    s.bg.to_color()
+    Color.from_packed(s.bg)
 }
 
 @inline(always)
 pub fn Style.underline_color(s: Style) -> Color {
-    s.underline_color.to_color()
+    Color.from_packed(s.underline_color)
 }
 
 @inline(always)
@@ -218,14 +184,10 @@ pub fn Style.has_attr(s: Style, bit: u16) -> bool {
 /// Raw `Cell` word used to fill erased cells under background color erase (BCE).
 @inline(always)
 pub fn Style.erase_cell_raw(s: Style) -> u64 {
-    let raw: u32 = s.bg.raw()
-    let tag: u32 = raw >> 24u32
-    if tag == COLOR_TAG_DEFAULT {
-        0u64
-    } else if tag == COLOR_TAG_RGB {
-        (raw & 0x00FF_FFFFu32).to_u64() | (TAG_BG_RGB << CELL_TAG_SHIFT)
-    } else {
-        (raw & 0xFFu32).to_u64() | (TAG_BG_PALETTE << CELL_TAG_SHIFT)
+    match s.bg() {
+        .Default => 0u64,
+        .Indexed(idx) => Cell.bg_palette(idx).raw(),
+        .Rgb { r, g, b } => Cell.bg_rgb(r, g, b).raw(),
     }
 }
 
@@ -236,11 +198,11 @@ pub fn resolve_cell_style(c: Cell, base: Style) -> Style {
     let raw: u64 = c.raw()
     if t == TAG_BG_PALETTE {
         let out: Style = Style.default()
-        out.bg = PackedColor.indexed((raw & 0xFFu64).to_u8())
+        out.bg = ui.tokens.PackedColor.indexed((raw & 0xFFu64).to_u8())
         out
     } else if t == TAG_BG_RGB {
         let out: Style = Style.default()
-        out.bg = PackedColor.from_raw((COLOR_TAG_RGB << 24u32) | (raw & 0x00FF_FFFFu64).to_u32())
+        out.bg = ui.tokens.PackedColor.hex((raw & 0x00FF_FFFFu64).to_u32())
         out
     } else {
         base
@@ -507,15 +469,24 @@ priv fn StyleTable.insert_new(mut t: StyleTable, s: Style, h: u64, pos: u64, ble
     .Some(next_id.to_u16())
 }
 
-/// Look up `s` or insert it. Returns `Option.None` only if all `65535` slots are full
+/// Look up `s` or insert it, canonicalizing its three color lanes through `Color` so low
+/// `PackedColor.palette(0..=15)` and non-canonical/unknown-tag words deduplicate and roundtrip
+/// through page compression. Returns `Option.None` only if all `65535` slots are full
 /// (callers then compact live styles on the page and retry).
 @inline(always)
 @overflow(wrap)
 pub fn StyleTable.try_intern(mut t: StyleTable, s: Style) -> Option<u16> {
     if s.is_default() { return .Some(0u16) }
-    let h: u64 = hash_style(s)
+    let canon: Style = Style {
+        fg: Color.from_packed(s.fg).to_packed(),
+        bg: Color.from_packed(s.bg).to_packed(),
+        underline_color: Color.from_packed(s.underline_color).to_packed(),
+        ..s
+    }
+    if canon.is_default() { return .Some(0u16) }
+    let h: u64 = hash_style(canon)
     let blen: u64 = t.buckets.len()
-    if blen == 0u64 { return t.insert_new(s, h, 0u64, 0u64) }
+    if blen == 0u64 { return t.insert_new(canon, h, 0u64, 0u64) }
     let mask: u64 = blen - 1u64
     let pos: u64 = h & mask
     let buckets: [u16] = t.buckets.view_of()
@@ -523,8 +494,8 @@ pub fn StyleTable.try_intern(mut t: StyleTable, s: Style) -> Option<u16> {
     loop {
         let cur: u16 = buckets[pos]
         if cur == HASH_EMPTY { break }
-        if entries[cur.to_u64()] == s { return .Some(cur) }
+        if entries[cur.to_u64()] == canon { return .Some(cur) }
         pos = (pos + 1u64) & mask
     }
-    t.insert_new(s, h, pos, blen)
+    t.insert_new(canon, h, pos, blen)
 }

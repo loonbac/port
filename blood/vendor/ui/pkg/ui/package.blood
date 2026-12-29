@@ -1,5 +1,5 @@
-/// `ui`: the retained UI toolkit, over the pure routing, document, handoff and render kernels; `tests`
-/// holds its tests; runnable examples live in the nested `ui.examples` package under `examples/`.
+/// `ui`: the retained UI toolkit, over the pure routing, document, handoff and render kernels;
+/// `*_tests.blood` files hold its tests; runnable examples live in the nested `ui.examples` package under `examples/`.
 /// `ffi` is the native host: `blood build` of any program in or depending on `ui` compiles `mac/*.m` (ARC only) on macOS, `linux/*.c` (Wayland/X11 + wgpu/Vulkan + HarfBuzz/FreeType) on Linux, or `win/*.c` (Win32/DirectComposition + D3D12 + DirectWrite + IMM32 + UIA) on Windows.
 Package {
     name: "ui"
@@ -18,7 +18,7 @@ Package {
     ]
     test_deps: [Dep { name: "verify" }]
     ffi: .Some { value: Ffi {
-        symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*", "blood_win_*"]
+        symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*", "blood_win_*", "blood_android_*"]
         // Common C sources would root desktop callbacks even in a zero-import WebAssembly build.
         common: Link { include_dirs: ["."] }
         macos: Link {

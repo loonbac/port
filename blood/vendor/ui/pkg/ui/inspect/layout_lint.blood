@@ -129,22 +129,47 @@ priv fn ll_visible_rect(r: ui.Rect, clip: ui.Rect) -> ui.Rect {
 
 priv const LL_DISABLED: u8 = 1u8
 priv const LL_DECORATIVE: u8 = 2u8
+priv const LL_SELECTABLE: u8 = 4u8
+priv const LL_LAYER_BASE: u8 = 8u8
+priv const LL_LAYER_OVERLAY: u8 = 16u8
 
-/// Computes per-node disabled/decorative bitmasks inherited down `d.parent` in preorder.
+/// Computes per-node mark bits: disabled and decorative inherit down `d.parent` in preorder,
+/// while `LL_SELECTABLE` and sidecar `LL_LAYER_*` bits stay direct (order-independent).
 priv fn ll_inherited_marks(d: ui.engine.Decl, n: u64) -> Vec<u8> {
     let flags: Vec<u8> = Vec.filled(n, 0u8)
-    if d.marks.len() == 0u64 { return flags }
-    for mk in d.marks {
-        let node = mk.node.to_u64()
-        if node < n {
-            if (mk.flags & ui.DISABLED) != 0u8 { flags[node] = flags[node] | LL_DISABLED }
-            if mk.decorative { flags[node] = flags[node] | LL_DECORATIVE }
+    if n == 0u64 { return flags }
+    if d.marks.len() > 0u64 {
+        for mk in d.marks {
+            let node = mk.node.to_u64()
+            if node < n {
+                if (mk.flags & ui.DISABLED) != 0u8 { flags[node] = flags[node] | LL_DISABLED }
+                if mk.decorative { flags[node] = flags[node] | LL_DECORATIVE }
+                if (mk.flags & ui.SELECTABLE) != 0u8 { flags[node] = flags[node] | LL_SELECTABLE }
+            }
+        }
+        let inherited = LL_DISABLED | LL_DECORATIVE
+        for i in 0..n {
+            let p = d.parent[i]
+            if p != ui.NO_NODE && p.to_u64() < i {
+                flags[i] = flags[i] | (flags[p.to_u64()] & inherited)
+            }
         }
     }
-    for i in 0..n {
-        let p = d.parent[i]
-        if p != ui.NO_NODE && p.to_u64() < i {
-            flags[i] = flags[i] | flags[p.to_u64()]
+    for ic in d.icons {
+        let node = ic.node.to_u64()
+        if node < n && !(ic.spec.kind is ui.IconKind.Prewarm) && d.text_len[node] > 0u32 {
+            let bit = if ic.spec.overlay { LL_LAYER_OVERLAY } else { LL_LAYER_BASE }
+            flags[node] = flags[node] | bit
+        }
+    }
+    for im in d.images {
+        let node = im.node.to_u64()
+        if node < n && !im.image.is_none() { flags[node] = flags[node] | LL_LAYER_BASE }
+    }
+    for cv in d.canvases {
+        let node = cv.node.to_u64()
+        if node < n {
+            flags[node] = flags[node] | (if cv.overlay { LL_LAYER_OVERLAY } else { LL_LAYER_BASE })
         }
     }
     flags
@@ -152,16 +177,6 @@ priv fn ll_inherited_marks(d: ui.engine.Decl, n: u64) -> Vec<u8> {
 
 priv fn ll_is_field(fields: [ui.engine.FieldBinding], node: u64) -> bool {
     for f in fields { if f.node.to_u64() == node { return true } }
-    false
-}
-
-priv fn ll_is_image(d: ui.engine.Decl, node: u64) -> bool {
-    for im in d.images { if im.node.to_u64() == node { return true } }
-    false
-}
-
-priv fn ll_is_canvas(d: ui.engine.Decl, node: u64) -> bool {
-    for cv in d.canvases { if cv.node.to_u64() == node { return true } }
     false
 }
 
@@ -223,62 +238,305 @@ priv fn ll_parse_node_ref(ref_id: str) -> u64 {
     acc
 }
 
+/// Returns the leaf's own `LL_LAYER_*` mask for a visible icon, image, or canvas node, or `0`.
 @inline
-priv fn LayoutLintConfig.is_left_row(cfg: ui.LayoutLintConfig, w: f32, lp: f32) -> bool {
-    w >= cfg.left_row_min_w_pt && lp >= 6.0 && lp <= 16.0
+priv fn ll_icon_layers(d: ui.engine.Decl, marks: [u8], node: u64) -> u8 {
+    if !(d.kind[node] is ui.engine.Kind.Icon | ui.engine.Kind.Spacer) { return 0u8 }
+    marks[node] & (LL_LAYER_BASE | LL_LAYER_OVERLAY)
+}
+
+priv fn ll_rect_inside(inner: ui.Rect, outer: ui.Rect) -> bool {
+    inner.w > 0.0 && inner.h > 0.0
+        && inner.x >= outer.x && inner.y >= outer.y
+        && inner.right() <= outer.right() && inner.bottom() <= outer.bottom()
+}
+
+/// Intersects `rect` with clipping boxes on strict ancestors of `node` up to and including `stop`,
+/// ignoring shared ancestor clips above `stop`.
+priv fn ll_local_clip(
+    d: ui.engine.Decl,
+    s: ui.engine.Shown,
+    node: u64,
+    stop: u64,
+    rect: ui.Rect,
+) -> ui.Rect {
+    if !ui.engine.finite_rect(rect) || !(rect.w > 0.0 && rect.h > 0.0) { return ui.Rect.zero() }
+    let cur = rect
+    let p = d.parent[node]
+    while p != ui.NO_NODE {
+        let px = p.to_u64()
+        if px < stop { break }
+        let pst = s.style[px]
+        let clips = pst.clip_children
+            || d.kind[px] is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ }
+        if clips {
+            let (inner, _) = ui.engine.inner_clip_box(pst, s.presented[px])
+            cur = ui.engine.clip_to(cur, inner)
+            if !(cur.w > 0.0 && cur.h > 0.0) { return ui.Rect.zero() }
+        }
+        p = d.parent[px]
+    }
+    cur
+}
+
+@derive(Copy)
+priv struct PillSpan {
+    priv x0: f32 = 1.0e9
+    priv x1: f32 = -1.0e9
+    priv n_text: u64 = 0u64
+    priv n_icon: u64 = 0u64
+    priv first: u64 = 0u64
+    priv nested: bool = false
+    priv text_align: ui.TextAlign = ui.TextAlign.Left
+}
+
+@derive(Copy)
+priv enum PillSpanMode {
+    Container
+    Ornament { bounds: ui.Rect, overlay: bool }
+}
+
+/// Premultiplied isolated offscreen layer accumulated for one translucent `group_opacity` card.
+@derive(Copy)
+priv struct CardLayer {
+    priv r: f32 = 0.0,
+    priv g: f32 = 0.0,
+    priv b: f32 = 0.0,
+    priv a: f32 = 0.0,
+    priv unknown: bool = false,
+}
+
+/// Effective composited node alpha including any enclosing non-stretch `CardSlot.group_alpha`.
+@inline
+priv fn eff_alpha(s: ui.engine.Shown, i: u64) -> f32 {
+    s.alpha[i] * s.group_alpha_at(i)
+}
+
+/// Index of the traced translucent card enclosing `(overlay, band)`, or `.None`.
+@inline
+priv fn find_card_band(trace: BandTrace, overlay: bool, band: u32) -> Option<u64> {
+    let nc = trace.card_len.to_u64()
+    for k in 0u64..nc {
+        let c = trace.cards[k]
+        if c.overlay == overlay && band >= c.first.to_u32() && band <= c.last.to_u32() {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// Card alpha for an optional `find_card_band` index (`1.0` outside every translucent card).
+@inline
+priv fn card_band_alpha(trace: BandTrace, card: Option<u64>) -> f32 {
+    match card { .Some(k) => trace.cards[k].alpha, .None => 1.0 }
+}
+
+/// Card alpha of `(ov, band)` relative to `card_i`: `1.0` inside the same isolated card so
+/// same-card occlusion stays local, otherwise the covering card's `group_alpha`.
+@inline
+priv fn rel_card_alpha(trace: BandTrace, card_i: Option<u64>, ov: bool, band: u32) -> f32 {
+    let hc = find_card_band(trace, ov, band)
+    if hc == card_i { 1.0 } else { card_band_alpha(trace, hc) }
+}
+
+/// Composites a premultiplied isolated `CardLayer` at `ga` over opaque backdrop `(br, bg, bb)`.
+@inline
+priv fn composite_card(
+    layer: CardLayer, ga: f32, br: f32, bg: f32, bb: f32, unknown_bg: bool,
+) -> (f32, f32, f32, bool) {
+    if layer.unknown { return (br, bg, bb, true) }
+    let ca = ui.clamp01(layer.a * ga)
+    if !(ca > 0.0) { return (br, bg, bb, unknown_bg) }
+    let inv = 1.0 - ca
+    let nr = ui.clamp01(ui.clamp01(layer.r * ga) + br * inv)
+    let ng = ui.clamp01(ui.clamp01(layer.g * ga) + bg * inv)
+    let nb = ui.clamp01(ui.clamp01(layer.b * ga) + bb * inv)
+    (nr, ng, nb, if ca >= 0.995 { false } else { unknown_bg })
+}
+
+/// Accumulates visible horizontal content bounds across preorder range `from..end` (zero-alloc).
+priv fn ll_accum_pill_span(
+    d: ui.engine.Decl,
+    l: ui.engine.Laid,
+    s: ui.engine.Shown,
+    marks: [u8],
+    from: u64,
+    end: u64,
+    owner: u64,
+    mode: PillSpanMode,
+    mut acc: PillSpan,
+) {
+    let clip_until: u64 = 0u64
+    let j = from
+    while j < end {
+        let j_end = d.end[j].to_u64()
+        let next_sub = if j_end > j { j_end } else { j + 1u64 }
+        let rj = s.presented[j]
+        let kj = d.kind[j]
+        let stj = s.style[j]
+        if stj.clip_children || kj is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } {
+            if next_sub > clip_until { clip_until = next_sub }
+        }
+        if !(eff_alpha(s, j) > 0.02) || !ui.engine.finite_rect(rj) || !(rj.w > 0.5 && rj.h > 0.5) {
+            j += 1u64
+            continue
+        }
+        let is_surf = ll_has_surface(stj, kj)
+        let is_text = !is_surf && kj is ui.engine.Kind.Text && d.text_len[j] > 0u32
+        let icon_layers = if !is_surf && !is_text { ll_icon_layers(d, marks, j) } else { 0u8 }
+        let is_embed = !is_surf && !is_text && mode is .Container
+            && kj is ui.engine.Kind.Surface { slot: _ }
+        let is_icon = icon_layers != 0u8 || is_embed
+        if !is_surf && !is_text && !is_icon {
+            j += 1u64
+            continue
+        }
+        if is_surf && mode is .Container {
+            acc.nested = true
+            return
+        }
+        let align = stj.text_align ?? d.font[j].align
+        let item_r = if is_text {
+            let (tx, tw, _) = ll_text_span_x(
+                d, j, rj, stj.pad, false, l.is_cell_medium(), l.line[j], align,
+            )
+            ui.Rect.new(tx, rj.y, tw, rj.h)
+        } else {
+            rj
+        }
+        if mode is .Ornament { bounds, overlay } {
+            let want = if overlay { LL_LAYER_OVERLAY } else { LL_LAYER_BASE }
+            let raw_layers = if is_icon { icon_layers } else { LL_LAYER_BASE }
+            let eff_layers = if stj.overlay { LL_LAYER_OVERLAY } else { raw_layers }
+            if (eff_layers & want) == 0u8 {
+                j = if stj.overlay { next_sub } else { j + 1u64 }
+                continue
+            }
+            let cr = if j < clip_until { ll_local_clip(d, s, j, from, item_r) } else { item_r }
+            let full_w = !(kj is ui.engine.Kind.Icon) && cr.w >= bounds.w - 0.5
+            if !ui.engine.finite_rect(cr) || full_w || !ll_rect_inside(cr, bounds) {
+                j = if is_surf && !full_w { next_sub } else { j + 1u64 }
+                continue
+            }
+            acc.x0 = std.num.min<f32>(acc.x0, cr.x)
+            acc.x1 = std.num.max<f32>(acc.x1, cr.right())
+            j = if is_surf { next_sub } else { j + 1u64 }
+            continue
+        }
+        acc.x0 = std.num.min<f32>(acc.x0, item_r.x)
+        acc.x1 = std.num.max<f32>(acc.x1, item_r.right())
+        if is_text {
+            if acc.n_text == 0u64 { acc.text_align = align }
+            acc.n_text += 1u64
+        } else {
+            acc.n_icon += 1u64
+        }
+        if acc.first == owner { acc.first = j }
+        j += 1u64
+    }
+}
+
+/// Expands `acc` with visible ornaments (icons, text, or compact surfaced chips such as `kbd`)
+/// from immediately following decorative siblings of `node` in its immediate `Kind.Stack` parent.
+/// Starts at `d.end[node]` (skipping backdrops painted behind `node`) and breaks at the first
+/// non-decorative sibling so each decorative subtree is scanned at most once per stack.
+priv fn ll_stack_deco_span(
+    d: ui.engine.Decl,
+    l: ui.engine.Laid,
+    s: ui.engine.Shown,
+    marks: [u8],
+    node: u64,
+    r: ui.Rect,
+    overlay: bool,
+    mut acc: PillSpan,
+) {
+    let p = d.parent[node]
+    if p == ui.NO_NODE { return }
+    let px = p.to_u64()
+    if !(d.kind[px] is ui.engine.Kind.Stack) { return }
+    let end = d.end[px].to_u64()
+    let node_end = d.end[node].to_u64()
+    let sib = if node_end > node { node_end } else { node + 1u64 }
+    let mode = PillSpanMode.Ornament { bounds: r, overlay }
+    while sib < end {
+        if (marks[sib] & LL_DECORATIVE) == 0u8 { break }
+        let sib_end = d.end[sib].to_u64()
+        let next_sib = if sib_end > sib { sib_end } else { sib + 1u64 }
+        let sr = s.presented[sib]
+        let layer_ok = overlay || !s.style[sib].overlay
+        if eff_alpha(s, sib) > 0.02 && ui.engine.finite_rect(sr) && layer_ok {
+            let iv = rect_intersect(r, sr)
+            if iv.w > 0.0 && iv.h > 0.0 {
+                ll_accum_pill_span(d, l, s, marks, sib, next_sib, node, mode, mut acc)
+            }
+        }
+        sib = next_sib
+    }
+}
+
+@inline
+priv fn LayoutLintConfig.is_left_row(
+    cfg: ui.LayoutLintConfig,
+    d: ui.engine.Decl,
+    marks: [u8],
+    node: u64,
+    st: ui.Style,
+    acc: PillSpan,
+    w: f32,
+    lp: f32,
+    rp: f32,
+) -> bool {
+    if !(lp >= 6.0 && lp <= 16.0) { return false }
+    if w >= cfg.left_row_min_w_pt { return true }
+    let pad_sym = !st.pad.specified || (st.pad.left - st.pad.right).abs() <= cfg.pad_tol_pt
+    (marks[node] & LL_SELECTABLE) != 0u8
+        && d.w[node] is ui.Sizing.Fill
+        && acc.n_text > 0u64
+        && acc.text_align is ui.TextAlign.Left
+        && rp >= lp
+        && pad_sym
 }
 
 priv fn ll_check_pills(d: ui.engine.Decl, l: ui.engine.Laid, s: ui.engine.Shown, fields: [ui.engine.FieldBinding], marks: [u8], cfg: ui.LayoutLintConfig, mut out: Vec<ui.LayoutFinding>) {
     for i in 0..d.len() {
         let deco = (marks[i] & LL_DECORATIVE) != 0u8
         let r = s.presented[i]
-        if s.alpha[i] <= 0.02 || deco || r.w < cfg.pill_min_pt || r.h < cfg.pill_min_pt || r.w > cfg.pill_max_w_pt || r.h > cfg.pill_max_h_pt { continue }
+        if !(eff_alpha(s, i) > 0.02) || deco || r.w < cfg.pill_min_pt || r.h < cfg.pill_min_pt || r.w > cfg.pill_max_w_pt || r.h > cfg.pill_max_h_pt { continue }
         let vis = ll_visible_rect(r, s.clip[i])
         let st = s.style[i]
         let k = d.kind[i]
         if vis.w <= 0.5 || vis.h <= 0.5 || !ll_has_surface(st, k) || !ll_is_pill(st, r) { continue }
-        if k is ui.engine.Kind.Button {
+        let is_btn = k is ui.engine.Kind.Button
+        let acc = PillSpan { first: i }
+        if is_btn {
             if d.text_len[i] == 0u32 || ll_is_field(fields, i) { continue }
-            let (tx, tw, _) = ll_text_span_x(d, i, r, st.pad, true, l.is_cell_medium(), l.line[i], st.text_align ?? d.font[i].align)
-            let lp = tx - r.x
-            let rp = r.right() - (tx + tw)
-            let left_row = cfg.is_left_row(r.w, lp)
-            if ((lp - rp).abs() > cfg.pad_tol_pt && !left_row) || std.num.min<f32>(lp, rp) < cfg.min_pill_edge_pt {
-                ll_push(mut out, .PillPadAsymmetry, i, i, "asymmetric or cramped horizontal padding in rounded button pill", ui.Rect.new(tx, r.y, tw, r.h), r, lp - rp, cfg.pad_tol_pt)
-            }
-            continue
+            let align = st.text_align ?? d.font[i].align
+            let (tx, tw, _) = ll_text_span_x(
+                d, i, r, st.pad, true, l.is_cell_medium(), l.line[i], align,
+            )
+            acc.x0 = tx
+            acc.x1 = tx + tw
+            acc.n_text = 1u64
+            acc.text_align = align
+            ll_stack_deco_span(d, l, s, marks, i, r, st.overlay, mut acc)
+        } else {
+            ll_accum_pill_span(d, l, s, marks, i + 1u64, d.end[i].to_u64(), i, .Container, mut acc)
+            if acc.nested || acc.first == i || acc.n_text > 1u64 || acc.n_icon > 1u64 { continue }
         }
-        let nested = false
-        let n_text: u64 = 0u64
-        let n_icon: u64 = 0u64
-        let x0: f32 = 1.0e9
-        let x1: f32 = -1.0e9
-        let first: u64 = i
-        for j in (i + 1u64)..d.end[i].to_u64() {
-            let rj = s.presented[j]
-            if s.alpha[j] <= 0.02 || rj.w <= 0.5 || rj.h <= 0.5 { continue }
-            let kj = d.kind[j]
-            let stj = s.style[j]
-            if ll_has_surface(stj, kj) { nested = true; break }
-            if kj is ui.engine.Kind.Text && d.text_len[j] > 0u32 {
-                let (tx, tw, _) = ll_text_span_x(d, j, rj, stj.pad, false, l.is_cell_medium(), l.line[j], stj.text_align ?? d.font[j].align)
-                x0 = std.num.min<f32>(x0, tx)
-                x1 = std.num.max<f32>(x1, tx + tw)
-                n_text += 1u64
-                if first == i { first = j }
-            } else if (kj is ui.engine.Kind.Icon && d.text_len[j] > 0u32) || kj is ui.engine.Kind.Surface { slot: _ } || ll_is_image(d, j) || ll_is_canvas(d, j) {
-                x0 = std.num.min<f32>(x0, rj.x)
-                x1 = std.num.max<f32>(x1, rj.right())
-                n_icon += 1u64
-                if first == i { first = j }
+        let lp = acc.x0 - r.x
+        let rp = r.right() - acc.x1
+        let left_row = cfg.is_left_row(d, marks, i, st, acc, r.w, lp, rp)
+        let asym = (lp - rp).abs() > cfg.pad_tol_pt && !left_row
+        if asym || std.num.min<f32>(lp, rp) < cfg.min_pill_edge_pt {
+            let detail = if is_btn {
+                "asymmetric or cramped horizontal padding in rounded button pill"
+            } else {
+                "asymmetric or cramped horizontal padding in rounded pill container"
             }
-        }
-        if nested || first == i || n_text > 1u64 || n_icon > 1u64 { continue }
-        let lp = x0 - r.x
-        let rp = r.right() - x1
-        let left_row = cfg.is_left_row(r.w, lp)
-        if ((lp - rp).abs() > cfg.pad_tol_pt && !left_row) || std.num.min<f32>(lp, rp) < cfg.min_pill_edge_pt {
-            ll_push(mut out, .PillPadAsymmetry, i, first, "asymmetric or cramped horizontal padding in rounded pill container", ui.Rect.new(x0, r.y, std.num.max<f32>(x1 - x0, 0.0), r.h), r, lp - rp, cfg.pad_tol_pt)
+            let span = ui.Rect.new(acc.x0, r.y, std.num.max<f32>(acc.x1 - acc.x0, 0.0), r.h)
+            ll_push(
+                mut out, .PillPadAsymmetry, i, acc.first, detail, span, r, lp - rp, cfg.pad_tol_pt,
+            )
         }
     }
 }
@@ -288,7 +546,7 @@ fn ll_has_leading_rail(d: ui.engine.Decl, s: ui.engine.Shown, row: u64, r: ui.Re
     let first = row + 1u64
     if first >= d.end[row].to_u64() { return false }
     let rr = s.presented[first]
-    s.alpha[first] > 0.02
+    eff_alpha(s, first) > 0.02
         && d.kind[first] is ui.engine.Kind.Stack
         && ll_has_surface(s.style[first], d.kind[first])
         && rr.w > 0.0 && rr.w <= 3.0
@@ -300,7 +558,7 @@ priv fn ll_check_rows_and_leaves(d: ui.engine.Decl, l: ui.engine.Laid, s: ui.eng
     for i in 0..d.len() {
         let k = d.kind[i]
         let r = s.presented[i]
-        let vis = s.alpha[i] > 0.02
+        let vis = eff_alpha(s, i) > 0.02
         let dis = (marks[i] & LL_DISABLED) != 0u8
         let interactive_ctrl = (k is ui.engine.Kind.Button) || ((k is ui.engine.Kind.Scroll) && d.end[i].to_u64() > i + 1u64)
         if interactive_ctrl && !dis && vis {
@@ -349,7 +607,7 @@ priv fn ll_check_rows_and_leaves(d: ui.engine.Decl, l: ui.engine.Laid, s: ui.eng
                     let kj = d.kind[j]
                     let rj = s.presented[j]
                     let inline_leaf = (kj is ui.engine.Kind.Text && d.text_len[j] > 0u32) || kj is ui.engine.Kind.Button || (kj is ui.engine.Kind.Icon && d.text_len[j] > 0u32)
-                    if inline_leaf && s.alpha[j] > 0.02 && rj.w > 0.5 && rj.h > 0.5 {
+                    if inline_leaf && eff_alpha(s, j) > 0.02 && rj.w > 0.5 && rj.h > 0.5 {
                         if !has_ref { has_ref = true; ref_node = j } else {
                             let r0 = s.presented[ref_node]
                             let center_diff = ((rj.y + rj.h * 0.5) - (r0.y + r0.h * 0.5)).abs()
@@ -454,7 +712,7 @@ pub fn lint_layout_frame<Msg>(w: ui.Scene<Msg>, fb: ui.engine.FrameBuffers, cfg:
     let marks = ll_inherited_marks(d, n)
     let items = Vec.with_capacity<ui.AuditItem>(n)
     for i in 0..n {
-        let vis_r = if s.alpha[i] > 0.02 { ll_visible_rect(s.presented[i], s.clip[i]) } else { ui.Rect.zero() }
+        let vis_r = if eff_alpha(s, i) > 0.02 { ll_visible_rect(s.presented[i], s.clip[i]) } else { ui.Rect.zero() }
         let dis = (marks[i] & LL_DISABLED) != 0u8
         let deco = (marks[i] & LL_DECORATIVE) != 0u8
         let p = d.parent[i]
@@ -549,7 +807,7 @@ priv fn ll_check_canvas_overflow(d: ui.engine.Decl, s: ui.engine.Shown, mut out:
 priv fn ll_check_squircle_clips(d: ui.engine.Decl, s: ui.engine.Shown, mut out: Vec<ui.LayoutFinding>) {
     let n = d.len()
     for i in 0..n {
-        if !(s.alpha[i] > 0.02) { continue }
+        if !(eff_alpha(s, i) > 0.02) { continue }
         let st = s.style[i]
         if !(st.clip_children || d.kind[i] is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ }) { continue }
         let r = s.presented[i]
@@ -580,11 +838,11 @@ priv fn ll_check_concentric_radius(d: ui.engine.Decl, s: ui.engine.Shown, marks:
     let tol = ui.CONCENTRIC_TOL_PT
     let n = d.len()
     for c in 0..n {
-        if !(s.alpha[c] > 0.02) || (marks[c] & LL_DECORATIVE) != 0u8 { continue }
+        if !(eff_alpha(s, c) > 0.02) || (marks[c] & LL_DECORATIVE) != 0u8 { continue }
         let p_u32 = d.parent[c]
         if p_u32 == ui.NO_NODE { continue }
         let p = p_u32.to_u64()
-        if p >= n || !(s.alpha[p] > 0.02) { continue }
+        if p >= n || !(eff_alpha(s, p) > 0.02) { continue }
         let cs = s.style[c]
         if cs.corners is ui.CornerShape.Capsule | ui.CornerShape.Circle { continue }
         let pr = s.presented[p]
@@ -627,14 +885,31 @@ priv fn ll_check_concentric_radius(d: ui.engine.Decl, s: ui.engine.Shown, marks:
 priv fn ll_check_redundant_overdraw(fb: ui.engine.FrameBuffers, vp: ui.Rect, mut out: Vec<ui.LayoutFinding>) {
     if !ui.engine.finite_rect(vp) || !(vp.w > 0.0 && vp.h > 0.0) { return }
     let skip_flags = ui.engine.QUAD_OVERLAY | ui.engine.QUAD_FROST | ui.engine.QUAD_FIELD_MARK
+    // Fold base-layer translucent ROT card markers into a fixed per-band table (O(Q), zero-alloc),
+    // matching `vulkan_android.c`'s multiplicative fallback for overlapping/overflow markers.
+    let band_alpha: [f32; 256] = [1.0f32; 256]
+    for q in fb.quads {
+        if decode_rot_card_marker(q) is .Some(cb) {
+            if !cb.overlay && cb.alpha < 1.0 {
+                let lo = cb.first.to_u64()
+                let hi = cb.last.to_u64() + 1u64
+                for b in lo..hi {
+                    band_alpha[b] *= cb.alpha
+                }
+            }
+        }
+    }
     let fills: u32 = 0u32
     for q in fb.quads {
         if q.kind != ui.engine.QUAD_RECT && q.kind != ui.engine.QUAD_GRADIENT { continue }
         if (q.flags & skip_flags) != 0u32 { continue }
-        let fa = std.simd.f16x4.to_array(q.fill)[3u64].to_f32()
+        let band = ((q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT).to_u64()
+        let ga = band_alpha[band]
+        if !(ga >= 0.995) { continue }
+        let fa = std.simd.f16x4.to_array(q.fill)[3u64].to_f32() * ga
         if !(fa >= 0.995) { continue }
         if q.kind == ui.engine.QUAD_GRADIENT {
-            let sa = std.simd.f16x4.to_array(q.second_ink)[3u64].to_f32()
+            let sa = std.simd.f16x4.to_array(q.second_ink)[3u64].to_f32() * ga
             if !(sa >= 0.995) { continue }
         }
         let rad = std.simd.f16x4.to_array(q.radii)
@@ -677,13 +952,15 @@ priv fn ll_check_focus_node_fade(d: ui.engine.Decl, s: ui.engine.Shown, id: ui.I
     if id.is_none() { return }
     let .Some(idx_u32) = d.find(id) else { return }
     let i = idx_u32.to_u64()
-    if i >= s.alpha.len() || !(s.alpha[i] <= 0.02) { return }
+    if i >= s.alpha.len() { return }
+    let ai = eff_alpha(s, i)
+    if !(ai <= 0.02) { return }
     let n = d.len()
     loop (cur: u32 = idx_u32, steps: u64 = 0u64) {
         if cur == ui.NO_NODE || steps >= n { break () }
         let ci = cur.to_u64()
-        if ci < s.style.len() && ci < s.alpha.len() && s.style[ci].fade_enter && s.alpha[ci] <= 0.02 {
-            ll_push(mut out, .FocusInHiddenFade, i, ci, "focus sits inside a fade_enter subtree at alpha <= 0.02", s.presented[i], s.presented[ci], s.alpha[i], 0.02)
+        if ci < s.style.len() && ci < s.alpha.len() && s.style[ci].fade_enter && eff_alpha(s, ci) <= 0.02 {
+            ll_push(mut out, .FocusInHiddenFade, i, ci, "focus sits inside a fade_enter subtree at alpha <= 0.02", s.presented[i], s.presented[ci], ai, 0.02)
             break ()
         }
         continue(d.parent[ci], steps + 1u64)
@@ -714,12 +991,16 @@ priv struct ResolvedTri {
     overlay: bool,
 }
 
+/// Primitive class for `ContrastHit`, ordered to match insertion-order tie-breaking.
+@derive(Copy, Eq, Ord)
+priv enum ContrastKind { Quad, Paint, Tri, Image, Stroke }
+
 /// One primitive collected for background compositing, ordered by `(key, kind, idx)` so
 /// `sort_unstable` preserves insertion order on equal `key` without a scratch buffer.
 @derive(Copy, Eq, Ord)
 priv struct ContrastHit {
     key: u64,
-    kind: u8,
+    kind: ContrastKind,
     idx: u64,
 }
 
@@ -1029,6 +1310,29 @@ priv fn ll_hit_key(ov: bool, band: u32, rank: u8, order: u64) -> u64 {
         | (order & 0xFFFF_FFFF_FFFFu64)
 }
 
+/// Minimum effective alpha for a later-drawn primitive to occlude a glyph during contrast checks.
+priv const LL_OCCLUDE_ALPHA: f32 = 0.05
+
+/// Returns `true` when a primitive at `(ov, band)` draws after `(ov_i, band_i)` with
+/// `alpha >= LL_OCCLUDE_ALPHA`, occluding the glyph. Later-drawn primitives below that threshold
+/// are ignored (returning `false`); earlier or same-band primitives are pushed to `hits`.
+priv fn ll_record_hit(
+    mut hits: Vec<ContrastHit>,
+    ov_i: bool, band_i: u32,
+    ov: bool, band: u32,
+    alpha: f32, kind: ContrastKind, order: u64, idx: u64,
+) -> bool {
+    if (ov && !ov_i) || (ov == ov_i && band > band_i) { return alpha >= LL_OCCLUDE_ALPHA }
+    let rank: u8 = match kind {
+        .Quad | .Paint => ui.engine.RANK_QUAD,
+        .Tri => ui.engine.RANK_TRI,
+        .Image => ui.engine.RANK_IMAGE,
+        .Stroke => ui.engine.RANK_STROKE,
+    }
+    hits.push(ContrastHit { key: ll_hit_key(ov, band, rank, order), kind, idx })
+    false
+}
+
 @inline
 priv fn ll_ink_color(st: ui.Style, s: ui.engine.Shown, idx: u64, fallback: ui.Color) -> ui.Color {
     let bits: u8 = if idx < s.state.len() { s.state[idx] } else { 0u8 }
@@ -1202,6 +1506,8 @@ priv fn ll_node_contrast(
     let bg = ui.clamp01(pal.bg.g)
     let bb = ui.clamp01(pal.bg.b)
     let unknown_bg = false
+    let card_i = find_card_band(bands.trace, ov_i, band_i)
+    let ga_i = card_band_alpha(bands.trace, card_i)
     hits.clear()
     // GPU backends draw primitives in ascending layer, draw-band, and rank order, so a single
     // scan classifies covering primitives as occluders (drawn after this glyph, opaque enough)
@@ -1210,68 +1516,48 @@ priv fn ll_node_contrast(
         if !(j < s.alpha.len() && j < s.style.len() && j < s.presented.len() && j < s.clip.len() && j < s.state.len()) {
             continue
         }
+        // Keep cheap guards before copying the 456-byte `Style` (since `rel_ga <= 1.0`).
         if !(s.alpha[j] > 0.02) { continue }
         let kj = d.kind[j]
         if kj is ui.engine.Kind.Text | ui.engine.Kind.Spacer | ui.engine.Kind.Icon { continue }
-        let stj = s.style[j]
         let jvis = ll_visible_rect(s.presented[j], ui.engine.safe_clip(s.clip[j]))
         if !ll_point_in(jvis, cx, cy) { continue }
-        let is_surface = kj is ui.engine.Kind.Surface { slot: _ }
-        let complex = is_surface || ll_has_complex_bg(stj, s.alpha[j])
-        let fa: f32 = if complex {
-            s.alpha[j]
-        } else {
-            let fc = ui.engine.resolve_quad_fill(stj, kj is ui.engine.Kind.Button, ui.engine.paint_state(s.state[j], s.focus_visible), theme)
-            fc.a * s.alpha[j]
-        }
-        if !complex && !(fa > 0.0) { continue }
+        let stj = s.style[j]
         let j_ov = stj.overlay
         let j_band = bands.trace.quad_band[j].to_u32()
-        let after_i = (j_ov && !ov_i) || (j_ov == ov_i && j_band > band_i)
-        if after_i {
-            if fa >= 0.05 { return }
-            continue
+        let rel_ga = rel_card_alpha(bands.trace, card_i, j_ov, j_band)
+        if !(s.alpha[j] * rel_ga > 0.02) { continue }
+        let is_surface = kj is ui.engine.Kind.Surface { slot: _ }
+        let complex = is_surface || ll_has_complex_bg(stj, s.alpha[j])
+        let local_a: f32 = if complex {
+            ui.clamp01(s.alpha[j])
+        } else {
+            let fc = ui.engine.resolve_quad_fill(stj, kj is ui.engine.Kind.Button, ui.engine.paint_state(s.state[j], s.focus_visible), theme)
+            ui.clamp01(fc.a * s.alpha[j])
         }
-        hits.push(ContrastHit {
-            key: ll_hit_key(j_ov, j_band, ui.engine.RANK_QUAD, j * 2u64),
-            kind: 0u8,
-            idx: j,
-        })
+        let fa = local_a * rel_ga
+        if !complex && !(fa > 0.0) { continue }
+        if ll_record_hit(mut hits, ov_i, band_i, j_ov, j_band, fa, .Quad, j * 2u64, j) { return }
     }
     for pk in 0..d.paints.len() {
         let pt = d.paints[pk]
         let nd = pt.node.to_u64()
         let can_paint = nd < s.id.len() && nd < s.exiting_from.to_u64() && nd < d.id.len() && d.id[nd] == s.id[nd]
         if !can_paint { continue }
-        let eff = ll_paint_effective_alpha(pt.mark, nd, s, cx, cy)
-        if !(eff > 0.0) { continue }
         let p_ov = nd < s.style.len() && s.style[nd].overlay
         let p_band = bands.trace.paint_band[pk].to_u32()
-        let after_i = (p_ov && !ov_i) || (p_ov == ov_i && p_band > band_i)
-        if after_i {
-            if eff >= 0.05 { return }
-            continue
-        }
-        hits.push(ContrastHit {
-            key: ll_hit_key(p_ov, p_band, ui.engine.RANK_QUAD, nd * 2u64 + 1u64),
-            kind: 1u8,
-            idx: pk,
-        })
+        let rel_ga = rel_card_alpha(bands.trace, card_i, p_ov, p_band)
+        if !(nd < s.alpha.len() && s.alpha[nd] * rel_ga > 0.02) { continue }
+        let eff = ll_paint_effective_alpha(pt.mark, nd, s, cx, cy) * rel_ga
+        if !(eff > 0.0) { continue }
+        if ll_record_hit(mut hits, ov_i, band_i, p_ov, p_band, eff, .Paint, nd * 2u64 + 1u64, pk) { return }
     }
     for k in 0..bands.tris.len() {
         let tr = bands.tris[k]
-        let ta = ll_tri_alpha_at(tr, cx, cy)
+        let rel_ga = rel_card_alpha(bands.trace, card_i, tr.overlay, tr.band.to_u32())
+        let ta = ll_tri_alpha_at(tr, cx, cy) * rel_ga
         if !(ta > 0.02) { continue }
-        let after_i = (tr.overlay && !ov_i) || (tr.overlay == ov_i && tr.band.to_u32() > band_i)
-        if after_i {
-            if ta >= 0.05 { return }
-            continue
-        }
-        hits.push(ContrastHit {
-            key: ll_hit_key(tr.overlay, tr.band.to_u32(), ui.engine.RANK_TRI, k),
-            kind: 2u8,
-            idx: k,
-        })
+        if ll_record_hit(mut hits, ov_i, band_i, tr.overlay, tr.band.to_u32(), ta, .Tri, k, k) { return }
     }
     for k in 0..d.images.len() {
         let im = d.images[k]
@@ -1280,60 +1566,57 @@ priv fn ll_node_contrast(
         if !(nd < n && nd < s.alpha.len() && nd < s.style.len() && nd < s.presented.len() && nd < s.clip.len()) {
             continue
         }
-        let alpha = s.alpha[nd]
+        let i_ov = s.style[nd].overlay
+        let i_band = bands.trace.img_band[k].to_u32()
+        let rel_ga = rel_card_alpha(bands.trace, card_i, i_ov, i_band)
+        let alpha = ui.clamp01(s.alpha[nd]) * rel_ga
         if !(alpha > 0.02) { continue }
         let iclip = ui.engine.safe_clip(s.clip[nd])
         if !ui.engine.touches_clip(s.presented[nd], iclip, 0.0) { continue }
         let ivis = ll_visible_rect(s.presented[nd], iclip)
         if !ll_point_in(ivis, cx, cy) { continue }
-        let i_ov = s.style[nd].overlay
-        let i_band = bands.trace.img_band[k].to_u32()
-        let after_i = (i_ov && !ov_i) || (i_ov == ov_i && i_band > band_i)
-        if after_i {
-            if alpha >= 0.05 { return }
-            continue
-        }
-        hits.push(ContrastHit {
-            key: ll_hit_key(i_ov, i_band, ui.engine.RANK_IMAGE, k),
-            kind: 3u8,
-            idx: k,
-        })
+        if ll_record_hit(mut hits, ov_i, band_i, i_ov, i_band, alpha, .Image, k, k) { return }
     }
     for k in 0..bands.fb.strokes.len() {
         let st = bands.fb.strokes[k]
-        let alpha = ui.clamp01(std.simd.f16x4.to_array(st.ink)[3u64].to_f32())
-        if !(alpha > 0.02) { continue }
         let m = std.simd.u32x4.to_array(st.meta)
+        let s_ov = ui.canvas.stroke_is_overlay(st)
+        let s_band = (m[2u64] & ui.engine.STROKE_BAND_MASK) >> ui.engine.STROKE_BAND_SHIFT
+        let rel_ga = rel_card_alpha(bands.trace, card_i, s_ov, s_band)
+        let alpha = ui.clamp01(std.simd.f16x4.to_array(st.ink)[3u64].to_f32()) * rel_ga
+        if !(alpha > 0.02) { continue }
         let .Some(bclip) = sidecar_clip(s, m[0u64], bands.clip_n) else { continue }
         let (lo_x, lo_y, hi_x, hi_y) = ui.canvas.stroke_bounds(st, 0.0, 0.0)
         let (vx0, vy0, vx1, vy1) = ui.engine.clip_aabb(lo_x, lo_y, hi_x, hi_y, bclip)
         if !(vx1 > vx0 && vy1 > vy0) || !ll_point_in_aabb(vx0, vy0, vx1, vy1, cx, cy) { continue }
         let sa = ll_stroke_alpha_at(st, 0.0, 0.0, alpha, cx, cy, grid.px_per_pt.to_f64())
         if !(sa > 0.02) { continue }
-        let s_ov = ui.canvas.stroke_is_overlay(st)
-        let s_band = (m[2u64] & ui.engine.STROKE_BAND_MASK) >> ui.engine.STROKE_BAND_SHIFT
-        let after_i = (s_ov && !ov_i) || (s_ov == ov_i && s_band > band_i)
-        if after_i {
-            if sa >= 0.05 { return }
-            continue
-        }
-        hits.push(ContrastHit {
-            key: ll_hit_key(s_ov, s_band, ui.engine.RANK_STROKE, k),
-            kind: 4u8,
-            idx: k,
-        })
+        if ll_record_hit(mut hits, ov_i, band_i, s_ov, s_band, sa, .Stroke, k, k) { return }
     }
     hits.sort_unstable()
     let hlen = hits.len()
+    let active_card: Option<u64> = .None
+    let layer = CardLayer {}
     for hk in 0..hlen {
         let hit = hits[hk]
-        if hit.kind == 0u8 {
+        let h_ov = (hit.key >> 60u64) != 0u64
+        let h_band = ((hit.key >> 52u64) & 0xFFu64).to_u32()
+        let h_card = find_card_band(bands.trace, h_ov, h_band)
+        if h_card != active_card {
+            if active_card is .Some(ak) {
+                let (nr, ng, nb, nu) = composite_card(layer, bands.trace.cards[ak].alpha, br, bg, bb, unknown_bg)
+                br = nr; bg = ng; bb = nb; unknown_bg = nu
+            }
+            active_card = h_card
+            layer = CardLayer {}
+        }
+        if hit.kind is .Quad {
             let j = hit.idx
             let kj = d.kind[j]
             let stj = s.style[j]
             let is_surface = kj is ui.engine.Kind.Surface { slot: _ }
             if is_surface || ll_has_complex_bg(stj, s.alpha[j]) {
-                unknown_bg = true
+                if active_card is .Some(_) { layer.unknown = true } else { unknown_bg = true }
             } else {
                 let fc = ui.engine.resolve_quad_fill(stj, kj is ui.engine.Kind.Button, ui.engine.paint_state(s.state[j], s.focus_visible), theme)
                 let raw_a = fc.a * s.alpha[j]
@@ -1343,40 +1626,110 @@ priv fn ll_node_contrast(
                     // Match premul (gpu/abi.blood) and UNORM/sRGB blending: clamp the
                     // premultiplied source and blended sum, not straight fc (which can exceed 1.0
                     // during bouncy .AutoPremul transitions).
-                    br = ui.clamp01(ui.clamp01(fc.r * raw_a) + br * inv)
-                    bg = ui.clamp01(ui.clamp01(fc.g * raw_a) + bg * inv)
-                    bb = ui.clamp01(ui.clamp01(fc.b * raw_a) + bb * inv)
-                    if a >= 0.995 { unknown_bg = false }
+                    let sr = ui.clamp01(fc.r * raw_a)
+                    let sg = ui.clamp01(fc.g * raw_a)
+                    let sb = ui.clamp01(fc.b * raw_a)
+                    if active_card is .Some(_) {
+                        layer.r = ui.clamp01(sr + layer.r * inv)
+                        layer.g = ui.clamp01(sg + layer.g * inv)
+                        layer.b = ui.clamp01(sb + layer.b * inv)
+                        layer.a = ui.clamp01(a + layer.a * inv)
+                        if a >= 0.995 { layer.unknown = false }
+                    } else {
+                        br = ui.clamp01(sr + br * inv)
+                        bg = ui.clamp01(sg + bg * inv)
+                        bb = ui.clamp01(sb + bb * inv)
+                        if a >= 0.995 { unknown_bg = false }
+                    }
                 }
             }
-        } else if hit.kind == 1u8 {
-            let pt = d.paints[hit.idx]
-            let eff = ll_paint_effective_alpha(pt.mark, pt.node.to_u64(), s, cx, cy)
-            if eff > 0.0 { unknown_bg = true }
         } else {
-            unknown_bg = true
+            if active_card is .Some(_) { layer.unknown = true } else { unknown_bg = true }
         }
     }
-    if unknown_bg && grid.width > 0u32 && grid.height > 0u32 {
-        if ll_sample_bg_corners(pixels, grid, vis, pal.bg) is .Some(sp) {
-            br = ui.clamp01(sp.0)
-            bg = ui.clamp01(sp.1)
-            bb = ui.clamp01(sp.2)
-            unknown_bg = false
+    // Flush any earlier card; keep `card_i`'s layer open so `fg` blends inside the isolated card
+    // before `ga_i` composites both over the pre-card backdrop.
+    let own_layer = if active_card is .Some(ak) {
+        if card_i == active_card {
+            layer
+        } else {
+            let (nr, ng, nb, nu) = composite_card(layer, bands.trace.cards[ak].alpha, br, bg, bb, unknown_bg)
+            br = nr; bg = ng; bb = nb; unknown_bg = nu
+            CardLayer {}
+        }
+    } else {
+        CardLayer {}
+    }
+    let fa_local = ui.clamp01(fg.a * s.alpha[i])
+    if fa_local * ga_i <= 0.02 { return }
+    let (cr, cg, cb, cu) = if card_i is .Some(_) {
+        composite_card(own_layer, ga_i, br, bg, bb, unknown_bg)
+    } else {
+        (br, bg, bb, unknown_bg)
+    }
+    let pre_r = br
+    let pre_g = bg
+    let pre_b = bb
+    let bg_r = cr
+    let bg_g = cg
+    let bg_b = cb
+    if cu {
+        // When both the pre-card backdrop and the translucent card's own surface are unknown,
+        // one sampled pixel cannot separate them.
+        if own_layer.unknown && unknown_bg && ga_i < 0.995 { return }
+        if !(grid.width > 0u32 && grid.height > 0u32) { return }
+        let .Some(sp) = ll_sample_bg_corners(pixels, grid, vis, pal.bg) else { return }
+        bg_r = ui.clamp01(sp.0)
+        bg_g = ui.clamp01(sp.1)
+        bg_b = ui.clamp01(sp.2)
+        if unknown_bg && ga_i < 0.995 {
+            // Skip when an overshooting HDR premultiplied fill saturated the sampled pixel.
+            if (own_layer.r > own_layer.a && bg_r >= 1.0)
+                || (own_layer.g > own_layer.a && bg_g >= 1.0)
+                || (own_layer.b > own_layer.a && bg_b >= 1.0)
+            {
+                return
+            }
+            let denom = 1.0 - ui.clamp01(own_layer.a * ga_i)
+            pre_r = ui.clamp01((bg_r - ui.clamp01(own_layer.r * ga_i)) / denom)
+            pre_g = ui.clamp01((bg_g - ui.clamp01(own_layer.g * ga_i)) / denom)
+            pre_b = ui.clamp01((bg_b - ui.clamp01(own_layer.b * ga_i)) / denom)
         }
     }
-    if unknown_bg { return }
-    let fa = ui.clamp01(fg.a * s.alpha[i])
-    if fa <= 0.02 { return }
-    let inv_f = 1.0 - fa
     // Clamp before blending so +Inf maps to 1.0 (matching ui.linear_to_srgb_u8) and opaque
     // layers never turn a non-finite backdrop into NaN via +/-Inf * 0.0.
-    let fr = ui.clamp01(fg.r) * fa + br * inv_f
-    let fg_g = ui.clamp01(fg.g) * fa + bg * inv_f
-    let fb = ui.clamp01(fg.b) * fa + bb * inv_f
+    // For an isolated card at `ga_i`, substituting `bg = layer * ga_i + pre * (1 - layer.a * ga_i)`
+    // cancels `layer` and `layer.a`: `out = (1 - fa) * bg + fa * (ga_i * fg + (1 - ga_i) * pre)`.
+    let (fr, fg_g, fb) = if cu && ga_i >= 0.995 {
+        let fa = ui.clamp01(fa_local * ga_i)
+        let inv_f = 1.0 - fa
+        (
+            ui.clamp01(fg.r) * fa + bg_r * inv_f,
+            ui.clamp01(fg.g) * fa + bg_g * inv_f,
+            ui.clamp01(fg.b) * fa + bg_b * inv_f,
+        )
+    } else if !cu && card_i is .Some(_) {
+        let inv_l = 1.0 - fa_local
+        let fg_layer = CardLayer {
+            r: ui.clamp01(ui.clamp01(fg.r) * fa_local + own_layer.r * inv_l),
+            g: ui.clamp01(ui.clamp01(fg.g) * fa_local + own_layer.g * inv_l),
+            b: ui.clamp01(ui.clamp01(fg.b) * fa_local + own_layer.b * inv_l),
+            a: ui.clamp01(fa_local + own_layer.a * inv_l),
+        }
+        let (nr, ng, nb, _) = composite_card(fg_layer, ga_i, pre_r, pre_g, pre_b, false)
+        (nr, ng, nb)
+    } else {
+        let inv_f = 1.0 - fa_local
+        let inv_g = 1.0 - ga_i
+        (
+            ui.clamp01(inv_f * bg_r + fa_local * (ga_i * ui.clamp01(fg.r) + inv_g * pre_r)),
+            ui.clamp01(inv_f * bg_g + fa_local * (ga_i * ui.clamp01(fg.g) + inv_g * pre_g)),
+            ui.clamp01(inv_f * bg_b + fa_local * (ga_i * ui.clamp01(fg.b) + inv_g * pre_b)),
+        )
+    }
     let ratio = color.contrast_ratio(
         color.Rgb.new(fr, fg_g, fb),
-        color.Rgb.new(br, bg, bb),
+        color.Rgb.new(bg_r, bg_g, bg_b),
     ).to_f32()
     if ratio < min_ratio {
         ll_push(mut out, .LowContrast, i, i, detail.clone(), vis, vis, ratio, min_ratio)
@@ -1425,10 +1778,14 @@ pub fn lint_contrast_pixels<Msg>(
         if !std.f32.is_finite(size_pt) || !(size_pt > 0.0) { continue }
         let vis = bands.trace.text_vis[i]
         if !ui.engine.finite_rect(vis) || !(vis.w > 0.0 && vis.h > 0.0) { continue }
-        let fg = ll_ink_color(s.style[i], s, i, pal.text)
+        let ov_i = s.style[i].overlay
+        let band_i = bands.trace.text_band[i].to_u32()
+        if !(s.alpha[i] * card_band_alpha(bands.trace, find_card_band(bands.trace, ov_i, band_i)) > 0.02) { continue }
+        let fallback = if bands.trace.text_muted[i] { pal.muted } else { pal.text }
+        let fg = ll_ink_color(s.style[i], s, i, fallback)
         ll_node_contrast(
-            d, s, pal, config.theme, bands, bands.trace.text_band[i].to_u32(), i,
-            s.style[i].overlay,
+            d, s, pal, config.theme, bands, band_i, i,
+            ov_i,
             vis, fg, config.min_text, "text contrast below WCAG minimum", pixels, grid,
             mut hits, mut out,
         )
@@ -1447,9 +1804,12 @@ pub fn lint_contrast_pixels<Msg>(
         }
         let vis = ll_visible_rect(s.presented[i], ui.engine.safe_clip(s.clip[i]))
         if !ui.engine.finite_rect(vis) || !(vis.w > 0.0 && vis.h > 0.0) { continue }
+        let ov_i = ic.spec.overlay || s.style[i].overlay
+        let band_i = bands.trace.icon_band[ici].to_u32()
+        if !(s.alpha[i] * card_band_alpha(bands.trace, find_card_band(bands.trace, ov_i, band_i)) > 0.02) { continue }
         ll_node_contrast(
-            d, s, pal, config.theme, bands, bands.trace.icon_band[ici].to_u32(), i,
-            ic.spec.overlay || s.style[i].overlay, vis, fg, config.min_ui,
+            d, s, pal, config.theme, bands, band_i, i,
+            ov_i, vis, fg, config.min_ui,
             "icon contrast below WCAG minimum", pixels, grid, mut hits, mut out,
         )
     }

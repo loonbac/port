@@ -160,15 +160,9 @@ priv fn emit_tri_at(decl: ui.engine.Decl, ta: ui.engine.TriAt, mut cache: TriCli
         } else {
             (shown.clip[node], base_r)
         }
-        let (eff, eff_r) = if ui.engine.is_no_clip(ta.clip) {
-            (node_clip, node_r)
-        } else {
-            ui.engine.clip_rounded_to(
-                node_clip, node_r,
-                ta.clip.scaled_xy(shown.scale_at(node), shown.scale_y_at(node)).offset(at.x, at.y),
-                [0.0, 0.0, 0.0, 0.0],
-            )
-        }
+        let (eff, eff_r) = clip_local_scaled(
+            node_clip, node_r, ta.clip, at, shown.scale_at(node), shown.scale_y_at(node),
+        )
         cache.valid = true
         cache.has_slot = false
         cache.node = ta.node
@@ -177,7 +171,7 @@ priv fn emit_tri_at(decl: ui.engine.Decl, ta: ui.engine.TriAt, mut cache: TriCli
         cache.eff_r = eff_r
         cache.clip_ix = ui.engine.NO_CLIP
     }
-    let tri = ui.canvas.tri_scaled(ta.tri, shown.scale_at(node), shown.scale_y_at(node))
+    let tri = scale_tri(ta.tri, shown.scale_at(node), shown.scale_y_at(node))
     if !ui.canvas.tri_in_clip(tri, at.x, at.y, cache.eff) { return }
     let clip_ix: u32 = if cache.has_slot {
         cache.clip_ix

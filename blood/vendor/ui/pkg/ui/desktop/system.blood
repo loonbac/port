@@ -230,17 +230,8 @@ pub layer Host.Live: Host needs { DesktopSys } {
         if rc == DESKTOP_CANCELLED { return .None }
         if rc != DESKTOP_OK { fail status_to_error(rc) }
         if n == 0u64 { return .Some([]) }
-        if n > MAX_RESULT_BYTES {
-            fail .Failed { message: "desktop dialog result exceeded size limit" }
-        }
-        provide { std.mem.Arena } {
-            let buf: [u8] = std.slice.new<u8>(n, 0u8)
-            let got: u64 = DesktopSys.result_copy(token, mut buf)
-            if got != n {
-                fail .Failed { message: "desktop dialog result copy failed" }
-            }
-            .Some(decode_nul_paths(buf)?)
-        }
+        let buf: Vec<u8> = copy_result_bytes(token, n, MAX_RESULT_BYTES, "desktop dialog result")?
+        .Some(decode_nul_paths(buf)?)
     }
 
     fn save_file(opts: SaveFileOptions) -> Option<str> fails { Error } {
@@ -260,17 +251,8 @@ pub layer Host.Live: Host needs { DesktopSys } {
         if n == 0u64 {
             fail .Failed { message: "desktop save dialog returned empty path" }
         }
-        if n > MAX_RESULT_BYTES {
-            fail .Failed { message: "desktop dialog result exceeded size limit" }
-        }
-        provide { std.mem.Arena } {
-            let buf: [u8] = std.slice.new<u8>(n, 0u8)
-            let got: u64 = DesktopSys.result_copy(token, mut buf)
-            if got != n {
-                fail .Failed { message: "desktop dialog result copy failed" }
-            }
-            .Some(decode_single_utf8(buf, "desktop save dialog path")?)
-        }
+        let buf: Vec<u8> = copy_result_bytes(token, n, MAX_RESULT_BYTES, "desktop dialog result")?
+        .Some(decode_single_utf8(buf, "desktop save dialog path")?)
     }
 
     fn set_dock_badge(label: Option<str>) fails { Error } {
@@ -322,17 +304,8 @@ pub layer Host.Live: Host needs { DesktopSys } {
         defer DesktopSys.result_free(token)
         if rc != DESKTOP_OK { fail status_to_error(rc) }
         if n == 0u64 { return .None }
-        if n > MAX_INPUT_BYTES {
-            fail .Failed { message: "notification identifier exceeded size limit" }
-        }
-        provide { std.mem.Arena } {
-            let buf: [u8] = std.slice.new<u8>(n, 0u8)
-            let got: u64 = DesktopSys.result_copy(token, mut buf)
-            if got != n {
-                fail .Failed { message: "notification identifier copy failed" }
-            }
-            .Some(decode_single_utf8(buf, "notification identifier")?)
-        }
+        let buf: Vec<u8> = copy_result_bytes(token, n, MAX_INPUT_BYTES, "notification identifier")?
+        .Some(decode_single_utf8(buf, "notification identifier")?)
     }
 
     fn clipboard_read_files() -> Vec<str> fails { Error } {

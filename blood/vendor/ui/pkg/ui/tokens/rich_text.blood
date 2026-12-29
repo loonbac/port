@@ -421,16 +421,6 @@ priv fn clamp_nonneg(x: i64) -> i64 {
     if x < 0i64 { 0i64 } else { x }
 }
 
-@inline
-priv fn max_i64(a: i64, b: i64) -> i64 {
-    if a > b { a } else { b }
-}
-
-@inline
-priv fn sat_sub(a: i64, b: i64) -> i64 {
-    std.i64.saturating_sub(a, b)
-}
-
 /// Effective `(ascent, descent)` of a text run after applying half-leading from either
 /// `style.line_height` (when `> 0`) or `m.leading` (when auto).
 @inline
@@ -438,12 +428,12 @@ priv fn effective_text_metrics(style: TextStyle, m: RichFontMetrics) -> (i64, i6
     let raw_asc: i64 = clamp_nonneg(m.ascent)
     let raw_desc: i64 = clamp_nonneg(m.descent)
     let extra: i64 = if style.line_height.raw > 0i64 {
-        sat_sub(style.line_height.raw, std.i64.saturating_add(raw_asc, raw_desc))
+        style.line_height.raw.saturating_sub(raw_asc.saturating_add(raw_desc))
     } else {
         clamp_nonneg(m.leading)
     }
     let half_top: i64 = extra / 2i64
-    let half_bot: i64 = sat_sub(extra, half_top)
+    let half_bot: i64 = extra.saturating_sub(half_top)
     (clamp_nonneg(std.i64.saturating_add(raw_asc, half_top)), clamp_nonneg(std.i64.saturating_add(raw_desc, half_bot)))
 }
 
@@ -468,52 +458,27 @@ priv fn is_break_space(c: u32) -> bool {
     std.text.is_whitespace(std.text.Char(c))
 }
 
-/// Largest UTF-8 scalar boundary `k` in `start..=end` with `measure(text[start..k]) <= budget`.
-priv fn fit_prefix_of_text<M: RichMeasurer>(
-    measurer: M,
-    text: str,
-    start: u64,
-    end: u64,
-    style: TextStyle,
-    budget: i64,
-) -> (u64, i64) {
-    if start >= end { return (start, 0i64) }
-    let full_w: i64 = measure_slice(measurer, text, start, end, style)
-    if full_w <= budget { return (end, full_w) }
-    let lo: u64 = start
-    let hi: u64 = end
-    let best_w: i64 = 0i64
-    while lo < hi {
-        let mid_raw: u64 = lo + (hi - lo) / 2u64
-        let mid: u64 = std.text.floor_char_boundary(text, mid_raw)
-        if mid <= lo {
-            let next: u64 = next_scalar_end(text, lo, hi)
-            if next >= hi { break }
-            mid = next
-        }
-        let w: i64 = measure_slice(measurer, text, start, mid, style)
-        if w <= budget {
-            lo = mid
-            best_w = w
-        } else {
-            hi = mid
-        }
-    }
-    (lo, best_w)
+@derive(Copy)
+priv enum FitSide {
+    Prefix
+    Suffix
 }
 
-/// Smallest UTF-8 scalar boundary `k` in `start..=end` with `measure(text[k..end]) <= budget`.
-priv fn fit_suffix_of_text<M: RichMeasurer>(
+/// Largest (for `.Prefix`, `text[start..k]`) or smallest (for `.Suffix`, `text[k..end]`)
+/// UTF-8 scalar boundary `k` in `start..=end` whose measured width is `<= budget`.
+priv fn fit_text_edge<M: RichMeasurer>(
     measurer: M,
     text: str,
     start: u64,
     end: u64,
     style: TextStyle,
     budget: i64,
+    side: FitSide,
 ) -> (u64, i64) {
-    if start >= end { return (end, 0i64) }
+    let is_prefix = side is FitSide.Prefix
+    if start >= end { return (if is_prefix { start } else { end }, 0i64) }
     let full_w: i64 = measure_slice(measurer, text, start, end, style)
-    if full_w <= budget { return (start, full_w) }
+    if full_w <= budget { return (if is_prefix { end } else { start }, full_w) }
     let lo: u64 = start
     let hi: u64 = end
     let best_w: i64 = 0i64
@@ -525,15 +490,18 @@ priv fn fit_suffix_of_text<M: RichMeasurer>(
             if next >= hi { break }
             mid = next
         }
-        let w: i64 = measure_slice(measurer, text, mid, end, style)
+        let (s, e) = if is_prefix { (start, mid) } else { (mid, end) }
+        let w: i64 = measure_slice(measurer, text, s, e, style)
         if w <= budget {
-            hi = mid
+            if is_prefix { lo = mid } else { hi = mid }
             best_w = w
+        } else if is_prefix {
+            hi = mid
         } else {
             lo = mid
         }
     }
-    (hi, best_w)
+    (if is_prefix { lo } else { hi }, best_w)
 }
 
 /// Finds the next hard line break (`\n` or `\r\n`) in `text[from..end]`.
@@ -617,7 +585,7 @@ priv fn append_text_run<M: RichMeasurer>(
             let new_len: u64 = end - last.byte_start.to_u64()
             let style: TextStyle = doc.styles[style_ix.to_u64()]
             let new_w: i64 = measure_slice(measurer, doc.text, last.byte_start.to_u64(), end, style)
-            st.cur_w = std.i64.saturating_add(sat_sub(st.cur_w, last.width), new_w)
+            st.cur_w = st.cur_w.saturating_sub(last.width).saturating_add(new_w)
             let updated = PositionedRun {
                 byte_len: new_len.to_u32(),
                 width: new_w,
@@ -712,52 +680,32 @@ priv fn preview_pending_width<M: RichMeasurer>(
         }
     }
     let ws_n: u64 = out.scratch_ws.len()
-    for i in 0..ws_n {
-        let r: PositionedRun = out.scratch_ws[i]
+    let wd_n: u64 = if include_word { out.scratch_word.len() } else { 0u64 }
+    for i in 0..(ws_n + wd_n) {
+        let r: PositionedRun = if i < ws_n {
+            out.scratch_ws[i]
+        } else {
+            out.scratch_word[i - ws_n]
+        }
         let rs: u64 = r.byte_start.to_u64()
         let re: u64 = rs + r.byte_len.to_u64()
         if !r.is_atom && has_last && sim_item == r.item_ix && sim_style == r.style_ix && sim_end == rs {
             let nw: i64 = measure_slice(measurer, doc.text, sim_start, re, doc.styles[sim_style.to_u64()])
-            total = std.i64.saturating_add(sat_sub(total, sim_w), nw)
+            total = total.saturating_sub(sim_w).saturating_add(nw)
             sim_end = re
             sim_w = nw
         } else {
-            total = std.i64.saturating_add(total, clamp_nonneg(r.width))
+            let rw: i64 = clamp_nonneg(r.width)
+            total = std.i64.saturating_add(total, rw)
             if !r.is_atom {
                 has_last = true
                 sim_item = r.item_ix
                 sim_style = r.style_ix
                 sim_start = rs
                 sim_end = re
-                sim_w = clamp_nonneg(r.width)
+                sim_w = rw
             } else {
                 has_last = false
-            }
-        }
-    }
-    if include_word {
-        let wd_n: u64 = out.scratch_word.len()
-        for i in 0..wd_n {
-            let r: PositionedRun = out.scratch_word[i]
-            let rs: u64 = r.byte_start.to_u64()
-            let re: u64 = rs + r.byte_len.to_u64()
-            if !r.is_atom && has_last && sim_item == r.item_ix && sim_style == r.style_ix && sim_end == rs {
-                let nw: i64 = measure_slice(measurer, doc.text, sim_start, re, doc.styles[sim_style.to_u64()])
-                total = std.i64.saturating_add(sat_sub(total, sim_w), nw)
-                sim_end = re
-                sim_w = nw
-            } else {
-                total = std.i64.saturating_add(total, clamp_nonneg(r.width))
-                if !r.is_atom {
-                    has_last = true
-                    sim_item = r.item_ix
-                    sim_style = r.style_ix
-                    sim_start = rs
-                    sim_end = re
-                    sim_w = clamp_nonneg(r.width)
-                } else {
-                    has_last = false
-                }
             }
         }
     }
@@ -805,12 +753,12 @@ priv fn position_line<M: RichMeasurer>(
                         let b: i64 = if b_raw > h { h } else { b_raw }
                         match atom.align {
                             AtomAlign.Baseline => {
-                                base_asc = max_i64(base_asc, b)
-                                base_desc = max_i64(base_desc, sat_sub(h, b))
+                                base_asc = std.num.max(base_asc, b)
+                                base_desc = std.num.max(base_desc, h.saturating_sub(b))
                             }
-                            AtomAlign.Center => { max_box_h = max_i64(max_box_h, h) }
-                            AtomAlign.Top => { max_box_h = max_i64(max_box_h, h) }
-                            AtomAlign.Bottom => { max_box_h = max_i64(max_box_h, h) }
+                            AtomAlign.Center => { max_box_h = std.num.max(max_box_h, h) }
+                            AtomAlign.Top => { max_box_h = std.num.max(max_box_h, h) }
+                            AtomAlign.Bottom => { max_box_h = std.num.max(max_box_h, h) }
                         }
                     }
                     RichItem.Text { .. } => ()
@@ -818,21 +766,21 @@ priv fn position_line<M: RichMeasurer>(
             } else {
                 let style: TextStyle = doc.styles[r.style_ix.to_u64()]
                 let (ea, ed) = effective_text_metrics(style, RichMeasurer.metrics(measurer, style))
-                base_asc = max_i64(base_asc, ea)
-                base_desc = max_i64(base_desc, ed)
+                base_asc = std.num.max(base_asc, ea)
+                base_desc = std.num.max(base_desc, ed)
             }
         }
     }
     let base_h: i64 = std.i64.saturating_add(base_asc, base_desc)
-    let surplus: i64 = if max_box_h > base_h { sat_sub(max_box_h, base_h) } else { 0i64 }
+    let surplus: i64 = if max_box_h > base_h { max_box_h.saturating_sub(base_h) } else { 0i64 }
     let pad_top: i64 = surplus / 2i64
-    let pad_bot: i64 = sat_sub(surplus, pad_top)
+    let pad_bot: i64 = surplus.saturating_sub(pad_top)
     let line_asc: i64 = std.i64.saturating_add(base_asc, pad_top)
     let line_desc: i64 = std.i64.saturating_add(base_desc, pad_bot)
     let line_h: i64 = std.i64.saturating_add(line_asc, line_desc)
     let baseline_y: i64 = std.i64.saturating_add(line_y, line_asc)
 
-    let slack: i64 = if limit > line_w { sat_sub(limit, line_w) } else { 0i64 }
+    let slack: i64 = if limit > line_w { limit.saturating_sub(line_w) } else { 0i64 }
     let start_x: i64 = match align {
         TextAlign.Start => 0i64
         TextAlign.Center => slack / 2i64
@@ -848,10 +796,10 @@ priv fn position_line<M: RichMeasurer>(
                     let b_raw: i64 = clamp_nonneg(atom.baseline)
                     let b: i64 = if b_raw > h { h } else { b_raw }
                     match atom.align {
-                        AtomAlign.Baseline => sat_sub(baseline_y, b)
-                        AtomAlign.Center => std.i64.saturating_add(line_y, sat_sub(line_h, h) / 2i64)
+                        AtomAlign.Baseline => baseline_y.saturating_sub(b)
+                        AtomAlign.Center => line_y.saturating_add(line_h.saturating_sub(h) / 2i64)
                         AtomAlign.Top => line_y
-                        AtomAlign.Bottom => std.i64.saturating_add(line_y, sat_sub(line_h, h))
+                        AtomAlign.Bottom => line_y.saturating_add(line_h.saturating_sub(h))
                     }
                 }
                 RichItem.Text { .. } => baseline_y
@@ -859,7 +807,7 @@ priv fn position_line<M: RichMeasurer>(
         } else {
             let style: TextStyle = doc.styles[r.style_ix.to_u64()]
             let (ea, _) = effective_text_metrics(style, RichMeasurer.metrics(measurer, style))
-            sat_sub(baseline_y, ea)
+            baseline_y.saturating_sub(ea)
         }
         let updated = PositionedRun { x: cx, y: ry, line: line_ix, ..r }
         out.runs[i] = updated
@@ -880,10 +828,63 @@ priv fn position_line<M: RichMeasurer>(
     }
 }
 
+/// Appends runs from `out.runs[run_start..run_end]` fitting within `budget` into
+/// `out.scratch_trunc`, walking forward for `.Prefix` or backward (reversed) for `.Suffix` and
+/// splitting the first overflowing text run via `fit_text_edge`. Returns `(used, stop_ix,
+/// stop_byte)`, where `stop_byte` is `.Some(cut)` when a text run at `stop_ix` was split (or
+/// tested and yielded no bytes) and `.None` otherwise.
+priv fn collect_trunc_edge<M: RichMeasurer>(
+    doc: RichDoc,
+    measurer: M,
+    mut out: RichLayout,
+    run_start: u64,
+    run_end: u64,
+    budget: i64,
+    side: FitSide,
+) -> (i64, u64, Option<u64>) {
+    let used: i64 = 0i64
+    let stop_ix: u64 = if side is .Prefix { run_start } else { run_end }
+    let count: u64 = run_end - run_start
+    for step in 0..count {
+        let i: u64 = if side is .Prefix { run_start + step } else { run_end - 1u64 - step }
+        let r: PositionedRun = out.runs[i]
+        let rw: i64 = clamp_nonneg(r.width)
+        if std.i64.saturating_add(used, rw) <= budget {
+            out.scratch_trunc.push(r)
+            used = std.i64.saturating_add(used, rw)
+            stop_ix = if side is .Prefix { i + 1u64 } else { i }
+        } else if !r.is_atom && !r.is_ellipsis {
+            let rs: u64 = r.byte_start.to_u64()
+            let re: u64 = rs + r.byte_len.to_u64()
+            let st_r = doc.styles[r.style_ix.to_u64()]
+            let (cut, nw) = fit_text_edge(
+                measurer, doc.text, rs, re, st_r, budget.saturating_sub(used), side,
+            )
+            let span: Option<(u64, u64)> = match side {
+                .Prefix => if cut > rs { .Some((rs, cut - rs)) } else { .None }
+                .Suffix => if cut < re { .Some((cut, re - cut)) } else { .None }
+            }
+            if span is .Some((bs, bl)) {
+                out.scratch_trunc.push(PositionedRun {
+                    byte_start: bs.to_u32(),
+                    byte_len: bl.to_u32(),
+                    width: nw,
+                    ..r
+                })
+                used = std.i64.saturating_add(used, nw)
+            }
+            return (used, i, .Some(cut))
+        } else {
+            break
+        }
+    }
+    (used, stop_ix, .None)
+}
+
 /// Truncates the tail line's runs `out.runs[run_start..]` to fit `limit` under `overflow`.
-/// When `force_ellipsis` is true, always inserts an ellipsis (unless `overflow == .Clip` or
-/// `el_w > limit`, in which case it leaves the line empty and marks it truncated).
-/// Returns `true` when truncation was applied.
+/// When `force_ellipsis` is true, inserts an ellipsis for `.Ellipsis*` modes (leaving the line
+/// empty if `el_w > limit`); `.Clip` and `.FadeEnd` never insert an ellipsis and keep the runs
+/// unchanged when `line_w <= limit`. Returns `true` when truncation was applied.
 priv fn truncate_tail_runs<M: RichMeasurer>(
     doc: RichDoc,
     measurer: M,
@@ -911,93 +912,22 @@ priv fn truncate_tail_runs<M: RichMeasurer>(
         is_ellipsis: true,
     }
     match base_style.overflow {
-        TextOverflow.Clip | TextOverflow.FadeEnd { .. } => {
-            if line_w <= limit {
+        TextOverflow.Clip | TextOverflow.FadeEnd { .. } | TextOverflow.EllipsisEnd => {
+            let add_ellipsis = base_style.overflow is TextOverflow.EllipsisEnd
+            if !add_ellipsis && line_w <= limit {
                 // Content overflowed vertically on `max_lines`; keep the line runs unchanged.
                 return true
             }
-            let used: i64 = 0i64
-            for i in run_start..run_end {
-                let r: PositionedRun = out.runs[i]
-                let rw: i64 = clamp_nonneg(r.width)
-                if std.i64.saturating_add(used, rw) <= limit {
-                    out.scratch_trunc.push(r)
-                    used = std.i64.saturating_add(used, rw)
-                } else if !r.is_atom && !r.is_ellipsis {
-                    let rs: u64 = r.byte_start.to_u64()
-                    let re: u64 = rs + r.byte_len.to_u64()
-                    let (ne, nw) = fit_prefix_of_text(measurer, doc.text, rs, re, doc.styles[r.style_ix.to_u64()], sat_sub(limit, used))
-                    if ne > rs {
-                        out.scratch_trunc.push(PositionedRun {
-                            byte_len: (ne - rs).to_u32(),
-                            width: nw,
-                            ..r
-                        })
-                    }
-                    break
-                } else {
-                    break
-                }
-            }
-        }
-        TextOverflow.EllipsisEnd => {
-            if el_w <= limit {
-                let avail: i64 = sat_sub(limit, el_w)
-                let used: i64 = 0i64
-                for i in run_start..run_end {
-                    let r: PositionedRun = out.runs[i]
-                    let rw: i64 = clamp_nonneg(r.width)
-                    if std.i64.saturating_add(used, rw) <= avail {
-                        out.scratch_trunc.push(r)
-                        used = std.i64.saturating_add(used, rw)
-                    } else if !r.is_atom && !r.is_ellipsis {
-                        let rs: u64 = r.byte_start.to_u64()
-                        let re: u64 = rs + r.byte_len.to_u64()
-                        let (ne, nw) = fit_prefix_of_text(measurer, doc.text, rs, re, doc.styles[r.style_ix.to_u64()], sat_sub(avail, used))
-                        if ne > rs {
-                            out.scratch_trunc.push(PositionedRun {
-                                byte_len: (ne - rs).to_u32(),
-                                width: nw,
-                                ..r
-                            })
-                        }
-                        break
-                    } else {
-                        break
-                    }
-                }
-                out.scratch_trunc.push(ellipsis)
+            if !add_ellipsis || el_w <= limit {
+                let avail: i64 = if add_ellipsis { limit.saturating_sub(el_w) } else { limit }
+                let _ = collect_trunc_edge(doc, measurer, mut out, run_start, run_end, avail, .Prefix)
+                if add_ellipsis { out.scratch_trunc.push(ellipsis) }
             }
         }
         TextOverflow.EllipsisStart => {
             if el_w <= limit {
-                let avail: i64 = sat_sub(limit, el_w)
-                let used: i64 = 0i64
-                let count: u64 = run_end - run_start
-                for step in 0..count {
-                    let i: u64 = run_end - 1u64 - step
-                    let r: PositionedRun = out.runs[i]
-                    let rw: i64 = clamp_nonneg(r.width)
-                    if std.i64.saturating_add(used, rw) <= avail {
-                        out.scratch_trunc.push(r)
-                        used = std.i64.saturating_add(used, rw)
-                    } else if !r.is_atom && !r.is_ellipsis {
-                        let rs: u64 = r.byte_start.to_u64()
-                        let re: u64 = rs + r.byte_len.to_u64()
-                        let (ns, nw) = fit_suffix_of_text(measurer, doc.text, rs, re, doc.styles[r.style_ix.to_u64()], sat_sub(avail, used))
-                        if ns < re {
-                            out.scratch_trunc.push(PositionedRun {
-                                byte_start: ns.to_u32(),
-                                byte_len: (re - ns).to_u32(),
-                                width: nw,
-                                ..r
-                            })
-                        }
-                        break
-                    } else {
-                        break
-                    }
-                }
+                let avail: i64 = limit.saturating_sub(el_w)
+                let _ = collect_trunc_edge(doc, measurer, mut out, run_start, run_end, avail, .Suffix)
                 out.scratch_trunc.push(ellipsis)
                 let tn: u64 = out.scratch_trunc.len()
                 reverse_range(mut out.scratch_trunc, 0u64, tn)
@@ -1005,7 +935,7 @@ priv fn truncate_tail_runs<M: RichMeasurer>(
         }
         TextOverflow.EllipsisMiddle => {
             if el_w <= limit {
-                let avail: i64 = sat_sub(limit, el_w)
+                let avail: i64 = limit.saturating_sub(el_w)
                 if line_w <= avail {
                     // Vertical max_lines overflow on a line that already fits alongside the ellipsis.
                     for i in run_start..run_end {
@@ -1014,58 +944,24 @@ priv fn truncate_tail_runs<M: RichMeasurer>(
                     out.scratch_trunc.push(ellipsis)
                 } else {
                     let tail_budget: i64 = avail / 2i64
-                    let used_t: i64 = 0i64
-                    let tail_stop_ix: u64 = run_end
-                    let tail_stop_byte: u64 = 0u64
-                    let has_tail_byte_limit: bool = false
-                    let count: u64 = run_end - run_start
                     // Collect tail right-to-left so any unused tail slack goes to the head.
-                    for step in 0..count {
-                        let i: u64 = run_end - 1u64 - step
-                        let r: PositionedRun = out.runs[i]
-                        let rw: i64 = clamp_nonneg(r.width)
-                        if std.i64.saturating_add(used_t, rw) <= tail_budget {
-                            out.scratch_trunc.push(r)
-                            used_t = std.i64.saturating_add(used_t, rw)
-                            tail_stop_ix = i
-                            has_tail_byte_limit = false
-                        } else if !r.is_atom && !r.is_ellipsis {
-                            let rs: u64 = r.byte_start.to_u64()
-                            let re: u64 = rs + r.byte_len.to_u64()
-                            let (ns, nw) = fit_suffix_of_text(measurer, doc.text, rs, re, doc.styles[r.style_ix.to_u64()], sat_sub(tail_budget, used_t))
-                            tail_stop_ix = i
-                            tail_stop_byte = ns
-                            has_tail_byte_limit = true
-                            if ns < re {
-                                out.scratch_trunc.push(PositionedRun {
-                                    byte_start: ns.to_u32(),
-                                    byte_len: (re - ns).to_u32(),
-                                    width: nw,
-                                    ..r
-                                })
-                                used_t = std.i64.saturating_add(used_t, nw)
-                            }
-                            break
-                        } else {
-                            tail_stop_ix = i + 1u64
-                            has_tail_byte_limit = false
-                            break
-                        }
-                    }
+                    let (used_t, tail_stop_ix, tail_stop_byte) = collect_trunc_edge(
+                        doc, measurer, mut out, run_start, run_end, tail_budget, .Suffix,
+                    )
                     out.scratch_trunc.push(ellipsis)
                     let head_start: u64 = out.scratch_trunc.len()
-                    let head_budget: i64 = sat_sub(avail, used_t)
+                    let head_budget: i64 = avail.saturating_sub(used_t)
                     let used_h: i64 = 0i64
                     for i in run_start..run_end {
                         if i > tail_stop_ix { break }
-                        if i == tail_stop_ix && !has_tail_byte_limit { break }
+                        if i == tail_stop_ix && tail_stop_byte is .None { break }
                         let r: PositionedRun = out.runs[i]
                         let rw: i64 = clamp_nonneg(r.width)
                         if !r.is_atom && !r.is_ellipsis {
                             let rs: u64 = r.byte_start.to_u64()
                             let raw_end: u64 = rs + r.byte_len.to_u64()
-                            let max_byte: u64 = if i == tail_stop_ix && has_tail_byte_limit && tail_stop_byte < raw_end {
-                                tail_stop_byte
+                            let max_byte: u64 = if i == tail_stop_ix && tail_stop_byte is .Some(sb) && sb < raw_end {
+                                sb
                             } else {
                                 raw_end
                             }
@@ -1084,7 +980,10 @@ priv fn truncate_tail_runs<M: RichMeasurer>(
                                 })
                                 used_h = std.i64.saturating_add(used_h, seg_w)
                             } else {
-                                let (ne, nw) = fit_prefix_of_text(measurer, doc.text, rs, max_byte, style, sat_sub(head_budget, used_h))
+                                let (ne, nw) = fit_text_edge(
+                                    measurer, doc.text, rs, max_byte, style,
+                                    head_budget.saturating_sub(used_h), .Prefix,
+                                )
                                 if ne > rs {
                                     out.scratch_trunc.push(PositionedRun {
                                         byte_len: (ne - rs).to_u32(),
@@ -1152,7 +1051,7 @@ priv fn finish_line<M: RichMeasurer>(
     out.lines.push(line)
     out.scratch_hard_break.push(brk is .Hard)
     if trunc { out.truncated = true }
-    out.total_width = max_i64(out.total_width, line.width)
+    out.total_width = std.num.max(out.total_width, line.width)
     out.total_height = std.i64.saturating_add(out.total_height, line.height)
     st.line_y = std.i64.saturating_add(st.line_y, line.height)
     st.line_run_start = run_end
@@ -1188,7 +1087,7 @@ priv fn place_text_anywhere<M: RichMeasurer>(
     while pos < end {
         if st.had_more_lines { return }
         if !st.line_has_content && reached_line_cap(out, mut st) { return }
-        let rem: i64 = sat_sub(st.limit, st.cur_w)
+        let rem: i64 = st.limit.saturating_sub(st.cur_w)
         // Account for coalescing with an immediately preceding run from the same span.
         let run_n: u64 = out.runs.len()
         let (fit_end, fit_w): (u64, i64) = if run_n > st.line_run_start {
@@ -1197,13 +1096,15 @@ priv fn place_text_anywhere<M: RichMeasurer>(
             if !last.is_atom && !last.is_ellipsis && last.item_ix == item_ix && last.style_ix == style_ix && last_end == pos {
                 let ls: u64 = last.byte_start.to_u64()
                 let join_budget: i64 = std.i64.saturating_add(last.width, rem)
-                let (je, jw) = fit_prefix_of_text(measurer, doc.text, ls, end, style, join_budget)
-                if je > pos { (je, sat_sub(jw, last.width)) } else { (pos, 0i64) }
+                let (je, jw) = fit_text_edge(
+                    measurer, doc.text, ls, end, style, join_budget, .Prefix,
+                )
+                if je > pos { (je, jw.saturating_sub(last.width)) } else { (pos, 0i64) }
             } else {
-                fit_prefix_of_text(measurer, doc.text, pos, end, style, rem)
+                fit_text_edge(measurer, doc.text, pos, end, style, rem, .Prefix)
             }
         } else {
-            fit_prefix_of_text(measurer, doc.text, pos, end, style, rem)
+            fit_text_edge(measurer, doc.text, pos, end, style, rem, .Prefix)
         }
         if fit_end > pos {
             append_text_run(doc, measurer, mut out, mut st, item_ix, pos, fit_end, style_ix, fit_w)
@@ -1331,7 +1232,7 @@ priv fn apply_final_line_overflow<M: RichMeasurer>(
     let th: i64 = 0i64
     for i in 0..ln {
         let l: RichLine = out.lines[i]
-        tw = max_i64(tw, l.width)
+        tw = std.num.max(tw, l.width)
         th = std.i64.saturating_add(th, l.height)
     }
     out.total_width = tw
@@ -1487,7 +1388,7 @@ priv fn reorder_all_lines_rtl<M: RichMeasurer>(
         for ri in new_start..new_end {
             line_w = std.i64.saturating_add(line_w, clamp_nonneg(out.scratch_bidi[ri].width))
         }
-        let slack: i64 = if limit > line_w { sat_sub(limit, line_w) } else { 0i64 }
+        let slack: i64 = if limit > line_w { limit.saturating_sub(line_w) } else { 0i64 }
         let cx: i64 = match align {
             TextAlign.Start => slack
             TextAlign.Center => slack / 2i64
@@ -1505,7 +1406,7 @@ priv fn reorder_all_lines_rtl<M: RichMeasurer>(
             rtl: true,
             ..line
         }
-        total_w = max_i64(total_w, line_w)
+        total_w = std.num.max(total_w, line_w)
     }
     let tmp = std.mem.replace(mut out.scratch_bidi, Vec.new<PositionedRun>())
     out.scratch_bidi = std.mem.replace(mut out.runs, move tmp)
@@ -1545,49 +1446,15 @@ pub fn layout_rich<M: RichMeasurer>(
         had_more_lines: false,
     }
     match base_style.wrap {
-        TextWrap.NoWrap => {
-            for i in 0..item_n {
-                if st.had_more_lines { break }
-                match doc.items[i] {
-                    RichItem.Atom { atom } => {
-                        if !st.line_has_content && reached_line_cap(out, mut st) { break }
-                        append_atom_run(mut out, mut st, i.to_u32(), atom)
-                    }
-                    RichItem.Text { span } => {
-                        let style: TextStyle = doc.styles[span.style_ix.to_u64()]
-                        let pos: u64 = span.start.to_u64()
-                        let end: u64 = pos + span.len.to_u64()
-                        while pos < end {
-                            let (seg_end, next_pos, found) = next_line_break(doc.text, pos, end)
-                            if seg_end > pos {
-                                if !st.line_has_content && reached_line_cap(out, mut st) { break }
-                                let w: i64 = measure_slice(measurer, doc.text, pos, seg_end, style)
-                                append_text_run(doc, measurer, mut out, mut st, i.to_u32(), pos, seg_end, span.style_ix, w)
-                            }
-                            if found {
-                                st.empty_style_ix = span.style_ix
-                                if !st.line_has_content && reached_line_cap(out, mut st) { break }
-                                finish_line(doc, measurer, mut out, mut st, true, .Hard)
-                                st.pending_empty_line = true
-                                st.empty_style_ix = span.style_ix
-                                if reached_line_cap(out, mut st) { break }
-                            }
-                            pos = next_pos
-                        }
-                    }
-                }
-            }
-            if !st.had_more_lines && (st.line_has_content || st.pending_empty_line) {
-                finish_line(doc, measurer, mut out, mut st, true, .Hard)
-            }
-        }
-        TextWrap.Anywhere => {
+        TextWrap.NoWrap | TextWrap.Anywhere => {
+            let wrap = base_style.wrap is TextWrap.Anywhere
             for i in 0..item_n {
                 if st.had_more_lines { break }
                 match doc.items[i] {
                     RichItem.Atom { atom } => {
                         let w: i64 = clamp_nonneg(atom.width)
-                        if st.line_has_content && std.i64.saturating_add(st.cur_w, w) > st.limit {
+                        let over = std.i64.saturating_add(st.cur_w, w) > st.limit
+                        if wrap && st.line_has_content && over {
                             finish_line(doc, measurer, mut out, mut st, false, .Soft)
                         }
                         if !st.line_has_content && reached_line_cap(out, mut st) { break }
@@ -1599,13 +1466,28 @@ pub fn layout_rich<M: RichMeasurer>(
                         while pos < end {
                             let (seg_end, next_pos, found) = next_line_break(doc.text, pos, end)
                             if seg_end > pos {
-                                place_text_anywhere(doc, measurer, mut out, mut st, i.to_u32(), pos, seg_end, span.style_ix)
-                                if st.had_more_lines { break }
+                                if wrap {
+                                    place_text_anywhere(
+                                        doc, measurer, mut out, mut st,
+                                        i.to_u32(), pos, seg_end, span.style_ix,
+                                    )
+                                    if st.had_more_lines { break }
+                                } else {
+                                    if !st.line_has_content && reached_line_cap(out, mut st) {
+                                        break
+                                    }
+                                    let style: TextStyle = doc.styles[span.style_ix.to_u64()]
+                                    let w = measure_slice(measurer, doc.text, pos, seg_end, style)
+                                    append_text_run(
+                                        doc, measurer, mut out, mut st,
+                                        i.to_u32(), pos, seg_end, span.style_ix, w,
+                                    )
+                                }
                             }
                             if found {
                                 st.empty_style_ix = span.style_ix
                                 if !st.line_has_content && reached_line_cap(out, mut st) { break }
-                                finish_line(doc, measurer, mut out, mut st, false, .Hard)
+                                finish_line(doc, measurer, mut out, mut st, !wrap, .Hard)
                                 st.pending_empty_line = true
                                 st.empty_style_ix = span.style_ix
                                 if reached_line_cap(out, mut st) { break }
@@ -1616,7 +1498,7 @@ pub fn layout_rich<M: RichMeasurer>(
                 }
             }
             if !st.had_more_lines && (st.line_has_content || st.pending_empty_line) {
-                finish_line(doc, measurer, mut out, mut st, false, .Hard)
+                finish_line(doc, measurer, mut out, mut st, !wrap, .Hard)
             }
         }
         TextWrap.Words => {

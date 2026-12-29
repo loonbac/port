@@ -11,8 +11,9 @@ namespace ui.app
 priv enum HostVisibility {
     Hidden
     Visible
-    /// Set after macOS `EV_QUIT` under `ClosePolicy.Ask`, where `windowWillClose:` orders the
-    /// window out while `applicationShouldTerminate:` leaves it visible; next diff reconciles both.
+    /// Set after a macOS single-window `EV_QUIT` (`mods == 0`) under `ClosePolicy.Ask` or
+    /// `Shell.on_close`: `windowShouldClose:` leaves it visible while the `windowWillClose:`
+    /// fallback orders it out; next diff reconciles both.
     Unknown
 }
 
@@ -112,27 +113,9 @@ pub enum TurnPump<Msg> {
     ShellChange { pub slot: u64, pub info: ui.WindowInfo }
 }
 
-priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len { return false }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] { return false }
-        i += 1u64
-    }
-    true
-}
-
 priv fn copy_bytes(src: [u8], mut dst: Vec<u8>) {
     dst.clear()
-    let i: u64 = 0u64
-    while i < src.len {
-        dst.push(src[i])
-        i += 1u64
-    }
-}
-
-priv fn bytes_to_str(src: [u8]) -> str {
-    std.text.from_utf8_lossy(src)
+    dst.push_bytes(src)
 }
 
 priv fn close_watch(move opt: Option<ui.FdWake>) needs { ui.WindowHost } {
@@ -238,7 +221,7 @@ priv fn diff_window_props<WinId, Msg>(
     on_macos: bool,
     headless: bool,
 ) needs { ui.WindowHost } {
-    if !bytes_eq(lw.title_bytes.view_of(), title) {
+    if !std.bytes.eq(lw.title_bytes.view_of(), title) {
         let h = lw.sh.host_handle()
         if h != 0u64 { let _ = ui.WindowHost.set_title(h, title) }
         copy_bytes(title, mut lw.title_bytes)
@@ -263,7 +246,7 @@ priv fn diff_window_props<WinId, Msg>(
     if !new_vis {
         lw.hidden_by_user = false
         lw.pending_reveal = false
-        if !(lw.host_vis is .Hidden) {
+        if !(lw.host_vis is .Hidden) || kind_visible(lw.spec.kind) {
             lw.sh.set_visible(false)
             lw.host_vis = .Hidden
         }
@@ -335,12 +318,19 @@ priv fn diff_window_props<WinId, Msg>(
     // Show after updating privacy/level/geometry, and always invalidate so Wayland/Windows receive
     // a fresh buffer after showing (and macOS repaints + restarts a paused display link).
     if new_vis && !(lw.host_vis is .Visible) && !lw.pending_reveal && !lw.hidden_by_user {
-        lw.session.invalidate()
         if on_macos && !headless {
+            lw.session.invalidate()
             lw.pending_reveal = true
         } else {
-            lw.sh.set_visible(true)
-            lw.host_vis = .Visible
+            let h = lw.sh.host_handle()
+            if h == 0u64 || headless || ui.WindowHost.set_visible(h, 1u64) == 1u64 {
+                lw.session.invalidate()
+                lw.host_vis = .Visible
+            } else if !kind_visible(lw.spec.kind) {
+                // Native headless hosts return 0 from set_visible; invalidate once on false -> true
+                // without spinning when a Wayland remap fails while the window stays declared visible.
+                lw.session.invalidate()
+            }
         }
     }
     lw.spec = spec
@@ -356,13 +346,14 @@ pub struct Runner<WinId, Msg> {
     priv fired_fds: Vec<i32> = []
     priv everies: Vec<LiveEvery> = []
     priv ats: Vec<LiveAt> = []
-    priv pending_shell: Vec<PendingShell<Msg>> = []
+    priv pending_shell: std.VecDeque<PendingShell<Msg>>
     priv shell_eff_q: Vec<ui.Effect<Msg>> = []
     priv shell_commit: ShellCommit = .None
     priv shell_on_window: bool = false
     priv quit_queued: bool = false
     priv carried_closes: Vec<u64> = []
     priv carried_quit_seq: u64 = 0u64
+    priv app_quit: AppQuit = .Idle
     priv carried_changes: Vec<CarriedChange> = []
     priv shell_probe_change: Option<CarriedChange> = .None
     priv windowless_later: Vec<WindowlessLater<Msg>> = []
@@ -414,6 +405,7 @@ priv fn new_runner<WinId, Msg>(headless: bool, scale: ui.BackingScale) -> ui.app
         live: []
         fds: []
         fonts: ui.app.FontSet.new()
+        pending_shell: std.VecDeque.new<PendingShell<Msg>>()
         shell_cmd_buf: ui.Cmds.new<Msg>()
         open_errs: []
         headless
@@ -491,6 +483,7 @@ priv fn clear_carried_on_quit<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     r.carried_changes.clear()
     r.windowless_later.clear()
     r.carried_quit_seq = 0u64
+    r.app_quit = .Idle
     r.windowless_later_floor = 0u64
     r.shell_probe_change = .None
 }
@@ -519,7 +512,7 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
     r.fired_fds.clear()
     r.everies.clear()
     r.ats.clear()
-    r.pending_shell.clear()
+    clear_pending_shell(mut r)
     r.shell_eff_q.clear()
     r.shell_commit = .None
     r.shell_on_window = false
@@ -905,7 +898,7 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
             }
             .None => {
                 if is_closed_by_user(r, decl_id) { di += 1u64; continue }
-                let title_s = bytes_to_str(shell_title_slice(r.sh, di))
+                let title_s = std.text.from_utf8_lossy(shell_title_slice(r.sh, di))
                 let sz = kind_initial_size(decl_spec.kind)
                 let mn = kind_min_size(decl_spec.kind)
                 let open_w = clamp_open_dim(sz.w, mn.w)
@@ -944,8 +937,10 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                     copy_bytes(shell_title_slice(r.sh, di), mut lw.title_bytes)
                     apply_initial_props(mut lw, r.fonts)
                     if position_first {
-                        lw.sh.set_visible(true)
-                        lw.host_vis = .Visible
+                        let h = lw.sh.host_handle()
+                        if h == 0u64 || ui.WindowHost.set_visible(h, 1u64) == 1u64 {
+                            lw.host_vis = .Visible
+                        }
                     }
                     let open_now = sample_host_clock(mut r)
                     if open_now > 0u64 { lw.session.sync_clock(open_now) }
@@ -1037,39 +1032,35 @@ pub fn Runner.check_quit_after_step<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) ->
     false
 }
 
+priv fn find_live_every(everies: Vec<LiveEvery>, name: [u8]) -> Option<u64> {
+    for j in 0..everies.len() {
+        if std.bytes.eq(everies[j].name.view_of(), name) { return .Some(j) }
+    }
+    .None
+}
+
+priv fn find_live_at(ats: Vec<LiveAt>, name: [u8]) -> Option<u64> {
+    for j in 0..ats.len() {
+        if std.bytes.eq(ats[j].name.view_of(), name) { return .Some(j) }
+    }
+    .None
+}
+
 fn reconcile_shell_timers<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     let now = r.now_ns()
     // Prune every/at state no longer declared by the shell.
     let i = r.everies.len()
     while i > 0u64 {
         i -= 1u64
-        let keep = false
-        let di: u64 = 0u64
-        while di < r.sh.everies.len() {
-            let d = r.sh.everies[di]
-            if bytes_eq(r.everies[i].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
-                keep = true
-                break
-            }
-            di += 1u64
-        }
-        if !keep {
-            let _ = vec_swap_remove_opt(mut r.everies, i)
-        }
+        let keep = for d in r.sh.everies {
+            if std.bytes.eq(r.everies[i].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) { break true }
+        } else { false }
+        if !keep { let _ = vec_swap_remove_opt(mut r.everies, i) }
     }
-    let di: u64 = 0u64
-    while di < r.sh.everies.len() {
+    for di in 0..r.sh.everies.len() {
         let d = r.sh.everies[di]
-        let found: Option<u64> = .None
-        let j: u64 = 0u64
-        while j < r.everies.len() {
-            if bytes_eq(r.everies[j].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
-                found = .Some(j)
-                break
-            }
-            j += 1u64
-        }
-        match found {
+        let key = shell_name_slice(r.sh, d.name_off, d.name_len)
+        match find_live_every(r.everies, key) {
             .Some(ix) => {
                 if r.everies[ix].interval_ns != d.interval_ns {
                     r.everies[ix].interval_ns = d.interval_ns
@@ -1078,42 +1069,23 @@ fn reconcile_shell_timers<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
             }
             .None => {
                 let name: Vec<u8> = []
-                copy_bytes(shell_name_slice(r.sh, d.name_off, d.name_len), mut name)
+                name.push_bytes(key)
                 r.everies.push(LiveEvery { name, interval_ns: d.interval_ns, next_due_ns: std.u64.saturating_add(now, d.interval_ns) })
             }
         }
-        di += 1u64
     }
     let ai = r.ats.len()
     while ai > 0u64 {
         ai -= 1u64
-        let keep = false
-        let di: u64 = 0u64
-        while di < r.sh.ats.len() {
-            let d = r.sh.ats[di]
-            if bytes_eq(r.ats[ai].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
-                keep = true
-                break
-            }
-            di += 1u64
-        }
-        if !keep {
-            let _ = vec_swap_remove_opt(mut r.ats, ai)
-        }
+        let keep = for d in r.sh.ats {
+            if std.bytes.eq(r.ats[ai].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) { break true }
+        } else { false }
+        if !keep { let _ = vec_swap_remove_opt(mut r.ats, ai) }
     }
-    let di: u64 = 0u64
-    while di < r.sh.ats.len() {
+    for di in 0..r.sh.ats.len() {
         let d = r.sh.ats[di]
-        let found: Option<u64> = .None
-        let j: u64 = 0u64
-        while j < r.ats.len() {
-            if bytes_eq(r.ats[j].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
-                found = .Some(j)
-                break
-            }
-            j += 1u64
-        }
-        match found {
+        let key = shell_name_slice(r.sh, d.name_off, d.name_len)
+        match find_live_at(r.ats, key) {
             .Some(ix) => {
                 if r.ats[ix].deadline_ns != d.deadline_ns {
                     r.ats[ix].deadline_ns = d.deadline_ns
@@ -1122,11 +1094,10 @@ fn reconcile_shell_timers<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
             }
             .None => {
                 let name: Vec<u8> = []
-                copy_bytes(shell_name_slice(r.sh, d.name_off, d.name_len), mut name)
+                name.push_bytes(key)
                 r.ats.push(LiveAt { name, deadline_ns: d.deadline_ns, fired: false })
             }
         }
-        di += 1u64
     }
     if r.sh.quit_msg is .None { r.quit_fired = false }
 }
@@ -1411,20 +1382,34 @@ priv fn commit_fd_wake<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, fd: i32) {
     }
 }
 
-@budget(max_heap_allocs: 0)
-priv fn fd_queued_or_inflight<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, fd: i32) -> bool {
-    if fd_fired(r, fd) { return true }
-    if r.shell_commit is .Fd { fd: cf } {
-        if cf == fd { return true }
+@derive(Copy, Eq)
+priv enum CommitKey { Fd(i32), Every(u64), At(u64), Close(u64), WindowlessLater(u64), Quit }
+
+priv fn commit_key(c: ShellCommit) -> Option<CommitKey> {
+    match c {
+        .Fd { fd } => .Some(.Fd(fd))
+        .Every { idx, .. } => .Some(.Every(idx))
+        .At { idx, .. } => .Some(.At(idx))
+        .Close { seq } => .Some(.Close(seq))
+        .WindowlessLater { id } => .Some(.WindowlessLater(id))
+        .Quit => .Some(.Quit)
+        .None | .Change => .None
     }
-    let i: u64 = 0u64
-    while i < r.pending_shell.len() {
-        if r.pending_shell[i] is .Msg { commit: .Fd { fd: pf }, .. } {
-            if pf == fd { return true }
+}
+
+priv fn commit_queued_or_inflight<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, key: CommitKey) -> bool {
+    if commit_key(r.shell_commit) == .Some(key) { return true }
+    for i in 0..r.pending_shell.len() {
+        if r.pending_shell.get(i) is .Some(.Msg { commit, .. }) && commit_key(commit) == .Some(key) {
+            return true
         }
-        i += 1u64
     }
     false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fd_queued_or_inflight<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, fd: i32) -> bool {
+    fd_fired(r, fd) || commit_queued_or_inflight(r, .Fd(fd))
 }
 
 @budget(max_heap_allocs: 0)
@@ -1460,7 +1445,7 @@ priv fn queue_carried_wakes<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, M
             .Some(midx) => {
                 if !fd_queued_or_inflight(r, fd) {
                     let msg = r.sh.msgs[midx].clone()
-                    r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .Fd { fd }, msg: move msg })
+                    r.pending_shell.push_back(PendingShell<Msg>.Msg { seq: 0u64, commit: .Fd { fd }, msg: move msg })
                 }
                 ci += 1u64
             }
@@ -1481,7 +1466,7 @@ priv fn surface_degraded_wakes<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId
                 match lookup_fd_msg_idx(r, fd) {
                     .Some(midx) => {
                         let msg = r.sh.msgs[midx].clone()
-                        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .Fd { fd }, msg: move msg })
+                        r.pending_shell.push_back(PendingShell<Msg>.Msg { seq: 0u64, commit: .Fd { fd }, msg: move msg })
                     }
                     .None => commit_fd_wake(mut r, fd)
                 }
@@ -1501,96 +1486,49 @@ priv fn fd_fired<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, fd: i32) -> bool {
     false
 }
 
-@budget(max_heap_allocs: 0)
-priv fn every_queued_or_inflight<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, ti: u64) -> bool {
-    if r.shell_commit is .Every { idx: ci, .. } {
-        if ci == ti { return true }
-    }
-    let i: u64 = 0u64
-    while i < r.pending_shell.len() {
-        if r.pending_shell[i] is .Msg { commit: .Every { idx: pi, .. }, .. } {
-            if pi == ti { return true }
-        }
-        i += 1u64
-    }
-    false
-}
-
-@budget(max_heap_allocs: 0)
-priv fn at_queued_or_inflight<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, ti: u64) -> bool {
-    if r.shell_commit is .At { idx: ci, .. } {
-        if ci == ti { return true }
-    }
-    let i: u64 = 0u64
-    while i < r.pending_shell.len() {
-        if r.pending_shell[i] is .Msg { commit: .At { idx: pi, .. }, .. } {
-            if pi == ti { return true }
-        }
-        i += 1u64
-    }
-    false
-}
-
 priv fn fire_due_shell_timers<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, now: u64) {
-    let di: u64 = 0u64
-    while di < r.sh.everies.len() {
+    for di in 0..r.sh.everies.len() {
         let d = r.sh.everies[di]
-        let found: Option<u64> = .None
-        let j: u64 = 0u64
-        while j < r.everies.len() {
-            if bytes_eq(r.everies[j].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
-                found = .Some(j)
-                break
-            }
-            j += 1u64
+        let .Some(t) = find_live_every(r.everies, shell_name_slice(r.sh, d.name_off, d.name_len)) else { continue }
+        let due = r.everies[t].next_due_ns
+        if now < due || commit_queued_or_inflight(r, .Every(t)) { continue }
+        let interval = r.everies[t].interval_ns
+        let new_due_ns = if interval > 0u64 {
+            let skips = std.u64.saturating_add((now - due) / interval, 1u64)
+            std.u64.saturating_add(due, std.u64.saturating_mul(skips, interval))
+        } else {
+            due
         }
-        match found {
-            .Some(t) => {
-                let due = r.everies[t].next_due_ns
-                if now >= due {
-                    let interval = r.everies[t].interval_ns
-                    let new_due_ns = due
-                    if interval > 0u64 {
-                        let elapsed = now - due
-                        let skips = (elapsed / interval) + 1u64
-                        let max_u64: u64 = 18446744073709551615u64
-                        let step = if skips > max_u64 / interval { max_u64 } else { skips * interval }
-                        new_due_ns = std.u64.saturating_add(due, step)
-                    }
-                    if !every_queued_or_inflight(r, t) {
-                        let msg = r.sh.msgs[d.msg_idx].clone()
-                        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .Every { idx: t, new_due_ns }, msg: move msg })
-                    }
-                }
-            }
-            .None => ()
-        }
-        di += 1u64
+        let msg = r.sh.msgs[d.msg_idx].clone()
+        r.pending_shell.push_back(PendingShell<Msg>.Msg { seq: 0u64, commit: .Every { idx: t, new_due_ns }, msg: move msg })
     }
-    let ai: u64 = 0u64
-    while ai < r.sh.ats.len() {
+    for ai in 0..r.sh.ats.len() {
         let d = r.sh.ats[ai]
-        let found: Option<u64> = .None
-        let j: u64 = 0u64
-        while j < r.ats.len() {
-            if bytes_eq(r.ats[j].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
-                found = .Some(j)
-                break
-            }
-            j += 1u64
+        let .Some(t) = find_live_at(r.ats, shell_name_slice(r.sh, d.name_off, d.name_len)) else { continue }
+        if !r.ats[t].fired && now >= r.ats[t].deadline_ns && !commit_queued_or_inflight(r, .At(t)) {
+            let msg = r.sh.msgs[d.msg_idx].clone()
+            r.pending_shell.push_back(PendingShell<Msg>.Msg { seq: 0u64, commit: .At { idx: t, deadline_ns: d.deadline_ns }, msg: move msg })
         }
-        match found {
-            .Some(t) => {
-                if !r.ats[t].fired && now >= r.ats[t].deadline_ns {
-                    if !at_queued_or_inflight(r, t) {
-                        let msg = r.sh.msgs[d.msg_idx].clone()
-                        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .At { idx: t, deadline_ns: d.deadline_ns }, msg: move msg })
-                    }
-                }
-            }
-            .None => ()
+    }
+}
+
+priv fn push_change_since<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, seq: u64, info: ui.WindowInfo, fallback: Option<ui.WindowInfo>) {
+    let prev = fallback
+    let found_pending = false
+    let i = r.pending_shell.len()
+    while i > 0u64 {
+        i -= 1u64
+        if r.pending_shell.get(i) is .Some(.Change { seq: s, info: pi }) && s == seq {
+            prev = .Some(pi)
+            found_pending = true
+            break
         }
-        ai += 1u64
+    }
+    if !found_pending && r.shell_commit is .Change { seq: cs, info: ci } && cs == seq {
+        prev = .Some(ci)
+    }
+    if prev != .Some(info) {
+        r.pending_shell.push_back(PendingShell<Msg>.Change { seq, info })
     }
 }
 
@@ -1598,25 +1536,7 @@ priv fn queue_window_change_for<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix
     if ix >= r.live.len() || !r.live[ix].has_change { return }
     let seq = r.live[ix].seq
     let info = slot_window_info(r, ix)
-    let prev: Option<ui.WindowInfo> = r.live[ix].last_info
-    let found_pending = false
-    let i = r.pending_shell.len()
-    while i > 0u64 {
-        i -= 1u64
-        if r.pending_shell[i] is .Change { seq: s, info: pi } {
-            if s == seq {
-                prev = .Some(pi)
-                found_pending = true
-                break
-            }
-        }
-    }
-    if !found_pending && (r.shell_commit is .Change { seq: cs, info: ci }) {
-        if cs == seq { prev = .Some(ci) }
-    }
-    if prev != .Some(info) {
-        r.pending_shell.push(PendingShell<Msg>.Change { seq, info })
-    }
+    push_change_since(mut r, seq, info, r.live[ix].last_info)
 }
 
 priv fn carry_change<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, seq: u64, info: ui.WindowInfo) {
@@ -1656,23 +1576,7 @@ priv fn prune_carried_changes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> b
 }
 
 priv fn push_pending_change_if_new<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, seq: u64, info: ui.WindowInfo) {
-    let prev: Option<ui.WindowInfo> = .None
-    let i = r.pending_shell.len()
-    while i > 0u64 {
-        i -= 1u64
-        if r.pending_shell[i] is .Change { seq: s, info: pi } {
-            if s == seq {
-                prev = .Some(pi)
-                break
-            }
-        }
-    }
-    if prev is .None && (r.shell_commit is .Change { seq: cs, info: ci }) {
-        if cs == seq { prev = .Some(ci) }
-    }
-    if prev != .Some(info) {
-        r.pending_shell.push(PendingShell<Msg>.Change { seq, info })
-    }
+    push_change_since(mut r, seq, info, .None)
 }
 
 priv fn queue_carried_changes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
@@ -1694,11 +1598,9 @@ priv fn queue_window_changes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs
 }
 
 priv fn clear_pending_shell<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
-    r.pending_shell.clear()
-}
-
-priv fn pop_pending_shell<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> Option<PendingShell<Msg>> {
-    try { Option<PendingShell<Msg>>.Some(r.pending_shell.remove(0u64)?) } catch { NotFound {} => .None }
+    // Reset instead of `VecDeque.clear`, which reserves both stacks to `cap` and would allocate
+    // a second buffer on quit, abort, or `Runner.close`.
+    r.pending_shell = std.VecDeque.new<PendingShell<Msg>>()
 }
 
 priv fn carry_close_seq<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, seq: u64) {
@@ -1712,17 +1614,7 @@ priv fn carry_close_seq<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, seq: u64) 
 
 @budget(max_heap_allocs: 0)
 priv fn close_queued_or_inflight<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, seq: u64) -> bool {
-    if r.shell_commit is .Close { seq: cs, .. } {
-        if cs == seq { return true }
-    }
-    let i: u64 = 0u64
-    while i < r.pending_shell.len() {
-        if r.pending_shell[i] is .Msg { commit: .Close { seq: ps, .. }, .. } {
-            if ps == seq { return true }
-        }
-        i += 1u64
-    }
-    false
+    commit_queued_or_inflight(r, .Close(seq))
 }
 
 @budget(max_heap_allocs: 0)
@@ -1771,7 +1663,7 @@ priv fn queue_carried_closes<WinId: std.Eq, Msg: std.Clone>(mut r: ui.app.Runner
                     .Some(midx) => {
                         if !close_queued_or_inflight(r, seq) {
                             let msg = r.sh.msgs[midx].clone()
-                            r.pending_shell.push(PendingShell<Msg>.Msg { seq, commit: .Close { seq }, msg: move msg })
+                            r.pending_shell.push_back(PendingShell<Msg>.Msg { seq, commit: .Close { seq }, msg: move msg })
                         }
                     }
                     .None => ()
@@ -1799,6 +1691,7 @@ priv fn commit_inflight_shell<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
         .Close { .. } => ()
         .Quit => {
             r.quit_queued = false
+            r.app_quit = .Idle
             r.quit_fired = true
             r.carried_quit_seq = 0u64
         }
@@ -1827,41 +1720,69 @@ priv fn queue_on_quit_once<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Ms
     if r.quit_fired || r.quit_queued { return false }
     if r.sh.quit_msg is .Some(qidx) {
         r.quit_queued = true
-        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .Quit, msg: r.sh.msgs[qidx].clone() })
+        r.pending_shell.push_back(PendingShell<Msg>.Msg { seq: 0u64, commit: .Quit, msg: r.sh.msgs[qidx].clone() })
         return true
     }
     false
 }
 
-priv fn handle_quit_request<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, allow_exit: bool) -> bool {
-    match r.quit_policy {
-        .Explicit => false
-        .LastWindowClosed => {
-            if r.sh.quit_msg is .Some(_) {
-                let _ = queue_on_quit_once(mut r)
-                false
-            } else if allow_exit {
-                r.quit_flag = true
-                true
-            } else {
-                false
-            }
+@derive(Copy, Eq)
+priv enum AppQuit {
+    Idle
+    Queued
+    Carried
+}
+
+@derive(Copy, Eq)
+priv enum QuitSource {
+    LastWindow
+    SoleAsk
+    App
+}
+
+priv fn finish_quit_shell<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> {
+    clear_pending_shell(mut r)
+    clear_carried_on_quit(mut r)
+    r.quit_flag = true
+    r.shell_then_step = false
+    r.phase = .Idle
+    .Done
+}
+
+priv fn finish_quit_route<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> {
+    commit_all_carried_wakes(mut r)
+    r.quit_queued = false
+    finish_quit_shell(mut r)
+}
+
+priv fn handle_quit_request<WinId, Msg: std.Clone>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    source: QuitSource,
+) -> bool {
+    if (r.quit_policy is .Explicit) && !(source is .App) { return false }
+    if r.sh.quit_msg is .Some(_) {
+        let queued = queue_on_quit_once(mut r)
+        if (queued || r.quit_queued) && (source is .App) {
+            r.app_quit = .Queued
         }
-        .Ask => {
-            if r.sh.quit_msg is .Some(_) {
-                let _ = queue_on_quit_once(mut r)
-                false
-            } else {
-                r.quit_req = true
-                false
-            }
+        return false
+    }
+    match r.quit_policy {
+        .LastWindowClosed => {
+            if source is .SoleAsk { return false }
+            r.quit_flag = true
+            true
+        }
+        .Explicit | .Ask => {
+            r.quit_req = true
+            false
         }
     }
 }
 
 priv fn advance_shell<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
     loop {
-        let item = pop_pending_shell(mut r)
+        let item = r.pending_shell.pop_front()
         match move item {
             .None => {
                 if r.quit_flag {
@@ -1888,68 +1809,36 @@ priv fn advance_shell<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) ->
                 }
             }
             .Some(.Msg { seq, commit, msg }) => {
-                if seq != 0u64 {
-                    match find_live_seq(r, seq) {
-                        .Some(ix) => {
-                            r.cur_slot = ix
-                            r.shell_on_window = true
-                            r.shell_cmd_floor = r.live[ix].session.cmd_floor()
-                            r.shell_commit = commit
-                            r.phase = .Shell
-                            return .On { slot: .Some(ix), msg: move msg }
-                        }
-                        .None => {
-                            if commit is .Quit { r.quit_queued = false }
-                            continue
-                        }
-                    }
-                } else {
-                    match front_slot(r) {
-                        .Some(ix) => {
-                            r.cur_slot = ix
-                            r.shell_on_window = true
-                            r.shell_cmd_floor = r.live[ix].session.cmd_floor()
-                            r.shell_commit = commit
-                            r.phase = .Shell
-                            return .On { slot: .Some(ix), msg: move msg }
-                        }
-                        .None => {
-                            r.shell_on_window = false
-                            r.shell_commit = commit
-                            r.phase = .Shell
-                            r.windowless_later_floor = r.windowless_later.len()
-                            return .On { slot: .None, msg: move msg }
-                        }
-                    }
+                let target = if seq != 0u64 { find_live_seq(r, seq) } else { front_slot(r) }
+                if target is .Some(ix) {
+                    r.cur_slot = ix
+                    r.shell_on_window = true
+                    r.shell_cmd_floor = r.live[ix].session.cmd_floor()
+                    r.shell_commit = commit
+                    r.phase = .Shell
+                    return .On { slot: .Some(ix), msg: move msg }
                 }
+                if seq != 0u64 {
+                    if commit is .Quit { r.quit_queued = false }
+                    continue
+                }
+                r.shell_on_window = false
+                r.shell_commit = commit
+                r.phase = .Shell
+                r.windowless_later_floor = r.windowless_later.len()
+                return .On { slot: .None, msg: move msg }
             }
         }
     }
 }
 
 priv fn queue_due_windowless_later<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, now: u64) {
-    let i: u64 = 0u64
-    while i < r.windowless_later.len() {
+    for i in 0..r.windowless_later.len() {
         let id = r.windowless_later[i].id
-        let due_ns = r.windowless_later[i].due_ns
-        if now >= due_ns {
-            let queued = false
-            if r.shell_commit is .WindowlessLater { id: cid } {
-                if cid == id { queued = true }
-            }
-            let pi: u64 = 0u64
-            while pi < r.pending_shell.len() && !queued {
-                if r.pending_shell[pi] is .Msg { commit: .WindowlessLater { id: pid }, .. } {
-                    if pid == id { queued = true }
-                }
-                pi += 1u64
-            }
-            if !queued {
-                let msg = r.windowless_later[i].msg.clone()
-                r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .WindowlessLater { id }, msg: move msg })
-            }
+        if now >= r.windowless_later[i].due_ns && !commit_queued_or_inflight(r, .WindowlessLater(id)) {
+            let msg = r.windowless_later[i].msg.clone()
+            r.pending_shell.push_back(PendingShell<Msg>.Msg { seq: 0u64, commit: .WindowlessLater { id }, msg: move msg })
         }
-        i += 1u64
     }
 }
 
@@ -1957,7 +1846,13 @@ priv fn finish_routing<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.R
     sync_open_clocks(mut r)
     queue_carried_closes(mut r)
     queue_carried_wakes(mut r)
-    if r.carried_quit_seq != 0u64 {
+    if r.app_quit is .Carried {
+        r.app_quit = .Idle
+        r.carried_quit_seq = 0u64
+        if !r.quit_flag && handle_quit_request(mut r, .App) {
+            return finish_quit_route(mut r)
+        }
+    } else if r.carried_quit_seq != 0u64 {
         r.carried_quit_seq = 0u64
         let _ = queue_on_quit_once(mut r)
     }
@@ -1991,8 +1886,21 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
             carry_fd_wake(mut r, seq, ev.a)
             continue
         }
+        if ev.kind == ui.engine.EV_QUIT && (ev.mods & ui.QUIT_APP) != 0u32 {
+            // App-level quit fans out to every live window; route once past on_close and
+            // ClosePolicy, even if the carrying window closed earlier in this batch.
+            if handle_quit_request(mut r, .App) {
+                return finish_quit_route(mut r)
+            }
+            continue
+        }
         // Match polled event by monotonic window sequence id (safe across removals mid-batch).
         let .Some(ix) = find_live_seq(r, seq) else { continue }
+        if ev.kind == ui.EV_HIDDEN {
+            r.live[ix].pending_reveal = false
+            r.live[ix].host_vis = .Hidden
+            continue
+        }
         if ev.kind == ui.engine.EV_QUIT {
             let wid = r.live[ix].id
             let slot_seq = r.live[ix].seq
@@ -2004,7 +1912,7 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
                 }
                 if !close_queued_or_inflight(r, slot_seq) {
                     let msg = r.sh.msgs[midx].clone()
-                    r.pending_shell.push(PendingShell<Msg>.Msg { seq: slot_seq, commit: .Close { seq: slot_seq }, msg: move msg })
+                    r.pending_shell.push_back(PendingShell<Msg>.Msg { seq: slot_seq, commit: .Close { seq: slot_seq }, msg: move msg })
                 }
                 continue
             }
@@ -2013,12 +1921,8 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
                     if close_live_slot(mut r, ix) {
                         mark_closed_by_user(mut r, wid)
                         if r.live.len() == 0u64 {
-                            if handle_quit_request(mut r, true) {
-                                commit_all_carried_wakes(mut r)
-                                clear_pending_shell(mut r)
-                                clear_carried_on_quit(mut r)
-                                r.phase = .Idle
-                                return .Done
+                            if handle_quit_request(mut r, .LastWindow) {
+                                return finish_quit_route(mut r)
                             }
                         }
                     }
@@ -2031,12 +1935,14 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
                 }
                 .Ask => {
                     if std.os.target_os() == OS_MACOS && !r.headless {
-                        // AppKit posts EV_QUIT from both windowWillClose: (ordered out) and
-                        // applicationShouldTerminate: (still visible); next diff reconciles both.
+                        // Single-window EV_QUIT comes from windowShouldClose: (still visible) or
+                        // the windowWillClose: fallback (ordered out); next diff reconciles both.
                         r.live[ix].host_vis = .Unknown
                         r.live[ix].pending_reveal = false
                     }
-                    if r.live.len() == 1u64 && (r.quit_policy is .Ask) { let _ = handle_quit_request(mut r, false) }
+                    if r.live.len() == 1u64 && (r.quit_policy is .Ask) {
+                        let _ = handle_quit_request(mut r, .SoleAsk)
+                    }
                 }
             }
             continue
@@ -2060,15 +1966,7 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
             r.route_ev_kind = ev.kind
             return pump_to_turn(ix, move pump)
         }
-        if !rd.alive() || r.live[ix].session.quit() {
-            commit_all_carried_wakes(mut r)
-            clear_pending_shell(mut r)
-            r.quit_queued = false
-            clear_carried_on_quit(mut r)
-            r.quit_flag = true
-            r.phase = .Idle
-            return .Done
-        }
+        if !rd.alive() || r.live[ix].session.quit() { return finish_quit_route(mut r) }
         if ev.kind == ui.engine.EV_RESIZE && r.live[ix].has_change {
             queue_window_change_for(mut r, ix)
         }
@@ -2174,7 +2072,9 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
     let has_carried_wakes = prune_carried_wakes(mut r)
     let has_carried_closes = prune_carried_closes(mut r)
     let has_carried_changes = prune_carried_changes(mut r)
-    if r.ev_i < r.ev_n || has_carried_wakes || has_carried_closes || r.carried_quit_seq != 0u64 || has_carried_changes {
+    let has_carried_quit = r.carried_quit_seq != 0u64 || (r.app_quit is .Carried)
+    let has_carried = has_carried_wakes || has_carried_closes || has_carried_changes
+    if r.ev_i < r.ev_n || has_carried || has_carried_quit {
         // Drain unread tail from an aborted turn before any new blocking poll. Keep
         // wake_now_flag intact so a saturated prior poll still polls with wait_ms = 0 next.
         if use_host_clock { let _ = sample_host_clock(mut r) }
@@ -2285,15 +2185,7 @@ pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: 
     }
     let ev_kind = r.route_ev_kind
     r.route_ev_kind = 0u32
-    if !rd.alive() || r.live[ix].session.quit() {
-        commit_all_carried_wakes(mut r)
-        clear_pending_shell(mut r)
-        r.quit_queued = false
-        clear_carried_on_quit(mut r)
-        r.quit_flag = true
-        r.phase = .Idle
-        return .Done
-    }
+    if !rd.alive() || r.live[ix].session.quit() { return finish_quit_route(mut r) }
     if ev_kind == ui.engine.EV_RESIZE && r.live[ix].has_change {
         queue_window_change_for(mut r, ix)
     }
@@ -2316,20 +2208,17 @@ pub fn Runner.abort_turn<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     }
     let pi: u64 = 0u64
     while pi < r.pending_shell.len() {
-        if r.pending_shell[pi] is .Msg { commit: .Close { seq }, .. } {
-            carry_close_seq(mut r, seq)
+        let close_seq: Option<u64> = match r.pending_shell.get(pi) {
+            .Some(.Msg { commit: .Close { seq }, .. }) => .Some(seq),
+            _ => .None,
         }
+        if close_seq is .Some(seq) { carry_close_seq(mut r, seq) }
         pi += 1u64
     }
-    if r.live.len() == 1u64 && (r.quit_policy is .Ask) {
-        if r.shell_commit is .Quit { r.carried_quit_seq = r.live[0u64].seq }
-        let qi: u64 = 0u64
-        while qi < r.pending_shell.len() {
-            if r.pending_shell[qi] is .Msg { commit: .Quit, .. } {
-                r.carried_quit_seq = r.live[0u64].seq
-            }
-            qi += 1u64
-        }
+    if r.app_quit is .Queued {
+        r.app_quit = .Carried
+    } else if !(r.app_quit is .Carried) && r.live.len() == 1u64 && (r.quit_policy is .Ask) {
+        if commit_queued_or_inflight(r, .Quit) { r.carried_quit_seq = r.live[0u64].seq }
     }
     if r.shell_commit is .Change { seq, info } {
         carry_change(mut r, seq, info)
@@ -2341,9 +2230,11 @@ pub fn Runner.abort_turn<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     }
     let ci: u64 = 0u64
     while ci < r.pending_shell.len() {
-        if r.pending_shell[ci] is .Change { seq, info } {
-            carry_change(mut r, seq, info)
+        let ch: Option<CarriedChange> = match r.pending_shell.get(ci) {
+            .Some(.Change { seq, info }) => .Some(CarriedChange { seq, info }),
+            _ => .None,
         }
+        if ch is .Some(cc) { carry_change(mut r, cc.seq, cc.info) }
         ci += 1u64
     }
     r.shell_probe_change = .None
@@ -2458,16 +2349,30 @@ pub fn Runner.finish_shell_change<WinId: std.Copy, Msg>(mut r: ui.app.Runner<Win
     advance_shell(mut r)
 }
 
+/// Enqueues `sink` for `slot`, invalidates all other live windows, and advances the active
+/// pump: returns `.On` to coalesce queued `Cmds.send` messages, or `.Draw { slot }` (moving
+/// `.Shell` into `.ShellDraw` with a fresh dispatch driver and zeroed measure-pass count).
 pub fn Runner.end_on_pump<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, move sink: ui.Cmds<Msg>) -> ui.app.TurnPump<Msg> {
-    r.end_on(slot, move sink)
-    r.invalidate_others(slot)
-    if r.phase is .Shell {
-        r.shell_input = ui.engine.InputDriver.for_dispatch(r.shell_cmd_floor)
-        r.measure_passes = 0u8
-        r.cur_slot = slot
-        r.phase = .ShellDraw
+    ui.dispatch_enqueue(mut r.live[slot].session.scene, move sink)
+    let next: ui.engine.Pump<Msg> = match r.phase {
+        .Shell => ui.dispatch_next_pump(mut r.live[slot].session.scene, r.shell_cmd_floor)
+        .ShellDraw => r.shell_input.after_on(mut r.live[slot].session.scene)
+        .RouteEvent => r.route.after_on(mut r.live[slot].session.scene)
+        _ => { ui.start_refresh_draft(mut r.live[slot].session.scene); .Draw }
     }
-    .Draw { slot }
+    r.invalidate_others(slot)
+    match move next {
+        .On { msg } => .On { slot: .Some(slot), msg: move msg }
+        _ => {
+            if r.phase is .Shell {
+                r.shell_input = ui.engine.InputDriver.for_dispatch(r.shell_cmd_floor)
+                r.measure_passes = 0u8
+                r.cur_slot = slot
+                r.phase = .ShellDraw
+            }
+            .Draw { slot }
+        }
+    }
 }
 
 pub fn Runner.begin_on_any<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: Option<u64>) -> ui.Cmds<Msg> {
@@ -2517,12 +2422,7 @@ pub fn Runner.end_windowless_on<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId
             .Some(ui.Effect.Quit) => {
                 r.shell_eff_q.clear()
                 commit_inflight_shell(mut r)
-                clear_pending_shell(mut r)
-                clear_carried_on_quit(mut r)
-                r.quit_flag = true
-                r.shell_then_step = false
-                r.phase = .Idle
-                return .Done
+                return finish_quit_shell(mut r)
             }
             .Some(_) => ()
             .None => break
@@ -2534,7 +2434,10 @@ pub fn Runner.end_windowless_on<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId
 
 priv fn after_shell_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
     if r.cur_slot >= r.live.len() {
-        if r.shell_commit is .Quit { r.quit_queued = false }
+        if r.shell_commit is .Quit {
+            r.quit_queued = false
+            r.app_quit = .Idle
+        }
         r.shell_commit = .None
         r.shell_on_window = false
         r.shell_input = ui.engine.InputDriver.idle()
@@ -2561,14 +2464,7 @@ priv fn after_shell_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app
     }
     ui.engine.sync_field_clipboard_out(mut r.live[ix].session.scene, r.live[ix].sh.host_handle())
     commit_inflight_shell(mut r)
-    if r.live[ix].session.quit() {
-        clear_pending_shell(mut r)
-        clear_carried_on_quit(mut r)
-        r.quit_flag = true
-        r.shell_then_step = false
-        r.phase = .Idle
-        return .Done
-    }
+    if r.live[ix].session.quit() { return finish_quit_shell(mut r) }
     r.phase = .Shell
     advance_shell(mut r)
 }
@@ -2588,11 +2484,6 @@ pub fn Runner.after_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app
 /// Takes the reusable `Cmds<Msg>` sink for `slot` right before invoking `on`.
 pub fn Runner.begin_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64) -> ui.Cmds<Msg> {
     ui.dispatch_prepare(mut r.live[slot].session.scene)
-}
-
-/// Commits `sink` for `slot` right after invoking `on` (preparing `draft` for the follow-up draw).
-pub fn Runner.end_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, move sink: ui.Cmds<Msg>) {
-    ui.dispatch_commit(mut r.live[slot].session.scene, move sink)
 }
 
 /// Internal to `@inline` `Runner.send`: returns `(slot, cmd_floor)` or `None` if closed.
@@ -2644,8 +2535,11 @@ pub fn Runner.sync_slot_clock<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot
 /// Injects `msg` into window `id` from inside the caller's `while runner.next(...)` loop body,
 /// invoking `on` and synchronously draining any resulting `Cmds.send` chain (FIFO within each
 /// handler, depth-first for nested chains), then invalidates sibling windows reading shared `state`.
-/// Note: unlike `Runner.next`'s event routing, `send` does not run `draw` between chained messages,
-/// so `Cmds.focus` targeting a newly revealed control will not find it until the next turn's draw.
+/// Note: `Runner.next`'s event routing also coalesces consecutive `Cmds.send` hops without running `draw`,
+/// but stops at any non-`Send` effect (such as `Cmds.focus`, `after`, or `animate`) to refresh the draft first;
+/// `send` never runs `draw` between effects: an unresolved non-none `Cmds.focus` clears existing
+/// focus immediately and is deferred once to the next draw (via `Session.next_send`), expiring if
+/// still missing there.
 /// Returns `false` if `id` is not open.
 @inline
 pub fn Runner.send<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg: std.Storable>(

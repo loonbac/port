@@ -82,14 +82,12 @@ pub fn pick_region(stamp: Stamp, rows: [Region], lane: Lane, x: f32, y: f32) -> 
     .Some(p)
 }
 
-/// Direct lookup names the front-most displayed control carrying the key. Like `pick`, it skips
-/// rows without a finite, positive rect, so degenerate rects are never activated.
-pub fn find_control(stamp: Stamp, rows: [Region], key: u64) -> Option<Pick> {
+priv fn find_in_lane(stamp: Stamp, rows: [Region], lane: Lane, key: u64) -> Option<Pick> {
     let i: u64 = rows.len()
     while i > 0u64 {
         i = i - 1u64
         let row = rows[i]
-        if row.lane != Lane.Control { continue }
+        if row.lane != lane { continue }
         if !rect_ok(row) { continue }
         let t = row.target
         if t is .Some(target) {
@@ -97,6 +95,12 @@ pub fn find_control(stamp: Stamp, rows: [Region], key: u64) -> Option<Pick> {
         }
     }
     .None
+}
+
+/// Direct lookup names the front-most displayed control carrying the key. Like `pick`, it skips
+/// rows without a finite, positive rect, so degenerate rects are never activated.
+pub fn find_control(stamp: Stamp, rows: [Region], key: u64) -> Option<Pick> {
+    find_in_lane(stamp, rows, .Control, key)
 }
 
 /// A pick addresses one frame only: its stamp and its whole target must match.

@@ -8,17 +8,6 @@ pub struct Main {}
 /// Default window key value for single-window apps.
 pub const MAIN: ui.app.Main = ui.app.Main {}
 
-/// Logical point dimensions.
-@derive(Copy, Eq, Show)
-pub struct Size {
-    pub w: f32
-    pub h: f32
-}
-
-/// Constructs a logical-point `Size`.
-@budget(max_heap_allocs: 0)
-pub fn Size.new(w: f32, h: f32) -> ui.app.Size { ui.app.Size { w, h } }
-
 /// Logical point screen/panel origin.
 @derive(Copy, Eq, Show)
 pub struct Point {
@@ -48,24 +37,36 @@ pub enum ClosePolicy {
     /// Hide the window immediately without closing it and keep it hidden while the shell pass continues to emit visible: true. Emit visible: false (or omit the window) to clear the suppression; attach Shell.on_close when you want state-owned visibility.
     Hide
     /// Keep the window open; receive close requests through `Shell.on_close` and decide.
-    /// Note (macOS): AppKit posts `EV_QUIT` from both `windowWillClose:` (after ordering
-    /// the window out) and `applicationShouldTerminate:` (leaving it on screen), so `Runner` marks
-    /// non-headless macOS visibility as uncertain until the next `shell` pass either explicitly
-    /// hides it (`visible: false`) or re-shows it once painted (`visible: true`).
+    /// Note (macOS): single-window `EV_QUIT` (`mods == 0`) comes from `windowShouldClose:`
+    /// (leaving the window visible) or the `windowWillClose:` fallback (after ordering it out), so
+    /// `Runner` marks non-headless macOS visibility as uncertain until the next `shell` pass
+    /// explicitly hides it (`visible: false`) or re-shows it once painted (`visible: true`).
     Ask
 }
 
-/// How Runner reacts when no live windows remain after at least one window has opened (or when ClosePolicy.Ask intercepts closing the sole window under Ask). Shell.on_quit fires whenever the live window count drops to zero (including programmatic omission from shell) under LastWindowClosed or Ask, and on sole-window ClosePolicy.Ask EV_QUIT under Ask; Explicit never triggers on_quit on window close. Note (macOS): applicationShouldTerminate: / Cmd+Q set ui.QUIT_APP on EV_QUIT.mods (UI_QUIT_APP in ui_host_abi.h) while window close leaves mods == 0, but Runner does not yet branch on ui.QUIT_APP, so a window with Shell.on_close still receives EV_QUIT first until Runner routes it separately.
+/// How `Runner` reacts when no live windows remain after at least one window has opened, when
+/// `ClosePolicy.Ask` intercepts closing the sole window under `Ask`, or when an app-level quit
+/// (`EV_QUIT` with `ui.QUIT_APP` set on `mods`, e.g. macOS `Cmd+Q` / `applicationShouldTerminate:`
+/// / `kAEQuitApplication` or Windows `WM_QUIT` / `WM_ENDSESSION`) arrives. `Shell.on_quit` fires
+/// when the live window count drops to zero (including programmatic omission from `shell`) under
+/// `LastWindowClosed` or `Ask`, on sole-window `ClosePolicy.Ask` `EV_QUIT` under `Ask`, and once
+/// per batch on `ui.QUIT_APP` under every policy (bypassing `Shell.on_close` and `ClosePolicy`,
+/// coalescing per-window host fan-out). Without `Shell.on_quit`, `ui.QUIT_APP` exits under
+/// `LastWindowClosed` and sets `runner.quit_requested()` under `Explicit` or `Ask`. `Explicit`
+/// never triggers `on_quit` on single-window close (`mods == 0`).
 @derive(Copy, Eq, Show)
 pub enum QuitPolicy {
     /// Exit the runner loop once the last live window closes, or deliver `Shell.on_quit`
     /// when attached (staying alive until `Cmds.quit()`, `runner.request_quit()`, or
     /// removal of `on_quit`).
     LastWindowClosed
-    /// Keep running until `runner.request_quit()` or `Cmds.quit()` (never fires
-    /// `Shell.on_quit` on window close).
+    /// Keep running until `runner.request_quit()` or `Cmds.quit()`. Never fires `Shell.on_quit` on
+    /// window close; on `ui.QUIT_APP`, delivers `Shell.on_quit` when attached or sets
+    /// `runner.quit_requested()` otherwise.
     Explicit
-    /// Keep running and deliver Shell.on_quit when attached (on EV_QUIT or when the last window is omitted), or set runner.quit_requested() on EV_QUIT when Shell.on_quit is not attached.
+    /// Keep running and deliver `Shell.on_quit` when attached (on `EV_QUIT` or when the last
+    /// window is omitted), or set `runner.quit_requested()` on `EV_QUIT` when `Shell.on_quit` is
+    /// not attached.
     Ask
 }
 
@@ -76,25 +77,25 @@ pub enum QuitPolicy {
 @derive(Copy, Eq, Show)
 pub enum WindowKind {
     Standard {
-        pub initial_size: ui.app.Size
+        pub initial_size: ui.Size
         pub initial_origin: Option<ui.app.Point> = .None
-        pub min: Option<ui.app.Size> = .None
+        pub min: Option<ui.Size> = .None
         pub toolbar: ui.app.Toolbar = .None
         pub close: ui.app.ClosePolicy = .Close
         pub visible: bool = true
         pub tabbed: bool = false
     }
     FloatingPanel {
-        pub size: ui.app.Size
+        pub size: ui.Size
         pub origin: Option<ui.app.Point> = .None
-        pub min: Option<ui.app.Size> = .None
+        pub min: Option<ui.Size> = .None
         pub focus: ui.PanelFocus = ui.PanelFocus.NonActivating
         pub ignores_mouse: bool = false
         pub close: ui.app.ClosePolicy = .Hide
         pub visible: bool = true
     }
     OverlayHud {
-        pub size: ui.app.Size
+        pub size: ui.Size
         pub origin: Option<ui.app.Point> = .None
         pub ignores_mouse: bool = false
         pub level: ui.WindowLevel = ui.WindowLevel.Status
@@ -135,7 +136,7 @@ impl std.Eq for ui.app.WindowSpec {
 /// Shorthand for a standard titled dark window of `(w, h)` logical points.
 @budget(max_heap_allocs: 0)
 pub fn WindowSpec.standard(w: f32, h: f32) -> ui.app.WindowSpec {
-    ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w, h } } }
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w, h } } }
 }
 
 /// Font family/file registration applied to every opened window in a `Runner`.
@@ -198,7 +199,7 @@ priv const OS_LINUX: u8 = 0u8
 priv const OS_MACOS: u8 = 1u8
 
 @budget(max_heap_allocs: 0)
-priv fn kind_initial_size(k: ui.app.WindowKind) -> ui.app.Size {
+priv fn kind_initial_size(k: ui.app.WindowKind) -> ui.Size {
     match k {
         .Standard { initial_size, .. } => initial_size
         .FloatingPanel { size, .. } => size
@@ -225,15 +226,15 @@ priv fn kind_close_policy(k: ui.app.WindowKind) -> ui.app.ClosePolicy {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn kind_min_size(k: ui.app.WindowKind) -> ui.app.Size {
+priv fn kind_min_size(k: ui.app.WindowKind) -> ui.Size {
     let opt = match k {
         .Standard { min, .. } => min
         .FloatingPanel { min, .. } => min
-        .OverlayHud { .. } => Option<ui.app.Size>.None
+        .OverlayHud { .. } => Option<ui.Size>.None
     }
     match opt {
         .Some(sz) => sz
-        .None => ui.app.Size { w: 0.0, h: 0.0 }
+        .None => ui.Size { w: 0.0, h: 0.0 }
     }
 }
 

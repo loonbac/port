@@ -1,8 +1,8 @@
 /// Single registry of `ui.Capabilities` bit assignments shared across `pkg/ui` and native hosts.
 ///
-/// Bits `0..=14` (`CapState.Active`) correspond 1:1 to `ui.CAP_TRIS..ui.CAP_IME` in
-/// `pkg/ui/host_abi.blood` and `UI_CAP_*` in `pkg/ui/ui_host_abi.h` (kept in place there while
-/// active host-ABI work lands). Bits `15..=17` (`CapState.Reserved`) settle the next three slots
+/// Bits `0..=14` and `18` (`CapState.Active`) correspond 1:1 to `ui.CAP_*` in
+/// `pkg/ui/host/abi.blood` and `UI_CAP_*` in `pkg/ui/ui_host_abi.h` (kept in place there while
+/// active host-ABI work lands). Bits `15..=17` (`CapState.Reserved`) settle those three slots
 /// up front so parallel features cannot collide on the same bit; hosts must not advertise a
 /// reserved bit until its host implementation and ABI header entry land and promote it to `Active`.
 namespace ui
@@ -10,7 +10,7 @@ namespace ui
 /// Lifecycle state of a registered host capability bit.
 @derive(Copy, Eq, Show)
 pub enum CapState {
-    /// Wired in `pkg/ui/host_abi.blood` and `pkg/ui/ui_host_abi.h`; hosts may advertise it.
+    /// Wired in `pkg/ui/host/abi.blood` and `pkg/ui/ui_host_abi.h`; hosts may advertise it.
     Active
     /// Assigned a permanent bit index to prevent collisions; not yet advertised by any host.
     Reserved
@@ -23,18 +23,18 @@ pub const CAP_REDUCE_MOTION: u64 = 65536u64
 /// Reserved bit 17: host OS file-drop event delivery.
 pub const CAP_FILE_DROP: u64 = 131072u64
 
-/// Bitmask of all currently active host capabilities (`bits 0..=14`).
-pub const CAP_ACTIVE_MASK: u64 = 0x7FFFu64
+/// Bitmask of all currently active host capabilities (`bits 0..=14` and `18`).
+pub const CAP_ACTIVE_MASK: u64 = 0x47FFF
 /// Bitmask of reserved capability slots not yet wired into host ABI (`bits 15..=17`).
 pub const CAP_RESERVED_MASK: u64 = 0x38000u64
 /// Bitmask of every registered capability bit (`CAP_ACTIVE_MASK | CAP_RESERVED_MASK`).
-pub const CAP_ALL_REGISTERED: u64 = 0x3FFFFu64
+pub const CAP_ALL_REGISTERED: u64 = 0x7FFFF
 /// Total number of entries in `ALL_HOST_CAPS`.
-pub const CAP_COUNT: u64 = 18u64
-/// Number of `CapState.Active` capability bits (`0..=14`).
-pub const CAP_ACTIVE_COUNT: u64 = 15u64
+pub const CAP_COUNT: u64 = 19
+/// Number of `CapState.Active` capability bits (`0..=14` and `18`).
+pub const CAP_ACTIVE_COUNT: u64 = 16
 /// Lowest unassigned bit index in `Capabilities.bits` (`0..=63`). Claim new bits here.
-pub const CAP_NEXT_FREE_BIT: u8 = 18u8
+pub const CAP_NEXT_FREE_BIT: u8 = 19
 
 /// Exhaustive enumeration of every assigned `ui.Capabilities` bit.
 /// Add new capabilities at `CAP_NEXT_FREE_BIT`; never reuse a retired bit index.
@@ -58,10 +58,11 @@ pub enum HostCap {
     ExternalPump
     ReduceMotion
     FileDrop
+    QuadFrost
 }
 
 /// Ordered table of all registered `HostCap` entries, matching their bit indices `0..CAP_COUNT`.
-pub const ALL_HOST_CAPS: [ui.HostCap; 18] = [
+pub const ALL_HOST_CAPS: [ui.HostCap; 19] = [
     ui.HostCap.Tris,
     ui.HostCap.Icons,
     ui.HostCap.Glass,
@@ -80,6 +81,7 @@ pub const ALL_HOST_CAPS: [ui.HostCap; 18] = [
     ui.HostCap.ExternalPump,
     ui.HostCap.ReduceMotion,
     ui.HostCap.FileDrop,
+    ui.HostCap.QuadFrost,
 ]
 
 /// Permanent bit index (`0..=63`) of `cap` inside `ui.Capabilities.bits`.
@@ -104,6 +106,7 @@ pub fn HostCap.bit(cap: ui.HostCap) -> u8 {
         .ExternalPump => 15u8
         .ReduceMotion => 16u8
         .FileDrop => 17u8
+        .QuadFrost => 18
     }
 }
 
@@ -135,6 +138,7 @@ pub fn HostCap.name(cap: ui.HostCap) -> str {
         .ExternalPump => "external_pump"
         .ReduceMotion => "reduce_motion"
         .FileDrop => "file_drop"
+        .QuadFrost => "quad_frost"
     }
 }
 
@@ -160,19 +164,20 @@ pub fn HostCap.c_macro(cap: ui.HostCap) -> str {
         .ExternalPump => "UI_CAP_EXTERNAL_PUMP"
         .ReduceMotion => "UI_CAP_REDUCE_MOTION"
         .FileDrop => "UI_CAP_FILE_DROP"
+        .QuadFrost => "UI_CAP_QUAD_FROST"
     }
 }
 
 /// Whether `cap` is wired into the host ABI (`Active`) or only reserved (`Reserved`).
 @budget(max_heap_allocs: 0)
 pub fn HostCap.state(cap: ui.HostCap) -> ui.CapState {
-    if cap.bit().to_u64() < ui.CAP_ACTIVE_COUNT { .Active } else { .Reserved }
+    if cap.is_active() { .Active } else { .Reserved }
 }
 
 /// Convenience check returning `true` iff `cap.state() == .Active`.
 @budget(max_heap_allocs: 0)
 pub fn HostCap.is_active(cap: ui.HostCap) -> bool {
-    cap.bit().to_u64() < ui.CAP_ACTIVE_COUNT
+    (cap.mask() & ui.CAP_ACTIVE_MASK) != 0
 }
 
 /// Looks up a registered `HostCap` by bit index (`0..CAP_COUNT`), or `.None` if unassigned.

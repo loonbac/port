@@ -36,18 +36,46 @@ priv fn editor_pad(style_pad: ui.Insets, ink: ui.engine.GlyphMetrics, font: ui.F
     else { ui.Insets.xy(BUTTON_PAD_X, FIELD_PAD_Y) }
 }
 
-/// Returns `(multiline, any_field)` for node `i` in a single pass over `decl.marks`.
+/// Per-node field attributes read in one `mark_lower_bound` scan of sorted `decl.marks`.
+@derive(Copy)
+priv struct FieldMarkInfo {
+    multiline: bool = false
+    any: bool = false
+    /// Empty editable field showing hint text (first `field_label` mark; ignores IME preedit).
+    placeholder: bool = false
+}
+
+priv fn field_mark_info(decl: ui.engine.Decl, i: u64) -> FieldMarkInfo {
+    let n = decl.marks.len()
+    if !decl.has_routes || n == 0 || i > std.u32.MAX.to_u64() || decl.msg[i] is .Some {
+        return FieldMarkInfo {}
+    }
+    let target = i.to_u32()
+    let info = FieldMarkInfo {}
+    let saw_label = false
+    let q = mark_lower_bound(decl, target)
+    while q < n && decl.marks[q].node == target {
+        let mk = decl.marks[q]
+        if mk.multiline_field {
+            info.multiline = true
+            info.any = true
+        }
+        if mk.field_label is .Some && !saw_label {
+            saw_label = true
+            info.any = true
+            info.placeholder = mk.value_len == 0 && (mk.flags & ui.READ_ONLY) == 0
+        }
+        if info.multiline && saw_label { break }
+        q += 1
+    }
+    info
+}
+
+/// Returns `(multiline, any_field)` for node `i` via `mark_lower_bound` on sorted `decl.marks`.
 @budget(max_heap_allocs: 0)
 fn field_flags(decl: ui.engine.Decl, i: u64) -> (bool, bool) {
-    if !decl.has_routes || decl.marks.len() == 0u64 || decl.msg[i] is .Some(_) { return (false, false) }
-    let any = false
-    for mk in decl.marks {
-        if mk.node.to_u64() == i {
-            if mk.multiline_field { return (true, true) }
-            if mk.field_label is .Some(_) { any = true }
-        }
-    }
-    (false, any)
+    let info = field_mark_info(decl, i)
+    (info.multiline, info.any)
 }
 
 @budget(max_heap_allocs: 0)
@@ -1254,6 +1282,8 @@ fn init_axes(decl: Decl, mut laid: Laid) {
     laid.line_h.clear()
     laid.track_w.clear()
     laid.cell_medium = false
+    laid.viewport_w = 0.0
+    laid.viewport_h = 0.0
     for i in 0..n {
         laid.nat.push(ui.Size { w: 0.0, h: 0.0 })
         laid.target.push(ui.Rect.zero())
@@ -1281,7 +1311,11 @@ fn place_axes<T: TextSystem>(decl: Decl, widths: Vec<ui.Sizing>, heights: Vec<ui
     for k in 0..n { fit_w(decl, widths, heights, n - 1 - k, t, mut laid) }
     if n > 0 {
         laid.cell_medium = detect_cell_medium(t)
-        laid.target[0] = ui.Rect.new(0.0, 0.0, ui.nonneg_f32(vw), ui.nonneg_f32(vh))
+        let safe_vw = ui.nonneg_f32(vw)
+        let safe_vh = ui.nonneg_f32(vh)
+        laid.viewport_w = safe_vw
+        laid.viewport_h = safe_vh
+        laid.target[0] = ui.Rect.new(0.0, 0.0, safe_vw, safe_vh)
         for i in 0..n { grow_w(decl, widths, heights, i, t, mut laid) }
         for k in 0..n { fit_h(decl, heights, n - 1 - k, mut laid) }
         for i in 0..n { grow_h(decl, heights, i, mut laid) }

@@ -31,8 +31,8 @@ pub const BIDI_BN: u8 = 11u8
 
 /// The UAX #9 class of `cp` over Latin, Hebrew, Arabic, Syriac, Thaana, NKo, the general
 /// punctuation block, combining marks, variation selectors, presentation forms, common symbols,
-/// the supplementary RTL planes, and Unicode Tags (`U+E0001`, `U+E0020..=U+E007F`); anything else
-/// is `L`.
+/// the supplementary RTL planes, `U+180E`, and `U+E0000..=U+E00FF` (Unicode Tags and adjacent
+/// reserved default-ignorables); anything else is `L`.
 pub fn bidi_class(cp: u32) -> u8 {
     if cp < 0x80u32 {
         if (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32) { return BIDI_L }
@@ -99,16 +99,19 @@ pub fn bidi_class(cp: u32) -> u8 {
         if cp <= 0x07BFu32 || cp >= 0x0860u32 { return BIDI_AL }
         return BIDI_R
     }
-    // Mongolian free variation selectors (U+180E is BN in Unicode and excluded here) and
-    // Combining Diacritical Marks Supplement.
+    // Mongolian vowel separator (BN), Mongolian free variation selectors (NSM), and
+    // Combining Diacritical Marks Supplement (NSM).
+    if cp == 0x180Eu32 { return BIDI_BN }
     if (cp >= 0x180Bu32 && cp <= 0x180Du32) || cp == 0x180Fu32 || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) {
         return BIDI_NSM
     }
     // General Punctuation, spaces, bidi marks, super/subscripts, currency.
     if cp >= 0x2000u32 && cp <= 0x20CFu32 {
         if cp <= 0x200Au32 || cp == 0x2028u32 || cp == 0x205Fu32 { return BIDI_WS }
-        if cp == 0x200Bu32 || cp == 0x200Cu32 || cp == 0x200Du32 || cp == 0x2060u32
-            || (cp >= 0x202Au32 && cp <= 0x202Eu32) {
+        if (cp >= 0x200Bu32 && cp <= 0x200Du32)
+            || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+            || (cp >= 0x2060u32 && cp <= 0x2065u32)
+            || (cp >= 0x206Au32 && cp <= 0x206Fu32) {
             return BIDI_BN
         }
         if cp == 0x200Eu32 { return BIDI_L }
@@ -127,6 +130,7 @@ pub fn bidi_class(cp: u32) -> u8 {
     if cp >= 0xFB1Du32 && cp <= 0xFDFFu32 {
         if cp == 0xFB1Eu32 { return BIDI_NSM }
         if cp == 0xFB29u32 { return BIDI_ES }
+        if cp >= 0xFDD0u32 && cp <= 0xFDEFu32 { return BIDI_BN }
         if cp == 0xFD3Eu32 || cp == 0xFD3Fu32 || (cp >= 0xFBC0u32 && cp <= 0xFBC2u32) { return BIDI_ON }
         if cp <= 0xFB4Fu32 { return BIDI_R }
         return BIDI_AL
@@ -147,8 +151,8 @@ pub fn bidi_class(cp: u32) -> u8 {
         || (cp >= 0xFF5Bu32 && cp <= 0xFF65u32) || cp == 0xFFFDu32 || (cp >= 0x1F000u32 && cp <= 0x1FAFFu32) {
         return BIDI_ON
     }
-    // Tags (U+E0001, U+E0020..=U+E007F) are default-ignorable format scalars (`BN`).
-    if cp == 0xE0001u32 || (cp >= 0xE0020u32 && cp <= 0xE007Fu32) { return BIDI_BN }
+    // Tags and adjacent reserved default-ignorable scalars (U+E0000..=U+E00FF) are `BN`.
+    if cp >= 0xE0000u32 && cp <= 0xE00FFu32 { return BIDI_BN }
     // Variation Selectors Supplement.
     if cp >= 0xE0100u32 && cp <= 0xE01EFu32 { return BIDI_NSM }
     BIDI_L

@@ -44,7 +44,7 @@ priv fn low(k: u64) -> u64 { 1u64 << k.trailing_zeros() }
 /// A tree of `cap` slots holding non-negative `heights` from slot `front`, built in O(cap).
 pub fn Fenwick.from(cap: u64, front: u64, heights: Vec<i64>) -> ui.engine.Fenwick {
     let n = heights.len()
-    require_fenwick(cap < 18446744073709551615u64 && front <= cap && n <= cap - front)
+    require_fenwick(cap < std.u64.MAX && front <= cap && n <= cap - front)
     let zero: i64 = 0
     let each = Vec.filled(cap, zero)
     for r in 0..n { each[front + r] = clamp_height(heights[r]) }
@@ -144,27 +144,35 @@ pub fn Fenwick.prepend(mut f: ui.engine.Fenwick, h: i64) -> bool {
     }
 }
 
-/// Upper-bound walk skipping zero-weight slots (`prefix <= y`): used for locating group headers
-/// in `VList.heads` and including trailing zero-height rows at the bottom edge of `VList.shown`.
-priv fn seek_upper(f: ui.engine.Fenwick, y: i64) -> ui.engine.Seek {
+@derive(Copy, Eq)
+priv enum SeekBound { Lower, Upper }
+
+priv fn seek_walk(f: ui.engine.Fenwick, y: i64, bound: SeekBound) -> (u64, i64, u64) {
     let cap = f.each.len()
     let pos: u64 = 0
     let acc: i64 = 0
     let steps: u64 = 0
     loop (bit: u64 = f.top_bit) {
-        if bit == 0 { break () } else {
-            let k = pos + bit
-            if k <= cap {
-                let next = acc.saturating_add(f.sum[k])
-                if next <= y {
-                    pos = k
-                    acc = next
-                }
+        if bit == 0 { break () }
+        let k = pos + bit
+        if k <= cap {
+            let next = acc.saturating_add(f.sum[k])
+            let take = match bound { .Lower => next < y, .Upper => next <= y }
+            if take {
+                pos = k
+                acc = next
             }
-            steps = steps + 1
-            continue(bit >> 1)
         }
+        steps = steps + 1
+        continue(bit >> 1)
     }
+    (pos, acc, steps)
+}
+
+/// Upper-bound walk skipping zero-weight slots (`prefix <= y`): used for locating group headers
+/// in `VList.heads` and including trailing zero-height rows at the bottom edge of `VList.shown`.
+priv fn seek_upper(f: ui.engine.Fenwick, y: i64) -> ui.engine.Seek {
+    let (pos, acc, steps) = seek_walk(f, y, .Upper)
     if f.hi == f.lo || pos < f.lo { ui.engine.Seek { row: 0, top: 0, steps } }
     else if pos >= f.hi { ui.engine.Seek { row: f.len() - 1, top: f.top(f.len() - 1), steps } }
     else { ui.engine.Seek { row: pos - f.lo, top: acc, steps } }
@@ -174,24 +182,7 @@ priv fn seek_upper(f: ui.engine.Fenwick, y: i64) -> ui.engine.Seek {
 /// the first and last rows: one walk down the tree.
 pub fn Fenwick.seek(f: ui.engine.Fenwick, y: i64) -> ui.engine.Seek {
     if f.hi == f.lo || y <= 0 { return ui.engine.Seek { row: 0, top: 0, steps: 0 } }
-    let cap = f.each.len()
-    let pos: u64 = 0
-    let acc: i64 = 0
-    let steps: u64 = 0
-    loop (bit: u64 = f.top_bit) {
-        if bit == 0 { break () } else {
-            let k = pos + bit
-            if k <= cap {
-                let next = acc.saturating_add(f.sum[k])
-                if next < y {
-                    pos = k
-                    acc = next
-                }
-            }
-            steps = steps + 1
-            continue(bit >> 1)
-        }
-    }
+    let (pos, acc, steps) = seek_walk(f, y, .Lower)
     if pos < f.lo { ui.engine.Seek { row: 0, top: 0, steps } }
     else if pos >= f.hi { ui.engine.Seek { row: f.len() - 1, top: f.top(f.len() - 1), steps } }
     else if acc.saturating_add(f.each[pos]) == y {

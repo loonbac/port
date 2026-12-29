@@ -17,10 +17,63 @@
 #include <time.h>
 #include "ui_linux.h"
 #include "../ui_clips.h"
+#if __has_include(<fontconfig/fontconfig.h>)
+#include <fontconfig/fontconfig.h>
+#define SMOKE_HAS_FONTCONFIG 1
+#else
+#define SMOKE_HAS_FONTCONFIG 0
+#endif
 
 #define W_PT 480u
 #define H_PT 320u
 #define PNG_MAX_DIM 16384u
+
+// Requests bold DejaVu Sans Mono via Fontconfig and uses the readable matched font file (which may
+// be a Fontconfig substitute, covering non-FHS layouts such as NixOS) before trying FHS paths.
+static bool find_mono_font_file(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+#if SMOKE_HAS_FONTCONFIG
+    if (FcInit()) {
+        FcPattern *pat = FcPatternCreate();
+        if (pat) {
+            FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"DejaVu Sans Mono");
+            FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_BOLD);
+            FcConfigSubstitute(NULL, pat, FcMatchPattern);
+            FcDefaultSubstitute(pat);
+            FcResult res = FcResultNoMatch;
+            FcPattern *m = FcFontMatch(NULL, pat, &res);
+            bool found = false;
+            if (m) {
+                FcChar8 *path = NULL;
+                if (FcPatternGetString(m, FC_FILE, 0, &path) == FcResultMatch && path) {
+                    const char *s = (const char *)path;
+                    size_t n = strlen(s);
+                    if (n > 0 && n < cap && strchr(s, '/') != NULL && access(s, R_OK) == 0) {
+                        memcpy(out, s, n + 1);
+                        found = true;
+                    }
+                }
+                FcPatternDestroy(m);
+            }
+            FcPatternDestroy(pat);
+            if (found) return true;
+        }
+    }
+#endif
+    static const char *const fallbacks[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+    };
+    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+        size_t n = strlen(fallbacks[i]);
+        if (n < cap && access(fallbacks[i], R_OK) == 0) {
+            memcpy(out, fallbacks[i], n + 1);
+            return true;
+        }
+    }
+    out[0] = '\0';
+    return false;
+}
 
 static QuadInst quad(float x, float y, float w, float h, float r, float g, float b) {
     QuadInst q;
@@ -37,7 +90,7 @@ static TextRun run(float x, float y, float w, float h, uint32_t off, uint32_t le
     t.rect = (blood_f32x4){ x, y, w, h };
     t.byte_off = off;
     t.byte_len = len;
-    t.size_milli = (uint16_t)(size_pt * 16u);
+    t.size_milli = (uint16_t)(size_pt * 64u);
     t.face = face;
     t.rgba[0] = 255; t.rgba[1] = 255; t.rgba[2] = 255; t.rgba[3] = 255;
     return t;
@@ -494,11 +547,34 @@ static bool draws_every_instance(void) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--x11-origin")) return smoke_x11_origin();
     const char *png = NULL;
-    for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--headless-render") == 0) png = argv[i + 1];
+    int frames_arg = 0;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--headless-render") == 0) png = argv[i + 1];
+        else if (strcmp(argv[i], "--frames") == 0) {
+            int n = atoi(argv[i + 1]);
+            frames_arg = n < 1 ? 1 : (n > 100000 ? 100000 : n);
+        }
+    }
     if (!png) { fprintf(stderr, "usage: smoke_linux --headless-render out.png [--frames N]\n"); return 2; }
+    // Default --headless-render stays silent for --frames N polls unless opted into the script.
+    unsetenv("BLOOD_UI_HEADLESS_SCRIPT");
+    bool silent_ok = true;
+    if (frames_arg > 0) {
+        static const char stitle[] = "Silent";
+        uint64_t sh = blood_linux_open(64, 64, (const uint8_t *)stitle, sizeof(stitle) - 1);
+        HostEvent sev[4];
+        silent_ok = sh != 0;
+        for (int f = 0; f < frames_arg && silent_ok; f++) {
+            silent_ok = blood_linux_poll(sh, 0, sev, 4) == 0;
+        }
+        silent_ok = silent_ok && blood_linux_poll(sh, 0, sev, 4) == 1 && sev[0].kind == 10u;
+        if (sh) blood_linux_close(sh);
+    }
     // Its window closes first: the PNG checked below is the one the main window writes.
     bool many_ok = draws_every_instance();
-    printf("smoke_linux: many_instances=%s\n", many_ok ? "ok" : "FAILED");
+    printf("smoke_linux: many_instances=%s silent=%s\n",
+           many_ok ? "ok" : "FAILED", silent_ok ? "ok" : "FAILED");
+    setenv("BLOOD_UI_HEADLESS_SCRIPT", "1", 1);
     static const char title[] = "UI Smoke";
     uint64_t host = blood_linux_open(W_PT, H_PT, (const uint8_t *)title, sizeof(title) - 1);
     if (!host) { fprintf(stderr, "smoke_linux: no host\n"); return 2; }
@@ -506,8 +582,8 @@ int main(int argc, char **argv) {
     unsigned passes = 0;
     if (!blood_linux_post_next(host, count_pass, &passes)) return 2;
     static const char family[] = "DejaVu Serif";
-    const char *file = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf";
-    if (access(file, R_OK) != 0) file = "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf";
+    char file[1024];
+    (void)find_mono_font_file(file, sizeof(file));
     static const char missing[] = "No Such Family Anywhere";
     uint64_t fam_ok = blood_linux_font(host, 16, (const uint8_t *)family, sizeof(family) - 1, 2);
     uint64_t file_ok = blood_linux_font(host, 17, (const uint8_t *)file, strlen(file), 0);
@@ -601,6 +677,7 @@ int main(int argc, char **argv) {
     bool ok = loaded && many_ok && unseen_ok && lit(&p, 394, 24, 12, 12) > 200 && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
         && short_ok == 0 && full == 0 && keys == 6 && ticks > 100 && frames > 100 && loaded
         && pic > 30000 && coloured > 30000 && words > 500 && serif > 200 && lines > 500;
+    ok = ok && silent_ok;
     free(p.px);
     printf("smoke_linux: family=%llu file=%llu missing=%llu image=%llu replace=%llu spare=%llu freed=%llu short=%llu fullscreen=%llu keys=%u ticks=%u frames=%u png=%zux%zu image_px=%zu coloured=%zu title_px=%zu serif_px=%zu stroke_px=%zu text_shift=%s (%.3f, %.3f) -> %s\n",
            (unsigned long long)fam_ok, (unsigned long long)file_ok, (unsigned long long)miss_ok, (unsigned long long)image,

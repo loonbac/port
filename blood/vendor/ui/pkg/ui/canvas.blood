@@ -618,15 +618,26 @@ pub fn stroke_bounds(st: ui.engine.StrokeInst, dx: f32, dy: f32) -> (f32, f32, f
 }
 
 /// True when `st` shifted by `(dx, dy)` may touch `clip` (`Rect.zero()` is unclipped; any other
-/// zero-area or non-finite clip hides everything; non-finite stroke bounds are culled under a clip).
+/// zero-area or non-finite clip hides everything; non-finite `ctrl`, `end_w`, or shifted bounds are
+/// always culled; `f16` `arc` and `ink` lanes are not checked here).
 pub fn in_clip(st: ui.engine.StrokeInst, dx: f32, dy: f32, clip: ui.Rect) -> bool {
-    if ui.engine.is_no_clip(clip) { return true }
-    if !ui.engine.finite_rect(clip) || !(clip.w > 0.0 && clip.h > 0.0) {
+    // Check raw lanes directly: std.num.min/max can drop a single NaN and nonneg_f32 maps
+    // non-finite width or arc radius to 0.0 inside stroke_bounds.
+    let c = std.simd.f32x4.to_array(st.ctrl)
+    let e = std.simd.f32x4.to_array(st.end_w)
+    if !std.f32.is_finite(c[0u64]) || !std.f32.is_finite(c[1u64])
+        || !std.f32.is_finite(c[2u64]) || !std.f32.is_finite(c[3u64])
+        || !std.f32.is_finite(e[0u64]) || !std.f32.is_finite(e[1u64])
+        || !std.f32.is_finite(e[2u64]) || !std.f32.is_finite(e[3u64]) {
         return false
     }
     let (lo_x, lo_y, hi_x, hi_y) = stroke_bounds(st, dx, dy)
     if !std.f32.is_finite(lo_x) || !std.f32.is_finite(lo_y)
         || !std.f32.is_finite(hi_x) || !std.f32.is_finite(hi_y) {
+        return false
+    }
+    if ui.engine.is_no_clip(clip) { return true }
+    if !ui.engine.finite_rect(clip) || !(clip.w > 0.0 && clip.h > 0.0) {
         return false
     }
     hi_x.to_f64() > clip.x.to_f64()
@@ -745,38 +756,37 @@ pub fn Time.cycle_ms(t: ui.Time, period_ms: u64) -> f32 {
 }
 
 
-namespace ui.canvas
+namespace ui.engine
 
-fn scaled(st: ui.engine.StrokeInst, kx: f32, ky: f32 = 0.0) -> ui.engine.StrokeInst {
-    let sy = if ky > 0.0 { ky } else { kx }
+priv fn scale_stroke(st: StrokeInst, kx: f32, ky: f32) -> StrokeInst {
     let c = std.simd.f32x4.to_array(st.ctrl)
     let e = std.simd.f32x4.to_array(st.end_w)
     let a = std.simd.f16x4.to_array(st.arc)
     // An arc stores angles in the control point and its radius in end_w.x.
-    let is_arc = std.simd.u32x4.to_array(st.meta)[META_KIND] == ui.engine.STROKE_ARC
+    let is_arc = std.simd.u32x4.to_array(st.meta)[ui.canvas.META_KIND] == STROKE_ARC
     let mx = if is_arc { 1.0 } else { kx }
-    let my = if is_arc { 1.0 } else { sy }
-    let ey = if is_arc { kx } else { sy }
-    ui.engine.StrokeInst {
-        ctrl: std.simd.f32x4.from_array([c[0] * kx, c[1] * sy, c[2] * mx, c[3] * my])
+    let my = if is_arc { 1.0 } else { ky }
+    let ey = if is_arc { kx } else { ky }
+    let dash = ui.canvas.half_nonneg(a[3].to_f32() * kx).to_f16()
+    StrokeInst {
+        ctrl: std.simd.f32x4.from_array([c[0] * kx, c[1] * ky, c[2] * mx, c[3] * my])
         end_w: std.simd.f32x4.from_array([e[0] * kx, e[1] * ey, e[2] * kx, e[3] * kx])
         // arc.xy is the normalized [0, 1] trim window and arc.z is feather in pixels;
         // only arc.w (dash period in points) scales spatially.
-        arc: std.simd.f16x4.from_array([a[0], a[1], a[2], half_nonneg(a[3].to_f32() * kx).to_f16()])
+        arc: std.simd.f16x4.from_array([a[0], a[1], a[2], dash])
         ..st
     }
 }
 
-fn tri_scaled(t: ui.engine.TriInst, kx: f32, ky: f32 = 0.0) -> ui.engine.TriInst {
-    let sy = if ky > 0.0 { ky } else { kx }
-    if kx == 1.0 && sy == 1.0 { return t }
+priv fn scale_tri(t: TriInst, kx: f32, ky: f32) -> TriInst {
+    if kx == 1.0 && ky == 1.0 { return t }
     let a = std.simd.f32x2.to_array(t.a)
     let b = std.simd.f32x2.to_array(t.b)
     let c = std.simd.f32x2.to_array(t.c)
-    ui.engine.TriInst {
-        a: std.simd.f32x2.from_array([a[0] * kx, a[1] * sy])
-        b: std.simd.f32x2.from_array([b[0] * kx, b[1] * sy])
-        c: std.simd.f32x2.from_array([c[0] * kx, c[1] * sy])
+    TriInst {
+        a: std.simd.f32x2.from_array([a[0] * kx, a[1] * ky])
+        b: std.simd.f32x2.from_array([b[0] * kx, b[1] * ky])
+        c: std.simd.f32x2.from_array([c[0] * kx, c[1] * ky])
         ..t
     }
 }

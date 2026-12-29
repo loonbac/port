@@ -29,10 +29,16 @@ pub const EV_EXTERNAL: u32 = 265u32
 pub const EV_TEXT_SCALE: u32 = 266u32
 /// Animated keyboard height above navigation, with lower and upper bounds.
 pub const EV_IME: u32 = 268u32
+/// Display refresh rate changed: a is current Hz and b is peak Hz, both in positive milli-Hz.
+pub const EV_DISPLAY_RATE: u32 = 272u32
 /// a is the system font scale in thousandths.
 pub const EV_EDGES: u32 = 257u32
 /// Relative scale in mods (IEEE f32 bits), focus in a,b (sixteenths of a dp).
 pub const EV_PINCH: u32 = 259u32
+/// `EV_DOWN` `mods` bit set when pointer 0 is not a finger (for example, mouse
+/// or stylus). Disjoint from modifier keys (bits 0..4), `BUTTON_MASK` (bits
+/// 16..17), and `WHEEL_*` (bits 16..22).
+pub const MOD_NON_FINGER: u32 = 0x00800000u32
 
 @derive(Copy, Eq, Show)
 pub struct Edges {

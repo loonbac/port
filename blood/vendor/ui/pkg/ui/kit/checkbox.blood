@@ -16,6 +16,7 @@ pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: CheckStat
     let box_on = t.accent
     let box_off = t.bg
     let border = t.subtle.with_alpha(0.80)
+    let ink = t.text
     let mark = ui.Color.from_rgb(0xffffff, 1.0)
     let active = !(state is .Unchecked)
     let checked = state is .Checked
@@ -23,8 +24,9 @@ pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: CheckStat
     v.stack(key, ui.Box { h: .Fixed { pt: CHECKBOX_ROW_H } }, |mut v| {
         let action_id = v.scope_id().child("action")
         let action_st = v.style(ui.Style {
-            pad: ui.Insets { left: CHECKBOX_SIZE + CHECKBOX_GAP, top: 6.0, right: 8.0, bottom: 6.0 }
+            pad: ui.Insets { left: CHECKBOX_SIZE + CHECKBOX_GAP, top: 4.0, right: 8.0, bottom: 4.0 }
             bg: .Some(ui.Color.clear())
+            color: .Some(ink)
         })
         v.button_box("action", label, .Fill, .Fill, action_st, move msg)
         v.describe_switch(checked)

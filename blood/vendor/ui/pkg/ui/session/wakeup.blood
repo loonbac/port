@@ -41,3 +41,60 @@ pub fn Wakeup.wait_ms(w: ui.Wakeup, now_ns: u64, idle_ms: u64) -> u64 {
         }
     }
 }
+
+/// Desired display refresh-rate tier while a scene is actively animating.
+/// Hosts still prioritize active touch, scroll, fling, and IME motion above this hint,
+/// and clear the request when the scene is idle.
+@derive(Copy, Eq, Show)
+pub enum FrameRate {
+    /// Host default: preserves existing host animation-boost behavior.
+    Auto
+    /// Subtle background or ambient motion (~30 Hz).
+    Low
+    /// Standard non-urgent motion such as spinners, orbs, and progress (~60 Hz).
+    Normal
+    /// Smooth interactive transitions, springs, and page motion (display peak Hz).
+    High
+    /// Fixed-cadence content such as video (e.g. 24/30/60 Hz). Non-finite or `<= 0` acts as `Auto`.
+    Fixed { pub hz: f32 }
+}
+
+priv fn clean_frame_rate(r: ui.FrameRate) -> ui.FrameRate {
+    match r {
+        .Fixed { hz } => if std.f32.is_finite(hz) && hz > 0.0 { .Fixed { hz } } else { .Auto }
+        .Auto | .Low | .Normal | .High => r
+    }
+}
+
+/// Returns the higher-demand of two frame-rate hints (`High` beats all; `Normal` > `Low` > `Auto`;
+/// `Fixed` with non-finite or `<= 0` `hz` acts as `Auto`; `Fixed` beats `Normal` only above 60 Hz
+/// and `Low` only above 30 Hz; two `Fixed` hints take the larger `hz`).
+pub fn FrameRate.join(a: ui.FrameRate, b: ui.FrameRate) -> ui.FrameRate {
+    let x = clean_frame_rate(a)
+    let y = clean_frame_rate(b)
+    match x {
+        .High => .High
+        .Auto => y
+        .Low => match y {
+            .Auto => .Low
+            .Low => .Low
+            .Normal => .Normal
+            .High => .High
+            .Fixed { hz } => if hz > 30.0 { .Fixed { hz } } else { .Low }
+        }
+        .Normal => match y {
+            .Auto => .Normal
+            .Low => .Normal
+            .Normal => .Normal
+            .High => .High
+            .Fixed { hz } => if hz > 60.0 { .Fixed { hz } } else { .Normal }
+        }
+        .Fixed { hz: hx } => match y {
+            .Auto => .Fixed { hz: hx }
+            .Low => if hx > 30.0 { .Fixed { hz: hx } } else { .Low }
+            .Normal => if hx > 60.0 { .Fixed { hz: hx } } else { .Normal }
+            .High => .High
+            .Fixed { hz: hy } => .Fixed { hz: if hx >= hy { hx } else { hy } }
+        }
+    }
+}

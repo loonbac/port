@@ -529,10 +529,13 @@ priv fn is_byte_slice(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
     }
 }
 
+@derive(Copy)
+priv enum SliceNull { NonNull, Nullable }
+
 /// Validates a flat slice element and returns its C pointer declarator for `decl_name`.
 priv fn spell_flat_slice_ptr(
     s: std.meta.Schema, elem: std.meta.Ty, name: str, conv: std.meta.Convention,
-    kind: ProtoKind, decl_name: str, mut pre: Prelude, mut active: AbiWalk,
+    kind: ProtoKind, nullability: SliceNull, decl_name: str, mut pre: Prelude, mut active: AbiWalk,
 ) -> str fails { std.meta.Refused } {
     let arr_msg = "slice element type cannot be a C array; wrap it in a `@repr(C)` struct"
     if std.meta.ty_node(s, elem) is .Named { def, args } && args.len() == 0
@@ -551,7 +554,13 @@ priv fn spell_flat_slice_ptr(
         }
     }
     let fk = flat_ty_seen(s, elem, param_flow(kind), name, 0, mut active)?
-    if conv is .Inout { check_writable_flat(fk, name, "writable slice `mut [T]`")? }
+    if conv is .Inout {
+        check_writable_flat(fk, name, "writable slice `mut [T]`")?
+        // Match `c_abi_slice_ptr`: C cannot write a nullable slice whose elements need tag checks.
+        if nullability is .Nullable && fk is .Tagged {
+            fail refuse(name, "`@ptr mut Option<[T]>` cannot contain `bool` or enum tags")
+        }
+    }
     if std.meta.ty_node(s, elem) is .Array { fail refuse(name, arr_msg) }
     let sp = spell_ty_checked(s, elem, .C, name, mut pre)?
     if sp.suffix != "" { fail refuse(name, arr_msg) }
@@ -574,16 +583,18 @@ priv fn spell_slice_ptr_param(
 ) -> str fails { std.meta.Refused } {
     let bad = "`@ptr` parameter `${p.name}` must be `[T]` or `Option<[T]>` of flat elements"
     if p.refined is .Some { fail refuse(p.name, bad) }
-    let elem = match std.meta.ty_node(s, p.ty) {
-        .Slice { elem } => elem
+    let (elem, nullability) = match std.meta.ty_node(s, p.ty) {
+        .Slice { elem } => (elem, SliceNull.NonNull)
         .Named { def, args } if args.len() == 1 && std.meta.def_info(s, def).path == "std.Option" => {
             let .Slice { elem } = std.meta.ty_node(s, args[0]) else { fail refuse(p.name, bad) }
-            elem
+            (elem, SliceNull.Nullable)
         }
         _ => fail refuse(p.name, bad)
     }
     if p.convention is .Move { fail refuse(p.name, "`@ptr` slices cross by view or `mut`, not `move`") }
-    spell_flat_slice_ptr(s, elem, p.name, p.convention, .Extern, emit_name, mut pre, mut active)?
+    spell_flat_slice_ptr(
+        s, elem, p.name, p.convention, .Extern, nullability, emit_name, mut pre, mut active,
+    )?
 }
 
 priv fn variadic_scalar_ok(k: std.meta.Scalar, conv: std.meta.Convention) -> bool {
@@ -697,7 +708,7 @@ priv fn spell_param_at(
                 return ("const blood_iovec_t *${ptr_name}, int32_t ${len_name}", false)
             }
             let ptr_decl = spell_flat_slice_ptr(
-                s, elem, p.name, p.convention, kind, ptr_name, mut pre, mut active,
+                s, elem, p.name, p.convention, kind, .NonNull, ptr_name, mut pre, mut active,
             )?
             "${ptr_decl}, size_t ${len_name}"
         }

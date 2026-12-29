@@ -521,11 +521,15 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
     if (e.defaultPrevented || e.metaKey || e.altKey || e.ctrlKey || e.isComposing) return
     const wasPointer = !!(getPointerMode && getPointerMode())
     if (isTextTarget(e.target)) {
-      if (e.target.isComposing?.()) return
-      if (e.key === 'Escape' && isEditableTarget(e.target) && inAccess(e.target)) {
+      if (e.target.isComposing?.() || e.keyCode === 229) return
+      const forward = inAccess(e.target) && (
+        (e.key === 'Escape' && isEditableTarget(e.target)) ||
+        (e.key === 'Enter' && isInputElement(e.target))
+      )
+      if (forward) {
         e.preventDefault()
         setClass('pointer-focus', false)
-        if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, 27)
+        if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, keyCode(e.key))
         else if (wasPointer) send(ev.key, 0, 0)
         return
       }
@@ -604,6 +608,10 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
         if (input) {
           if (b.readOnly !== readOnly) b.readOnly = readOnly
+          // Match View.field: empty editable fields show their label as hint;
+          // read-only fields stay blank. A11yNode carries field_label only.
+          const placeholder = readOnly ? '' : (c.name ?? '')
+          if (b.placeholder !== placeholder) b.placeholder = placeholder
         }
         if (b.ariaLabel !== c.name) b.ariaLabel = c.name
         if (input) b.syncEditor(c, frame)

@@ -22,7 +22,7 @@ priv const rn_MAX_INLINE_FALLBACK_POINTS: u64 = 512u64
 @derive(Copy)
 priv struct RnVecPrim {
     prim: ArtPrim,
-    color: Srgb,
+    color: vt.Rgb,
     x_off: f32,
 }
 
@@ -62,7 +62,7 @@ priv fn rn_cluster_width(
     if wide_pua.len() > 0u64 && se_has_unmerged_ri(wide_pua, row_idx, cur_col) {
         return 2u64
     }
-    let w: u64 = ui.tokens.cluster_width_with(text, at, next, method)
+    let w: u64 = ui.tokens.str_width_range_with(text, at, next, method, 0)
     if w == 0u64 { 1u64 } else { w }
 }
 
@@ -100,15 +100,11 @@ priv struct RnCellInfo {
     kind: u8,
 }
 
-priv fn rn_rgb_to_srgb(rgb: vt.Rgb) -> Srgb {
-    Srgb { r: rgb.r, g: rgb.g, b: rgb.b }
-}
-
-priv fn rn_resolve_color(palette: vt.Palette, color: vt.Color, fallback: Srgb) -> Srgb {
+priv fn rn_resolve_color(palette: vt.Palette, color: vt.Color, fallback: vt.Rgb) -> vt.Rgb {
     match color {
         .Default => fallback,
-        .Indexed(idx) => rn_rgb_to_srgb(palette.get(.Palette(idx))),
-        .Rgb { r, g, b } => Srgb { r, g, b },
+        .Indexed(idx) => palette.get(.Palette(idx)),
+        .Rgb { r, g, b } => vt.Rgb { r, g, b },
     }
 }
 
@@ -116,16 +112,16 @@ priv fn rn_resolve_run_colors(
     palette: vt.Palette,
     min_contrast: f32,
     style: vt.Style,
-    base_fg: Srgb,
-    base_bg: Srgb,
-) -> (Srgb, Srgb) {
-    let fg0: Srgb = rn_resolve_color(palette, style.fg(), base_fg)
-    let bg0: Srgb = rn_resolve_color(palette, style.bg(), base_bg)
+    base_fg: vt.Rgb,
+    base_bg: vt.Rgb,
+) -> (vt.Rgb, vt.Rgb) {
+    let fg0: vt.Rgb = rn_resolve_color(palette, style.fg(), base_fg)
+    let bg0: vt.Rgb = rn_resolve_color(palette, style.bg(), base_bg)
     let is_rev: bool = style.has_attr(vt.ATTR_REVERSE)
-    let fg1: Srgb = if is_rev { bg0 } else { fg0 }
-    let bg1: Srgb = if is_rev { fg0 } else { bg0 }
-    let fg2: Srgb = if style.has_attr(vt.ATTR_DIM) { srgb_dim_toward(fg1, bg1) } else { fg1 }
-    let fg3: Srgb = if min_contrast > 1.0 {
+    let fg1: vt.Rgb = if is_rev { bg0 } else { fg0 }
+    let bg1: vt.Rgb = if is_rev { fg0 } else { bg0 }
+    let fg2: vt.Rgb = if style.has_attr(vt.ATTR_DIM) { srgb_dim_toward(fg1, bg1) } else { fg1 }
+    let fg3: vt.Rgb = if min_contrast > 1.0 {
         ensure_min_contrast(fg2, bg1, min_contrast)
     } else {
         fg2
@@ -492,7 +488,7 @@ priv fn rn_all_spaces(text: str) -> bool {
 priv fn rn_push_art_prim<Msg>(
     mut v: ui.View<Msg>,
     prim: ArtPrim,
-    color: Srgb,
+    color: vt.Rgb,
     x_off: f32,
     mut vec_prims: Vec<RnVecPrim>,
 ) {
@@ -518,7 +514,7 @@ priv fn rn_emit_text_at<Msg>(
     slide_y: f32,
     text: str,
     font: ui.Font,
-    fg: Srgb,
+    fg: vt.Rgb,
 ) {
     if text.len() == 0u64 || rn_all_spaces(text) {
         return
@@ -531,17 +527,44 @@ priv fn rn_emit_text_at<Msg>(
     })
 }
 
+priv fn rn_best_ink(bg: vt.Rgb) -> vt.Rgb {
+    let dark = vt.Rgb { r: 17, g: 19, b: 24 }
+    let light = vt.Rgb { r: 245, g: 246, b: 250 }
+    if srgb_contrast_ratio(dark, bg) >= srgb_contrast_ratio(light, bg) { dark } else { light }
+}
+
+@derive(Copy)
+priv struct MatchInk {
+    priv start: u64,
+    priv end: u64,
+    priv ink: vt.Rgb,
+}
+
+/// Both the texture request and the painted glyph must resolve to the same ink.
+priv fn rn_active_ink(state: PaneState, abs_row: u64, cols: u64) -> Option<MatchInk> {
+    if state.overlay is .Find(fb) && fb.active < fb.matches.len() {
+        if rn_match_row_span(fb.matches[fb.active], abs_row, cols) is .Some((start, end)) {
+            return .Some(MatchInk { start, end, ink: rn_best_ink(state.snap_theme.active_match_bg) })
+        }
+    }
+    .None
+}
+
 priv fn rn_effective_cell_ink(
     col: u64,
     step: u64,
-    fg: Srgb,
+    fg: vt.Rgb,
     block_cursor_col: Option<u64>,
-    cursor_text: Srgb,
+    cursor_text: vt.Rgb,
     sel_span: Option<(u64, u64)>,
-    sel_fg_override: Option<Srgb>,
-) -> Srgb {
+    sel_fg_override: Option<vt.Rgb>,
+    active: Option<MatchInk>,
+) -> vt.Rgb {
     if block_cursor_col is .Some(cc) && cc >= col && cc < col + step {
         return cursor_text
+    }
+    if active is .Some(hit) && col < hit.end && col + step > hit.start {
+        return hit.ink
     }
     if sel_fg_override is .Some(sfg) {
         if sel_span is .Some((sc0, sc1)) && col < sc1 && col + step > sc0 {
@@ -1027,13 +1050,14 @@ priv fn rn_paint_col_span<Msg>(
     h: f32,
     step_cw: f32,
     fill: ui.Color,
+    radius: f32 = 0.0,
 ) {
     if c1 <= c0 { return }
     match bidi {
         .None => {
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect.new(c0.to_f32() * step_cw, y, (c1 - c0).to_f32() * step_cw, h),
-                fill,
+                fill, radius,
             })
         },
         .Some(bm) => {
@@ -1042,7 +1066,7 @@ priv fn rn_paint_col_span<Msg>(
                 let (seg_lo, seg_hi, next_c) = rn_next_visual_seg(bm, c, c1)
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(seg_lo.to_f32() * step_cw, y, (seg_hi - seg_lo + 1u64).to_f32() * step_cw, h),
-                    fill,
+                    fill, radius,
                 })
                 c = next_c
             }
@@ -1059,7 +1083,7 @@ priv fn rn_emit_underline_span<Msg>(
     step_cw: f32,
     ch: f32,
     baseline_ratio: f32,
-    color: Srgb,
+    color: vt.Rgb,
     mut ul_buf: Vec<ArtPrim>,
     mut vec_prims: Vec<RnVecPrim>,
 ) {
@@ -1098,11 +1122,12 @@ priv fn rn_emit_ascii_run<Msg>(
     slide_y: f32,
     per_cell: bool,
     font: ui.Font,
-    fg: Srgb,
+    fg: vt.Rgb,
     block_cursor_col: Option<u64>,
-    cursor_text: Srgb,
+    cursor_text: vt.Rgb,
     sel_span: Option<(u64, u64)>,
-    sel_fg_override: Option<Srgb>,
+    sel_fg_override: Option<vt.Rgb>,
+    active: Option<MatchInk>,
     bidi: Option<RnBidiRow>,
 ) {
     let n: u64 = run.text.len()
@@ -1117,7 +1142,7 @@ priv fn rn_emit_ascii_run<Msg>(
             if run.text.byte(i) != ' ' {
                 let col: u64 = run.start_col + i
                 let vc: u64 = rn_vis_col(bidi, col)
-                let ink: Srgb = rn_effective_cell_ink(col, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override)
+                let ink: vt.Rgb = rn_effective_cell_ink(col, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override, active)
                 let ch_txt: str = match rn_mirror_rtl_cluster(bidi, col, run.text.byte(i).to_u32(), run.text, 0u64, 0u64) {
                     .Some(m) => m,
                     .None => run.text[i..(i + 1u64)].clone(),
@@ -1139,7 +1164,11 @@ priv fn rn_emit_ascii_run<Msg>(
         },
         .None => false,
     }
-    if !cursor_hits && !sel_hits {
+    let match_hits = match active {
+        .Some(hit) => run.start_col < hit.end && run.start_col + limit > hit.start,
+        .None => false,
+    }
+    if !cursor_hits && !sel_hits && !match_hits {
         if limit == n {
             let span_cols: u64 = if run.end_col > run.start_col { run.end_col - run.start_col } else { n }
             let draw_cols: u64 = if span_cols > max_len { max_len } else { span_cols }
@@ -1149,13 +1178,13 @@ priv fn rn_emit_ascii_run<Msg>(
         }
         return
     }
-    // Emit contiguous segments sharing the same resolved foreground ink (at most 5 slices).
+    // Emit contiguous segments sharing the same resolved foreground ink.
     let seg_start: u64 = 0u64
     while seg_start < limit {
-        let seg_ink: Srgb = rn_effective_cell_ink(run.start_col + seg_start, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override)
+        let seg_ink: vt.Rgb = rn_effective_cell_ink(run.start_col + seg_start, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override, active)
         let seg_end: u64 = seg_start + 1u64
         while seg_end < limit {
-            let next_ink: Srgb = rn_effective_cell_ink(run.start_col + seg_end, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override)
+            let next_ink: vt.Rgb = rn_effective_cell_ink(run.start_col + seg_end, 1u64, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override, active)
             if !(next_ink == seg_ink) {
                 break
             }
@@ -1183,12 +1212,17 @@ priv fn rn_collect_pinned_cell_art<Msg>(
     vis_cols: u64,
     step_cw: f32,
     ch: f32,
-    fg: Srgb,
+    fg: vt.Rgb,
     method: ui.tokens.WidthMethod,
     unmerged_ri: [u64],
     wide_pua: [u64],
     media: MediaSnapshot,
     bidi: Option<RnBidiRow>,
+    block_cursor_col: Option<u64>,
+    cursor_text: vt.Rgb,
+    sel_span: Option<(u64, u64)>,
+    sel_fg_override: Option<vt.Rgb>,
+    active: Option<MatchInk>,
     mut vec_prims: Vec<RnVecPrim>,
 ) {
     let n: u64 = run.text.len()
@@ -1203,11 +1237,12 @@ priv fn rn_collect_pinned_cell_art<Msg>(
         if has_glyphs && rn_is_custom_glyph_base(cp, cp_len, single_cp) && (media.find_glyph(cp) is .Some(_)) {
             cur_col += rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
         } else if single_cp && is_cell_art(cp) {
+            let ink = rn_effective_cell_ink(cur_col, 1, fg, block_cursor_col, cursor_text, sel_span, sel_fg_override, active)
             let list: ArtList = cell_art_prims(cp, step_cw, ch)
             let pi: u64 = 0u64
             while pi < list.len() {
                 if list.get(pi) is .Some(prim) {
-                    rn_push_art_prim(mut v, prim, fg, rn_vis_col(bidi, cur_col).to_f32() * step_cw, mut vec_prims)
+                    rn_push_art_prim(mut v, prim, ink, rn_vis_col(bidi, cur_col).to_f32() * step_cw, mut vec_prims)
                 }
                 pi += 1u64
             }
@@ -1224,7 +1259,7 @@ priv fn rn_is_custom_glyph_base(cp: u32, cp_len: u64, single_cp: bool) -> bool {
     cp_len > 0u64 && vt.glyph_is_pua(cp) && (single_cp || cp != ui.tokens.KITTY_PLACEHOLDER)
 }
 
-priv fn rn_emit_alpha_spans<Msg>(mut v: ui.View<Msg>, x: f32, ink: Srgb, spans: [GlyphAlphaSpan]) {
+priv fn rn_emit_alpha_spans<Msg>(mut v: ui.View<Msg>, x: f32, ink: vt.Rgb, spans: [GlyphAlphaSpan]) {
     let si: u64 = 0u64
     while si < spans.len() {
         let sp: GlyphAlphaSpan = spans[si]
@@ -1249,7 +1284,7 @@ priv fn rn_emit_custom_glyph<Msg>(
     ascent_pt: f32,
     scale_factor: f32,
     line_size: vt.LineSize,
-    ink: Srgb,
+    ink: vt.Rgb,
 ) {
     let (w_px, h_px): (u32, u32) = glyph_raster_dims(box_w_pt, ch, scale_factor)
     if w_px == 0u32 || h_px == 0u32 {
@@ -1302,14 +1337,15 @@ priv fn rn_emit_pinned_run<Msg>(
     scale_factor: f32,
     line_size: vt.LineSize,
     font: ui.Font,
-    fg: Srgb,
+    fg: vt.Rgb,
     is_dim: bool,
     method: ui.tokens.WidthMethod,
     unmerged_ri: [u64],
     wide_pua: [u64],
     block_cursor_col: Option<u64>,
-    cursor_text: Srgb,
+    cursor_text: vt.Rgb,
     sel_span: Option<(u64, u64)>,
+    active: Option<MatchInk>,
     bidi: Option<RnBidiRow>,
 ) {
     let n: u64 = run.text.len()
@@ -1327,7 +1363,7 @@ priv fn rn_emit_pinned_run<Msg>(
         } else if has_glyphs && rn_is_custom_glyph_base(cp, cp_len, single_cp) && (state.media.find_glyph(cp) is .Some(ei)) {
             let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
             let x: f32 = rn_vis_col(bidi, cur_col).to_f32() * step_cw
-            let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, cursor_text, sel_span, state.selection_fg_override)
+            let ink: vt.Rgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, cursor_text, sel_span, state.selection_fg_override, active)
             rn_emit_custom_glyph(mut v, mut deferred, mut fallback_budget, state, ei, cp, x, step.to_f32() * step_cw, ch, ascent_pt, scale_factor, line_size, ink)
             cur_col += step
         } else if single_cp && is_cell_art(cp) {
@@ -1343,7 +1379,7 @@ priv fn rn_emit_pinned_run<Msg>(
             if state.color_emoji_icons && rn_is_color_emoji(glyph) {
                 deferred.push(RnDeferredChild.Emoji { x, span_w: step.to_f32() * step_cw, cluster: move glyph, is_dim })
             } else {
-                let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, cursor_text, sel_span, state.selection_fg_override)
+                let ink: vt.Rgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, cursor_text, sel_span, state.selection_fg_override, active)
                 rn_emit_text_at(mut v, x, step.to_f32() * step_cw + step_cw * 4.0, text_h, slide_y, glyph, font, ink)
             }
             cur_col += step
@@ -1450,21 +1486,9 @@ priv fn rn_font_for_style(state: PaneState, style: vt.Style, size_pt: f32) -> ui
 }
 
 priv fn rn_format_find_counter(fb: FindBar) -> str {
-    let out: str = std.text.with_capacity(24u64)
-    let total: u64 = fb.matches.len()
-    if total == 0u64 {
-        out.push("0/0")
-    } else {
-        std.text.push_u64(mut out, fb.active + 1u64)
-        out.push("/")
-        std.text.push_u64(mut out, total)
-    }
-    if fb.case_sensitive {
-        out.push("  [Aa]")
-    } else {
-        out.push("  [aa]")
-    }
-    out
+    if fb.query.is_empty() { return "" }
+    if fb.matches.is_empty() { return "0/0" }
+    "${fb.active + 1}/${fb.matches.len()}"
 }
 
 priv fn rn_format_paste_detail(prompt: SafePastePrompt) -> str {
@@ -1580,10 +1604,10 @@ priv fn rn_emit_row<Msg>(
     ch: f32,
     baseline_ratio: f32,
     font_size_pt: f32,
-    base_fg: Srgb,
-    base_bg: Srgb,
-    eff_cursor: Srgb,
-    eff_cursor_text: Srgb,
+    base_fg: vt.Rgb,
+    base_bg: vt.Rgb,
+    eff_cursor: vt.Rgb,
+    eff_cursor_text: vt.Rgb,
     method: ui.tokens.WidthMethod,
     unmerged_ri: [u64],
     wide_pua: [u64],
@@ -1624,7 +1648,7 @@ priv fn rn_emit_row<Msg>(
             for span in row.bg_spans {
                 if span.end_col > span.start_col && span.start_col < vis_cols {
                     let s_end: u64 = if span.end_col > vis_cols { vis_cols } else { span.end_col }
-                    let bg: Srgb = rn_resolve_color(state.snap_palette, span.color, base_bg)
+                    let bg: vt.Rgb = rn_resolve_color(state.snap_palette, span.color, base_bg)
                     rn_paint_col_span(mut v, bidi, span.start_col, s_end, 0.0, ch, step_cw, srgb_to_ui(bg, 1.0))
                 }
             }
@@ -1644,7 +1668,7 @@ priv fn rn_emit_row<Msg>(
                     sel_span = .Some((c0, c1))
                     if c0 < vis_cols {
                         let sc1: u64 = if c1 > vis_cols { vis_cols } else { c1 }
-                        let (sel_bg, sel_alpha): (Srgb, f32) = rn_selection_paint(state)
+                        let (sel_bg, sel_alpha): (vt.Rgb, f32) = rn_selection_paint(state)
                         rn_paint_col_span(mut v, bidi, c0, sc1, 0.0, ch, step_cw, srgb_to_ui(sel_bg, sel_alpha))
                     }
                 }
@@ -1664,14 +1688,16 @@ priv fn rn_emit_row<Msg>(
                     }
                     if rn_match_row_span(m, abs_row, cols) is .Some((c0, c1)) && c0 < vis_cols {
                         let mc1: u64 = if c1 > vis_cols { vis_cols } else { c1 }
-                        let fill_rgb: Srgb = if mi == fb.active { state.snap_theme.active_match_bg } else { state.snap_theme.match_bg }
-                        rn_paint_col_span(mut v, bidi, c0, mc1, 0.0, ch, step_cw, srgb_to_ui(fill_rgb, 0.72))
+                        let fill_rgb: vt.Rgb = if mi == fb.active { state.snap_theme.active_match_bg } else { state.snap_theme.match_bg }
+                        let alpha: f32 = if mi == fb.active { 0.96 } else { 0.62 }
+                        rn_paint_col_span(mut v, bidi, c0, mc1, 0.5, std.f32.max(1.0, ch - 1.0), step_cw, srgb_to_ui(fill_rgb, alpha), 2.5)
                     }
                     mi += 1u64
                 }
             }
 
             // 4. Focused block cursor background (behind text so the cell glyph renders inverted).
+            let active = rn_active_ink(state, abs_row, cols)
             let block_cursor_col: Option<u64> = .None
             if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink } {
                 let visible_now: bool = rn_cursor_visible_now(state, blink)
@@ -1694,13 +1720,13 @@ priv fn rn_emit_row<Msg>(
                 let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
                 let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
                 if run.pinned {
-                    rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, bidi, mut vec_prims)
+                    rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, bidi, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override, active, mut vec_prims)
                 }
                 let skip_deco: bool = run.pinned && state.media.virtual_runs.len() > 0u64 && rn_run_is_all_placeholder(state.media, row_idx, run.start_col, r_end)
                 if !skip_deco {
                     let u_style: UnderlineStyle = rn_underline_style(run.style.underline())
                     if u_style != UnderlineStyle.None {
-                        let ul_color: Srgb = rn_resolve_color(state.snap_palette, run.style.underline_color(), fg)
+                        let ul_color: vt.Rgb = rn_resolve_color(state.snap_palette, run.style.underline_color(), fg)
                         rn_emit_underline_span(mut v, bidi, run.start_col, r_end, u_style, step_cw, ch, baseline_ratio, ul_color, mut ul_buf, mut vec_prims)
                     }
                     if run.style.has_attr(vt.ATTR_STRIKE) {
@@ -1752,6 +1778,7 @@ priv fn rn_emit_row<Msg>(
                         block_cursor_col,
                         eff_cursor_text,
                         sel_span,
+                        active,
                         bidi,
                     )
                 } else {
@@ -1769,6 +1796,7 @@ priv fn rn_emit_row<Msg>(
                         eff_cursor_text,
                         sel_span,
                         state.selection_fg_override,
+                        active,
                         bidi,
                     )
                 }
@@ -1790,7 +1818,7 @@ priv fn rn_emit_row<Msg>(
                                 at: ui.Rect.new(cx, 0.0, step_cw, ch),
                                 fill: ui.Color.clear(),
                                 border_w: rn_HOLLOW_BORDER_W,
-                                border_color: srgb_to_ui(eff_cursor, 0.85),
+                                border_color: srgb_to_ui(eff_cursor, 0.42),
                             })
                         }
                     } else if shape is vt.CursorShape.Underline {
@@ -1825,7 +1853,7 @@ priv fn rn_emit_row<Msg>(
                     let ime_box_st: ui.StyleId = v.style(ui.Style {
                         pad: ui.Insets { left: cx, top: 0.0, right: 0.0, bottom: 0.0 },
                     })
-                    let (ime_fill, ime_fg): (ui.Color, Srgb) = rn_ime_preedit_colors(state, base_bg, base_fg)
+                    let (ime_fill, ime_fg): (ui.Color, vt.Rgb) = rn_ime_preedit_colors(state, base_bg, base_fg)
                     v.col_ix(rn_IME_KEY_BASE, ui.Box {
                         style: ime_box_st,
                         w: .Fill,
@@ -1872,17 +1900,14 @@ priv fn rn_run_is_all_placeholder(media: MediaSnapshot, row_idx: u64, start_col:
 
 /// Resolves `(base_fg, base_bg, eff_cursor, eff_cursor_text)` and `(line_sr, line_er)` shared
 /// between `view_pane` and `rn_collect_want_glyphs` so glyph texture keys always match.
-priv fn rn_pane_palette_and_lines(state: PaneState) -> (Srgb, Srgb, Srgb, Srgb, u64, u64) {
-    let eff_fg: Srgb = rn_rgb_to_srgb(state.snap_palette.get(.Foreground))
-    let eff_bg: Srgb = rn_rgb_to_srgb(state.snap_palette.get(.Background))
-    let eff_cursor: Srgb = rn_rgb_to_srgb(state.snap_palette.get(.Cursor))
-    let eff_cursor_text: Srgb = match state.snap_palette.bg_override {
-        .Some(rgb) => rn_rgb_to_srgb(rgb),
-        .None => state.snap_theme.cursor_text,
-    }
+priv fn rn_pane_palette_and_lines(state: PaneState) -> (vt.Rgb, vt.Rgb, vt.Rgb, vt.Rgb, u64, u64) {
+    let eff_fg: vt.Rgb = state.snap_palette.get(.Foreground)
+    let eff_bg: vt.Rgb = state.snap_palette.get(.Background)
+    let eff_cursor: vt.Rgb = state.snap_palette.get(.Cursor)
+    let eff_cursor_text: vt.Rgb = state.snap_palette.bg_override ?? state.snap_theme.cursor_text
     let global_reverse: bool = state.snap_reverse_video
-    let base_fg: Srgb = if global_reverse { eff_bg } else { eff_fg }
-    let base_bg: Srgb = if global_reverse { eff_fg } else { eff_bg }
+    let base_fg: vt.Rgb = if global_reverse { eff_bg } else { eff_fg }
+    let base_bg: vt.Rgb = if global_reverse { eff_fg } else { eff_bg }
     let (line_sr, line_er) = match state.sel_line_range {
         .Some(rng) => rng,
         .None => match state.selection {
@@ -1932,6 +1957,7 @@ fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
             },
             .None => .None,
         }
+        let active = rn_active_ink(state, abs_row, cols)
         let block_cursor_col: Option<u64> = match state.snap.cursor {
             .Visible { row: cr, col: cc, shape, blink } => {
                 let visible_now: bool = rn_cursor_visible_now(state, blink)
@@ -1964,7 +1990,7 @@ fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
                         let box_w_pt: f32 = step.to_f32() * step_cw
                         let (w_px, h_px): (u32, u32) = glyph_raster_dims(box_w_pt, ch, scale_factor)
                         if w_px > 0u32 && h_px > 0u32 {
-                            let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override)
+                            let ink: vt.Rgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override, active)
                             // Keep the collected list independent of `failed_decode` so `plan_media_sync`'s
                             // glyph-list fingerprint stays stable while skipping cached failures internally.
                             let key: MediaTexKey = glyph_tex_key(cp, ink, w_px, h_px, ascent_pt, line_size, state.media.glyph_entries[ei].gen)
@@ -2076,8 +2102,8 @@ priv fn rn_cursor_visible_now(state: PaneState, blink: bool) -> bool {
 
 priv const rn_IME_PREEDIT_ALPHA: f32 = 0.92
 
-priv fn rn_selection_paint(state: PaneState) -> (Srgb, f32) {
-    let sel_bg: Srgb = state.selection_bg_override ?? state.snap_theme.selection_bg
+priv fn rn_selection_paint(state: PaneState) -> (vt.Rgb, f32) {
+    let sel_bg: vt.Rgb = state.selection_bg_override ?? state.snap_theme.selection_bg
     let sel_alpha: f32 = if (state.selection_bg_override is .Some(_)) && (state.selection_fg_override is .Some(_)) {
         1.0
     } else {
@@ -2089,14 +2115,14 @@ priv fn rn_selection_paint(state: PaneState) -> (Srgb, f32) {
 /// Computes the IME preedit backdrop and ink. Blends selection tint over `base_bg` at the
 /// theme's `selection_alpha` (keeping `rn_IME_PREEDIT_ALPHA` opacity so underlying glyphs stay
 /// masked) instead of painting `selection_bg` nearly opaque over `base_fg`.
-priv fn rn_ime_preedit_colors(state: PaneState, base_bg: Srgb, base_fg: Srgb) -> (ui.Color, Srgb) {
-    let (sel_bg, sel_alpha): (Srgb, f32) = rn_selection_paint(state)
+priv fn rn_ime_preedit_colors(state: PaneState, base_bg: vt.Rgb, base_fg: vt.Rgb) -> (ui.Color, vt.Rgb) {
+    let (sel_bg, sel_alpha): (vt.Rgb, f32) = rn_selection_paint(state)
     let fill: ui.Color = ui.Color.over_srgb(
         srgb_to_ui(base_bg, rn_IME_PREEDIT_ALPHA),
         srgb_to_ui(sel_bg, 1.0),
         sel_alpha,
     )
-    let fg: Srgb = state.selection_fg_override ?? base_fg
+    let fg: vt.Rgb = state.selection_fg_override ?? base_fg
     (fill, fg)
 }
 
@@ -2127,8 +2153,11 @@ priv struct ScrollbarGeometry {
     priv track_height: f32,
     priv thumb_top: f32,
     priv thumb_height: f32,
-    priv travel: f32,
     priv total_rows: u64,
+}
+
+priv fn scrollbar_travel(track_height: f32, thumb_height: f32) -> f32 {
+    if track_height > thumb_height { track_height - thumb_height } else { 0.0 }
 }
 
 priv fn scrollbar_geometry(scroll: vt.ScrollInfo, padding_y: f32, cell_height: f32) -> Option<ScrollbarGeometry> {
@@ -2156,7 +2185,7 @@ priv fn scrollbar_geometry(scroll: vt.ScrollInfo, padding_y: f32, cell_height: f
     }
     let clamped_offset = if scroll.viewport_offset > scrollback { scrollback } else { scroll.viewport_offset }
     let position_fraction = ((scrollback - clamped_offset).to_f64() / scrollback.to_f64()).to_f32()
-    let travel = if track_height > thumb_height { track_height - thumb_height } else { 0.0 }
+    let travel = scrollbar_travel(track_height, thumb_height)
     let thumb_top = padding_y + position_fraction * travel
     if !std.f32.is_finite(thumb_top) || !std.f32.is_finite(thumb_top + thumb_height) {
         return .None
@@ -2166,7 +2195,6 @@ priv fn scrollbar_geometry(scroll: vt.ScrollInfo, padding_y: f32, cell_height: f
         track_height,
         thumb_top,
         thumb_height,
-        travel,
         total_rows,
     })
 }
@@ -2197,8 +2225,8 @@ priv fn prompt_status_rank(status: PromptStatus) -> u8 {
 
 priv fn prompt_status_color(theme: Theme, status: PromptStatus, alpha_scale: f32) -> ui.Color {
     match status {
-        .Pending => srgb_to_ui(theme.fg, 0.28 * alpha_scale),
-        .Succeeded => srgb_to_ui(theme.ansi[2], 0.50 * alpha_scale),
+        .Pending => srgb_to_ui(theme.fg, 0.22 * alpha_scale),
+        .Succeeded => srgb_to_ui(theme.ansi[2], 0.32 * alpha_scale),
         .Failed => srgb_to_ui(theme.ansi[1], 0.90 * alpha_scale),
     }
 }
@@ -2231,16 +2259,11 @@ priv fn emit_prompt_gutter_marks<Msg>(
     if start >= prompts.len() || prompts[start].abs_row >= end_abs {
         return
     }
-    let raw_height = cell_height * 0.4
-    let mark_height = if raw_height < PROMPT_MARK_MIN_HEIGHT_PT {
-        PROMPT_MARK_MIN_HEIGHT_PT
-    } else if raw_height > PROMPT_MARK_MAX_HEIGHT_PT {
-        PROMPT_MARK_MAX_HEIGHT_PT
+    let mark_x = if padding_x >= 12.0 {
+        std.f32.max(2.0, std.f32.min((padding_x - PROMPT_MARK_WIDTH_PT) * 0.5, padding_x - 6.0 - PROMPT_MARK_WIDTH_PT))
     } else {
-        raw_height
+        padding_x - PROMPT_MARK_GAP_PT - PROMPT_MARK_WIDTH_PT
     }
-    let mark_x = padding_x - PROMPT_MARK_GAP_PT - PROMPT_MARK_WIDTH_PT
-    let y_inset = (cell_height - mark_height) * 0.5
     let radius = PROMPT_MARK_WIDTH_PT * 0.5
     v.col("term_prompt_marks", ui.Box.fill()) { v =>
         v.decorative()
@@ -2248,7 +2271,8 @@ priv fn emit_prompt_gutter_marks<Msg>(
         while i < prompts.len() && prompts[i].abs_row < end_abs {
             let entry = prompts[i]
             let row = entry.abs_row - top_abs
-            let mark_y = padding_y + row.to_f32() * cell_height + y_inset
+            let mark_height = if entry.status is .Failed { std.f32.min(cell_height, PROMPT_MARK_MAX_HEIGHT_PT) } else { PROMPT_MARK_WIDTH_PT }
+            let mark_y = padding_y + row.to_f32() * cell_height + (cell_height - mark_height) * 0.5
             if std.f32.is_finite(mark_y) && std.f32.is_finite(mark_y + mark_height) {
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(mark_x, mark_y, PROMPT_MARK_WIDTH_PT, mark_height),
@@ -2429,18 +2453,17 @@ priv fn emit_scrollbar<Msg>(mut v: ui.View<Msg>, state: PaneState, padding_y: f3
 
 /// Fill opacity for overlays the Mac host blurs behind, dense enough to keep bright terminal text
 /// from lifting the panel.
-priv const OVERLAY_FROSTED_ALPHA: f32 = 0.94
+priv const OVERLAY_FROSTED_ALPHA: f32 = 0.88
 /// Fill opacity for overlays with no blur behind them, dense enough to keep terminal text from
 /// reading through.
 priv const OVERLAY_SOLID_ALPHA: f32 = 0.94
 priv const OVERLAY_BORDER_PT: f32 = 0.5
-priv const FIND_PILL_HEIGHT_PT: f32 = 36.0
-priv const FIND_PILL_MARGIN_PT: f32 = 8.0
-priv const FIND_PILL_MIN_WIDTH_PT: f32 = 240.0
-priv const FIND_PILL_MAX_WIDTH_PT: f32 = 440.0
-priv const PASTE_CARD_MAX_WIDTH_PT: f32 = 380.0
-/// Shorter panes never use `PASTE_CARD_REGULAR`, which needs about 185 pt with its margins once the
-/// warning takes three lines. Narrow panes can need more, so `paste_card_spec` checks the fit too.
+priv const FIND_PILL_HEIGHT_PT: f32 = 34.0
+priv const FIND_PILL_MARGIN_PT: f32 = 10.0
+priv const FIND_PILL_MIN_WIDTH_PT: f32 = 280.0
+priv const FIND_PILL_MAX_WIDTH_PT: f32 = 400.0
+priv const PASTE_CARD_MAX_WIDTH_PT: f32 = 400.0
+/// Below this height, preserve the warning and keyboard hint in a compact card.
 priv const PASTE_CARD_REGULAR_MIN_HEIGHT_PT: f32 = 188.0
 /// Glyph width the SafePaste fit check assumes, in ems. Common monospaced faces advance about 0.6,
 /// so the check errs toward tighter spacing.
@@ -2473,14 +2496,14 @@ priv struct PasteCardSpec {
 priv const PASTE_CARD_REGULAR: PasteCardSpec = PasteCardSpec {
     margin: 12.0,
     padding_x: 20.0,
-    padding_y: 20.0,
-    gap: 12.0,
-    radius: 26.0,
-    well_padding_x: 12.0,
-    well_padding_y: 9.0,
-    well_radius: 10.0,
+    padding_y: 18.0,
+    gap: 10.0,
+    radius: 18.0,
+    well_padding_x: 11.0,
+    well_padding_y: 8.0,
+    well_radius: 8.0,
     title_size: 15.0,
-    body_size: 12.0,
+    body_size: 12.5,
 }
 
 /// Tight enough to show the title, a two-line warning, and the hint in a three-row split.
@@ -2540,21 +2563,118 @@ priv fn paste_card_fits(spec: PasteCardSpec, detail: str, pane_width: f32, pane_
     text_size * PASTE_LINE_HEIGHT_EM + spacing <= pane_height
 }
 
-/// The roomiest SafePaste spacing that fits the pane, or `PASTE_CARD_TIGHT` when none does.
-/// `PASTE_CARD_REGULAR` also requires `pane_height >= PASTE_CARD_REGULAR_MIN_HEIGHT_PT`.
-priv fn paste_card_spec(detail: str, pane_width: f32, pane_height: f32) -> PasteCardSpec {
-    if pane_height >= PASTE_CARD_REGULAR_MIN_HEIGHT_PT
-        && paste_card_fits(PASTE_CARD_REGULAR, detail, pane_width, pane_height)
-    {
-        PASTE_CARD_REGULAR
-    } else if paste_card_fits(PASTE_CARD_COMPACT, detail, pane_width, pane_height) {
-        PASTE_CARD_COMPACT
-    } else {
-        PASTE_CARD_TIGHT
-    }
+priv const PASTE_HEADER_H: f32 = 20.0
+priv const PASTE_ACTION_H: f32 = 32.0
+priv const PASTE_ACTION_GAP: f32 = 8.0
+priv const PASTE_PREVIEW_LINE_H: f32 = 16.0
+priv const PASTE_MORE_H: f32 = 15.0
+
+/// Byte ranges keep hit testing independent of shaping and avoid copying the clipboard on pointer moves.
+priv struct PastePreview {
+    priv starts: [u64; 4] = [0, 0, 0, 0],
+    priv ends: [u64; 4] = [0, 0, 0, 0],
+    priv shown: u64 = 0,
+    priv more: bool = false,
 }
 
-priv fn srgb_appearance(ground: Srgb) -> ThemeKind {
+priv fn paste_preview(prompt: SafePastePrompt, hidden: bool) -> PastePreview {
+    if hidden { return PastePreview { shown: 1 } }
+    let preview = PastePreview {}
+    let limit = prompt.text.floor_char_boundary(std.num.min(prompt.text.len(), 2048))
+    let start: u64 = 0
+    while preview.shown < 4 && start <= limit {
+        let (end, next) = next_line_break(prompt.text, start, limit)
+        preview.starts[preview.shown] = start
+        preview.ends[preview.shown] = end
+        preview.shown += 1
+        start = next
+    }
+    preview.more = prompt.line_count > preview.shown || start < prompt.text.len() || limit < prompt.text.len()
+    preview
+}
+
+priv fn paste_preview_line(text: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let visible: u64 = 0
+    while at < text.len() {
+        if visible >= 50 {
+            out.push("…")
+            break
+        }
+        let (cp, step) = se_decode_scalar(text, at, text.len())
+        match cp {
+            0x1B => out.push("␛"),
+            0x0D => out.push("␍"),
+            0x09 => out.push("␉"),
+            0x00 => out.push("␀"),
+            0x7F => out.push("␡"),
+            _ => {
+                if is_preview_hidden(cp) {
+                    let before = out.len()
+                    out.push("\\u{")
+                    std.text.push_hex_u64_upper(mut out, cp.to_u64(), 4)
+                    out.push("}")
+                    visible += out.len() - before - 1
+                } else {
+                    out.push(text[at..(at + step)])
+                    if ui.tokens.scalar_width(cp) > 1 { visible += 1 }
+                }
+            }
+        }
+        at += step
+        visible += 1
+    }
+    out
+}
+
+priv struct PasteCardLayout {
+    priv spec: PasteCardSpec,
+    priv detail: str,
+    priv detail_h: f32 = 0.0,
+    priv preview: PastePreview = PastePreview {},
+    priv preview_h: f32 = 0.0,
+    priv card: ui.Rect = ui.Rect.zero(),
+    priv show_buttons: bool = false,
+    priv cancel_btn: ui.Rect = ui.Rect.zero(),
+    priv confirm_btn: ui.Rect = ui.Rect.zero(),
+}
+
+priv fn paste_card_layout(state: PaneState, prompt: SafePastePrompt, pane_width: f32, pane_height: f32) -> PasteCardLayout {
+    let detail = rn_format_paste_detail(prompt)
+    let spec = PASTE_CARD_REGULAR
+    let width = std.f32.min(PASTE_CARD_MAX_WIDTH_PT, pane_width - spec.margin * 2.0)
+    let inner = width - spec.padding_x * 2.0
+    let room = pane_height - spec.margin * 2.0
+    // Leave room for the header and two legible actions even in a tall, narrow split.
+    if pane_height >= PASTE_CARD_REGULAR_MIN_HEIGHT_PT && inner >= 176.0 {
+        let detail_h = paste_text_lines(detail, spec.body_size, inner).to_f32() * 17.0
+        let height = (spec.padding_y + spec.gap) * 2.0 + PASTE_HEADER_H + detail_h + PASTE_ACTION_H
+        if height <= room {
+            let preview = paste_preview(prompt, safepaste_preview_hidden(state))
+            let preview_h = spec.well_padding_y * 2.0 + preview.shown.to_f32() * PASTE_PREVIEW_LINE_H
+            if preview.more { preview_h += PASTE_MORE_H }
+            if height + spec.gap + preview_h <= room {
+                height += spec.gap + preview_h
+            } else {
+                preview_h = 0.0
+            }
+            let card = ui.Rect.new((pane_width - width) * 0.5, (pane_height - height) * 0.5, width, height)
+            let button_w = (inner - PASTE_ACTION_GAP) * 0.5
+            let cancel_btn = ui.Rect.new(card.x + spec.padding_x, card.bottom() - spec.padding_y - PASTE_ACTION_H, button_w, PASTE_ACTION_H)
+            return PasteCardLayout {
+                spec, detail: move detail, detail_h, preview, preview_h, card, show_buttons: true,
+                cancel_btn, confirm_btn: cancel_btn.offset(button_w + PASTE_ACTION_GAP, 0.0),
+            }
+        }
+    }
+    let fallback = if paste_card_fits(PASTE_CARD_COMPACT, detail, pane_width, pane_height) {
+        PASTE_CARD_COMPACT
+    } else { PASTE_CARD_TIGHT }
+    PasteCardLayout { spec: fallback, detail: move detail }
+}
+
+priv fn srgb_appearance(ground: vt.Rgb) -> ThemeKind {
     if th_luminance(ground) < 0.20 { .Dark } else { .Light }
 }
 
@@ -2585,11 +2705,11 @@ priv fn perceptual_dim_alpha(alpha: f32, appearance: ThemeKind) -> f32 {
 }
 
 /// Neutral panel tint shared by the in-pane overlays, pulled slightly toward the theme ground.
-priv fn overlay_panel_fill(ground: Srgb, appearance: ThemeKind, alpha: f32) -> ui.Color {
+priv fn overlay_panel_fill(ground: vt.Rgb, appearance: ThemeKind, alpha: f32) -> ui.Color {
     let tint = srgb_to_ui(ground, 1.0)
     let panel = match appearance {
-        .Dark => ui.Color.over_srgb(ui.Color.from_rgb(0x202125, 1.0), tint, 0.18),
-        .Light => ui.Color.over_srgb(ui.Color.from_rgb(0xFFFFFF, 1.0), tint, 0.30),
+        .Dark => ui.Color.over_srgb(tint, ui.Color.from_rgb(0xFFFFFF, 1.0), 0.045),
+        .Light => ui.Color.over_srgb(tint, ui.Color.from_rgb(0xFFFFFF, 1.0), 0.85),
     }
     panel.with_alpha(alpha)
 }
@@ -2608,8 +2728,8 @@ priv fn overlay_surface(theme: Theme, frost: FrostMode) -> ui.Style {
     ui.Style {
         bg: .Some(overlay_panel_fill(theme.bg, appearance, overlay_fill_alpha(frost, OVERLAY_FROSTED_ALPHA))),
         border: .Some(match appearance {
-            .Dark => ui.Color.from_rgb(0xFFFFFF, 0.05),
-            .Light => ui.Color.from_rgb(0x000000, 0.22),
+            .Dark => ui.Color.from_rgb(0xFFFFFF, 0.055),
+            .Light => ui.Color.from_rgb(0x000000, 0.20),
         }),
         border_w: OVERLAY_BORDER_PT,
         clip_children: true,
@@ -2618,7 +2738,7 @@ priv fn overlay_surface(theme: Theme, frost: FrostMode) -> ui.Style {
     }
 }
 
-/// Capsule for the Find and link-preview pills: the shared overlay panel over a soft shadow.
+/// Capsule for the link preview: the shared overlay panel over a soft shadow.
 /// Pointer input passes through it to the terminal.
 priv fn overlay_pill_style<Msg>(
     mut v: ui.View<Msg>,
@@ -2630,9 +2750,9 @@ priv fn overlay_pill_style<Msg>(
         pad: padding,
         corners: .Capsule,
         blocks_input: false,
-        shadow_blur: 20.0,
-        shadow_dy: 6.0,
-        shadow_alpha: if srgb_appearance(theme.bg) is .Dark { 0.36 } else { 0.14 },
+        shadow_blur: 24.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if srgb_appearance(theme.bg) is .Dark { 0.48 } else { 0.20 },
         ..overlay_surface(theme, frost)
     })
 }
@@ -2699,117 +2819,329 @@ priv fn emit_link_preview<Msg>(
     }
 }
 
-/// Decorative magnifier leading the Find pill, drawn as text on hosts without a symbols atlas.
-priv fn emit_find_icon<Msg>(mut v: ui.View<Msg>, ink: ui.Color) {
+priv struct FindPillLayout {
+    priv pill: ui.Rect,
+    priv show_controls: bool,
+    priv case_btn: ui.Rect,
+    priv prev_btn: ui.Rect,
+    priv next_btn: ui.Rect,
+    priv close_btn: ui.Rect,
+}
+
+priv const FIND_RIGHT_PAD: f32 = 6.0
+
+priv fn find_pill_layout(pane_width: f32, query_len: u64) -> FindPillLayout {
+    let avail = std.f32.max(0.0, pane_width - FIND_PILL_MARGIN_PT * 2.0)
+    let extra: f32 = if query_len > 12 { (query_len - 12).to_f32() * 7.5 } else { 0.0 }
+    let width = std.f32.min(avail, std.f32.min(FIND_PILL_MAX_WIDTH_PT, FIND_PILL_MIN_WIDTH_PT + extra))
+    let pill = ui.Rect.new(pane_width - FIND_PILL_MARGIN_PT - width, FIND_PILL_MARGIN_PT, width, FIND_PILL_HEIGHT_PT)
+    let y = pill.y + (pill.h - 22.0) * 0.5
+    let close_btn = ui.Rect.new(pill.right() - FIND_RIGHT_PAD - 22.0, y, 22.0, 22.0)
+    let next_btn = close_btn.offset(-24.0, 0.0)
+    let prev_btn = next_btn.offset(-23.0, 0.0)
+    let case_btn = ui.Rect.new(prev_btn.x - 26.0, y, 24.0, 22.0)
+    FindPillLayout { pill, show_controls: width >= 220.0, case_btn, prev_btn, next_btn, close_btn }
+}
+
+priv fn emit_overlay_icon<Msg>(
+    mut v: ui.View<Msg>, name: str, fallback: str, side: f32, pt: f32, ink: ui.Color,
+) {
     if std.os.target() is .MacOs {
-        v.icon_styled("icon", "magnifyingglass", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {
-            weight: 1u8, pt_size: 13.0, overlay: true,
+        v.icon_styled("icon", name, ui.Size { w: side, h: side }, ui.IconSpec {
+            weight: 1, pt_size: pt, overlay: true,
         }, v.style(ui.Style { color: .Some(ink) }))
     } else {
-        v.text_box("icon", "⌕", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 }, v.style(ui.Style {
+        v.text_box("icon", fallback, .Fixed { pt: side }, .Fixed { pt: side }, v.style(ui.Style {
             color: .Some(ink),
-            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
+            font: ui.Font.aligned(pt, ui.FACE_MEDIUM, .Center),
             text_trim: .Cap,
         }))
     }
     v.decorative()
 }
 
-/// Decorative insertion caret in the Find pill, colored like the theme's terminal cursor.
 priv fn emit_find_caret<Msg>(mut v: ui.View<Msg>, theme: Theme) {
     v.rect("caret", ui.Box {
         style: v.style(ui.Style { bg: .Some(srgb_to_ui(theme.cursor, 1.0)), corners: .Capsule }),
-        w: .Fixed { pt: 2.0 },
-        h: .Fixed { pt: 16.0 },
+        w: .Fixed { pt: 1.5 },
+        h: .Fixed { pt: 15.0 },
     })
     v.decorative()
 }
 
-/// Draws the top-right Find pill: magnifier, query (or placeholder), caret, and a right-aligned
-/// counter. The caret leads the placeholder, follows a typed query, and hides while the pane is
-/// unfocused or the query is selected. Long queries truncate at the pill's width cap, and the minimum width yields to narrow
-/// panes.
+priv fn emit_find_button<Msg>(
+    mut v: ui.View<Msg>, state: PaneState, fb: FindBar, key: str, hit: OverlayHit, rect: ui.Rect,
+) {
+    let appearance = srgb_appearance(state.snap_theme.bg)
+    let dark = appearance is .Dark
+    let active = (hit is .FindCase) && fb.case_sensitive
+    let disabled = ((hit is .FindPrev) || (hit is .FindNext)) && fb.matches.is_empty()
+    let style = ui.Style { corners: .Squircle, radius: 6.0, overlay: true, blocks_input: false }
+    let ink = overlay_ink(state.snap_theme, 0.72)
+    if active {
+        let panel = overlay_panel_fill(state.snap_theme.bg, appearance, 1.0)
+        style.bg = .Some(if dark {
+            ui.Color.over_srgb(panel, ui.Color.from_rgb(0xCB4050, 1.0), 0.28)
+        } else {
+            ui.Color.over_srgb(panel, ui.Color.from_rgb(0xC42B3E, 1.0), 0.14)
+        })
+        style.border_w = 0.5
+        style.border = .Some(if dark { ui.Color.from_rgb(0xF0525F, 0.45) } else { ui.Color.from_rgb(0xC41E3A, 0.35) })
+        ink = ui.Color.from_rgb(if dark { 0xE6E7EB } else { 0xC41E3A }, 1.0)
+    } else if disabled {
+        ink = ink.with_alpha(0.38)
+    } else if state.overlay_hover == .Some(hit) {
+        style.bg = .Some(if dark { ui.Color.from_rgb(0xFFFFFF, 0.04) } else { ui.Color.from_rgb(0x000000, 0.08) })
+    }
+    v.row(key, ui.Box {
+        style: v.style(style), w: .Fixed { pt: rect.w }, h: .Fixed { pt: rect.h }, align: .Center, justify: .Center,
+    }) { mut v =>
+        match hit {
+            .FindCase => {
+                v.text("label", "Aa", v.style(ui.Style {
+                    color: .Some(ink),
+                    font: ui.Font.sized(11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+                    text_trim: .Cap,
+                }))
+            }
+            .FindPrev => emit_overlay_icon(mut v, "chevron.up", "↑", 14.0, 10.5, ink),
+            .FindNext => emit_overlay_icon(mut v, "chevron.down", "↓", 14.0, 10.5, ink),
+            .FindClose => emit_overlay_icon(mut v, "xmark", "×", 14.0, 10.0, ink),
+            _ => {}
+        }
+    }
+}
+
 priv fn emit_find_pill<Msg>(mut v: ui.View<Msg>, state: PaneState, find_bar: FindBar, pane_width: f32) {
+    let layout = find_pill_layout(pane_width, find_bar.query.len())
+    let dark = srgb_appearance(state.snap_theme.bg) is .Dark
     v.col("term_find_wrap", ui.Box {
         style: v.style(ui.Style {
             pad: ui.Insets { left: FIND_PILL_MARGIN_PT, top: FIND_PILL_MARGIN_PT, right: FIND_PILL_MARGIN_PT, bottom: 0.0 },
         }),
-        w: .Fill,
-        h: .Hug,
-        align: .End,
+        w: .Fill, h: .Hug, align: .End,
     }) { mut v =>
-        let available_width = std.f32.max(0.0, pane_width - FIND_PILL_MARGIN_PT * 2.0)
         v.row("term_find_pill", ui.Box {
-            style: overlay_pill_style(mut v, state.snap_theme, ui.Insets.xy(14.0, 0.0), pane_frost(state)),
-            w: .Hug,
-            h: .Fixed { pt: FIND_PILL_HEIGHT_PT },
-            min_w: std.f32.min(FIND_PILL_MIN_WIDTH_PT, available_width),
-            max_w: FIND_PILL_MAX_WIDTH_PT,
-            align: .Center,
+            style: v.style(ui.Style {
+                pad: ui.Insets { left: 10.0, top: 0.0, right: FIND_RIGHT_PAD, bottom: 0.0 },
+                corners: .Squircle, radius: 11.0, blocks_input: false,
+                shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if dark { 0.48 } else { 0.20 },
+                ..overlay_surface(state.snap_theme, pane_frost(state))
+            }),
+            w: .Fixed { pt: layout.pill.w }, h: .Fixed { pt: layout.pill.h }, align: .Center,
         }) { mut v =>
-            v.describe(0u8, a11y_find_desc(find_bar))
+            let case_label = if find_bar.case_sensitive { ", case sensitive" } else { ", case insensitive" }
+            v.describe(0u8, "${a11y_find_desc(find_bar)}${case_label}")
             let quiet_ink = overlay_ink(state.snap_theme, 0.72)
-            emit_find_icon(mut v, quiet_ink)
-            v.spacer("icon_gap", .Fixed { pt: 8.0 }, .Hug)
-            let query_font = ui.Font.sized(13.0, ui.FACE_REGULAR)
-            if find_bar.query.is_empty() {
-                if state.focused {
-                    emit_find_caret(mut v, state.snap_theme)
-                    v.spacer("caret_gap", .Fixed { pt: 2.0 }, .Hug)
-                }
-                v.text("q", "Find...", v.style(ui.Style {
-                    color: .Some(overlay_ink(state.snap_theme, 0.58)),
-                    font: query_font,
-                    text_trim: .Cap,
-                }))
-            } else if find_bar.all_selected {
-                let (selection_background, selection_alpha) = rn_selection_paint(state)
-                let chip_fill = ui.Color.over_srgb(
-                    srgb_to_ui(state.snap_theme.bg, 1.0),
-                    srgb_to_ui(selection_background, 1.0),
-                    selection_alpha,
-                )
-                let chip_style = v.style(ui.Style {
-                    bg: .Some(chip_fill),
-                    radius: 5.0,
-                    pad: ui.Insets.xy(4.0, 1.0),
-                    overlay: true,
-                    blocks_input: false,
-                })
-                let chip_text_style = v.style(ui.Style {
-                    color: .Some(srgb_to_ui(state.selection_fg_override ?? state.snap_theme.fg, 1.0)),
-                    font: query_font,
-                    text_trim: .Cap,
-                })
-                v.row("term_find_sel", ui.Box { style: chip_style, w: .Hug, h: .Hug, align: .Center }) { mut v =>
-                    v.text("q", find_bar.query, chip_text_style)
-                }
-            } else {
-                v.text("q", find_bar.query, v.style(ui.Style {
-                    color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
-                    font: query_font,
-                    text_trim: .Cap,
-                }))
-                if state.focused {
-                    v.spacer("caret_gap", .Fixed { pt: 1.0 }, .Hug)
-                    emit_find_caret(mut v, state.snap_theme)
+            emit_overlay_icon(mut v, "magnifyingglass", "⌕", 14.0, 12.5, quiet_ink)
+            v.spacer("icon_gap", .Fixed { pt: 7.0 }, .Hug)
+            v.row("query", ui.Box {
+                style: v.style(ui.Style { clip_children: true }),
+                w: .Fill, h: .Fill, align: .Center,
+            }) { mut v =>
+                let query_font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+                if find_bar.query.is_empty() {
+                    if state.focused && !find_bar.all_selected {
+                        emit_find_caret(mut v, state.snap_theme)
+                        v.spacer("caret_gap", .Fixed { pt: 2.0 }, .Hug)
+                    }
+                    v.text("q", "Find...", v.style(ui.Style {
+                        color: .Some(overlay_ink(state.snap_theme, 0.58)),
+                        font: query_font,
+                        text_trim: .Cap,
+                    }))
+                } else if find_bar.all_selected {
+                    let (selection_background, selection_alpha) = rn_selection_paint(state)
+                    let chip_fill = ui.Color.over_srgb(
+                        srgb_to_ui(state.snap_theme.bg, 1.0),
+                        srgb_to_ui(selection_background, 1.0),
+                        selection_alpha,
+                    )
+                    let chip_style = v.style(ui.Style {
+                        bg: .Some(chip_fill),
+                        radius: 5.0,
+                        pad: ui.Insets.xy(4.0, 1.0),
+                        overlay: true,
+                        blocks_input: false,
+                    })
+                    let chip_text_style = v.style(ui.Style {
+                        color: .Some(srgb_to_ui(state.selection_fg_override ?? state.snap_theme.fg, 1.0)),
+                        font: query_font,
+                        text_trim: .Cap,
+                    })
+                    v.row("term_find_sel", ui.Box { style: chip_style, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                        v.text("q", find_bar.query, chip_text_style)
+                    }
+                } else {
+                    v.text("q", find_bar.query, v.style(ui.Style {
+                        color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+                        font: query_font,
+                        text_trim: .Cap,
+                    }))
+                    if state.focused {
+                        v.spacer("caret_gap", .Fixed { pt: 1.5 }, .Hug)
+                        emit_find_caret(mut v, state.snap_theme)
+                    }
                 }
             }
-            v.spacer("push", .Fill, .Hug)
-            v.spacer("counter_gap", .Fixed { pt: 8.0 }, .Hug)
-            v.text("cnt", rn_format_find_counter(find_bar), v.style(ui.Style {
-                color: .Some(quiet_ink),
-                font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
-                text_trim: .Cap,
+            v.spacer("counter_gap", .Fixed { pt: 6.0 }, .Hug)
+            let missed = !find_bar.query.is_empty() && find_bar.matches.is_empty()
+            // Fixed-row layout shrinks this sole Hug child to the remaining width; clip overflowing glyphs.
+            v.row("cnt", ui.Box {
+                w: .Hug, h: .Hug, align: .Center,
+                style: v.style(ui.Style { clip_children: true }),
+            }) { mut v =>
+                v.text("t", rn_format_find_counter(find_bar), v.style(ui.Style {
+                    color: .Some(if missed { ui.Color.from_rgb(if dark { 0xFFA4AC } else { 0x8A2433 }, 1.0) } else { quiet_ink }),
+                    font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+                    text_trim: .Cap,
+                }))
+            }
+            if layout.show_controls {
+                v.spacer("divider_gap", .Fixed { pt: 6.0 }, .Hug)
+                v.rect("divider", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(if dark { ui.Color.from_rgb(0xFFFFFF, 0.018) } else { ui.Color.from_rgb(0x000000, 0.12) }),
+                        overlay: true, blocks_input: false,
+                    }),
+                    w: .Fixed { pt: 0.5 }, h: .Fixed { pt: 14.0 },
+                })
+                v.decorative()
+                v.spacer("case_gap", .Fixed { pt: 4.0 }, .Hug)
+                emit_find_button(mut v, state, find_bar, "case_btn", .FindCase, layout.case_btn)
+                v.spacer("prev_gap", .Fixed { pt: layout.prev_btn.x - layout.case_btn.right() }, .Hug)
+                emit_find_button(mut v, state, find_bar, "prev_btn", .FindPrev, layout.prev_btn)
+                v.spacer("next_gap", .Fixed { pt: layout.next_btn.x - layout.prev_btn.right() }, .Hug)
+                emit_find_button(mut v, state, find_bar, "next_btn", .FindNext, layout.next_btn)
+                v.spacer("close_gap", .Fixed { pt: layout.close_btn.x - layout.next_btn.right() }, .Hug)
+                emit_find_button(mut v, state, find_bar, "close_btn", .FindClose, layout.close_btn)
+            }
+        }
+    }
+}
+
+priv fn emit_paste_preview<Msg>(
+    mut v: ui.View<Msg>, state: PaneState, prompt: SafePastePrompt, layout: PasteCardLayout,
+    panel: ui.Color, dark: bool, quiet: ui.Color,
+) {
+    let spec = layout.spec
+    let preview = layout.preview
+    let black = ui.Color.from_rgb(0x000000, 1.0)
+    v.col("well", ui.Box {
+        style: v.style(ui.Style {
+            pad: ui.Insets.xy(spec.well_padding_x, spec.well_padding_y),
+            bg: .Some(if dark { ui.Color.over_srgb(panel, black, 0.26) } else {
+                ui.Color.over_srgb(ui.Color.from_rgb(0xFFFFFF, 1.0), black, 0.05)
+            }),
+            corners: .Squircle, radius: spec.well_radius, border_w: 0.5,
+            border: .Some(if dark { ui.Color.from_rgb(0xFFFFFF, 0.016) } else { black.with_alpha(0.10) }),
+            clip_children: true, overlay: true,
+        }),
+        w: .Fill, h: .Fixed { pt: layout.preview_h },
+    }) { mut v =>
+        let hidden = safepaste_preview_hidden(state)
+        let line_style = v.style(ui.Style {
+            font: ui.Font.sized(11.5, state.mono_face), text_trim: .Cap,
+            color: .Some(if hidden { quiet } else { srgb_to_ui(state.snap_theme.fg, 1.0) }),
+        })
+        for i in 0..preview.shown {
+            let line: str = if hidden {
+                "Preview hidden during password entry."
+            } else {
+                paste_preview_line(prompt.text[preview.starts[i]..preview.ends[i]])
+            }
+            v.text_box("line$i", line, .Fill, .Fixed { pt: PASTE_PREVIEW_LINE_H }, line_style)
+        }
+        if preview.more {
+            let note: str = if prompt.line_count > preview.shown {
+                let rem = prompt.line_count - preview.shown
+                if rem == 1 { "+1 more line" } else { "+${rem} more lines" }
+            } else { "…" }
+            v.text_box("more", note, .Fill, .Fixed { pt: PASTE_MORE_H }, v.style(ui.Style {
+                color: .Some(quiet), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap,
             }))
         }
     }
 }
 
-/// Draws the modal paste confirmation centered over a scrim. The card fills narrow panes inside its
-/// margin and caps its width on wide ones. Short or narrow panes tighten its spacing and type to keep
-/// the title, warning, and hint on screen. In a pane too small even for `PASTE_CARD_TIGHT`, the card
-/// stops at the margins and clips from the bottom, so the title and warning show first.
+priv fn emit_paste_button<Msg>(
+    mut v: ui.View<Msg>, key: str, label: str, rect: ui.Rect,
+    fill: ui.Color, edge: Option<ui.Color>, ink: ui.Color,
+) {
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            corners: .Squircle, radius: 9.0, bg: .Some(fill), overlay: true,
+            border: edge, border_w: if edge is .Some(_) { 0.5 } else { 0.0 },
+        }),
+        w: .Fixed { pt: rect.w }, h: .Fixed { pt: rect.h }, align: .Center, justify: .Center,
+    }) { mut v =>
+        v.text("label", label, v.style(ui.Style {
+            color: .Some(ink), font: ui.Font.sized(13.0, ui.FACE_MEDIUM), text_trim: .Cap,
+        }))
+    }
+}
+
+priv fn emit_paste_actions<Msg>(
+    mut v: ui.View<Msg>, state: PaneState, layout: PasteCardLayout, panel: ui.Color, dark: bool, risky: bool,
+) {
+    let white = ui.Color.from_rgb(0xFFFFFF, 1.0)
+    let black = ui.Color.from_rgb(0x000000, 1.0)
+    let primary = ui.Color.from_rgb(if dark { 0xE6E7EB } else { 0x1D1D1F }, 1.0)
+    let hovering = state.overlay_hover == .Some(.PasteCancel)
+    let cancel = if dark {
+        ui.Color.over_srgb(panel, white, if hovering { 0.13 } else { 0.09 })
+    } else {
+        ui.Color.over_srgb(panel, black, if hovering { 0.09 } else { 0.055 })
+    }
+    let edge = if dark { white.with_alpha(0.025) } else { black.with_alpha(0.12) }
+    let confirm = if risky { ui.Color.from_rgb(if dark { 0xC93246 } else { 0xC41E3A }, 1.0) } else { primary }
+    let label_ink = if dark && !risky { ui.Color.from_rgb(0x111318, 1.0) } else { white }
+    if state.overlay_hover == .Some(.PasteConfirm) {
+        confirm = ui.Color.over_srgb(confirm, label_ink, 0.08)
+    }
+    v.row("actions", ui.Box {
+        w: .Fill, h: .Fixed { pt: PASTE_ACTION_H }, gap: PASTE_ACTION_GAP, align: .Center, justify: .Center,
+    }) { mut v =>
+        emit_paste_button(mut v, "cancel_btn", "Cancel", layout.cancel_btn, cancel, .Some(edge), primary)
+        emit_paste_button(mut v, "confirm_btn", if risky { "Paste Anyway" } else { "Paste" }, layout.confirm_btn, confirm, .None, label_ink)
+    }
+}
+
+priv fn emit_regular_paste<Msg>(
+    mut v: ui.View<Msg>, state: PaneState, prompt: SafePastePrompt, layout: PasteCardLayout, appearance: ThemeKind,
+) {
+    let dark = appearance is .Dark
+    let risky = prompt.has_control || prompt.has_bracket_end
+    let panel = overlay_panel_fill(state.snap_theme.bg, appearance, 1.0)
+    let quiet = overlay_ink(state.snap_theme, 0.72)
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: PASTE_HEADER_H }, gap: 8.0, align: .Center }) { mut v =>
+        if risky {
+            emit_overlay_icon(mut v, "exclamationmark.triangle.fill", "⚠", 16.0, 15.0,
+                ui.Color.from_rgb(if dark { 0xFFCF7E } else { 0x9A5B00 }, 1.0))
+        } else {
+            emit_overlay_icon(mut v, "doc.on.clipboard", "⎘", 16.0, 15.0, quiet)
+        }
+        v.text("title", PASTE_CARD_TITLE, v.style(ui.Style {
+            color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+            font: ui.Font.sized(layout.spec.title_size, ui.FACE_SEMIBOLD), text_trim: .Cap,
+        }))
+    }
+    v.col("warning", ui.Box {
+        style: v.style(ui.Style { clip_children: true }), w: .Fill, h: .Fixed { pt: layout.detail_h },
+    }) { mut v =>
+        v.text("detail", layout.detail, v.style(ui.Style {
+            color: .Some(if risky { ui.Color.from_rgb(if dark { 0xFFCF7E } else { 0x804807 }, 1.0) } else { quiet }),
+            font: ui.Font.sized(layout.spec.body_size, ui.FACE_REGULAR),
+        }))
+    }
+    if layout.preview_h > 0.0 {
+        emit_paste_preview(mut v, state, prompt, layout, panel, dark, quiet)
+    }
+    emit_paste_actions(mut v, state, layout, panel, dark, risky)
+}
+
+/// Short panes keep the warning and keyboard hint. When even the tight card is too tall,
+/// clip from the bottom to preserve the title and warning first.
 priv fn emit_safe_paste<Msg>(
     mut v: ui.View<Msg>,
     state: PaneState,
@@ -2817,12 +3149,12 @@ priv fn emit_safe_paste<Msg>(
     pane_width: f32,
     pane_height: f32,
 ) {
-    let detail = rn_format_paste_detail(prompt)
-    let spec = paste_card_spec(detail, pane_width, pane_height)
+    let layout = paste_card_layout(state, prompt, pane_width, pane_height)
+    let spec = layout.spec
     let appearance = srgb_appearance(state.snap_theme.bg)
     v.col("term_paste_backdrop", ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if appearance is .Dark { 0.28 } else { 0.14 })),
+            bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, perceptual_dim_alpha(0.40, appearance))),
             pad: ui.Insets.all(spec.margin),
             overlay: true,
         }),
@@ -2836,49 +3168,59 @@ priv fn emit_safe_paste<Msg>(
                 pad: ui.Insets.xy(spec.padding_x, spec.padding_y),
                 corners: .Squircle,
                 radius: spec.radius,
-                shadow_blur: 48.0,
-                shadow_dy: 16.0,
-                shadow_alpha: if appearance is .Dark { 0.42 } else { 0.18 },
+                shadow_blur: 56.0,
+                shadow_dy: 20.0,
+                shadow_alpha: if appearance is .Dark { 0.58 } else { 0.24 },
                 ..overlay_surface(state.snap_theme, pane_frost(state))
             }),
-            w: .Fill,
+            w: if layout.show_buttons { .Fixed { pt: layout.card.w } } else { .Fill },
             max_w: PASTE_CARD_MAX_WIDTH_PT,
-            h: .Hug,
+            h: if layout.show_buttons { .Fixed { pt: layout.card.h } } else { .Hug },
             // Stays positive because a zero `max_h` means no cap.
             max_h: std.f32.max(1.0, pane_height - spec.margin * 2.0),
             gap: spec.gap,
         }) { mut v =>
             v.describe_dialog()
             v.describe(0u8, a11y_paste_desc(prompt))
-            v.text("title", PASTE_CARD_TITLE, v.style(ui.Style {
-                color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
-                font: ui.Font.sized(spec.title_size, ui.FACE_SEMIBOLD),
-            }))
-            let panel = overlay_panel_fill(state.snap_theme.bg, appearance, 1.0)
-            v.col("well", ui.Box {
-                style: v.style(ui.Style {
-                    pad: ui.Insets.xy(spec.well_padding_x, spec.well_padding_y),
-                    bg: .Some(match appearance {
-                        .Dark => ui.Color.over_srgb(panel, ui.Color.from_rgb(0xFFFFFF, 1.0), 0.035),
-                        .Light => ui.Color.over_srgb(panel, ui.Color.from_rgb(0x000000, 1.0), 0.03),
+            if layout.show_buttons {
+                emit_regular_paste(mut v, state, prompt, layout, appearance)
+            } else {
+                v.text("title", PASTE_CARD_TITLE, v.style(ui.Style {
+                    color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+                    font: ui.Font.sized(spec.title_size, ui.FACE_SEMIBOLD),
+                }))
+                let panel = overlay_panel_fill(state.snap_theme.bg, appearance, 1.0)
+                v.col("well", ui.Box {
+                    style: v.style(ui.Style {
+                        pad: ui.Insets.xy(spec.well_padding_x, spec.well_padding_y),
+                        bg: .Some(match appearance {
+                            .Dark => ui.Color.over_srgb(panel, ui.Color.from_rgb(0xFFFFFF, 1.0), 0.035),
+                            .Light => ui.Color.over_srgb(panel, ui.Color.from_rgb(0x000000, 1.0), 0.03),
+                        }),
+                        corners: .Squircle,
+                        radius: spec.well_radius,
                     }),
-                    corners: .Squircle,
-                    radius: spec.well_radius,
-                }),
-                w: .Fill,
-                h: .Hug,
-            }) { mut v =>
-                v.text("detail", detail, v.style(ui.Style {
-                    color: .Some(overlay_ink(state.snap_theme, 0.88)),
-                    font: ui.Font.sized(spec.body_size, state.mono_face),
+                    w: .Fill,
+                    h: .Hug,
+                }) { mut v =>
+                    v.text("detail", layout.detail, v.style(ui.Style {
+                        color: .Some(overlay_ink(state.snap_theme, 0.88)),
+                        font: ui.Font.sized(spec.body_size, state.mono_face),
+                    }))
+                }
+                v.text("hint", PASTE_CARD_HINT, v.style(ui.Style {
+                    color: .Some(overlay_ink(state.snap_theme, 0.72)),
+                    font: ui.Font.sized(spec.body_size, ui.FACE_REGULAR),
                 }))
             }
-            v.text("hint", PASTE_CARD_HINT, v.style(ui.Style {
-                color: .Some(overlay_ink(state.snap_theme, 0.72)),
-                font: ui.Font.sized(spec.body_size, ui.FACE_REGULAR),
-            }))
         }
     }
+}
+
+priv fn rn_pane_dims(state: PaneState) -> (f32, f32) {
+    let fallback_w = default_view_width(state.metrics, state.snap.size.cols)
+    let fallback_h = se_default_view_h(state.metrics, state.snap.rows.len())
+    (rn_safe_pos(state.view_width_pt, fallback_w), rn_safe_pos(state.view_h_pt, fallback_h))
 }
 
 /// Renders `state` strictly from its published snapshot (`state.snap` and `state.snap_palette`)
@@ -3010,8 +3352,7 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
             emit_link_preview(mut v, state, label, vertical)
         }
         // The snapshot grid lags the pane while a resize debounces, so size from the live view first.
-        let pane_width = rn_safe_pos(state.view_width_pt, grid_w + pad_x * 2.0)
-        let pane_height = rn_safe_pos(state.view_h_pt, grid_h + pad_y * 2.0)
+        let (pane_width, pane_height) = rn_pane_dims(state)
         match state.overlay {
             .None => {}
             .Find(find_bar) => {

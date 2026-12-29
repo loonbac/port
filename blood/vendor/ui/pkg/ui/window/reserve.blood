@@ -50,11 +50,6 @@ pub struct SidecarCaps {
 
 pub fn SidecarCaps.for_cap(cap: u64) -> ui.engine.SidecarCaps {
     ui.engine.SidecarCaps {
-        strokes: 0u64
-        canvases: 0u64
-        tris: 0u64
-        paints: 0u64
-        paint_texts: 0u64
         tags: reserve_floor(cap, TAG_FLOOR, cap)
         clips: reserve_floor(cap, CLIP_FLOOR, cap)
         surfaces: reserve_floor(cap, SURFACE_FLOOR, cap / 8u64)
@@ -62,17 +57,15 @@ pub fn SidecarCaps.for_cap(cap: u64) -> ui.engine.SidecarCaps {
 }
 
 fn SidecarCaps.record_shown_reserve(mut caps: ui.engine.SidecarCaps, cap: u64) {
-    let tags = reserve_floor(cap, TAG_FLOOR, cap)
-    let clips = reserve_floor(cap, CLIP_FLOOR, cap)
-    let surfaces = reserve_floor(cap, SURFACE_FLOOR, cap / 8u64)
-    if tags > caps.tags { caps.tags = tags }
-    if clips > caps.clips { caps.clips = clips }
-    if surfaces > caps.surfaces { caps.surfaces = surfaces }
+    let base = SidecarCaps.for_cap(cap)
+    if base.tags > caps.tags { caps.tags = base.tags }
+    if base.clips > caps.clips { caps.clips = base.clips }
+    if base.surfaces > caps.surfaces { caps.surfaces = base.surfaces }
 }
 
 pub fn reserve_decl(mut d: ui.engine.Decl, cap: u64) {
     let styles_cap: u64 = if cap == 0u64 { 1u64 } else { std.num.max<u64>(64u64, cap + 1u64) }
-    let quarter: u64 = if cap == 0u64 { 0u64 } else { std.num.max<u64>(16u64, cap / 4u64) }
+    let quarter: u64 = reserve_floor(cap, 16u64, cap / 4u64)
     grow_vec(mut d.id, cap)
     grow_vec(mut d.kind, cap)
     grow_vec(mut d.w, cap)
@@ -114,21 +107,6 @@ pub fn reserve_decl(mut d: ui.engine.Decl, cap: u64) {
     }
 }
 
-namespace ui
-fn reserve_view<Msg>(mut v: View<Msg>, cap: u64) {
-    ui.engine.reserve_decl(mut v.decl, cap)
-    ui.engine.grow_vec(mut v.msgs, cap)
-    ui.engine.grow_vec(mut v.fields, ui.engine.reserve_floor(cap, 8u64, cap))
-    ui.engine.grow_vec(mut v.field_stops, cap * 8u64)
-    let open_cap = ui.engine.reserve_floor(cap, 64u64, cap)
-    let ord_cap = if open_cap == std.u64.MAX { open_cap } else { open_cap + 1u64 }
-    ui.engine.grow_vec(mut v.open, open_cap)
-    ui.engine.grow_vec(mut v.next_ord, ord_cap)
-    ui.engine.grow_vec(mut v.hover_trail, open_cap)
-    // `v.memo.*` vectors have 0 @budget pushers and stay lazy (allocated only when an app calls `begin_memo`).
-}
-
-namespace ui.engine
 fn reserve_laid(mut l: ui.engine.Laid, cap: u64) {
     grow_vec(mut l.nat, cap)
     grow_vec(mut l.target, cap)
@@ -166,10 +144,12 @@ pub fn reserve_shown(mut s: ui.engine.Shown, cap: u64) {
     grow_vec(mut s.alpha, rows)
     grow_vec(mut s.state, rows)
     grow_vec(mut s.style, rows)
-    grow_vec(mut s.tags, reserve_floor(cap, TAG_FLOOR, cap))
-    grow_vec(mut s.clips, reserve_floor(cap, CLIP_FLOOR, cap))
-    grow_vec(mut s.clip_slot_radii, reserve_floor(cap, CLIP_FLOOR, cap))
-    grow_vec(mut s.surfaces, reserve_floor(cap, SURFACE_FLOOR, cap / 8u64))
+    grow_vec(mut s.exit_transition, rows)
+    let base = SidecarCaps.for_cap(cap)
+    grow_vec(mut s.tags, base.tags)
+    grow_vec(mut s.clips, base.clips)
+    grow_vec(mut s.clip_slot_radii, base.clips)
+    grow_vec(mut s.surfaces, base.surfaces)
     // `live`, `lives`, `tris`, and `fade_*`/`ghost_payload` are lazy and reserved geometrically on
     // both rotating `Shown` buffers by `ensure_sidecars` before `@budget(max_heap_allocs: 0)` `commit`.
     grow_vec(mut s.field_slides, reserve_floor(cap, 8u64, cap))
@@ -211,10 +191,10 @@ priv fn decl_clip_bound(d: ui.engine.Decl) -> u64 {
     n
 }
 
-/// Conservative upper bound on `(fade_texts, fade_icons, fade_bytes)` emitted from live rows of `d`.
-/// Returns `(0, 0, 0)` in `O(d.styles.len())` when no style sets `fade_exit`.
+/// Conservative upper bound on `(fade_texts, fade_icons, fade_images, fade_bytes)` emitted from
+/// live rows of `d`. Returns `(0, 0, 0, 0)` in `O(d.styles.len())` when no style sets `fade_exit`.
 @budget(max_heap_allocs: 0)
-priv fn decl_fade_need(d: ui.engine.Decl) -> (u64, u64, u64) {
+priv fn decl_fade_need(d: ui.engine.Decl) -> (u64, u64, u64, u64) {
     let any_fade = false
     for si in 0u64..d.styles.len() {
         if d.styles[si].fade_exit {
@@ -222,10 +202,12 @@ priv fn decl_fade_need(d: ui.engine.Decl) -> (u64, u64, u64) {
             break
         }
     }
-    if !any_fade { return (0u64, 0u64, 0u64) }
+    if !any_fade { return (0, 0, 0, 0) }
     let texts: u64 = 0u64
     let icons: u64 = 0u64
+    let images: u64 = 0
     let bytes: u64 = 0u64
+    let img_ix: u64 = 0
     let fade_end: u64 = 0u64
     for i in 0u64..d.len() {
         let own = d.styles[d.style[i].to_u64()].fade_exit
@@ -240,15 +222,17 @@ priv fn decl_fade_need(d: ui.engine.Decl) -> (u64, u64, u64) {
                 let keep_empty = tl == 0u64 && k is ui.engine.Kind.Button && field_flags(d, i).1
                 if tl > 0u64 || keep_empty {
                     texts += 1u64
-                    bytes = ui.sat_add_u64(bytes, tl)
+                    bytes = std.u64.saturating_add(bytes, tl)
                 }
             } else if tl > 0u64 && k is ui.engine.Kind.Icon {
                 icons += 1u64
-                bytes = ui.sat_add_u64(bytes, tl)
+                bytes = std.u64.saturating_add(bytes, tl)
+            } else if k is .Spacer && find_image_id(d.images, i, mut img_ix) is .Some {
+                images += 1
             }
         }
     }
-    (texts, icons, bytes)
+    (texts, icons, images, bytes)
 }
 
 /// Reserves both `Decl` buffers (`primary` and `other`) and both rotating `Shown` buffers
@@ -299,32 +283,12 @@ pub fn ensure_sidecars(
         grow_vec(mut prev.tri_nodes, next)
         caps.tris = next
     }
-    if paints > caps.paints {
-        let next = next_pow2_from(PAINT_FLOOR, paints)
-        grow_vec(mut primary.paints, next)
-        grow_vec(mut other.paints, next)
-        caps.paints = next
-    }
-    if paint_texts > caps.paint_texts {
-        let next = next_pow2_from(PAINT_FLOOR, paint_texts)
-        grow_vec(mut primary.paint_texts, next)
-        grow_vec(mut other.paint_texts, next)
-        caps.paint_texts = next
-    }
-    if tags > caps.tags {
-        let next = next_pow2_from(TAG_FLOOR, tags)
-        grow_vec(mut shown.tags, next)
-        grow_vec(mut prev.tags, next)
-        caps.tags = next
-    }
-    if surfaces > caps.surfaces {
-        let next = next_pow2_from(SURFACE_FLOOR, surfaces)
-        grow_vec(mut shown.surfaces, next)
-        grow_vec(mut prev.surfaces, next)
-        caps.surfaces = next
-    }
+    grow_sidecar_pair(mut primary.paints, mut other.paints, paints, PAINT_FLOOR, mut caps.paints)
+    grow_sidecar_pair(mut primary.paint_texts, mut other.paint_texts, paint_texts, PAINT_FLOOR, mut caps.paint_texts)
+    grow_sidecar_pair(mut shown.tags, mut prev.tags, tags, TAG_FLOOR, mut caps.tags)
+    grow_sidecar_pair(mut shown.surfaces, mut prev.surfaces, surfaces, SURFACE_FLOOR, mut caps.surfaces)
     if canvases > 0u64 || strokes > 0u64 || tris > 0u64 {
-        let raw_clips = ui.sat_add_u64(ui.sat_add_u64(canvases, strokes), tris)
+        let raw_clips = std.u64.saturating_add(std.u64.saturating_add(canvases, strokes), tris)
         if raw_clips > caps.clips {
             let clips = decl_clip_bound(primary)
             if clips > caps.clips {
@@ -337,18 +301,20 @@ pub fn ensure_sidecars(
             }
         }
     }
-    let (live_ft, live_fi, live_fb) = decl_fade_need(primary)
+    let (live_ft, live_fi, live_fim, live_fb) = decl_fade_need(primary)
     let prev_ft = std.num.max<u64>(shown.fade_texts.len(), prev.fade_texts.len())
     let prev_fi = std.num.max<u64>(shown.fade_icons.len(), prev.fade_icons.len())
+    let prev_fim = std.num.max<u64>(shown.fade_images.len(), prev.fade_images.len())
     let prev_fb = std.num.max<u64>(shown.fade_bytes.len(), prev.fade_bytes.len())
     let has_fade_text = live_ft > 0u64 || prev_ft > 0u64 || shown.fade_exit_count > 0u64 || prev.fade_exit_count > 0u64
     let preedit_fb = if has_fade_text { std.num.max<u64>(shown.field_text.len(), prev.field_text.len()) } else { 0u64 }
     let preedit_ft: u64 = if preedit_fb > 0u64 { 1u64 } else { 0u64 }
     // Pre-warm 2x live + prev so an immediate full-tree exit wave stays allocation-free,
     // and include `field_text` so an exiting field's IME preedit fits in `fade_bytes`.
-    let need_ft = ui.sat_add_u64(ui.sat_add_u64(ui.sat_add_u64(live_ft, live_ft), prev_ft), preedit_ft)
-    let need_fi = ui.sat_add_u64(ui.sat_add_u64(live_fi, live_fi), prev_fi)
-    let need_fb = ui.sat_add_u64(ui.sat_add_u64(ui.sat_add_u64(live_fb, live_fb), prev_fb), preedit_fb)
+    let need_ft = std.u64.saturating_add(std.u64.saturating_add(std.u64.saturating_add(live_ft, live_ft), prev_ft), preedit_ft)
+    let need_fi = std.u64.saturating_add(std.u64.saturating_add(live_fi, live_fi), prev_fi)
+    let need_fim = std.u64.saturating_add(std.u64.saturating_add(live_fim, live_fim), prev_fim)
+    let need_fb = std.u64.saturating_add(std.u64.saturating_add(std.u64.saturating_add(live_fb, live_fb), prev_fb), preedit_fb)
     if need_ft > shown.fade_texts_cap || need_ft > prev.fade_texts_cap {
         let next = next_pow2_from(FADE_TEXT_FLOOR, need_ft)
         if next > shown.fade_texts_cap { grow_vec(mut shown.fade_texts, next); shown.fade_texts_cap = next }
@@ -359,12 +325,23 @@ pub fn ensure_sidecars(
         if next > shown.fade_icons_cap { grow_vec(mut shown.fade_icons, next); shown.fade_icons_cap = next }
         if next > prev.fade_icons_cap { grow_vec(mut prev.fade_icons, next); prev.fade_icons_cap = next }
     }
+    if need_fim > shown.fade_images_cap || need_fim > prev.fade_images_cap {
+        let next = next_pow2_from(FADE_ICON_FLOOR, need_fim)
+        if next > shown.fade_images_cap {
+            grow_vec(mut shown.fade_images, next)
+            shown.fade_images_cap = next
+        }
+        if next > prev.fade_images_cap {
+            grow_vec(mut prev.fade_images, next)
+            prev.fade_images_cap = next
+        }
+    }
     if need_fb > shown.fade_bytes_cap || need_fb > prev.fade_bytes_cap {
         let next = next_pow2_from(FADE_BYTE_FLOOR, need_fb)
         if next > shown.fade_bytes_cap { grow_vec(mut shown.fade_bytes, next); shown.fade_bytes_cap = next }
         if next > prev.fade_bytes_cap { grow_vec(mut prev.fade_bytes, next); prev.fade_bytes_cap = next }
     }
-    if need_ft > 0u64 || need_fi > 0u64 {
+    if need_ft > 0 || need_fi > 0 || need_fim > 0 {
         let need_gp = std.num.max<u64>(std.num.max<u64>(shown.ghost_cap, prev.ghost_cap), primary.len())
         if need_gp > shown.ghost_payload_cap || need_gp > prev.ghost_payload_cap {
             let next = next_pow2_from(FADE_TEXT_FLOOR, need_gp)
@@ -375,26 +352,17 @@ pub fn ensure_sidecars(
 }
 
 pub fn reserve_ephemera(mut e: ui.engine.Ephemera, cap: u64) {
-    let sc = if cap == 0u64 { 0u64 } else { std.num.max<u64>(SCROLL_RESERVE, cap) }
-    grow_vec(mut e.preedit_bytes, if cap == 0u64 { 0u64 } else { std.num.max<u64>(PREEDIT_RESERVE, cap * 16u64) })
+    let sc = reserve_floor(cap, SCROLL_RESERVE, cap)
+    grow_vec(mut e.preedit_bytes, reserve_floor(cap, PREEDIT_RESERVE, cap * 16u64))
     grow_vec(mut e.scroll, sc)
     if sc > e.scroll_cap { e.scroll_cap = sc }
+    if e.scroll_cap > 0u64 && table_size(e.scroll_cap) > e.scroll_ix.slots.len() { e.scroll_ix = ui.engine.IdIndex.new(e.scroll_cap) }
 }
 
 priv fn reserve_id_index(mut ix: ui.engine.IdIndex, ids: Vec<ui.Id>, cap: u64) {
-    let size = next_pow2_from(16u64, std.u64.saturating_mul(cap, 2u64))
-    if size <= ix.slots.len() { return }
-    ix.slots = Vec.filled(size, 4294967295u32)
-    ix.mask = size - 1u64
-    ix.duplicates = false
-    for i in 0..ids.len() {
-        let id = ids[i]
-        let k = loop (k: u64 = id.bits & ix.mask) {
-            let slot = ix.slots[k]
-            if slot == 4294967295u32 || ids[slot.to_u64()] == id { break k } else { continue((k + 1u64) & ix.mask) }
-        }
-        if ix.slots[k] == 4294967295u32 { ix.slots[k] = i.to_u32() } else { ix.duplicates = true }
-    }
+    if table_size(cap) <= ix.slots.len() { return }
+    ix = ui.engine.IdIndex.new(cap)
+    if !ids.is_empty() { ix.fill(ids) }
 }
 
 /// Ensures `t.items` holds at least `track_cap` entries and `t.keyed` stays at <= 50% load,
@@ -417,8 +385,8 @@ pub fn reserve_tracks(mut t: ui.engine.Tracks, cap: u64) {
     reserve_track_slots(mut t, min_tracks)
     grow_vec(mut t.handoffs, reserve_floor(cap, 16u64, cap * 2u64))
     let was_cap = std.u64.saturating_mul(cap, 2u64)
-    if next_pow2_from(16u64, std.u64.saturating_mul(was_cap, 2u64)) > t.was.slots.len() { t.was = ui.engine.IdIndex.new(was_cap) }
-    if next_pow2_from(16u64, std.u64.saturating_mul(cap, 2u64)) > t.now.slots.len() { t.now = ui.engine.IdIndex.new(cap) }
+    if table_size(was_cap) > t.was.slots.len() { t.was = ui.engine.IdIndex.new(was_cap) }
+    if table_size(cap) > t.now.slots.len() { t.now = ui.engine.IdIndex.new(cap) }
     grow_vec(mut t.dups, cap)
     grow_vec(mut t.morph.samples, cap)
     grow_vec(mut t.morph.rows, cap)
@@ -438,7 +406,7 @@ pub fn ensure_track_capacity(
     let add: u64 = 0u64
     if t.morph.pending {
         // `start_sizes` inserts up to 2 (Width/Height) and `resume_row` up to 11 (9 when fixed).
-        add = ui.sat_add_u64(add, t.morph.samples.len() * 13u64)
+        add = std.u64.saturating_add(add, t.morph.samples.len() * 13u64)
     }
     let is_msg = kind == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
     let prev_live = prev.exiting_from.to_u64()
@@ -450,11 +418,11 @@ pub fn ensure_track_capacity(
         && !t.sizing
     if is_msg && !instant {
         if !t.morph.pending && (t.pref is ui.MotionPref.Full || t.sizing) {
-            add = ui.sat_add_u64(add, d.sprung.len() * 2u64)
+            add = std.u64.saturating_add(add, d.sprung.len() * 2u64)
         }
         if !t.morph.pending {
             if prev.tags.len() > 0u64 && d.shares.len() > 0u64 {
-                add = ui.sat_add_u64(add, d.shares.len())
+                add = std.u64.saturating_add(add, d.shares.len())
             }
             let any_style_motion = false
             for si in 0u64..d.styles.len() {
@@ -469,10 +437,10 @@ pub fn ensure_track_capacity(
                     let st = d.styles[d.style[i].to_u64()]
                     if !(st.transition is .Snap) {
                         if st.animate || st.transition is .Curve(_) {
-                            add = ui.sat_add_u64(add, OPTED_NODE_LANES.len())
+                            add = std.u64.saturating_add(add, OPTED_NODE_LANES.len())
                         } else {
-                            if st.fade_enter { add = ui.sat_add_u64(add, 1u64) }
-                            if st.enter_dy != 0.0 { add = ui.sat_add_u64(add, 1u64) }
+                            if st.fade_enter { add = std.u64.saturating_add(add, 1u64) }
+                            if st.enter_dy != 0.0 { add = std.u64.saturating_add(add, 1u64) }
                         }
                     }
                 }
@@ -487,15 +455,15 @@ pub fn ensure_track_capacity(
                     let ghost_add = returning_style_track_need(
                         t, id, prev.style[j], prev.scale_at(j), next,
                     )
-                    add = ui.sat_add_u64(add, ghost_add)
+                    add = std.u64.saturating_add(add, ghost_add)
                 }
             }
         }
         if !(t.pref is ui.MotionPref.Instant) {
-            add = ui.sat_add_u64(add, prev.fade_exit_count)
+            add = std.u64.saturating_add(add, prev.fade_exit_count)
         }
     }
-    let need = ui.sat_add_u64(cur, add)
+    let need = std.u64.saturating_add(cur, add)
     if need <= t.items_cap && need <= t.keyed.slots.len() / 2u64 { return }
     reserve_track_slots(mut t, next_pow2_from(INITIAL_TRACK_CAP, need))
 }
@@ -514,6 +482,49 @@ priv fn shrink_copy_vec<T: std.Copy>(mut v: Vec<T>, target: u64) {
 
 priv fn reset_vec<T>(mut v: Vec<T>, target: u64) {
     v = if target == 0u64 { Vec.new<T>() } else { Vec.with_capacity<T>(target) }
+}
+
+priv fn grow_sidecar_pair<T>(mut a: Vec<T>, mut b: Vec<T>, need: u64, floor: u64, mut cap: u64) {
+    if need <= cap { return }
+    let next = next_pow2_from(floor, need)
+    grow_vec(mut a, next)
+    grow_vec(mut b, next)
+    cap = next
+}
+
+@derive(Copy)
+priv enum DraftTrim { Keep, Reset }
+
+priv fn trim_target(floor: u64, need: u64, base: u64) -> u64 {
+    if need == 0u64 { base } else { std.num.max<u64>(base, next_pow2_from(floor, need)) }
+}
+
+priv fn trim_draft_vec<T: std.Copy>(mut v: Vec<T>, mode: DraftTrim, target: u64) {
+    match mode {
+        .Keep => shrink_copy_vec(mut v, target)
+        .Reset => reset_vec(mut v, target)
+    }
+}
+
+priv fn trim_decl_pair<T: std.Copy>(
+    mut live: Vec<T>, mut draft: Vec<T>, mode: DraftTrim, floor: u64, mut cap: u64,
+) {
+    let d_len = if mode is .Keep { draft.len() } else { 0u64 }
+    let target = trim_target(floor, std.num.max<u64>(live.len(), d_len), 0u64)
+    if cap <= target { return }
+    shrink_copy_vec(mut live, target)
+    trim_draft_vec(mut draft, mode, target)
+    cap = target
+}
+
+priv fn trim_shown_pair<T: std.Copy>(
+    mut shown_v: Vec<T>, mut prev_v: Vec<T>, need: u64, floor: u64, base: u64, mut cap: u64,
+) {
+    let target = trim_target(floor, need, base)
+    if cap <= target { return }
+    shrink_copy_vec(mut shown_v, target)
+    reset_vec(mut prev_v, target)
+    cap = target
 }
 
 fn trim_tracks(mut t: ui.engine.Tracks, allow_zero: bool) {
@@ -559,20 +570,15 @@ fn trim_sidecars(
     } else { 0u64 }
     let v_strokes = std.num.max<u64>(v_decl.strokes.len(), std.num.max<u64>(v_decl.canvas_clip.len(), v_decl.drift.len()))
     let need_strokes = std.num.max<u64>(std.num.max<u64>(v_strokes, d_strokes), shown.live.len())
-    let target_strokes = if need_strokes == 0u64 { 0u64 } else { next_pow2_from(STROKE_FLOOR, need_strokes) }
+    let mode: DraftTrim = if staged { .Keep } else { .Reset }
+    let target_strokes = trim_target(STROKE_FLOOR, need_strokes, 0u64)
     if caps.strokes > target_strokes {
         shrink_copy_vec(mut v_decl.strokes, target_strokes)
         shrink_copy_vec(mut v_decl.canvas_clip, target_strokes)
         shrink_copy_vec(mut v_decl.drift, target_strokes)
-        if staged {
-            shrink_copy_vec(mut d_decl.strokes, target_strokes)
-            shrink_copy_vec(mut d_decl.canvas_clip, target_strokes)
-            shrink_copy_vec(mut d_decl.drift, target_strokes)
-        } else {
-            reset_vec(mut d_decl.strokes, target_strokes)
-            reset_vec(mut d_decl.canvas_clip, target_strokes)
-            reset_vec(mut d_decl.drift, target_strokes)
-        }
+        trim_draft_vec(mut d_decl.strokes, mode, target_strokes)
+        trim_draft_vec(mut d_decl.canvas_clip, mode, target_strokes)
+        trim_draft_vec(mut d_decl.drift, mode, target_strokes)
         shrink_copy_vec(mut shown.live, target_strokes)
         reset_vec(mut prev.live, target_strokes)
         caps.strokes = target_strokes
@@ -580,10 +586,10 @@ fn trim_sidecars(
 
     let d_canvases = if staged { d_decl.canvases.len() } else { 0u64 }
     let need_canvases = std.num.max<u64>(std.num.max<u64>(v_decl.canvases.len(), d_canvases), shown.lives.len())
-    let target_canvases = if need_canvases == 0u64 { 0u64 } else { next_pow2_from(CANVAS_FLOOR, need_canvases) }
+    let target_canvases = trim_target(CANVAS_FLOOR, need_canvases, 0u64)
     if caps.canvases > target_canvases {
         shrink_copy_vec(mut v_decl.canvases, target_canvases)
-        if staged { shrink_copy_vec(mut d_decl.canvases, target_canvases) } else { reset_vec(mut d_decl.canvases, target_canvases) }
+        trim_draft_vec(mut d_decl.canvases, mode, target_canvases)
         shrink_copy_vec(mut shown.lives, target_canvases)
         reset_vec(mut prev.lives, target_canvases)
         caps.canvases = target_canvases
@@ -591,10 +597,10 @@ fn trim_sidecars(
 
     let d_tris = if staged { d_decl.tris.len() } else { 0u64 }
     let need_tris = std.num.max<u64>(std.num.max<u64>(v_decl.tris.len(), d_tris), std.num.max<u64>(shown.tris.len(), shown.tri_nodes.len()))
-    let target_tris = if need_tris == 0u64 { 0u64 } else { next_pow2_from(TRI_FLOOR, need_tris) }
+    let target_tris = trim_target(TRI_FLOOR, need_tris, 0u64)
     if caps.tris > target_tris {
         shrink_copy_vec(mut v_decl.tris, target_tris)
-        if staged { shrink_copy_vec(mut d_decl.tris, target_tris) } else { reset_vec(mut d_decl.tris, target_tris) }
+        trim_draft_vec(mut d_decl.tris, mode, target_tris)
         shrink_copy_vec(mut shown.tris, target_tris)
         reset_vec(mut prev.tris, target_tris)
         shrink_copy_vec(mut shown.tri_nodes, target_tris)
@@ -602,43 +608,22 @@ fn trim_sidecars(
         caps.tris = target_tris
     }
 
-    let d_paints = if staged { d_decl.paints.len() } else { 0u64 }
-    let need_paints = std.num.max<u64>(v_decl.paints.len(), d_paints)
-    let target_paints = if need_paints == 0u64 { 0u64 } else { next_pow2_from(PAINT_FLOOR, need_paints) }
-    if caps.paints > target_paints {
-        shrink_copy_vec(mut v_decl.paints, target_paints)
-        if staged { shrink_copy_vec(mut d_decl.paints, target_paints) } else { reset_vec(mut d_decl.paints, target_paints) }
-        caps.paints = target_paints
-    }
+    trim_decl_pair(mut v_decl.paints, mut d_decl.paints, mode, PAINT_FLOOR, mut caps.paints)
+    trim_decl_pair(mut v_decl.paint_texts, mut d_decl.paint_texts, mode, PAINT_FLOOR, mut caps.paint_texts)
 
-    let d_paint_texts = if staged { d_decl.paint_texts.len() } else { 0u64 }
-    let need_paint_texts = std.num.max<u64>(v_decl.paint_texts.len(), d_paint_texts)
-    let target_paint_texts = if need_paint_texts == 0u64 { 0u64 } else { next_pow2_from(PAINT_FLOOR, need_paint_texts) }
-    if caps.paint_texts > target_paint_texts {
-        shrink_copy_vec(mut v_decl.paint_texts, target_paint_texts)
-        if staged { shrink_copy_vec(mut d_decl.paint_texts, target_paint_texts) } else { reset_vec(mut d_decl.paint_texts, target_paint_texts) }
-        caps.paint_texts = target_paint_texts
-    }
-
-    let base_tags = reserve_floor(ghost_cap, TAG_FLOOR, ghost_cap)
-    if caps.tags > base_tags {
+    let base = SidecarCaps.for_cap(ghost_cap)
+    if caps.tags > base.tags {
         let d_tags = if staged { d_decl.shares.len() } else { 0u64 }
         let need_tags = std.num.max<u64>(std.num.max<u64>(v_decl.shares.len(), d_tags), shown.tags.len())
-        let target_tags = if need_tags == 0u64 { base_tags } else { std.num.max<u64>(base_tags, next_pow2_from(TAG_FLOOR, need_tags)) }
-        if caps.tags > target_tags {
-            shrink_copy_vec(mut shown.tags, target_tags)
-            reset_vec(mut prev.tags, target_tags)
-            caps.tags = target_tags
-        }
+        trim_shown_pair(mut shown.tags, mut prev.tags, need_tags, TAG_FLOOR, base.tags, mut caps.tags)
     }
 
-    let base_clips = reserve_floor(ghost_cap, CLIP_FLOOR, ghost_cap)
-    if caps.clips > base_clips {
+    if caps.clips > base.clips {
         let v_clips = decl_clip_bound(v_decl)
         let d_clips = if staged { decl_clip_bound(d_decl) } else { 0u64 }
         let shown_clips = std.num.max<u64>(shown.clips.len(), shown.clip_slot_radii.len())
         let need_clips = std.num.max<u64>(std.num.max<u64>(v_clips, d_clips), shown_clips)
-        let target_clips = if need_clips == 0u64 { base_clips } else { std.num.max<u64>(base_clips, next_pow2_from(CLIP_FLOOR, need_clips)) }
+        let target_clips = trim_target(CLIP_FLOOR, need_clips, base.clips)
         if caps.clips > target_clips {
             shrink_copy_vec(mut shown.clips, target_clips)
             shrink_copy_vec(mut shown.clip_slot_radii, target_clips)
@@ -648,16 +633,10 @@ fn trim_sidecars(
         }
     }
 
-    let base_surfaces = reserve_floor(ghost_cap, SURFACE_FLOOR, ghost_cap / 8u64)
-    if caps.surfaces > base_surfaces {
+    if caps.surfaces > base.surfaces {
         let d_surfaces = if staged { d_decl.surfaces.len() } else { 0u64 }
         let need_surfaces = std.num.max<u64>(std.num.max<u64>(v_decl.surfaces.len(), d_surfaces), shown.surfaces.len())
-        let target_surfaces = if need_surfaces == 0u64 { base_surfaces } else { std.num.max<u64>(base_surfaces, next_pow2_from(SURFACE_FLOOR, need_surfaces)) }
-        if caps.surfaces > target_surfaces {
-            shrink_copy_vec(mut shown.surfaces, target_surfaces)
-            reset_vec(mut prev.surfaces, target_surfaces)
-            caps.surfaces = target_surfaces
-        }
+        trim_shown_pair(mut shown.surfaces, mut prev.surfaces, need_surfaces, SURFACE_FLOOR, base.surfaces, mut caps.surfaces)
     }
 
     let need_ft = shown.fade_texts.len()
@@ -676,8 +655,16 @@ fn trim_sidecars(
         reset_vec(mut prev.fade_icons, target_fi)
         prev.fade_icons_cap = target_fi
     }
+    let need_fim = shown.fade_images.len()
+    let target_fim = if need_fim == 0 { 0 } else { next_pow2_from(FADE_ICON_FLOOR, need_fim) }
+    if shown.fade_images_cap > target_fim || prev.fade_images_cap > target_fim {
+        shrink_copy_vec(mut shown.fade_images, target_fim)
+        shown.fade_images_cap = target_fim
+        reset_vec(mut prev.fade_images, target_fim)
+        prev.fade_images_cap = target_fim
+    }
     let need_fb = if need_ft > 0u64 || need_fi > 0u64 {
-        ui.sat_add_u64(shown.fade_bytes.len(), shown.field_text.len())
+        std.u64.saturating_add(shown.fade_bytes.len(), shown.field_text.len())
     } else { 0u64 }
     let target_fb = if need_fb == 0u64 { 0u64 } else { next_pow2_from(FADE_BYTE_FLOOR, need_fb) }
     if shown.fade_bytes_cap > target_fb || prev.fade_bytes_cap > target_fb {
@@ -695,7 +682,7 @@ fn trim_sidecars(
     let active_ghosts = std.num.max<u64>(shown_ghosts, prev_ghosts)
     // Retain slots for surviving payload-less ghosts when live fade snapshots coexist, so a
     // subsequent zero-alloc Paint with `track_payload == true` never reallocates `ghost_payload`.
-    let need_gp = if need_ft > 0u64 || need_fi > 0u64 {
+    let need_gp = if need_ft > 0 || need_fi > 0 || need_fim > 0 {
         std.num.max<u64>(shown.ghost_payload.len(), active_ghosts)
     } else { 0u64 }
     let target_gp = if need_gp == 0u64 { 0u64 } else { next_pow2_from(FADE_TEXT_FLOOR, need_gp) }
@@ -745,89 +732,4 @@ pub fn reserve_frame_data(mut f: FrameData, cap: u64) {
     grow_vec(mut f.inputs, cap)
     grow_vec(mut f.keys, frame_keys_cap(cap))
     grow_vec(mut f.occluded, cap)
-}
-
-namespace ui
-
-/// Reserve room for at least `new_cap` live nodes while keeping springs, timers,
-/// authority rights, focus and accessibility state intact.
-pub fn Scene.reserve<Msg>(mut w: ui.Scene<Msg>, new_cap: u64) {
-    let old_cap = w.slab.shown.ghost_cap
-    if new_cap <= old_cap { return }
-    let later_cap = ui.engine.reserve_floor(new_cap, ui.engine.LATER_RESERVE, new_cap / 2u64)
-    reserve_view(mut w.slab.v, new_cap)
-    reserve_view(mut w.draft, new_cap)
-    ui.engine.reserve_laid(mut w.slab.laid, new_cap)
-    ui.engine.reserve_sizes(mut w.slab.sizes, new_cap)
-    ui.engine.reserve_shown(mut w.slab.shown, new_cap)
-    ui.engine.reserve_shown(mut w.slab.prev, new_cap)
-    ui.engine.grow_vec(mut w.slab.out.hits, new_cap)
-    ui.engine.grow_vec(mut w.slab.out.quads, new_cap * 2u64)
-    ui.engine.grow_vec(mut w.slab.out.runs, new_cap)
-    ui.engine.reserve_ephemera(mut w.eph, new_cap)
-    ui.engine.reserve_tracks(mut w.motion, new_cap)
-    ui.engine.reserve_access(mut w.a11y, new_cap)
-    w.authority.reserve(new_cap + ui.engine.reserve_floor(new_cap, 32u64, new_cap), later_cap)
-    ui.engine.reserve_membership(mut w.members, new_cap)
-    for binding in mut w.bindings {
-        ui.engine.grow_vec(mut binding.msgs, new_cap)
-        ui.engine.grow_vec(mut binding.actions, new_cap)
-        ui.engine.grow_vec(mut binding.keys, ui.engine.reserve_floor(new_cap, 32u64, new_cap))
-    }
-    ui.engine.grow_vec(mut w.later, later_cap)
-    ui.engine.grow_vec(mut w.routing.overlays, new_cap * 2u64)
-    ui.engine.grow_vec(mut w.routing.backdrops, ui.engine.routing_backdrops_cap(new_cap))
-    ui.engine.grow_vec(mut w.routing.scratch.rows, new_cap * 2u64)
-    ui.engine.grow_vec(mut w.routing.scratch.fields, new_cap)
-    ui.engine.grow_vec(mut w.routing.scratch.stops, new_cap * 8u64)
-    ui.engine.reserve_frame_data(mut w.routing.staged, new_cap)
-    ui.engine.reserve_frame_data(mut w.routing.submitted, new_cap)
-    ui.engine.reserve_frame_data(mut w.routing.displayed, new_cap)
-    w.latch.reserve(new_cap * 2u64, new_cap * 8u64)
-    w.sidecars.record_shown_reserve(new_cap)
-}
-
-/// Explicitly shrinks unused or oversized `Tracks`, `MemoBook`, and lazy `Decl`/`Shown` sidecar
-/// buffers back toward what the currently active frame (and any staged draft) needs.
-/// Never runs automatically inside `Scene.step`. Leaves `latch`, `bindings`, `later`,
-/// `authority`, `members`, `eph`, `a11y`, `routing`, `ghost_cap`, and core node columns intact,
-/// and preserves enough rotating-buffer headroom for an immediate warm `Paint` or `Relayout`.
-pub fn Scene.trim<Msg>(mut w: ui.Scene<Msg>) {
-    let ghost_cap = w.slab.shown.ghost_cap
-    ui.engine.trim_tracks(mut w.motion, ghost_cap == 0u64)
-    w.slab.v.trim_memo(false)
-    w.draft.trim_memo(w.staged)
-    ui.engine.trim_sidecars(
-        mut w.slab.v.decl,
-        mut w.draft.decl,
-        w.staged,
-        mut w.slab.shown,
-        mut w.slab.prev,
-        ghost_cap,
-        mut w.sidecars,
-    )
-    w.note_trim()
-}
-
-/// Doubles `max(cur, 16)` until it reaches at least `need`.
-priv fn next_window_capacity(cur: u64, need: u64) -> u64 {
-    ui.engine.next_pow2_from(if cur < 16u64 { 16u64 } else { cur }, need)
-}
-
-/// Grows `w` by doubling (starting from 16) when `need` exceeds the current node reservation.
-/// Warm frames (`need <= w.slab.shown.ghost_cap`) perform one check and allocate nothing.
-pub fn Scene.ensure_capacity<Msg>(mut w: ui.Scene<Msg>, need: u64) {
-    let cur = w.slab.shown.ghost_cap
-    if need <= cur { return }
-    w.reserve(next_window_capacity(cur, need))
-}
-
-/// Grows only `authority` and `members` during `refresh_live` so a borrowed `Msg` inside
-/// `dispatch` (`w.bindings` / `w.later`) cannot be invalidated. `build_view` grows the rest.
-fn ensure_membership_capacity(mut authority: ui.authority.ControlRegistry, mut members: ui.engine.Membership, cur: u64, need: u64) {
-    if need <= cur { return }
-    let next = next_window_capacity(cur, need)
-    let later_cap = ui.engine.reserve_floor(next, ui.engine.LATER_RESERVE, next / 2u64)
-    authority.reserve(next + ui.engine.reserve_floor(next, 32u64, next), later_cap)
-    ui.engine.reserve_membership(mut members, next)
 }

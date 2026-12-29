@@ -501,7 +501,6 @@ pub struct LocalSession {
     priv tx: TxQueue,
     priv eof: bool,
     priv read_scratch: buf<u8>,
-    priv read_scratch_len: u64,
 }
 
 /// Spawns `program` with `args` inside a new pseudo-terminal sized `size`, optionally forwarding
@@ -565,7 +564,6 @@ pub fn LocalSession.spawn_with_env(
         tx: TxQueue.new(),
         eof: false,
         read_scratch: std.buf.filled<u8>(0u64, 0u8),
-        read_scratch_len: 0u64,
     }
 }
 
@@ -586,11 +584,10 @@ pub fn LocalSession.poll_read(
                 session.eof = true
                 return PollRead.Eof
             }
-            if session.read_scratch_len == 0u64 {
+            if session.read_scratch.len() == 0u64 {
                 session.read_scratch = std.buf.filled<u8>(tr_LOCAL_READ_BUF_BYTES, 0u8)
-                session.read_scratch_len = tr_LOCAL_READ_BUF_BYTES
             }
-            let cap: u64 = session.read_scratch_len
+            let cap: u64 = session.read_scratch.len()
             loop {
                 let res: Result<u64, i32> = try {
                     let raw_n: i64 = {

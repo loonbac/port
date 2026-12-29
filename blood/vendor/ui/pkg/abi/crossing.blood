@@ -44,11 +44,14 @@ priv fn check_enum_tag_and_variants(
     if variants.len() > cap {
         fail refuse(field, "enum `${name}` has ${variants.len()} variants, exceeding `@repr(${lane(int).short})` capacity ${cap}")
     }
-    // WGSL/HLSL emit only joined constants (checked by their emitters) and keep C variant checks.
-    let variant_d = match d { .Metal => Dialect.Metal, .C | .Wgsl | .Hlsl => Dialect.C }
+    // WGSL/HLSL emit only joined constants (checked by their emitters) and keep C lexical variant
+    // checks without `abi.C`'s prelude-binder prefix reservation.
     let seen = std.Set.new<str>()
     for v in variants {
-        shader_check_ident(variant_d, v.name, "variant name", v.name)?
+        match d {
+            .C | .Metal => shader_check_ident(d, v.name, "variant name", v.name)?
+            .Wgsl | .Hlsl => check_c_ident(v.name, "variant name", v.name)?
+        }
         if !seen.insert(v.name.clone()) {
             fail refuse(v.name, "duplicate variant name `${v.name}` in enum `${name}`")
         }
@@ -246,9 +249,7 @@ priv fn check_c_names_seen(s: std.meta.Schema, ty: std.meta.Ty, field: str, dept
         std.meta.TyNode.Closure { ty: cty } => { let cb_depth = active.cb_depth; check_fn_c_names_seen(s, cty.params, cty.ret, field, cb_depth, mut active)? }
         std.meta.TyNode.Named { def, args } if args.len() == 0 => {
             let info = std.meta.def_info(s, def)
-            if !c_ident_ok(info.name) {
-                fail refuse(field, "type name `${info.name}` is not a legal non-keyword C identifier")
-            }
+            shader_check_ident(.C, info.name, "type name", field)?
             let _ = flat_ty_seen(s, ty, Flow.FromC, field, 0, mut active)?
         }
         _ => { let _ = flat_ty_seen(s, ty, Flow.FromC, field, depth, mut active)? }
@@ -430,7 +431,8 @@ priv fn flat_ty(s: std.meta.Schema, ty: std.meta.Ty, flow: Flow, field: str) -> 
 
 priv fn flat_ty_seen(s: std.meta.Schema, ty: std.meta.Ty, flow: Flow, field: str, depth: u32, mut active: AbiWalk) -> FlatKind fails { std.meta.Refused } {
     match std.meta.ty_node(s, ty) {
-        std.meta.TyNode.Bool | std.meta.TyNode.Scalar => FlatKind.Flat
+        std.meta.TyNode.Bool | std.meta.TyNode.Scalar { kind: .Bool } => FlatKind.Tagged
+        std.meta.TyNode.Scalar => FlatKind.Flat
         std.meta.TyNode.Simd { lane: k, width } => {
             let _ = next_depth(depth, field)?
             if simd_layout_refusal(k, width) is .Some { fail refuse(field, "SIMD vector has no C ABI crossing") }
@@ -505,8 +507,9 @@ priv fn flat_nominal(s: std.meta.Schema, def: std.meta.Def, flow: Flow, field: s
             if fields.len() == 0 { fail refuse(field, "an empty struct has no C layout") }
             for f in fields { out = wider_flat(out, flat_field(s, f, flow, depth, mut active)?) }
         }
-        Crossing.Int => ()
+        Crossing.Int => { out = FlatKind.Tagged }
         Crossing.Tagged { variants, .. } => {
+            out = FlatKind.Tagged
             for v in variants {
                 for f in v.fields { out = wider_flat(out, flat_field(s, f, flow, depth, mut active)?) }
             }

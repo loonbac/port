@@ -61,7 +61,7 @@ fn inherited(t: Tracks, e: Ephemera, d: Decl, row: u64, now: u64) -> [f32; 4] {
         offset[1] += y.x
         offset[2] += dir.horizontal(x.v)
         offset[3] += y.v
-        if d.kind[i] is .Scroll {
+        if d.kind[i] is .Scroll | .List { at: _ } {
             let scroll = e.scroll_at(d.id[i], now)
             offset[1] -= scroll.x
             offset[3] -= scroll.v
@@ -168,6 +168,7 @@ pub fn Scene.resume_morph<Msg>(mut w: Scene<Msg>, samples: [ui.handoff.MorphSnap
     let _ = w.eph.press_to(ui.Id.none())
     let _ = w.eph.hover_to(ui.Id.none())
     w.eph.clear_input_state()
+    w.input_down_passed.clear()
     w.eph.pointer = .Away
     w.input_pending_leave = .None
     w.clear_probe_backup()

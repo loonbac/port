@@ -94,10 +94,11 @@ priv fn draw_carry(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui
                         let sb_st = v.style(ui.Style {
                             overlay: true
                             bg: .Some(c_accent()), hover_bg: .Some(c_accent_hi()), pressed_bg: .Some(c_accent_lo())
-                            radius: 13.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
+                            radius: 13.0, pad: ui.Insets.zero()
                         })
                         v.stack("sb", ui.Box { style: ov_pass, w: .Fixed(26.0), h: .Fixed(26.0) }) { v =>
-                            v.button_box("action", "Send message", .Fill, .Fill, sb_st, .CarrySend(true))
+                            v.button_box("action", "", .Fill, .Fill, sb_st, .CarrySend(true))
+                            v.describe_label("Send message")
                             v.row("vis", ui.Box { style: ov_pass, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { v =>
                                 v.decorative()
                                 v.icon("ic", "arrow.up", ui.Size { w: 12.0, h: 12.0 }, arrow)
@@ -145,11 +146,12 @@ priv fn draw_disc_item(mut v: ui.View<Msg>, ix: u64, d: DiscRow, now: u64, sym: 
     let ic = ui.IconSpec { kind: .Symbol, weight: 1u8, pt_size: 12.5, tint: .Color { color: ui.Color.from_rgb(sym_rgb, 1.0) } }
     let hdr_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()), hover_bg: .Some(c_hover()), pressed_bg: .Some(c_hover())
-        pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
+        pad: ui.Insets.zero()
     })
     let hdr_pad = v.style(ui.Style { pad: ui.Insets.xy(14.0, 9.5) })
     v.stack("dh${ix}", ui.Box { w: .Fill, h: .Hug }) { v =>
-        v.button_box("action", title, .Fill, .Fill, hdr_st, .DiscToggle(ix))
+        v.button_box("action", "", .Fill, .Fill, hdr_st, .DiscToggle(ix))
+        v.describe_label(title)
         v.describe(if d.open { ui.EXPANDED } else { 0u8 }, meta)
         v.row("vis", ui.Box { style: hdr_pad, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { v =>
             v.decorative()
@@ -227,7 +229,12 @@ priv fn draw_sticky_slider(mut v: ui.View<Msg>, sc: f32, ratio: f32) {
         v.col("kw", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: ratio * (240.0 - 16.0), top: 2.0 } }) }) { v =>
             v.rect("kn", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), radius: 8.0 }), w: .Fixed(16.0), h: .Fixed(16.0) })
         }
-        v.button_box("hit", "Sticky scroll", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) }), .SnapSticky(sc + 24.0))
+        let hit_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()),
+            pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(),
+        })
+        v.button_box("hit", "", .Fill, .Fill, hit_st, .SnapSticky(sc + 24.0))
+        v.describe_label("Sticky scroll")
         v.describe_u64(0u8, (ratio * 100.0 + 0.5).to_u64())
         v.on_drag { ev =>
             if ev.kind is .Cancel || !(ev.rect.w > 16.0) { return .None }

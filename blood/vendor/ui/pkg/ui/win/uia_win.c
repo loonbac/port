@@ -175,7 +175,7 @@ struct UiWinA11y {
     float             dpi_scale;
     float             ui_scale;
     bool              detached;
-    wchar_t           title[256];
+    wchar_t           title[UI_WIN_TITLE_CAP];
     UiWinA11yEntry   *entries;
     uint32_t          len;
     uint32_t          cap;
@@ -1363,15 +1363,16 @@ static UiWinUiaNode *uia_node_create(UiWinA11y *tree, uint64_t node_id) {
 // -----------------------------------------------------------------------------
 // Public internal API (declared in ui_win.h)
 // -----------------------------------------------------------------------------
-static void a11y_copy_title(wchar_t dst[256], const char *title_utf8) {
+void ui_win_title_to_wide(const char *title_utf8, wchar_t dst[UI_WIN_TITLE_CAP], const wchar_t *fallback) {
     if (title_utf8 && title_utf8[0] != '\0') {
-        int n = MultiByteToWideChar(CP_UTF8, 0u, title_utf8, -1, dst, 256);
+        // With cbMultiByte = -1, cchWideChar must include the trailing NUL.
+        int n = MultiByteToWideChar(CP_UTF8, 0u, title_utf8, -1, dst, UI_WIN_TITLE_CAP);
         if (n > 0) {
-            dst[255] = L'\0';
+            dst[UI_WIN_TITLE_CAP - 1] = L'\0';
             return;
         }
     }
-    wcscpy_s(dst, 256u, L"Blood UI");
+    wcscpy_s(dst, (size_t)UI_WIN_TITLE_CAP, fallback);
 }
 
 UiWinA11y *ui_win_a11y_create(const char *title_utf8, UiWinA11yActionFn on_action, void *action_ctx) {
@@ -1385,7 +1386,7 @@ UiWinA11y *ui_win_a11y_create(const char *title_utf8, UiWinA11yActionFn on_actio
     a->ui_scale = 1.0f;
     a->root_first_child = -1;
     a->root_last_child = -1;
-    a11y_copy_title(a->title, title_utf8);
+    ui_win_title_to_wide(title_utf8, a->title, L"Blood UI");
     return a;
 }
 
@@ -1469,12 +1470,12 @@ static void uia_raise_prop(PFN_UiaRaiseAutomationPropertyChangedEvent fn, IRawEl
 
 void ui_win_a11y_set_title(UiWinA11y *a, const char *title_utf8) {
     if (!a) return;
-    wchar_t next[256];
-    a11y_copy_title(next, title_utf8);
+    wchar_t next[UI_WIN_TITLE_CAP];
+    ui_win_title_to_wide(title_utf8, next, L"Blood UI");
 
     AcquireSRWLockExclusive(&a->mu);
     bool changed = (wcscmp(a->title, next) != 0);
-    if (changed) wcscpy_s(a->title, 256u, next);
+    if (changed) wcscpy_s(a->title, (size_t)UI_WIN_TITLE_CAP, next);
     bool notify = changed && !a->detached && a->hwnd != NULL;
     ReleaseSRWLockExclusive(&a->mu);
 

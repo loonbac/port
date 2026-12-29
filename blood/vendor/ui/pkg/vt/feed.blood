@@ -620,80 +620,31 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
                 p.state = .Ground
             }
         },
-        .CsiEntry => {
-            if b == 0x1Bu8 {
+        .CsiEntry | .CsiParam | .CsiIntermediate => {
+            let in_params = !(p.state is .CsiIntermediate)
+            if b == 0x1B {
                 p.csi.clear()
                 p.state = .Escape
-            } else if b < 0x20u8 {
+            } else if b < 0x20 {
                 screen_execute_c0(mut s, modes, mut sink, b)
-            } else if b == 0x7Fu8 {
+            } else if b == 0x7F {
                 // ignore
-            } else if b >= 0x30u8 && b <= 0x39u8 {
-                p.csi.push_digit(b - 0x30u8)
+            } else if b >= 0x20 && b <= 0x2F {
+                p.csi.push_intermediate(b)
+                p.state = .CsiIntermediate
+            } else if b >= 0x40 && b <= 0x7E {
+                screen_dispatch_csi(mut s, mut modes, p.csi, mut sink, pixel_size, b)
+                p.csi.clear()
+                p.state = .Ground
+            } else if in_params && b >= 0x30 && b <= 0x39 {
+                p.csi.push_digit(b - 0x30)
                 p.state = .CsiParam
-            } else if b == ';' {
-                p.csi.push_sep(false)
+            } else if in_params && (b == ';' || b == ':') {
+                p.csi.push_sep(b == ':')
                 p.state = .CsiParam
-            } else if b == ':' {
-                p.csi.push_sep(true)
-                p.state = .CsiParam
-            } else if b >= 0x3Cu8 && b <= 0x3Fu8 {
+            } else if (p.state is .CsiEntry) && b >= 0x3C && b <= 0x3F {
                 p.csi.private_prefix = b
                 p.state = .CsiParam
-            } else if b >= 0x20u8 && b <= 0x2Fu8 {
-                p.csi.push_intermediate(b)
-                p.state = .CsiIntermediate
-            } else if b >= 0x40u8 && b <= 0x7Eu8 {
-                screen_dispatch_csi(mut s, mut modes, p.csi, mut sink, pixel_size, b)
-                p.csi.clear()
-                p.state = .Ground
-            } else {
-                p.state = .CsiIgnore
-            }
-        },
-        .CsiParam => {
-            if b == 0x1Bu8 {
-                p.csi.clear()
-                p.state = .Escape
-            } else if b < 0x20u8 {
-                screen_execute_c0(mut s, modes, mut sink, b)
-            } else if b == 0x7Fu8 {
-                // ignore
-            } else if b >= 0x30u8 && b <= 0x39u8 {
-                p.csi.push_digit(b - 0x30u8)
-            } else if b == ';' {
-                p.csi.push_sep(false)
-            } else if b == ':' {
-                p.csi.push_sep(true)
-            } else if b >= 0x3Cu8 && b <= 0x3Fu8 {
-                p.state = .CsiIgnore
-            } else if b >= 0x20u8 && b <= 0x2Fu8 {
-                p.csi.push_intermediate(b)
-                p.state = .CsiIntermediate
-            } else if b >= 0x40u8 && b <= 0x7Eu8 {
-                screen_dispatch_csi(mut s, mut modes, p.csi, mut sink, pixel_size, b)
-                p.csi.clear()
-                p.state = .Ground
-            } else {
-                p.state = .CsiIgnore
-            }
-        },
-        .CsiIntermediate => {
-            if b == 0x1Bu8 {
-                p.csi.clear()
-                p.state = .Escape
-            } else if b < 0x20u8 {
-                screen_execute_c0(mut s, modes, mut sink, b)
-            } else if b == 0x7Fu8 {
-                // ignore
-            } else if b >= 0x20u8 && b <= 0x2Fu8 {
-                p.csi.push_intermediate(b)
-            } else if b >= 0x30u8 && b <= 0x3Fu8 {
-                p.state = .CsiIgnore
-            } else if b >= 0x40u8 && b <= 0x7Eu8 {
-                screen_dispatch_csi(mut s, mut modes, p.csi, mut sink, pixel_size, b)
-                p.csi.clear()
-                p.state = .Ground
             } else {
                 p.state = .CsiIgnore
             }
@@ -710,95 +661,43 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
             }
         },
         .OscString => {
-            if b == 0x1Bu8 {
-                if !p.osc_overflow {
-                    screen_dispatch_osc(mut s, modes, mut sink, mut palette, .St, p.osc_buf.view_of())
-                }
-                p.osc_buf.clear()
-                p.osc_overflow = false
+            if b == 0x1B {
+                finish_osc_string(mut s, modes, mut p, mut sink, mut palette, .St)
                 p.csi.clear()
                 p.state = .Escape
-            } else if b == 0x07u8 {
-                if !p.osc_overflow {
-                    screen_dispatch_osc(mut s, modes, mut sink, mut palette, .Bel, p.osc_buf.view_of())
-                }
-                p.osc_buf.clear()
-                p.osc_overflow = false
+            } else if b == 0x07 {
+                finish_osc_string(mut s, modes, mut p, mut sink, mut palette, .Bel)
                 p.state = .Ground
-            } else if b >= 0x20u8 && b != 0x7Fu8 {
+            } else if b >= 0x20 && b != 0x7F {
                 p.osc_push(b)
             }
         },
-        .DcsEntry => {
-            if b == 0x1Bu8 {
+        .DcsEntry | .DcsParam | .DcsIntermediate => {
+            let in_params = !(p.state is .DcsIntermediate)
+            if b == 0x1B {
                 p.csi.clear()
                 p.str_clear()
                 p.state = .Escape
-            } else if b < 0x20u8 || b == 0x7Fu8 {
+            } else if b < 0x20 || b == 0x7F {
                 // ignore C0/DEL
-            } else if b >= 0x3Cu8 && b <= 0x3Fu8 {
+            } else if b >= 0x20 && b <= 0x2F {
+                if p.csi.inter_len.to_u64() >= MAX_INTERMEDIATES {
+                    p.state = .DcsIgnore
+                } else {
+                    p.csi.push_intermediate(b)
+                    p.state = .DcsIntermediate
+                }
+            } else if b >= 0x40 && b <= 0x7E {
+                feed_dcs_hook(mut p, mut sink, b)
+            } else if in_params && b >= 0x30 && b <= 0x39 {
+                p.csi.push_digit(b - 0x30)
+                p.state = .DcsParam
+            } else if in_params && b == ';' {
+                p.csi.push_sep(false)
+                p.state = .DcsParam
+            } else if (p.state is .DcsEntry) && b >= 0x3C && b <= 0x3F {
                 p.csi.private_prefix = b
                 p.state = .DcsParam
-            } else if b >= 0x30u8 && b <= 0x39u8 {
-                p.csi.push_digit(b - 0x30u8)
-                p.state = .DcsParam
-            } else if b == ';' {
-                p.csi.push_sep(false)
-                p.state = .DcsParam
-            } else if b == ':' {
-                p.state = .DcsIgnore
-            } else if b >= 0x20u8 && b <= 0x2Fu8 {
-                if p.csi.inter_len.to_u64() >= MAX_INTERMEDIATES {
-                    p.state = .DcsIgnore
-                } else {
-                    p.csi.push_intermediate(b)
-                    p.state = .DcsIntermediate
-                }
-            } else if b >= 0x40u8 && b <= 0x7Eu8 {
-                feed_dcs_hook(mut p, mut sink, b)
-            } else {
-                p.state = .DcsIgnore
-            }
-        },
-        .DcsParam => {
-            if b == 0x1Bu8 {
-                p.csi.clear()
-                p.str_clear()
-                p.state = .Escape
-            } else if b < 0x20u8 || b == 0x7Fu8 {
-                // ignore C0/DEL
-            } else if b >= 0x30u8 && b <= 0x39u8 {
-                p.csi.push_digit(b - 0x30u8)
-            } else if b == ';' {
-                p.csi.push_sep(false)
-            } else if b >= 0x20u8 && b <= 0x2Fu8 {
-                if p.csi.inter_len.to_u64() >= MAX_INTERMEDIATES {
-                    p.state = .DcsIgnore
-                } else {
-                    p.csi.push_intermediate(b)
-                    p.state = .DcsIntermediate
-                }
-            } else if b >= 0x40u8 && b <= 0x7Eu8 {
-                feed_dcs_hook(mut p, mut sink, b)
-            } else {
-                p.state = .DcsIgnore
-            }
-        },
-        .DcsIntermediate => {
-            if b == 0x1Bu8 {
-                p.csi.clear()
-                p.str_clear()
-                p.state = .Escape
-            } else if b < 0x20u8 || b == 0x7Fu8 {
-                // ignore C0/DEL
-            } else if b >= 0x20u8 && b <= 0x2Fu8 {
-                if p.csi.inter_len.to_u64() >= MAX_INTERMEDIATES {
-                    p.state = .DcsIgnore
-                } else {
-                    p.csi.push_intermediate(b)
-                }
-            } else if b >= 0x40u8 && b <= 0x7Eu8 {
-                feed_dcs_hook(mut p, mut sink, b)
             } else {
                 p.state = .DcsIgnore
             }
@@ -809,18 +708,6 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
         .DcsIgnore => {
             if b == 0x1Bu8 { p.state = .DcsEsc }
         },
-        .DcsEsc => {
-            if !(p.dcs_kind is .Ignore) {
-                feed_dcs_esc_active(mut s, modes, mut p, mut sink, pixel_size, b == '\\')
-            }
-            if b == '\\' {
-                p.state = .Ground
-            } else {
-                p.csi.clear()
-                p.state = .Escape
-                step_escape(mut s, mut modes, mut p, mut sink, b)
-            }
-        },
         .SosPmApcString => {
             if b == 0x1B {
                 p.state = .SosPmApcEsc
@@ -828,8 +715,12 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
                 feed_apc_byte(mut p, b)
             }
         },
-        .SosPmApcEsc => {
-            if p.str_kind != 0u8 {
+        .DcsEsc | .SosPmApcEsc => {
+            if p.state is .DcsEsc {
+                if !(p.dcs_kind is .Ignore) {
+                    feed_dcs_esc_active(mut s, modes, mut p, mut sink, pixel_size, b == '\\')
+                }
+            } else if p.str_kind != 0 {
                 feed_apc_esc_active(mut s, modes, mut p, mut sink, pixel_size, b == '\\')
             }
             if b == '\\' {
@@ -970,7 +861,7 @@ priv fn try_fast_sgr_rgb_chain(mut s: Screen, data: [u8], start: u64, n: u64) ->
             if bv > 255u32 { bv = 255u32 }
             k += 1u64
         }
-        let col: PackedColor = PackedColor.rgb(rv.to_u8(), gv.to_u8(), bv.to_u8())
+        let col: ui.tokens.PackedColor = ui.tokens.PackedColor.rgb(rv.to_u8(), gv.to_u8(), bv.to_u8())
         if c0 == '3' {
             st.fg = col
         } else {
@@ -1008,9 +899,8 @@ priv fn try_fast_csi(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: T
     if j >= n { return 0u64 }
     let b0: u8 = data[j]
     if b0 == 'K' {
-        s.cursor.pending_wrap = false
         if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
-        screen_erase_row_range(mut s, s.cursor.row, s.cursor.col, s.cols)
+        op_erase_line(mut s, 0, .All)
         return j + 1u64
     }
     if b0 == 'H' {
@@ -1071,7 +961,7 @@ priv fn try_fast_csi(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: T
             let code: u64 = ps[k].to_u64()
             if code == 38u64 || code == 48u64 || code == 58u64 {
                 if k + 1u64 >= plen { return 0u64 }
-                let col: PackedColor = PackedColor.default()
+                let col: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
                 let a: u64 = if k + 2u64 < plen { ps[k + 2u64].to_u64() } else { 0u64 }
                 let b: u64 = if k + 3u64 < plen { ps[k + 3u64].to_u64() } else { 0u64 }
                 let c: u64 = if k + 4u64 < plen { ps[k + 4u64].to_u64() } else { 0u64 }
@@ -1322,7 +1212,7 @@ priv fn emit_ascii_run(mut s: Screen, modes: Modes, data: [u8], i: u64, n: u64, 
                     rip = loc.row_in_page.to_u64()
                     meta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
                 }
-                clear_prev_wide_head(mut s, s.cursor.row)
+                demote_prev_wide_head(mut s, s.cursor.row)
             }
         }
         clear_range_overlaps(mut s, loc, col, col + run)
@@ -2195,9 +2085,8 @@ priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
                         i += 3u64; continue
                     }
                     if b2 == 'K' {
-                        s.cursor.pending_wrap = false
                         if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
-                        screen_erase_row_range(mut s, s.cursor.row, s.cursor.col, s.cols)
+                        op_erase_line(mut s, 0, .All)
                         i += 3u64; continue
                     }
                     let next_i: u64 = try_fast_csi(mut s, mut modes, mut p, mut sink, pixel_size, data, i, n)
@@ -2239,28 +2128,20 @@ priv fn advance_osc_string(mut s: Screen, modes: Modes, mut p: Parser, mut sink:
         }
         if e >= n { return n }
         let stop: u8 = data[e]
-        if stop == 0x07u8 {
-            if !p.osc_overflow {
-                screen_dispatch_osc(mut s, modes, mut sink, mut palette, .Bel, p.osc_buf.view_of())
-            }
-            p.osc_buf.clear()
-            p.osc_overflow = false
+        if stop == 0x07 {
+            finish_osc_string(mut s, modes, mut p, mut sink, mut palette, .Bel)
             p.state = .Ground
-            return e + 1u64
+            return e + 1
         }
-        if stop == 0x1Bu8 {
-            if !p.osc_overflow {
-                screen_dispatch_osc(mut s, modes, mut sink, mut palette, .St, p.osc_buf.view_of())
-            }
-            p.osc_buf.clear()
-            p.osc_overflow = false
-            if e + 1u64 < n && data[e + 1u64] == '\\' {
+        if stop == 0x1B {
+            finish_osc_string(mut s, modes, mut p, mut sink, mut palette, .St)
+            if e + 1 < n && data[e + 1] == '\\' {
                 p.state = .Ground
-                return e + 2u64
+                return e + 2
             }
             p.csi.clear()
             p.state = .Escape
-            return e + 1u64
+            return e + 1
         }
         if stop == 0x18u8 || stop == 0x1Au8 {
             p.csi.clear()
@@ -2272,6 +2153,59 @@ priv fn advance_osc_string(mut s: Screen, modes: Modes, mut p: Parser, mut sink:
         i = e + 1u64
     }
     i
+}
+
+@inline(always)
+priv fn finish_osc_string(
+    mut s: Screen,
+    modes: Modes,
+    mut p: Parser,
+    mut sink: TermSink,
+    mut palette: Palette,
+    term: OscTerminator,
+) {
+    if !p.osc_overflow {
+        screen_dispatch_osc(mut s, modes, mut sink, mut palette, term, p.osc_buf.view_of())
+    }
+    p.osc_buf.clear()
+    p.osc_overflow = false
+}
+
+@inline(always)
+priv fn feed_screen_step(
+    mut s: Screen,
+    mut modes: Modes,
+    mut p: Parser,
+    mut sink: TermSink,
+    mut palette: Palette,
+    pixel_size: Option<PixelSize>,
+    mut generation: u64,
+    data: [u8],
+    i: u64,
+    n: u64,
+) -> u64 {
+    let before = s.generation
+    let next = if p.state is .OscString {
+        advance_osc_string(mut s, modes, mut p, mut sink, mut palette, data, i, n)
+    } else {
+        feed_active(mut s, mut modes, mut p, mut sink, mut palette, pixel_size, data, i)
+    }
+    generation = wrap_add_u64(generation, wrap_sub_u64(s.generation, before))
+    next
+}
+
+@inline(always)
+priv fn feed_active_step(mut t: Terminal, data: [u8], i: u64, n: u64) -> u64 {
+    match t.modes.screen {
+        .Alternate => feed_screen_step(
+            mut t.alt, mut t.modes, mut t.parser, mut t.sink, mut t.palette,
+            t.pixel_size, mut t.generation, data, i, n,
+        ),
+        .Primary => feed_screen_step(
+            mut t.primary, mut t.modes, mut t.parser, mut t.sink, mut t.palette,
+            t.pixel_size, mut t.generation, data, i, n,
+        ),
+    }
 }
 
 priv fn term_prune_kitty_evicted(mut t: Terminal) {
@@ -2294,28 +2228,9 @@ priv fn term_feed(mut t: Terminal, data: [u8]) {
         term_fail_pending_kitty_unsupported(mut t)
     }
     let n: u64 = data.len()
-    let i: u64 = 0u64
+    let i: u64 = 0
     while i < n {
-        match t.modes.screen {
-            .Alternate => {
-                let before: u64 = t.alt.generation
-                if t.parser.state is .OscString {
-                    i = advance_osc_string(mut t.alt, t.modes, mut t.parser, mut t.sink, mut t.palette, data, i, n)
-                } else {
-                    i = feed_active(mut t.alt, mut t.modes, mut t.parser, mut t.sink, mut t.palette, t.pixel_size, data, i)
-                }
-                t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.alt.generation, before))
-            },
-            .Primary => {
-                let before: u64 = t.primary.generation
-                if t.parser.state is .OscString {
-                    i = advance_osc_string(mut t.primary, t.modes, mut t.parser, mut t.sink, mut t.palette, data, i, n)
-                } else {
-                    i = feed_active(mut t.primary, mut t.modes, mut t.parser, mut t.sink, mut t.palette, t.pixel_size, data, i)
-                }
-                t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.primary.generation, before))
-            },
-        }
+        i = feed_active_step(mut t, data, i, n)
         if !(t.sink.action is .None) {
             term_flush_action(mut t)
         }
@@ -2329,28 +2244,9 @@ priv fn term_feed_until_kitty_transfer(mut t: Terminal, data: [u8]) -> KittyFeed
     }
     t.sink.kitty_allow_external_pause = true
     let n: u64 = data.len()
-    let i: u64 = 0u64
+    let i: u64 = 0
     while i < n {
-        match t.modes.screen {
-            .Alternate => {
-                let before: u64 = t.alt.generation
-                if t.parser.state is .OscString {
-                    i = advance_osc_string(mut t.alt, t.modes, mut t.parser, mut t.sink, mut t.palette, data, i, n)
-                } else {
-                    i = feed_active(mut t.alt, mut t.modes, mut t.parser, mut t.sink, mut t.palette, t.pixel_size, data, i)
-                }
-                t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.alt.generation, before))
-            },
-            .Primary => {
-                let before: u64 = t.primary.generation
-                if t.parser.state is .OscString {
-                    i = advance_osc_string(mut t.primary, t.modes, mut t.parser, mut t.sink, mut t.palette, data, i, n)
-                } else {
-                    i = feed_active(mut t.primary, mut t.modes, mut t.parser, mut t.sink, mut t.palette, t.pixel_size, data, i)
-                }
-                t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.primary.generation, before))
-            },
-        }
+        i = feed_active_step(mut t, data, i, n)
         if t.sink.action is .PauseForKittyTransfer {
             t.sink.action = .None
             t.sink.kitty_allow_external_pause = false

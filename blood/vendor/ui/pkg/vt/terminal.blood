@@ -52,11 +52,7 @@ pub struct Config {
 }
 
 pub fn Config.new(rows: u64, cols: u64) -> Config {
-    Config {
-        size: GridSize { rows, cols },
-        scrollback: .Lines(default_scrollback_lines()),
-        color_scheme: .Dark,
-    }
+    Config { size: GridSize { rows, cols } }
 }
 
 /// Outbound events produced while feeding VT bytes or updating host state.
@@ -72,14 +68,31 @@ pub enum Event {
     TmuxControl(TmuxCcEvent),
 }
 
-priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    let i: u64 = 0u64
-    while i < a.len() {
-        if a[i] != b[i] { return false }
-        i += 1u64
-    }
-    true
+priv fn show_tuple_variant<T: std.Show>(label: str, value: T, mut s: str) {
+    s.push(label)
+    s.push("(")
+    std.Show.show(value, mut s)
+    s.push(")")
+}
+
+priv fn show_pair_variant<A: std.Show, B: std.Show>(
+    label: str,
+    first_name: str,
+    first: A,
+    second_name: str,
+    second: B,
+    mut s: str,
+) {
+    s.push(label)
+    s.push(" { ")
+    s.push(first_name)
+    s.push(": ")
+    std.Show.show(first, mut s)
+    s.push(", ")
+    s.push(second_name)
+    s.push(": ")
+    std.Show.show(second, mut s)
+    s.push(" }")
 }
 
 impl std.Eq for Event {
@@ -89,7 +102,7 @@ impl std.Eq for Event {
             .Title(sa) => if b is .Title(sb) { sa == sb } else { false },
             .IconTitle(sa) => if b is .IconTitle(sb) { sa == sb } else { false },
             .Cwd(sa) => if b is .Cwd(sb) { sa == sb } else { false },
-            .Reply(ba) => if b is .Reply(bb) { bytes_eq(ba.view_of(), bb.view_of()) } else { false },
+            .Reply(ba) => if b is .Reply(bb) { std.bytes.eq(ba.view_of(), bb.view_of()) } else { false },
             .PromptMark(pa) => if b is .PromptMark(pb) { pa == pb } else { false },
             .PaletteChanged { target: ta, color: ca } => {
                 if b is .PaletteChanged { target: tb, color: cb } { ta == tb && ca == cb } else { false }
@@ -104,20 +117,14 @@ impl std.Show for Event {
     fn show(x: Self, mut s: str) {
         match x {
             .Bell => { s.push("Bell") },
-            .Title(t) => { s.push("Title("); std.Show.show(t, mut s); s.push(")") },
-            .IconTitle(t) => { s.push("IconTitle("); std.Show.show(t, mut s); s.push(")") },
-            .Cwd(t) => { s.push("Cwd("); std.Show.show(t, mut s); s.push(")") },
+            .Title(t) => show_tuple_variant("Title", t, mut s),
+            .IconTitle(t) => show_tuple_variant("IconTitle", t, mut s),
+            .Cwd(t) => show_tuple_variant("Cwd", t, mut s),
             .Reply(b) => { s.push("Reply(len="); std.Show.show(b.len(), mut s); s.push(")") },
-            .PromptMark(p) => { s.push("PromptMark("); std.Show.show(p, mut s); s.push(")") },
-            .PaletteChanged { target, color } => {
-                s.push("PaletteChanged { target: ")
-                std.Show.show(target, mut s)
-                s.push(", color: ")
-                std.Show.show(color, mut s)
-                s.push(" }")
-            },
-            .OscExt(o) => { s.push("OscExt("); std.Show.show(o, mut s); s.push(")") },
-            .TmuxControl(tc) => { s.push("TmuxControl("); std.Show.show(tc, mut s); s.push(")") },
+            .PromptMark(p) => show_tuple_variant("PromptMark", p, mut s),
+            .PaletteChanged { target, color } => show_pair_variant("PaletteChanged", "target", target, "color", color, mut s),
+            .OscExt(o) => show_tuple_variant("OscExt", o, mut s),
+            .TmuxControl(tc) => show_tuple_variant("TmuxControl", tc, mut s),
         }
     }
 }
@@ -460,11 +467,16 @@ pub fn Terminal.modes(t: Terminal) -> Modes {
 }
 
 @inline(always)
-pub fn Terminal.kitty_flags(t: Terminal) -> KittyFlags {
+priv fn active_screen(t: Terminal) -> view Screen from { t } {
     match t.modes.screen {
-        .Primary => t.primary.kitty.current(),
-        .Alternate => t.alt.kitty.current(),
+        .Primary => t.primary,
+        .Alternate => t.alt,
     }
+}
+
+@inline(always)
+pub fn Terminal.kitty_flags(t: Terminal) -> KittyFlags {
+    active_screen(t).kitty.current()
 }
 
 @inline(always)
@@ -474,10 +486,7 @@ pub fn Terminal.width_method(t: Terminal) -> ui.tokens.WidthMethod {
 
 @inline(always)
 pub fn Terminal.cursor(t: Terminal) -> Cursor {
-    match t.modes.screen {
-        .Primary => t.primary.cursor,
-        .Alternate => t.alt.cursor,
-    }
+    active_screen(t).cursor
 }
 
 pub fn Terminal.title(t: Terminal) -> str {
@@ -512,10 +521,7 @@ pub fn Terminal.scrollback_len(t: Terminal) -> u64 {
 }
 
 pub fn Terminal.total_rows(t: Terminal) -> u64 {
-    match t.modes.screen {
-        .Primary => t.primary.pages.total_rows,
-        .Alternate => t.alt.pages.total_rows,
-    }
+    active_screen(t).pages.total_rows
 }
 
 pub fn Terminal.viewport_offset(t: Terminal) -> u64 {
@@ -533,19 +539,13 @@ pub fn Terminal.scroll(mut t: Terminal, target: ScrollTarget) {
     let page: u64 = t.primary.rows
     let clamped: u64 = match target {
         .Top => sb,
-        .Bottom => 0u64,
-        .PageUp => if cur >= sb || page >= sb - cur { sb } else { cur + page },
-        .PageDown => if page >= cur { 0u64 } else { cur - page },
-        .Delta(delta) => if delta >= 0i64 {
-            let d: u64 = delta.to_u64()
-            if cur >= sb || d >= sb - cur { sb } else { cur + d }
+        .Bottom => 0,
+        .PageUp => std.num.min(sb, cur.saturating_add(page)),
+        .PageDown => cur.saturating_sub(page),
+        .Delta(delta) => if delta >= 0 {
+            std.num.min(sb, cur.saturating_add(delta.to_u64()))
         } else {
-            let d: u64 = if delta == (-9223372036854775807i64 - 1i64) {
-                9223372036854775808u64
-            } else {
-                (0i64 - delta).to_u64()
-            }
-            if d >= cur { 0u64 } else { cur - d }
+            cur.saturating_sub(delta.unsigned_abs())
         },
     }
     if clamped != cur {
@@ -591,88 +591,65 @@ priv fn screen_style(s: Screen, abs_row: u64, col: u64) -> Style {
     screen_style_page(s.pages.pages[pid], off)
 }
 
-priv fn screen_hyperlink_page(p: Page, off: u64) -> Option<Hyperlink> {
-    let raw: u64 = std.buf.get<u64>(p.cells, off)
-    if (raw & CELL_HYPERLINK_BIT) == 0u64 {
-        return .None
+/// Run `read(page, cell_off)` on the page backing `abs_row`, decoding a cold page into a temporary.
+/// Kept off `screen_cell` and `screen_style` because multi-site stack closures cannot be
+/// `@inline(always)` and staging `Option<Page>` adds stack overhead on live-page reads.
+priv fn with_screen_row_page<R>(s: Screen, abs_row: u64, read: (Page, u64) -> R) -> R {
+    let loc = s.pages.locate(abs_row)
+    let pid = loc.page_id.to_u64()
+    if s.pages.cold_count > 0 && s.pages.pages[pid].is_cold() {
+        let tmp = cm_decode_page_or_blank(s.pages.pages[pid], s.pages.rows_cap, s.pages.cols)
+        return read(tmp, loc.cell_off)
     }
-    p.links.get_for_cell(off.to_u32())
+    read(s.pages.pages[pid], loc.cell_off)
 }
 
 priv fn screen_hyperlink(s: Screen, abs_row: u64, col: u64) -> Option<Hyperlink> {
-    if abs_row >= s.pages.total_rows || col >= s.cols {
-        return .None
-    }
-    let loc: RowLoc = s.pages.locate(abs_row)
-    let pid: u64 = loc.page_id.to_u64()
-    let off: u64 = loc.cell_off + col
-    if s.pages.cold_count > 0u64 && s.pages.pages[pid].is_cold() {
-        let tmp: Page = cm_decode_page_or_blank(s.pages.pages[pid], s.pages.rows_cap, s.pages.cols)
-        return screen_hyperlink_page(tmp, off)
-    }
-    screen_hyperlink_page(s.pages.pages[pid], off)
-}
-
-priv fn screen_grapheme_str_page(p: Page, off: u64) -> str {
-    let c: Cell = Cell.from_raw(std.buf.get<u64>(p.cells, off))
-    if c.tag_bits() != TAG_GRAPHEME {
-        return ""
-    }
-    let sc: [u32] = p.graphemes.get(c.grapheme_index())
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    while i < sc.len() {
-        let _ = out.push_scalar(sc[i])
-        i += 1u64
-    }
-    out.to_str() ?? ""
+    if abs_row >= s.pages.total_rows || col >= s.cols { return .None }
+    with_screen_row_page(s, abs_row, { p, cell_off =>
+        let off = cell_off + col
+        let raw = std.buf.get<u64>(p.cells, off)
+        if (raw & CELL_HYPERLINK_BIT) == 0 { .None } else { p.links.get_for_cell(off.to_u32()) }
+    })
 }
 
 priv fn screen_grapheme_str(s: Screen, abs_row: u64, col: u64) -> str {
-    if abs_row >= s.pages.total_rows || col >= s.cols {
-        return ""
-    }
-    let loc: RowLoc = s.pages.locate(abs_row)
-    let pid: u64 = loc.page_id.to_u64()
-    let off: u64 = loc.cell_off + col
-    if s.pages.cold_count > 0u64 && s.pages.pages[pid].is_cold() {
-        let tmp: Page = cm_decode_page_or_blank(s.pages.pages[pid], s.pages.rows_cap, s.pages.cols)
-        return screen_grapheme_str_page(tmp, off)
-    }
-    screen_grapheme_str_page(s.pages.pages[pid], off)
-}
-
-priv fn screen_row_text_page(p: Page, cell_off: u64, cols: u64) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    fm_plain_row_page(p, cell_off, cols, cols, false, mut out)
-    out.to_str() ?? ""
+    if abs_row >= s.pages.total_rows || col >= s.cols { return "" }
+    with_screen_row_page(s, abs_row, { p, cell_off =>
+        let c = Cell.from_raw(std.buf.get<u64>(p.cells, cell_off + col))
+        if c.tag_bits() != TAG_GRAPHEME {
+            ""
+        } else {
+            let sc = p.graphemes.get(c.grapheme_index())
+            let out = std.bytes.Bytes.new()
+            for scalar in sc {
+                let _ = out.push_scalar(scalar)
+            }
+            out.to_str() ?? ""
+        }
+    })
 }
 
 priv fn screen_row_text(s: Screen, abs_row: u64) -> str {
     if abs_row >= s.pages.total_rows {
         return ""
     }
-    let loc: RowLoc = s.pages.locate(abs_row)
-    let pid: u64 = loc.page_id.to_u64()
-    if s.pages.cold_count > 0u64 && s.pages.pages[pid].is_cold() {
-        let tmp: Page = cm_decode_page_or_blank(s.pages.pages[pid], s.pages.rows_cap, s.pages.cols)
-        return screen_row_text_page(tmp, loc.cell_off, s.cols)
-    }
-    screen_row_text_page(s.pages.pages[pid], loc.cell_off, s.cols)
+    let cols = s.cols
+    with_screen_row_page(s, abs_row, { p, cell_off =>
+        let out = std.bytes.Bytes.new()
+        fm_plain_row_page(p, cell_off, cols, cols, false, mut out)
+        out.to_str() ?? ""
+    })
 }
 
 priv fn active_viewport_meta(t: Terminal, row: u64) -> RowMeta {
-    match t.modes.screen {
-        .Primary => t.primary.row_meta(t.primary.viewport_abs_row(row)),
-        .Alternate => t.alt.row_meta(t.alt.viewport_abs_row(row)),
-    }
+    let s = active_screen(t)
+    s.row_meta(s.viewport_abs_row(row))
 }
 
 pub fn Terminal.cell(t: Terminal, row: u64, col: u64) -> Cell {
-    match t.modes.screen {
-        .Primary => screen_cell(t.primary, t.primary.viewport_abs_row(row), col),
-        .Alternate => screen_cell(t.alt, t.alt.viewport_abs_row(row), col),
-    }
+    let s = active_screen(t)
+    screen_cell(s, s.viewport_abs_row(row), col)
 }
 
 /// Read one scrollback cell; on a cold page this decodes the page per call, so scan large cold ranges with `format_terminal_plain`/`format_terminal_vt`/`search_step` or call `decompress_all_scrollback` first.
@@ -684,31 +661,23 @@ pub fn Terminal.scrollback_cell(t: Terminal, sb_row: u64, col: u64) -> Cell {
 }
 
 pub fn Terminal.style_at(t: Terminal, row: u64, col: u64) -> Style {
-    match t.modes.screen {
-        .Primary => screen_style(t.primary, t.primary.viewport_abs_row(row), col),
-        .Alternate => screen_style(t.alt, t.alt.viewport_abs_row(row), col),
-    }
+    let s = active_screen(t)
+    screen_style(s, s.viewport_abs_row(row), col)
 }
 
 pub fn Terminal.hyperlink_at(t: Terminal, row: u64, col: u64) -> Option<Hyperlink> {
-    match t.modes.screen {
-        .Primary => screen_hyperlink(t.primary, t.primary.viewport_abs_row(row), col),
-        .Alternate => screen_hyperlink(t.alt, t.alt.viewport_abs_row(row), col),
-    }
+    let s = active_screen(t)
+    screen_hyperlink(s, s.viewport_abs_row(row), col)
 }
 
 pub fn Terminal.grapheme_at(t: Terminal, row: u64, col: u64) -> str {
-    match t.modes.screen {
-        .Primary => screen_grapheme_str(t.primary, t.primary.viewport_abs_row(row), col),
-        .Alternate => screen_grapheme_str(t.alt, t.alt.viewport_abs_row(row), col),
-    }
+    let s = active_screen(t)
+    screen_grapheme_str(s, s.viewport_abs_row(row), col)
 }
 
 pub fn Terminal.row_text(t: Terminal, row: u64) -> str {
-    match t.modes.screen {
-        .Primary => screen_row_text(t.primary, t.primary.viewport_abs_row(row)),
-        .Alternate => screen_row_text(t.alt, t.alt.viewport_abs_row(row)),
-    }
+    let s = active_screen(t)
+    screen_row_text(s, s.viewport_abs_row(row))
 }
 
 /// Read one trimmed scrollback row; on a cold page this decodes the page per call, so scan large cold ranges with `format_terminal_plain`/`format_terminal_vt`/`search_step` or call `decompress_all_scrollback` first.
@@ -736,17 +705,11 @@ pub fn Terminal.row_wrapped(t: Terminal, row: u64) -> bool {
 }
 
 pub fn Terminal.is_dirty(t: Terminal, row: u64) -> bool {
-    match t.modes.screen {
-        .Primary => t.primary.is_dirty(row),
-        .Alternate => t.alt.is_dirty(row),
-    }
+    active_screen(t).is_dirty(row)
 }
 
 pub fn Terminal.has_dirty(t: Terminal) -> bool {
-    match t.modes.screen {
-        .Primary => t.primary.dirty_any,
-        .Alternate => t.alt.dirty_any,
-    }
+    active_screen(t).dirty_any
 }
 
 pub fn Terminal.clear_dirty(mut t: Terminal) {
@@ -757,10 +720,8 @@ pub fn Terminal.clear_dirty(mut t: Terminal) {
 }
 
 pub fn Terminal.dirty_words(t: Terminal) -> [u64] {
-    match t.modes.screen {
-        .Primary => t.primary.dirty[0u64..t.primary.dirty.len()],
-        .Alternate => t.alt.dirty[0u64..t.alt.dirty.len()],
-    }
+    let s = active_screen(t)
+    s.dirty[0..s.dirty.len()]
 }
 
 pub fn Terminal.generation(t: Terminal) -> u64 {
@@ -771,19 +732,16 @@ pub fn Terminal.page_count(t: Terminal) -> u64 {
     t.primary.pages.pages.len() + t.alt.pages.pages.len()
 }
 
-pub fn Terminal.allocated_cell_bytes(t: Terminal) -> u64 {
-    let total: u64 = 0u64
-    let i: u64 = 0u64
-    while i < t.primary.pages.pages.len() {
-        total += t.primary.pages.pages[i].cells.len() * 8u64
-        i += 1u64
-    }
-    let j: u64 = 0u64
-    while j < t.alt.pages.pages.len() {
-        total += t.alt.pages.pages[j].cells.len() * 8u64
-        j += 1u64
+priv fn page_list_cell_bytes(pl: PageList) -> u64 {
+    let total: u64 = 0
+    for i in 0..pl.pages.len() {
+        total += pl.pages[i].cells.len() * 8
     }
     total
+}
+
+pub fn Terminal.allocated_cell_bytes(t: Terminal) -> u64 {
+    page_list_cell_bytes(t.primary.pages) + page_list_cell_bytes(t.alt.pages)
 }
 
 pub fn Terminal.max_pages(t: Terminal) -> u64 {
@@ -868,45 +826,29 @@ pub fn Terminal.clear_selection(mut t: Terminal) {
 }
 
 pub fn Terminal.selection(t: Terminal) -> Option<Selection> {
-    match t.modes.screen {
-        .Primary => t.primary.selection,
-        .Alternate => t.alt.selection,
-    }
+    active_screen(t).selection
 }
 
 pub fn Terminal.selected_text(t: Terminal) -> str {
-    match t.modes.screen {
-        .Primary => if t.primary.selection is .Some(sel) { selection_extract_text(t.primary, sel) } else { "" },
-        .Alternate => if t.alt.selection is .Some(sel) { selection_extract_text(t.alt, sel) } else { "" },
-    }
+    let s = active_screen(t)
+    if s.selection is .Some(sel) { selection_extract_text(s, sel) } else { "" }
 }
 
 pub fn Terminal.selected_html(t: Terminal) -> str {
-    match t.modes.screen {
-        .Primary => if t.primary.selection is .Some(sel) { selection_extract_html(t.primary, sel, t.palette) } else { "" },
-        .Alternate => if t.alt.selection is .Some(sel) { selection_extract_html(t.alt, sel, t.palette) } else { "" },
-    }
+    let s = active_screen(t)
+    if s.selection is .Some(sel) { selection_extract_html(s, sel, t.palette) } else { "" }
 }
 
 pub fn Terminal.find_all(t: Terminal, needle: str) -> Vec<SearchMatch> {
-    match t.modes.screen {
-        .Primary => search_find_all(t.primary, needle),
-        .Alternate => search_find_all(t.alt, needle),
-    }
+    search_find_all(active_screen(t), needle)
 }
 
 pub fn Terminal.search_start(t: Terminal, needle: str) -> SearchState {
-    match t.modes.screen {
-        .Primary => vt.search_start(t.primary, needle),
-        .Alternate => vt.search_start(t.alt, needle),
-    }
+    vt.search_start(active_screen(t), needle)
 }
 
 pub fn Terminal.search_step(t: Terminal, mut state: SearchState, max_rows: u64, mut out: Vec<SearchMatch>) -> SearchStep {
-    match t.modes.screen {
-        .Primary => vt.search_step(t.primary, mut state, max_rows, mut out),
-        .Alternate => vt.search_step(t.alt, mut state, max_rows, mut out),
-    }
+    vt.search_step(active_screen(t), mut state, max_rows, mut out)
 }
 
 pub fn Terminal.format_vt(t: Terminal, max_scrollback_rows: u64) -> str {
@@ -919,38 +861,23 @@ pub fn Terminal.format_plain(t: Terminal, max_scrollback_rows: u64) -> str {
 
 /// Borrow the active screen's OSC 133 prompt marks in sorted `(abs_row, col, seq)` order.
 pub fn Terminal.prompt_marks(t: Terminal) -> view PromptMarks from { t } {
-    match t.modes.screen {
-        .Primary => t.primary.marks,
-        .Alternate => t.alt.marks,
-    }
+    active_screen(t).marks
 }
 
 pub fn Terminal.prompt_marks_len(t: Terminal) -> u64 {
-    match t.modes.screen {
-        .Primary => t.primary.marks.len(),
-        .Alternate => t.alt.marks.len(),
-    }
+    active_screen(t).marks.len()
 }
 
 pub fn Terminal.prompt_mark_at(t: Terminal, idx: u64) -> Option<PromptMark> {
-    match t.modes.screen {
-        .Primary => t.primary.marks.get(idx),
-        .Alternate => t.alt.marks.get(idx),
-    }
+    active_screen(t).marks.get(idx)
 }
 
 pub fn Terminal.prev_prompt_row(t: Terminal, abs_row: u64) -> Option<u64> {
-    match t.modes.screen {
-        .Primary => t.primary.marks.prev_prompt(abs_row),
-        .Alternate => t.alt.marks.prev_prompt(abs_row),
-    }
+    active_screen(t).marks.prev_prompt(abs_row)
 }
 
 pub fn Terminal.next_prompt_row(t: Terminal, abs_row: u64) -> Option<u64> {
-    match t.modes.screen {
-        .Primary => t.primary.marks.next_prompt(abs_row),
-        .Alternate => t.alt.marks.next_prompt(abs_row),
-    }
+    active_screen(t).marks.next_prompt(abs_row)
 }
 
 pub fn Terminal.snapshot(t: Terminal) -> Snapshot {
@@ -1033,8 +960,5 @@ pub fn Terminal.glyph_width_override(t: Terminal, cp: u32) -> Option<u8> {
 /// Return `true` when the active screen may contain double-width or double-height rows.
 @inline(always)
 pub fn Terminal.has_double_width(t: Terminal) -> bool {
-    match t.modes.screen {
-        .Primary => t.primary.has_double_width,
-        .Alternate => t.alt.has_double_width,
-    }
+    active_screen(t).has_double_width
 }

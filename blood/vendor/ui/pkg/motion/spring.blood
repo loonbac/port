@@ -97,10 +97,10 @@ pub fn segment(s: Spring, x0: f32, v0: f32, target: f32) -> Segment {
         Form.Rest
     } else if (z - 1.0).abs() < 0.000_1 {
         let b: f32 = v0 + w * a
-        let vc: f32 = b - w * a
         let vl: f32 = -(w * b)
-        if std.f32.is_finite(b) && std.f32.is_finite(vc) && std.f32.is_finite(vl) {
-            Form.Critical { decay: w, x_const: a, x_lin: b, v_const: vc, v_lin: vl }
+        // Store v0 directly: b - w * a == v0 avoids cancellation when |w * a| >> |v0|.
+        if std.f32.is_finite(b) && std.f32.is_finite(vl) {
+            Form.Critical { decay: w, x_const: a, x_lin: b, v_const: v0, v_lin: vl }
         } else {
             return rest_segment(safe_target)
         }
@@ -109,10 +109,10 @@ pub fn segment(s: Spring, x0: f32, v0: f32, target: f32) -> Segment {
         let wd: f32 = w * (1.0 - z * z).sqrt()
         if !(sigma > 0.0) || !(wd > 0.0) { return rest_segment(safe_target); }
         let b: f32 = (v0 + sigma * a) / wd
-        let vc: f32 = b * wd - sigma * a
         let vs: f32 = -(a * wd) - sigma * b
-        if std.f32.is_finite(b) && std.f32.is_finite(vc) && std.f32.is_finite(vs) {
-            Form.Under { decay: sigma, omega: wd, x_cos: a, x_sin: b, v_cos: vc, v_sin: vs }
+        // Store v0 directly: b * wd - sigma * a == v0 avoids cancellation.
+        if std.f32.is_finite(b) && std.f32.is_finite(vs) {
+            Form.Under { decay: sigma, omega: wd, x_cos: a, x_sin: b, v_cos: v0, v_sin: vs }
         } else {
             return rest_segment(safe_target)
         }

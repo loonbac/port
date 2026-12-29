@@ -75,18 +75,8 @@ pub enum DragState {
     Scrollbar {
         grab_offset_pt: f32,
     },
-}
-
-/// Mouse release deferred while the modal `SafePaste` confirmation dialog is open, replayed
-/// when the dialog closes so the PTY observes a balanced press/release pair.
-@derive(Copy, Eq)
-priv struct PendingMouseRelease {
-    button: vt.MouseButton,
-    mods: vt.KeyMods,
-    col: u64,
-    row: u64,
-    x_pt: f32,
-    y_pt: f32,
+    /// Active pointer capture on `Overlay` (`Find` or `SafePaste`); reset with `state.drag = .None`.
+    Overlay,
 }
 
 /// Clickable link currently hovered in the visible viewport.
@@ -137,6 +127,9 @@ pub enum PaneAction {
 /// Maximum encoded base64 length accepted for iTerm2 OSC 1337 `Copy=` payloads (~768 KiB decoded).
 priv const se_MAX_ITERM2_COPY_B64_BYTES: u64 = 1_048_576u64
 
+@derive(Copy, Eq)
+priv enum OverlayHit { FindBody, FindCase, FindPrev, FindNext, FindClose, PasteCancel, PasteConfirm }
+
 /// Complete state of one terminal pane.
 pub struct PaneState {
     term: vt.Terminal,
@@ -170,10 +163,18 @@ pub struct PaneState {
     priv published_selection_html: Option<str>,
     focused: bool,
     overlay: Overlay,
+    priv overlay_press: Option<OverlayHit> = .None,
+    priv overlay_hover: Option<OverlayHit> = .None,
+    /// Bitmask of buttons whose press was consumed by an overlay and still await release.
+    priv overlay_swallowed: u8 = 0u8,
+    /// Bitmask of non-wheel buttons whose press was sent to the PTY (excluding X10) and still
+    /// await release; single owner of PTY-held button state across resizes, chords, and overlays.
+    priv pty_held_buttons: u8 = 0u8,
     priv safepaste_entry_focused: bool = false,
     priv safepaste_focus_pending: bool = false,
-    priv safepaste_mouse_release: Option<PendingMouseRelease> = .None,
-    priv safepaste_held_mouse: Option<vt.MouseButton> = .None,
+    priv safepaste_blurred: bool = false,
+    priv safepaste_mask_preview: bool = false,
+    priv safepaste_mouse_releases: Vec<vt.MouseEvent>,
     find_dirty: bool,
     find_dirty_since_ns: u64,
     drag: DragState,
@@ -219,43 +220,21 @@ pub struct PaneState {
     media: MediaSnapshot,
     media_cache: MediaCache,
     priv kitty_anim: KittyAnimTracker,
-    selection_bg_override: Option<Srgb>,
-    selection_fg_override: Option<Srgb>,
-    priv live_selection_bg_override: Option<Srgb>,
-    priv live_selection_fg_override: Option<Srgb>,
-    priv live_fg_color: Srgb,
+    selection_bg_override: Option<vt.Rgb>,
+    selection_fg_override: Option<vt.Rgb>,
+    priv live_selection_bg_override: Option<vt.Rgb>,
+    priv live_selection_fg_override: Option<vt.Rgb>,
+    priv live_fg_color: vt.Rgb,
     priv reported_pixel_size: Option<vt.PixelSize>,
     dirty: bool,
 }
 
-priv fn se_srgb_to_rgb(c: Srgb) -> vt.Rgb {
-    vt.Rgb.new(c.r, c.g, c.b)
-}
-
 priv fn se_theme_to_palette(theme: Theme) -> vt.Palette {
-    let ansi: [vt.Rgb; 16] = [
-        se_srgb_to_rgb(theme.ansi[0u64]),
-        se_srgb_to_rgb(theme.ansi[1u64]),
-        se_srgb_to_rgb(theme.ansi[2u64]),
-        se_srgb_to_rgb(theme.ansi[3u64]),
-        se_srgb_to_rgb(theme.ansi[4u64]),
-        se_srgb_to_rgb(theme.ansi[5u64]),
-        se_srgb_to_rgb(theme.ansi[6u64]),
-        se_srgb_to_rgb(theme.ansi[7u64]),
-        se_srgb_to_rgb(theme.ansi[8u64]),
-        se_srgb_to_rgb(theme.ansi[9u64]),
-        se_srgb_to_rgb(theme.ansi[10u64]),
-        se_srgb_to_rgb(theme.ansi[11u64]),
-        se_srgb_to_rgb(theme.ansi[12u64]),
-        se_srgb_to_rgb(theme.ansi[13u64]),
-        se_srgb_to_rgb(theme.ansi[14u64]),
-        se_srgb_to_rgb(theme.ansi[15u64]),
-    ]
     vt.Palette {
-        base_ansi: ansi,
-        base_fg: se_srgb_to_rgb(theme.fg),
-        base_bg: se_srgb_to_rgb(theme.bg),
-        base_cursor: se_srgb_to_rgb(theme.cursor),
+        base_ansi: theme.ansi,
+        base_fg: theme.fg,
+        base_bg: theme.bg,
+        base_cursor: theme.cursor,
         overrides: Vec.new<Option<vt.Rgb>>(),
         fg_override: .None,
         bg_override: .None,
@@ -318,7 +297,7 @@ pub fn PaneState.with_scrollback(
         color_scheme,
     }
     let theme: Theme = Theme.for_kind(theme_kind)
-    let init_fg: Srgb = theme.fg
+    let init_fg: vt.Rgb = theme.fg
     let term_pal: vt.Palette = se_theme_to_palette(theme)
     let snap_pal: vt.Palette = se_theme_to_palette(theme)
     let term: vt.Terminal = vt.Terminal.with_config(config)
@@ -361,6 +340,9 @@ pub fn PaneState.with_scrollback(
         published_selection_html: .None,
         focused: true,
         overlay: Overlay.None,
+        overlay_press: .None,
+        overlay_hover: .None,
+        safepaste_mouse_releases: Vec.new<vt.MouseEvent>(),
         find_dirty: false,
         find_dirty_since_ns: 0u64,
         drag: DragState.None,
@@ -426,7 +408,7 @@ priv fn scrollbar_hit(state: PaneState, x_pt: f32, y_pt: f32) -> Option<Scrollba
     let .Some(geometry) = scrollbar_geometry_for_pane(state) else {
         return .None
     }
-    if !(geometry.travel > 0.0) {
+    if !(scrollbar_travel(geometry.track_height, geometry.thumb_height) > 0.0) {
         return .None
     }
     let pane_width = if std.f32.is_finite(state.view_width_pt) && state.view_width_pt > 0.0 {
@@ -489,10 +471,11 @@ priv fn note_scrollbar_scroll(mut state: PaneState, now_ns: u64) {
 }
 
 priv fn scrollbar_scroll_to_thumb_top(mut state: PaneState, geometry: ScrollbarGeometry, desired_top: f32) {
-    if !(geometry.travel > 0.0) || !std.f32.is_finite(desired_top) {
+    let travel = scrollbar_travel(geometry.track_height, geometry.thumb_height)
+    if !(travel > 0.0) || !std.f32.is_finite(desired_top) {
         return
     }
-    let raw_fraction = (desired_top - geometry.track_top) / geometry.travel
+    let raw_fraction = (desired_top - geometry.track_top) / travel
     let fraction = if !std.f32.is_finite(raw_fraction) || raw_fraction <= 0.0 {
         0.0
     } else if raw_fraction >= 1.0 {
@@ -626,8 +609,13 @@ pub fn PaneState.set_metrics(mut state: PaneState, metrics: CellMetrics, font_si
     if std.f32.is_finite(font_size_pt) && font_size_pt > 0.0 {
         state.font_size_pt = font_size_pt
     }
-    state.view_width_pt = default_view_width(metrics, state.term.cols())
-    state.view_h_pt = se_default_view_h(metrics, state.term.rows())
+    let next_w = default_view_width(metrics, state.term.cols())
+    let next_h = se_default_view_h(metrics, state.term.rows())
+    if next_w != state.view_width_pt || next_h != state.view_h_pt {
+        se_clear_overlay_pointer(mut state)
+    }
+    state.view_width_pt = next_w
+    state.view_h_pt = next_h
     let next_px: Option<vt.PixelSize> = se_pixel_size(metrics, state.term.size())
     if next_px is .Some(_) {
         state.term.pixel_size = next_px
@@ -647,13 +635,31 @@ pub fn PaneState.set_option_as_alt(mut state: PaneState, mode: vt.OptionAsAlt) {
 
 /// Enables or disables password-input mode. While enabled, floating IME preedit compositions are
 /// cleared and ignored so composition overlays never appear over password prompts (committed text
-/// still flows normally).
+/// still flows normally), and any open `SafePaste` preview stays masked until closed or replaced.
 pub fn PaneState.set_password_input(mut state: PaneState, enabled: bool) {
+    if state.overlay is .SafePaste(_) {
+        let was_hidden = safepaste_preview_hidden(state)
+        if enabled || state.password_input {
+            state.safepaste_mask_preview = true
+        }
+        if state.password_input != enabled {
+            se_clear_overlay_pointer(mut state)
+        }
+        if !was_hidden && enabled {
+            state.dirty = true
+        }
+    }
     state.password_input = enabled
     if enabled && !(state.ime is ImeState.Inactive) {
         state.ime = ImeState.Inactive
         state.dirty = true
     }
+}
+
+/// True when an open `SafePaste` preview must stay masked; latched across `true -> false`
+/// `set_password_input` transitions until the prompt closes or is replaced by a new paste.
+priv fn safepaste_preview_hidden(state: PaneState) -> bool {
+    state.password_input || state.safepaste_mask_preview
 }
 
 /// True when password-input IME preedit suppression is active.
@@ -1323,14 +1329,7 @@ priv fn se_drain_vt_events(mut state: PaneState, mut actions: Vec<PaneAction>) {
             .PaletteChanged { target, color } => {
                 // Track live foreground in wire order so `OSC 19;?` before `OSC 10` sees the earlier color.
                 if target is vt.ColorTarget.Foreground {
-                    state.live_fg_color = match color {
-                        .Some(rgb) => Srgb { r: rgb.r, g: rgb.g, b: rgb.b },
-                        .None => Srgb {
-                            r: state.term.palette.base_fg.r,
-                            g: state.term.palette.base_fg.g,
-                            b: state.term.palette.base_fg.b,
-                        },
-                    }
+                    state.live_fg_color = color ?? state.term.palette.base_fg
                 }
                 state.snap_dirty = true
             }
@@ -1346,8 +1345,7 @@ priv fn se_drain_vt_events(mut state: PaneState, mut actions: Vec<PaneAction>) {
             .IconTitle(_) => {}
         }
     }
-    let cur_fg: vt.Rgb = state.term.palette.get(.Foreground)
-    state.live_fg_color = Srgb { r: cur_fg.r, g: cur_fg.g, b: cur_fg.b }
+    state.live_fg_color = state.term.palette.get(.Foreground)
 }
 
 priv fn se_push_hex_nibble(mut b: std.bytes.Bytes, v: u8) {
@@ -1364,7 +1362,7 @@ priv fn se_push_hex_u8_doubled(mut b: std.bytes.Bytes, v: u8) {
     se_push_hex_nibble(mut b, lo)
 }
 
-priv fn se_format_osc_color_reply(cmd: u64, c: Srgb, term: vt.OscTerminator) -> std.bytes.Bytes {
+priv fn se_format_osc_color_reply(cmd: u64, c: vt.Rgb, term: vt.OscTerminator) -> std.bytes.Bytes {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
     b.push_byte(0x1Bu8)
     b.push_byte(']')
@@ -1430,10 +1428,9 @@ priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut ac
         .SelectionColor { op, term: osc_term } => {
             match op {
                 .Set { slot, color } => {
-                    let c: Srgb = Srgb { r: color.r, g: color.g, b: color.b }
                     match slot {
-                        .Background => { state.live_selection_bg_override = .Some(c) }
-                        .Foreground => { state.live_selection_fg_override = .Some(c) }
+                        .Background => { state.live_selection_bg_override = .Some(color) }
+                        .Foreground => { state.live_selection_fg_override = .Some(color) }
                     }
                     state.snap_dirty = true
                 }
@@ -1445,7 +1442,7 @@ priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut ac
                     state.snap_dirty = true
                 }
                 .Query(slot) => {
-                    let (cmd, c): (u64, Srgb) = match slot {
+                    let (cmd, c): (u64, vt.Rgb) = match slot {
                         .Background => (17u64, state.live_selection_bg_override ?? state.theme.selection_bg),
                         .Foreground => (19u64, state.live_selection_fg_override ?? state.live_fg_color),
                     }
@@ -1462,12 +1459,12 @@ priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut ac
                 let handled: bool = false
                 match op {
                     .Set { key: .Special(.SelectionBackground), color } => {
-                        state.live_selection_bg_override = .Some(Srgb { r: color.r, g: color.g, b: color.b })
+                        state.live_selection_bg_override = .Some(color)
                         state.snap_dirty = true
                         handled = true
                     }
                     .Set { key: .Special(.SelectionForeground), color } => {
-                        state.live_selection_fg_override = .Some(Srgb { r: color.r, g: color.g, b: color.b })
+                        state.live_selection_fg_override = .Some(color)
                         state.snap_dirty = true
                         handled = true
                     }
@@ -1482,10 +1479,10 @@ priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut ac
                         handled = true
                     }
                     .Query(.Special(.SelectionBackground)) => {
-                        let bg: Srgb = state.live_selection_bg_override ?? state.theme.selection_bg
+                        let bg: vt.Rgb = state.live_selection_bg_override ?? state.theme.selection_bg
                         replies.push(vt.KittyColorOp.Set {
                             key: .Special(.SelectionBackground),
-                            color: se_srgb_to_rgb(bg),
+                            color: bg,
                         })
                         handled = true
                     }
@@ -1493,7 +1490,7 @@ priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut ac
                         match state.live_selection_fg_override {
                             .Some(fg) => replies.push(vt.KittyColorOp.Set {
                                 key: .Special(.SelectionForeground),
-                                color: se_srgb_to_rgb(fg),
+                                color: fg,
                             }),
                             .None => replies.push(vt.KittyColorOp.Reset(.Special(.SelectionForeground))),
                         }
@@ -1719,10 +1716,19 @@ priv fn se_refresh_find_if_open(mut state: PaneState) {
                 case_sensitive: fb.case_sensitive,
                 all_selected: keep_sel,
             })
+            mark_find_glyph_ink_dirty(mut state)
         }
         other => {
             state.overlay = move other
         }
+    }
+}
+
+/// Active Find matches change custom-glyph ink (part of `glyph_tex_key`), so transitions that skip
+/// a snapshot refresh must still schedule a media sync when custom glyphs are cached.
+priv fn mark_find_glyph_ink_dirty(mut state: PaneState) {
+    if state.media.glyph_entries.len() > 0u64 {
+        state.media.needs_sync = true
     }
 }
 
@@ -1735,28 +1741,36 @@ priv fn se_note_activity(mut state: PaneState, now_ns: u64) {
     }
 }
 
+/// Scans one line starting at `start` up to `limit`, treating `\r\n`, bare `\r`, and `\n` as breaks
+/// (matching `vt.check_paste`). Returns `(line_end, next_start)`; `next_start > limit` means no
+/// break occurred inside `start..limit`.
+priv fn next_line_break(text: str, start: u64, limit: u64) -> (u64, u64) {
+    let end = start
+    while end < limit {
+        let b = text.byte(end)
+        if b == 13u8 {
+            let step: u64 = if end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 { 2u64 } else { 1u64 }
+            return (end, end + step)
+        }
+        if b == 10u8 {
+            return (end, end + 1u64)
+        }
+        end += 1u64
+    }
+    (limit, limit + 1u64)
+}
+
 priv fn se_count_lines(text: str) -> u64 {
     let n: u64 = text.len()
     if n == 0u64 {
         return 0u64
     }
-    let lines: u64 = 1u64
-    let i: u64 = 0u64
-    while i < n {
-        let b: u8 = text.byte(i)
-        if b == 13u8 {
-            lines += 1u64
-            if i + 1u64 < n && text.byte(i + 1u64) == 10u8 {
-                i += 2u64
-            } else {
-                i += 1u64
-            }
-        } else if b == 10u8 {
-            lines += 1u64
-            i += 1u64
-        } else {
-            i += 1u64
-        }
+    let lines: u64 = 0u64
+    let start: u64 = 0u64
+    while start <= n {
+        let (_, next) = next_line_break(text, start, n)
+        lines += 1u64
+        start = next
     }
     lines
 }
@@ -1894,7 +1908,7 @@ pub fn snap_row_text_and_cols(
                 let span_w: u64 = if wide_pua.len() > 0u64 && se_has_unmerged_ri(wide_pua, row_idx, cur_col) {
                     2u64
                 } else {
-                    let w: u64 = ui.tokens.cluster_width_with(run.text, at, next, method)
+                    let w: u64 = ui.tokens.str_width_range_with(run.text, at, next, method, 0)
                     if w == 0u64 { 1u64 } else { w }
                 }
                 let c_end: u64 = if cur_col + span_w > r_end { r_end } else { cur_col + span_w }
@@ -2186,8 +2200,50 @@ priv fn se_bytes_from_str(text: str) -> std.bytes.Bytes {
     out
 }
 
-priv fn se_encode_mouse_action(
+priv fn record_pty_mouse(mut state: PaneState, button: vt.MouseButton, action: vt.MouseAction, emitted: bool) {
+    let bit = overlay_button_bit(button)
+    if bit == 0u8 { return }
+    match action {
+        .Press => {
+            let tracking = state.term.modes().mouse_tracking
+            if emitted && !(tracking is .None) && !(tracking is .X10) {
+                state.pty_held_buttons = state.pty_held_buttons | bit
+                state.overlay_swallowed = state.overlay_swallowed & (255u8 ^ bit)
+            }
+        }
+        .Release => {
+            state.pty_held_buttons = state.pty_held_buttons & (255u8 ^ bit)
+        }
+        .Move => {}
+    }
+}
+
+priv fn se_make_mouse_event(
     state: PaneState,
+    button: vt.MouseButton,
+    action: vt.MouseAction,
+    mods: vt.KeyMods,
+    col: u64,
+    row: u64,
+    x_pt: f32,
+    y_pt: f32,
+) -> vt.MouseEvent {
+    let scale: f32 = se_safe_scale(state.metrics.scale_factor)
+    let pad_x: f32 = if std.f32.is_finite(state.metrics.pad_x) && state.metrics.pad_x > 0.0 { state.metrics.pad_x } else { 0.0 }
+    let pad_y: f32 = if std.f32.is_finite(state.metrics.pad_y) && state.metrics.pad_y > 0.0 { state.metrics.pad_y } else { 0.0 }
+    let px_x: u32 = if std.f32.is_finite(x_pt) { se_to_u32_clamped((x_pt - pad_x) * scale) } else { 0u32 }
+    let px_y: u32 = if std.f32.is_finite(y_pt) { se_to_u32_clamped((y_pt - pad_y) * scale) } else { 0u32 }
+    vt.MouseEvent { button, action, mods, col, row, px_x, px_y }
+}
+
+priv fn se_encode_mouse_event(mut state: PaneState, mev: vt.MouseEvent, mut out: std.bytes.Bytes) {
+    let before = out.len()
+    vt.encode_mouse_into(mev, state.term.modes(), mut out)
+    record_pty_mouse(mut state, mev.button, mev.action, out.len() > before)
+}
+
+priv fn se_encode_mouse_action(
+    mut state: PaneState,
     button: vt.MouseButton,
     action: vt.MouseAction,
     mods: vt.KeyMods,
@@ -2197,21 +2253,8 @@ priv fn se_encode_mouse_action(
     y_pt: f32,
     mut out: std.bytes.Bytes,
 ) {
-    let scale: f32 = se_safe_scale(state.metrics.scale_factor)
-    let pad_x: f32 = if std.f32.is_finite(state.metrics.pad_x) && state.metrics.pad_x > 0.0 { state.metrics.pad_x } else { 0.0 }
-    let pad_y: f32 = if std.f32.is_finite(state.metrics.pad_y) && state.metrics.pad_y > 0.0 { state.metrics.pad_y } else { 0.0 }
-    let px_x: u32 = if std.f32.is_finite(x_pt) { se_to_u32_clamped((x_pt - pad_x) * scale) } else { 0u32 }
-    let px_y: u32 = if std.f32.is_finite(y_pt) { se_to_u32_clamped((y_pt - pad_y) * scale) } else { 0u32 }
-    let mev: vt.MouseEvent = vt.MouseEvent {
-        button,
-        action,
-        mods,
-        col,
-        row,
-        px_x,
-        px_y,
-    }
-    vt.encode_mouse_into(mev, state.term.modes(), mut out)
+    let mev = se_make_mouse_event(state, button, action, mods, col, row, x_pt, y_pt)
+    se_encode_mouse_event(mut state, mev, mut out)
 }
 
 /// Reports whether the active find-bar query is currently selected in full.
@@ -2335,9 +2378,10 @@ priv fn se_reconcile_safepaste_modes(mut state: PaneState) {
     if !state.term.modes().focus_events {
         state.safepaste_focus_pending = false
     }
-    if state.term.modes().mouse_tracking is vt.MouseTracking.None {
-        state.safepaste_mouse_release = .None
-        state.safepaste_held_mouse = .None
+    let tracking = state.term.modes().mouse_tracking
+    if (tracking is .None) || (tracking is .X10) {
+        state.safepaste_mouse_releases.clear()
+        state.pty_held_buttons = 0u8
         if state.drag is DragState.ForwardedMouse { .. } {
             state.drag = DragState.None
             state.last_mouse_cell = .None
@@ -2347,8 +2391,8 @@ priv fn se_reconcile_safepaste_modes(mut state: PaneState) {
 
 priv fn se_has_pending_mode_invalidation(state: PaneState) -> bool {
     state.safepaste_focus_pending
-        || (state.safepaste_mouse_release is .Some(_))
-        || (state.safepaste_held_mouse is .Some(_))
+        || !state.safepaste_mouse_releases.is_empty()
+        || state.pty_held_buttons != 0u8
         || (state.drag is DragState.ForwardedMouse { .. })
 }
 
@@ -2385,6 +2429,9 @@ priv fn se_mode_scan_bound(data: [u8], from: u64, n: u64, in_ground: bool) -> (u
 }
 
 priv fn se_feed_term(mut state: PaneState, data: [u8]) {
+    if se_has_pending_mode_invalidation(state) {
+        se_reconcile_safepaste_modes(mut state)
+    }
     if !se_has_pending_mode_invalidation(state) {
         state.term.feed(data)
         return
@@ -2432,6 +2479,9 @@ priv fn se_feed_kitty_term(
     data: [u8],
     limits: KittyTransferLimits,
 ) needs { KittyTransferSys } {
+    if se_has_pending_mode_invalidation(state) {
+        se_reconcile_safepaste_modes(mut state)
+    }
     if !se_has_pending_mode_invalidation(state) {
         se_feed_kitty_chunk(mut state, data, limits)
         return
@@ -2462,7 +2512,7 @@ priv fn se_reconcile_drag(mut state: PaneState) {
         state.scrollbar = .Hidden
     }
     match state.drag {
-        .None => {}
+        .None | .Overlay => {}
         .ForwardedMouse { .. } => {}
         .Scrollbar => {
             if !has_scrollbar {
@@ -2537,14 +2587,10 @@ priv fn se_apply_resize(mut state: PaneState, next: vt.GridSize, mut actions: Ve
         state.held_sel_row_ids = .None
         state.held_anchor_row_id = .None
         state.compress_pending = true
-        if state.overlay is Overlay.SafePaste(_) {
-            if state.drag is DragState.ForwardedMouse { button: held } {
-                state.safepaste_held_mouse = .Some(held)
-            }
-        } else {
-            state.safepaste_held_mouse = .None
+        se_clear_overlay_pointer(mut state)
+        if !(state.drag is .Overlay) {
+            state.drag = DragState.None
         }
-        state.drag = DragState.None
         state.last_mouse_cell = .None
         state.hover = .None
         if state.sync_hold_since_ns is .None {
@@ -2850,6 +2896,17 @@ pub fn PaneState.flush_snapshot(mut state: PaneState) {
 
 priv fn se_apply_focus_local(mut state: PaneState, focused: bool, now_ns: u64) {
     if !focused {
+        state.overlay_press = .None
+        state.overlay_swallowed = 0u8
+        if state.overlay is .SafePaste(_) {
+            state.safepaste_blurred = true
+        } else {
+            state.pty_held_buttons = 0u8
+        }
+        state.drag = DragState.None
+        state.last_edge_scroll_ns = .None
+        state.last_mouse_cell = .None
+        se_hover_overlay(mut state, .None)
         se_set_find_all_selected(mut state, false)
     }
     if state.focused != focused {
@@ -2858,10 +2915,7 @@ priv fn se_apply_focus_local(mut state: PaneState, focused: bool, now_ns: u64) {
             state.media.needs_sync = true
         }
         if !focused {
-            state.drag = DragState.None
             state.scrollbar = .Hidden
-            state.last_edge_scroll_ns = .None
-            state.last_mouse_cell = .None
             state.ime = ImeState.Inactive
         } else {
             se_note_activity(mut state, now_ns)
@@ -2871,6 +2925,7 @@ priv fn se_apply_focus_local(mut state: PaneState, focused: bool, now_ns: u64) {
 }
 
 priv fn se_handle_resize(mut state: PaneState, width_pt: f32, height_pt: f32, now_ns: u64) {
+    se_clear_overlay_pointer(mut state)
     state.view_width_pt = if std.f32.is_finite(width_pt) && width_pt > 0.0 { width_pt } else { 0.0 }
     if std.f32.is_finite(height_pt) && height_pt > 0.0 {
         state.view_h_pt = height_pt
@@ -2896,6 +2951,14 @@ priv fn se_open_safepaste(
     has_control: bool,
     has_bracket_end: bool,
 ) {
+    se_clear_overlay_pointer(mut state)
+    if !(state.overlay is .SafePaste(_)) {
+        clear_safepaste_blur(mut state)
+    }
+    if state.overlay is .Find(_) {
+        mark_find_glyph_ink_dirty(mut state)
+    }
+    state.safepaste_mask_preview = state.password_input
     state.overlay = Overlay.SafePaste(SafePastePrompt {
         text: text.clone(),
         line_count: se_count_lines(text),
@@ -2927,12 +2990,15 @@ priv fn se_flush_safepaste_deferred(
     if state.overlay is Overlay.SafePaste(_) {
         return
     }
-    state.safepaste_held_mouse = .None
-    let pending_release: Option<PendingMouseRelease> = std.mem.replace(mut state.safepaste_mouse_release, .None)
-    if pending_release is .Some(rel) {
+    state.safepaste_mask_preview = false
+    clear_safepaste_blur(mut state)
+    if !state.safepaste_mouse_releases.is_empty() {
+        let pending = std.mem.replace(mut state.safepaste_mouse_releases, Vec.new<vt.MouseEvent>())
         if !(state.term.modes().mouse_tracking is vt.MouseTracking.None) {
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
-            se_encode_mouse_action(state, rel.button, vt.MouseAction.Release, rel.mods, rel.col, rel.row, rel.x_pt, rel.y_pt, mut out)
+            for rel in pending {
+                se_encode_mouse_event(mut state, rel, mut out)
+            }
             if out.len() > 0u64 {
                 actions.push(PaneAction.SendBytes(move out))
             }
@@ -2950,32 +3016,97 @@ priv fn se_flush_safepaste_deferred(
     }
 }
 
-priv fn se_record_safepaste_mouse_release(
-    mut state: PaneState,
-    button: vt.MouseButton,
-    mods: vt.KeyMods,
-    raw_col: u64,
-    row: u64,
-    x_pt: f32,
-    y_pt: f32,
-) {
-    let col: u64 = se_remap_ptr_col(state, row, raw_col)
-    state.safepaste_mouse_release = .Some(PendingMouseRelease {
-        button,
-        mods,
-        col,
-        row,
-        x_pt,
-        y_pt,
-    })
-    state.safepaste_held_mouse = .None
+priv fn clear_safepaste_blur(mut state: PaneState) {
+    if state.safepaste_blurred {
+        state.safepaste_blurred = false
+        state.pty_held_buttons = 0u8
+    }
+}
+
+priv fn se_record_safepaste_mouse_release(mut state: PaneState, mev: vt.MouseEvent) {
+    let bit = overlay_button_bit(mev.button)
+    state.pty_held_buttons = state.pty_held_buttons & (255u8 ^ bit)
+    state.safepaste_mouse_releases.push(mev)
     state.dirty = true
 }
 
-/// Exhaustively handles every `PaneInput` while the modal `SafePaste` confirmation dialog is open.
-/// Only fresh `Enter` (when presented), `Escape`, replacement `Paste`, `CloseOverlay`, `Resize`,
-/// local `Focus`, IME `Commit`/empty `Preedit` cleanup, and local drag cleanup on `PointerUp`
-/// are admitted.
+priv fn se_hover_overlay(mut state: PaneState, hit: Option<OverlayHit>) {
+    if state.overlay_hover != hit {
+        state.overlay_hover = hit
+        state.dirty = true
+    }
+}
+
+/// Bitmask bit for encodable non-wheel pointer buttons (`Extra(n >= 2)` emits no PTY bytes;
+/// wheel events arrive via `PaneInput.Scroll`).
+priv fn overlay_button_bit(button: vt.MouseButton) -> u8 {
+    match button {
+        .Left => 1u8,
+        .Middle => 2u8,
+        .Right => 4u8,
+        .Extra(0u8) => 8u8,
+        .Extra(1u8) => 16u8,
+        _ => 0u8,
+    }
+}
+
+/// Syncs private pointer capture with host-writable `state.drag` so `state.drag = .None` cancels
+/// capture uniformly and a host-set `.Overlay` with empty capture fields clears harmlessly.
+priv fn reconcile_overlay_drag(mut state: PaneState) {
+    if !(state.drag is .Overlay) {
+        state.overlay_press = .None
+        state.overlay_swallowed = 0u8
+    } else if (state.overlay_press is .None) && state.overlay_swallowed == 0u8 {
+        state.drag = .None
+    }
+}
+
+priv fn commit_overlay_drag(mut state: PaneState) {
+    if (state.overlay_press is .Some(_)) || state.overlay_swallowed != 0u8 {
+        state.drag = .Overlay
+    } else if state.drag is .Overlay {
+        state.drag = .None
+    }
+}
+
+priv fn se_clear_overlay_pointer(mut state: PaneState) {
+    reconcile_overlay_drag(mut state)
+    if state.overlay_press is .Some(_) {
+        state.overlay_swallowed = state.overlay_swallowed | overlay_button_bit(.Left)
+    }
+    state.overlay_press = .None
+    commit_overlay_drag(mut state)
+    se_hover_overlay(mut state, .None)
+}
+
+priv fn se_find_hit(state: PaneState, x: f32, y: f32) -> Option<OverlayHit> {
+    let .Find(fb) = state.overlay else { return .None }
+    let (width, _) = rn_pane_dims(state)
+    let layout = find_pill_layout(width, fb.query.len())
+    if !layout.pill.contains(x, y) { return .None }
+    if layout.show_controls {
+        if layout.case_btn.contains(x, y) { return .Some(.FindCase) }
+        if layout.prev_btn.contains(x, y) { return .Some(.FindPrev) }
+        if layout.next_btn.contains(x, y) { return .Some(.FindNext) }
+        if layout.close_btn.contains(x, y) { return .Some(.FindClose) }
+    }
+    .Some(.FindBody)
+}
+
+priv fn se_paste_hit(state: PaneState, x: f32, y: f32) -> Option<OverlayHit> {
+    let .SafePaste(prompt) = state.overlay else { return .None }
+    if !prompt.presented { return .None }
+    let (width, height) = rn_pane_dims(state)
+    let layout = paste_card_layout(state, prompt, width, height)
+    if layout.show_buttons {
+        if layout.cancel_btn.contains(x, y) { return .Some(.PasteCancel) }
+        if layout.confirm_btn.contains(x, y) { return .Some(.PasteConfirm) }
+    }
+    .None
+}
+
+/// Modal input admits fresh key presses and matched button clicks after presentation.
+/// Reconcile any pre-existing drag before checking the button release.
 priv fn se_handle_safepaste_input(
     mut state: PaneState,
     input: PaneInput,
@@ -3023,11 +3154,6 @@ priv fn se_handle_safepaste_input(
         }
         .Focus(focused) => {
             let prev: bool = state.focused
-            if prev && !focused {
-                if state.drag is DragState.ForwardedMouse { button: held } {
-                    state.safepaste_held_mouse = .Some(held)
-                }
-            }
             se_apply_focus_local(mut state, focused, now_ns)
             if state.term.modes().focus_events && prev != focused {
                 if !state.safepaste_focus_pending {
@@ -3044,6 +3170,13 @@ priv fn se_handle_safepaste_input(
             }
         }
         .PointerUp { button, col: raw_col, row, x_pt, y_pt, mods } => {
+            reconcile_overlay_drag(mut state)
+            let bit = overlay_button_bit(button)
+            let swallowed = bit != 0u8 && (state.overlay_swallowed & bit) != 0u8
+            let pty_held = bit != 0u8 && (state.pty_held_buttons & bit) != 0u8
+            if swallowed {
+                state.overlay_swallowed = state.overlay_swallowed & (255u8 ^ bit)
+            }
             match state.drag {
                 .LocalSelecting | .Scrollbar => {
                     if button is vt.MouseButton.Left {
@@ -3057,13 +3190,29 @@ priv fn se_handle_safepaste_input(
                     if button == held {
                         state.drag = DragState.None
                         state.last_mouse_cell = .None
-                        se_record_safepaste_mouse_release(mut state, button, mods, raw_col, row, x_pt, y_pt)
                     }
                 }
-                .None => {
-                    if state.safepaste_held_mouse is .Some(held) && button == held {
-                        se_record_safepaste_mouse_release(mut state, button, mods, raw_col, row, x_pt, y_pt)
+                .Overlay | .None => {}
+            }
+            if !swallowed && pty_held {
+                let col: u64 = se_remap_ptr_col(state, row, raw_col)
+                let mev = se_make_mouse_event(state, button, vt.MouseAction.Release, mods, col, row, x_pt, y_pt)
+                se_record_safepaste_mouse_release(mut state, mev)
+            }
+            let press: Option<OverlayHit> = if button is .Left {
+                std.mem.replace(mut state.overlay_press, .None)
+            } else {
+                .None
+            }
+            commit_overlay_drag(mut state)
+            if press is .Some(pressed) && se_paste_hit(state, x_pt, y_pt) == .Some(pressed) {
+                match pressed {
+                    .PasteCancel => {
+                        state.cancel_overlay()
+                        se_flush_safepaste_deferred(mut state, mut actions, true)
                     }
+                    .PasteConfirm => state.confirm_paste(mut actions),
+                    _ => {}
                 }
             }
         }
@@ -3073,9 +3222,42 @@ priv fn se_handle_safepaste_input(
                 state.dirty = true
             }
         }
-        .Mouse(_) => {}
-        .PointerDown { .. } => {}
-        .PointerMove { .. } => {}
+        .Mouse(mev) => {
+            if mev.action is .Release {
+                let bit = overlay_button_bit(mev.button)
+                if state.drag is .ForwardedMouse { button: held } && mev.button == held {
+                    state.drag = DragState.None
+                    state.last_mouse_cell = .None
+                }
+                if bit != 0u8 && (state.pty_held_buttons & bit) != 0u8 {
+                    se_record_safepaste_mouse_release(mut state, mev)
+                }
+            }
+        }
+        .PointerDown { button, x_pt, y_pt, .. } => {
+            reconcile_overlay_drag(mut state)
+            let bit = overlay_button_bit(button)
+            let drag_free = (state.drag is .None) || (state.drag is .Overlay)
+            let held_by_pty = bit != 0u8 && (state.pty_held_buttons & bit) != 0u8
+            if button is .Left {
+                state.overlay_press = .None
+                if drag_free && !held_by_pty {
+                    state.overlay_press = se_paste_hit(state, x_pt, y_pt)
+                }
+                if state.overlay_press is .Some(_) {
+                    state.overlay_swallowed = state.overlay_swallowed & (255u8 ^ bit)
+                } else if drag_free && !held_by_pty {
+                    state.overlay_swallowed = state.overlay_swallowed | bit
+                }
+            } else if drag_free && !held_by_pty && bit != 0u8 {
+                state.overlay_swallowed = state.overlay_swallowed | bit
+            }
+            commit_overlay_drag(mut state)
+        }
+        .PointerMove { x_pt, y_pt, .. } => {
+            let hit = se_paste_hit(state, x_pt, y_pt)
+            se_hover_overlay(mut state, hit)
+        }
         .Scroll { .. } => {}
         .Copy => {}
         .OpenFind => {}
@@ -3095,6 +3277,9 @@ pub fn PaneState.handle_input(
 ) {
     if state.has_pending_snapshot() {
         state.flush_snapshot()
+    }
+    if se_has_pending_mode_invalidation(state) {
+        se_reconcile_safepaste_modes(mut state)
     }
     if state.overlay is Overlay.SafePaste(_) {
         se_handle_safepaste_input(mut state, input, now_ns, mut actions)
@@ -3188,15 +3373,52 @@ pub fn PaneState.handle_input(
             }
         }
         .Mouse(mev) => {
-            if se_mouse_forwarded(state.term.modes(), mev.mods) {
+            let bit = overlay_button_bit(mev.button)
+            let allow = if mev.action is .Release {
+                if state.drag is .ForwardedMouse { button: held } && mev.button == held {
+                    state.drag = DragState.None
+                    state.last_mouse_cell = .None
+                }
+                bit != 0u8 && (state.pty_held_buttons & bit) != 0u8
+            } else {
+                se_mouse_forwarded(state.term.modes(), mev.mods)
+            }
+            if allow {
                 let out: std.bytes.Bytes = std.bytes.Bytes.new()
-                vt.encode_mouse_into(mev, state.term.modes(), mut out)
+                se_encode_mouse_event(mut state, mev, mut out)
                 if out.len() > 0u64 {
                     actions.push(PaneAction.SendBytes(move out))
                 }
             }
         }
         .PointerDown { button, col: raw_col, row, x_pt, y_pt, clicks, mods } => {
+            reconcile_overlay_drag(mut state)
+            let bit = overlay_button_bit(button)
+            let drag_free = (state.drag is .None) || (state.drag is .Overlay)
+            if drag_free && ((state.overlay is .Find(_)) || (state.drag is .Overlay)) {
+                let hit = se_find_hit(state, x_pt, y_pt)
+                let other_swallowed = (state.overlay_swallowed & (255u8 ^ bit)) != 0u8
+                let other_press = !(button is .Left) && (state.overlay_press is .Some(_))
+                if (hit is .Some(_)) || other_press || other_swallowed {
+                    if (button is .Left) && !other_swallowed && (hit is .Some(_)) {
+                        state.overlay_swallowed = state.overlay_swallowed & (255u8 ^ bit)
+                        state.pty_held_buttons = state.pty_held_buttons & (255u8 ^ bit)
+                        state.overlay_press = hit
+                    } else {
+                        if button is .Left { state.overlay_press = .None }
+                        if bit != 0u8 && (state.pty_held_buttons & bit) == 0u8 {
+                            state.overlay_swallowed = state.overlay_swallowed | bit
+                        }
+                    }
+                    commit_overlay_drag(mut state)
+                    return
+                }
+                if button is .Left { state.overlay_press = .None }
+            }
+            if bit != 0u8 {
+                state.overlay_swallowed = state.overlay_swallowed & (255u8 ^ bit)
+            }
+            commit_overlay_drag(mut state)
             se_set_find_all_selected(mut state, false)
             let col: u64 = se_remap_ptr_col(state, row, raw_col)
             se_note_activity(mut state, now_ns)
@@ -3210,11 +3432,13 @@ pub fn PaneState.handle_input(
                 }
             }
             if se_mouse_forwarded(modes, mods) {
-                state.drag = DragState.ForwardedMouse { button }
-                state.last_mouse_cell = .Some((col, row))
                 let out: std.bytes.Bytes = std.bytes.Bytes.new()
-                se_encode_mouse_action(state, button, vt.MouseAction.Press, mods, col, row, x_pt, y_pt, mut out)
+                se_encode_mouse_action(mut state, button, vt.MouseAction.Press, mods, col, row, x_pt, y_pt, mut out)
                 if out.len() > 0u64 {
+                    if bit != 0u8 && (state.pty_held_buttons & bit) != 0u8 {
+                        state.drag = DragState.ForwardedMouse { button }
+                        state.last_mouse_cell = .Some((col, row))
+                    }
                     actions.push(PaneAction.SendBytes(move out))
                 }
                 return
@@ -3253,6 +3477,7 @@ pub fn PaneState.handle_input(
                     .Triple => vt.SelectionKind.Line,
                 }
                 let anchor: vt.AbsPoint = vt.AbsPoint.new(abs_row, col)
+                state.pty_held_buttons = state.pty_held_buttons & (255u8 ^ bit)
                 state.drag_last_x_pt = x_pt
                 state.drag_last_y_pt = y_pt
                 state.last_edge_scroll_ns = .None
@@ -3353,6 +3578,23 @@ pub fn PaneState.handle_input(
             }
         }
         .PointerMove { col: raw_col, row, x_pt, y_pt, mods } => {
+            reconcile_overlay_drag(mut state)
+            if state.overlay is .Find(_) {
+                let drag_free = (state.drag is .None) || (state.drag is .Overlay)
+                let hit: Option<OverlayHit> = if drag_free { se_find_hit(state, x_pt, y_pt) } else { .None }
+                se_hover_overlay(mut state, hit)
+                if (state.drag is .Overlay) || (hit is .Some(_)) {
+                    if state.hover is .Some(_) {
+                        state.hover = .None
+                        state.dirty = true
+                    }
+                    if state.scrollbar is .Hovered {
+                        state.scrollbar = fade_or_hide_scrollbar(state, now_ns)
+                        state.dirty = true
+                    }
+                    return
+                }
+            }
             let col: u64 = se_remap_ptr_col(state, row, raw_col)
             let modes: vt.Modes = state.term.modes()
             match state.drag {
@@ -3408,7 +3650,7 @@ pub fn PaneState.handle_input(
                     }
                     state.last_mouse_cell = .Some((col, row))
                     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-                    se_encode_mouse_action(state, button, vt.MouseAction.Move, mods, col, row, x_pt, y_pt, mut out)
+                    se_encode_mouse_action(mut state, button, vt.MouseAction.Move, mods, col, row, x_pt, y_pt, mut out)
                     if out.len() > 0u64 {
                         actions.push(PaneAction.SendBytes(move out))
                     }
@@ -3423,6 +3665,7 @@ pub fn PaneState.handle_input(
                     }
                     return
                 }
+                .Overlay => { return }
                 .None => {}
             }
             if se_mouse_forwarded(modes, mods) {
@@ -3430,7 +3673,7 @@ pub fn PaneState.handle_input(
                 if is_pixel || state.last_mouse_cell != .Some((col, row)) {
                     state.last_mouse_cell = .Some((col, row))
                     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-                    se_encode_mouse_action(state, vt.MouseButton.None, vt.MouseAction.Move, mods, col, row, x_pt, y_pt, mut out)
+                    se_encode_mouse_action(mut state, vt.MouseButton.None, vt.MouseAction.Move, mods, col, row, x_pt, y_pt, mut out)
                     if out.len() > 0u64 {
                         actions.push(PaneAction.SendBytes(move out))
                     }
@@ -3453,6 +3696,30 @@ pub fn PaneState.handle_input(
             }
         }
         .PointerUp { button, col: raw_col, row, x_pt, y_pt, mods } => {
+            reconcile_overlay_drag(mut state)
+            let bit = overlay_button_bit(button)
+            let swallowed = bit != 0u8 && (state.overlay_swallowed & bit) != 0u8
+            if swallowed {
+                state.overlay_swallowed = state.overlay_swallowed & (255u8 ^ bit)
+            }
+            if state.overlay_press is .Some(pressed) && (button is .Left) {
+                state.overlay_press = .None
+                commit_overlay_drag(mut state)
+                if se_find_hit(state, x_pt, y_pt) == .Some(pressed) {
+                    match pressed {
+                        .FindCase => state.toggle_find_case(),
+                        .FindPrev => state.find_next(-1),
+                        .FindNext => state.find_next(1),
+                        .FindClose => state.cancel_overlay(),
+                        _ => {}
+                    }
+                }
+                return
+            }
+            if swallowed {
+                commit_overlay_drag(mut state)
+                return
+            }
             let col: u64 = se_remap_ptr_col(state, row, raw_col)
             match state.drag {
                 .LocalSelecting { .. } => {
@@ -3468,26 +3735,13 @@ pub fn PaneState.handle_input(
                         }
                         state.dirty = true
                     }
-                    return
                 }
                 .ForwardedMouse { button: held } => {
                     clear_scrollbar_hover_outside(mut state, state.term.modes(), mods, x_pt, y_pt, now_ns)
                     if button == held {
                         state.drag = DragState.None
                         state.last_mouse_cell = .None
-                        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-                        se_encode_mouse_action(state, held, vt.MouseAction.Release, mods, col, row, x_pt, y_pt, mut out)
-                        if out.len() > 0u64 {
-                            actions.push(PaneAction.SendBytes(move out))
-                        }
-                    } else if se_mouse_forwarded(state.term.modes(), mods) {
-                        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-                        se_encode_mouse_action(state, button, vt.MouseAction.Release, mods, col, row, x_pt, y_pt, mut out)
-                        if out.len() > 0u64 {
-                            actions.push(PaneAction.SendBytes(move out))
-                        }
                     }
-                    return
                 }
                 .Scrollbar => {
                     if button is .Left {
@@ -3499,13 +3753,12 @@ pub fn PaneState.handle_input(
                         }
                         state.dirty = true
                     }
-                    return
                 }
-                .None => {}
+                .Overlay | .None => {}
             }
-            if se_mouse_forwarded(state.term.modes(), mods) {
+            if bit != 0u8 && (state.pty_held_buttons & bit) != 0u8 {
                 let out: std.bytes.Bytes = std.bytes.Bytes.new()
-                se_encode_mouse_action(state, button, vt.MouseAction.Release, mods, col, row, x_pt, y_pt, mut out)
+                se_encode_mouse_action(mut state, button, vt.MouseAction.Release, mods, col, row, x_pt, y_pt, mut out)
                 if out.len() > 0u64 {
                     actions.push(PaneAction.SendBytes(move out))
                 }
@@ -3535,7 +3788,7 @@ pub fn PaneState.handle_input(
                 let out: std.bytes.Bytes = std.bytes.Bytes.new()
                 let i: u64 = 0u64
                 while i < steps {
-                    se_encode_mouse_action(state, wheel_btn, vt.MouseAction.Press, mods, col, row, x_pt, y_pt, mut out)
+                    se_encode_mouse_action(mut state, wheel_btn, vt.MouseAction.Press, mods, col, row, x_pt, y_pt, mut out)
                     i += 1u64
                 }
                 if out.len() > 0u64 {
@@ -3614,6 +3867,7 @@ pub fn PaneState.handle_input(
             }
         }
         .OpenFind => {
+            se_clear_overlay_pointer(mut state)
             se_note_activity(mut state, now_ns)
             let case_sensitive: bool = match state.overlay {
                 .Find(fb) => fb.case_sensitive,
@@ -3659,6 +3913,7 @@ pub fn PaneState.handle_input(
                     case_sensitive,
                 })
             }
+            mark_find_glyph_ink_dirty(mut state)
             state.dirty = true
         }
         .CloseOverlay => {
@@ -3716,6 +3971,7 @@ pub fn PaneState.confirm_paste(mut state: PaneState, mut actions: Vec<PaneAction
     let prev: Overlay = std.mem.replace(mut state.overlay, Overlay.None)
     match move prev {
         .SafePaste(prompt) => {
+            se_clear_overlay_pointer(mut state)
             se_flush_safepaste_deferred(mut state, mut actions, true)
             let bracketed: bool = state.term.modes().bracketed_paste
             let payload: str = if bracketed { prompt.text } else { se_strip_trailing_newlines(prompt.text) }
@@ -3736,13 +3992,31 @@ pub fn PaneState.confirm_paste(mut state: PaneState, mut actions: Vec<PaneAction
 /// focus/mouse reconciliation is emitted by the next `handle_input` or `tick`; closing via
 /// `confirm_paste`, `Escape`, or `CloseOverlay` flushes immediately.
 pub fn PaneState.cancel_overlay(mut state: PaneState) {
+    se_clear_overlay_pointer(mut state)
     state.find_dirty = false
     state.deferred_find_flush = false
-    state.safepaste_held_mouse = .None
+    state.safepaste_mask_preview = false
+    clear_safepaste_blur(mut state)
     if !(state.overlay is Overlay.None) {
+        if state.overlay is .Find(_) {
+            mark_find_glyph_ink_dirty(mut state)
+        }
         state.overlay = Overlay.None
         state.dirty = true
     }
+}
+
+/// Cancels any active pointer drag, overlay capture, and tracked PTY-held mouse buttons without
+/// sending bytes to the PTY. Hosts call this when taking over pointer capture (for example
+/// opening a window overlay or intercepting a press in chrome); window blur should send
+/// `PaneInput.Focus(false)` instead so post-blur `SafePaste` releases remain deferred.
+pub fn PaneState.cancel_pointer(mut state: PaneState) {
+    state.drag = .None
+    state.overlay_press = .None
+    state.overlay_swallowed = 0u8
+    state.pty_held_buttons = 0u8
+    state.last_mouse_cell = .None
+    state.last_edge_scroll_ns = .None
 }
 
 /// Replaces the active find query (opening the find bar if closed) and scrolls to the first match.
@@ -3753,6 +4027,7 @@ pub fn PaneState.set_find_query(mut state: PaneState, query: str) {
     if state.overlay is Overlay.SafePaste(_) {
         return
     }
+    if state.overlay is .None { se_clear_overlay_pointer(mut state) }
     let case_sensitive: bool = match state.overlay {
         .Find(fb) => fb.case_sensitive,
         _ => false,
@@ -3765,6 +4040,7 @@ pub fn PaneState.set_find_query(mut state: PaneState, query: str) {
             active: 0u64,
             case_sensitive,
         })
+        mark_find_glyph_ink_dirty(mut state)
         state.dirty = true
         return
     }
@@ -3778,6 +4054,7 @@ pub fn PaneState.set_find_query(mut state: PaneState, query: str) {
         active: 0u64,
         case_sensitive,
     })
+    mark_find_glyph_ink_dirty(mut state)
     if first_row is .Some(abs_r) {
         se_ensure_abs_row_visible(mut state, abs_r)
         se_request_snapshot(mut state)
@@ -3803,6 +4080,7 @@ pub fn PaneState.toggle_find_case(mut state: PaneState) {
                     case_sensitive: next_cs,
                     all_selected: keep_sel,
                 })
+                mark_find_glyph_ink_dirty(mut state)
                 state.dirty = true
                 return
             }
@@ -3817,6 +4095,7 @@ pub fn PaneState.toggle_find_case(mut state: PaneState) {
                 case_sensitive: next_cs,
                 all_selected: keep_sel,
             })
+            mark_find_glyph_ink_dirty(mut state)
             if first_row is .Some(abs_r) {
                 se_ensure_abs_row_visible(mut state, abs_r)
                 se_request_snapshot(mut state)
@@ -3868,6 +4147,7 @@ pub fn PaneState.find_next(mut state: PaneState, dir: i64) {
                 case_sensitive: fb.case_sensitive,
                 all_selected: keep_sel,
             })
+            mark_find_glyph_ink_dirty(mut state)
             se_ensure_abs_row_visible(mut state, target_row)
             se_request_snapshot(mut state)
         }
@@ -4160,7 +4440,7 @@ pub fn PaneState.next_tick_deadline_ns(state: PaneState, now_ns: u64) -> Option<
 
     // 2a. Unflushed SafePaste mouse/focus reconciliation once the dialog has closed.
     if !(state.overlay is Overlay.SafePaste(_))
-        && (state.safepaste_focus_pending || (state.safepaste_mouse_release is .Some(_)))
+        && (state.safepaste_focus_pending || !state.safepaste_mouse_releases.is_empty())
     {
         best = se_min_opt_u64(best, now_ns)
     }

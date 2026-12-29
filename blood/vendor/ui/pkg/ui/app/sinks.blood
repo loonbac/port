@@ -111,24 +111,8 @@ pub fn Shell.finish_probe<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) -> Optio
 /// Appends every byte of `s` to `dst` and returns its `(offset, length)`.
 priv fn push_str_bytes(mut dst: Vec<u8>, s: str) -> (u64, u64) {
     let off = dst.len()
-    let n = s.len()
-    let i: u64 = 0u64
-    while i < n {
-        dst.push(s.byte(i))
-        i += 1u64
-    }
-    (off, n)
-}
-
-/// Compares `s` against `len` bytes at `off` in `buf`.
-priv fn str_eq_slice(s: str, buf: Vec<u8>, off: u64, len: u64) -> bool {
-    if s.len() != len { return false }
-    let i: u64 = 0u64
-    while i < len {
-        if s.byte(i) != buf[off + i] { return false }
-        i += 1u64
-    }
-    true
+    dst.push_bytes(s)
+    (off, s.len())
 }
 
 /// Stores `msg` in the message table and returns its index.
@@ -197,12 +181,12 @@ pub fn Shell.on_change<WinId: std.Eq, Msg>(mut sh: ui.app.Shell<WinId, Msg>, sen
 }
 
 /// Declares the message sent when the app quits. Fires when the last window closes under
-/// `QuitPolicy.LastWindowClosed` or `QuitPolicy.Ask` (or when `ClosePolicy.Ask` intercepts
-/// closing the sole window under `QuitPolicy.Ask`); under `QuitPolicy.Explicit` closing
-/// windows does not fire `on_quit`. On macOS, `applicationShouldTerminate:` / `Cmd+Q` set
-/// `ui.QUIT_APP` on `EV_QUIT.mods` (`UI_QUIT_APP` in `ui_host_abi.h`) while window close leaves
-/// `mods == 0`, but `Runner` does not yet branch on `ui.QUIT_APP`, so a window with
-/// `Shell.on_close` still receives `EV_QUIT` first until `Runner` routes it separately.
+/// `QuitPolicy.LastWindowClosed` or `QuitPolicy.Ask`, when `ClosePolicy.Ask` intercepts closing
+/// the sole window under `QuitPolicy.Ask`, and once per batch on app-level `EV_QUIT` with
+/// `ui.QUIT_APP` set on `mods` (`UI_QUIT_APP` in `ui_host_abi.h`, e.g. macOS `Cmd+Q` /
+/// `applicationShouldTerminate:` / `kAEQuitApplication` or Windows `WM_QUIT` / `WM_ENDSESSION`)
+/// under any `QuitPolicy`, bypassing `Shell.on_close` and `ClosePolicy`. Under
+/// `QuitPolicy.Explicit`, closing windows (`mods == 0`) does not fire `on_quit`.
 pub fn Shell.on_quit<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) {
     if !(sh.probe is .None) { return }
     let m = push_msg(mut sh, move msg)
@@ -218,7 +202,7 @@ pub fn Shell.every<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, name: str, dura
     let j: u64 = 0u64
     while j < sh.everies.len() {
         let d = sh.everies[j]
-        if str_eq_slice(name, sh.name_bytes, d.name_off, d.name_len) {
+        if std.bytes.eq(name, shell_name_slice(sh, d.name_off, d.name_len)) {
             sh.everies[j].interval_ns = interval_ns
             sh.everies[j].msg_idx = m
             return
@@ -237,7 +221,7 @@ pub fn Shell.at<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, name: str, deadlin
     let j: u64 = 0u64
     while j < sh.ats.len() {
         let d = sh.ats[j]
-        if str_eq_slice(name, sh.name_bytes, d.name_off, d.name_len) {
+        if std.bytes.eq(name, shell_name_slice(sh, d.name_off, d.name_len)) {
             sh.ats[j].deadline_ns = deadline_ns
             sh.ats[j].msg_idx = m
             return

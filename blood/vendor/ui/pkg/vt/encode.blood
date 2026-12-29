@@ -789,6 +789,13 @@ priv fn en_encode_legacy_escape(mut out: std.bytes.Bytes, mods: KeyMods, config:
     out.push_byte(27u8)
 }
 
+@derive(Copy, Eq)
+priv enum LegacyCharMode {
+    Char,
+    KittyChar,
+    Keypad { allow_mok: bool },
+}
+
 priv fn en_encode_legacy_char(
     mut out: std.bytes.Bytes,
     cp: u32,
@@ -796,8 +803,13 @@ priv fn en_encode_legacy_char(
     text: str,
     shifted: Option<u32>,
     config: KeyEncodeConfig,
-    allow_mok: bool,
+    mode: LegacyCharMode,
 ) {
+    let allow_mok: bool = match mode {
+        .Char => true,
+        .KittyChar => false,
+        .Keypad { allow_mok } => allow_mok,
+    }
     let alt_meta: bool = en_alt_meta(config.option_as_alt, mods.alt_side) && mods.alt
     if allow_mok && en_mok_active(config.modes.modify_other_keys, mods) {
         let mok_cp: u32 = cp
@@ -819,13 +831,25 @@ priv fn en_encode_legacy_char(
     if mods.ctrl {
         if alt_meta { out.push_byte(27u8) }
         let code: i32 = en_ctrl_code(cp)
-        if code < 0i32 && mods.shift {
-            if shifted is .Some(sc) {
-                if sc != 0u32 { code = en_ctrl_code(sc) }
-            }
-            if code < 0i32 && text.len() == 1u64 {
-                let tb: [u8] = text[0u64..1u64]
-                if tb[0u64] < 128u8 { code = en_ctrl_code(tb[0u64].to_u32()) }
+        if mods.shift {
+            let has_shifted = if shifted is .Some(sc) { sc != 0 } else { false }
+            if !has_shifted && text.len() == 0 {
+                // HostEvent character chords omit shifted_key and text; preserve legacy Ctrl+_ and
+                // Ctrl+?, while leaving keypad '-' and '/' (no shifted legends) unchanged.
+                if !(mode is .Keypad { .. }) {
+                    if cp == 45 { code = 0x1F }
+                    else if cp == 47 { code = 0x7F }
+                }
+            } else {
+                let shifted_code: i32 = -1i32
+                if shifted is .Some(sc) {
+                    if sc != 0u32 { shifted_code = en_ctrl_code(sc) }
+                }
+                if shifted_code < 0i32 && text.len() == 1u64 {
+                    let tb: [u8] = text[0u64..1u64]
+                    if tb[0u64] < 128u8 { shifted_code = en_ctrl_code(tb[0u64].to_u32()) }
+                }
+                if shifted_code >= 0i32 { code = shifted_code }
             }
         }
         if code >= 0i32 {
@@ -958,25 +982,26 @@ priv fn en_encode_legacy_keypad(
         }
         return
     }
+    let mode = LegacyCharMode.Keypad { allow_mok }
     match kp {
-        .Digit0 => en_encode_legacy_char(mut out, 48u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Digit1 => en_encode_legacy_char(mut out, 49u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Digit2 => en_encode_legacy_char(mut out, 50u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Digit3 => en_encode_legacy_char(mut out, 51u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Digit4 => en_encode_legacy_char(mut out, 52u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Digit5 => en_encode_legacy_char(mut out, 53u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Digit6 => en_encode_legacy_char(mut out, 54u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Digit7 => en_encode_legacy_char(mut out, 55u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Digit8 => en_encode_legacy_char(mut out, 56u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Digit9 => en_encode_legacy_char(mut out, 57u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Decimal => en_encode_legacy_char(mut out, 46u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Divide => en_encode_legacy_char(mut out, 47u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Multiply => en_encode_legacy_char(mut out, 42u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Subtract => en_encode_legacy_char(mut out, 45u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Add => en_encode_legacy_char(mut out, 43u32, mods, text, Option<u32>.None, config, allow_mok),
+        .Digit0 => en_encode_legacy_char(mut out, 48u32, mods, text, Option<u32>.None, config, mode),
+        .Digit1 => en_encode_legacy_char(mut out, 49u32, mods, text, Option<u32>.None, config, mode),
+        .Digit2 => en_encode_legacy_char(mut out, 50u32, mods, text, Option<u32>.None, config, mode),
+        .Digit3 => en_encode_legacy_char(mut out, 51u32, mods, text, Option<u32>.None, config, mode),
+        .Digit4 => en_encode_legacy_char(mut out, 52u32, mods, text, Option<u32>.None, config, mode),
+        .Digit5 => en_encode_legacy_char(mut out, 53u32, mods, text, Option<u32>.None, config, mode),
+        .Digit6 => en_encode_legacy_char(mut out, 54u32, mods, text, Option<u32>.None, config, mode),
+        .Digit7 => en_encode_legacy_char(mut out, 55u32, mods, text, Option<u32>.None, config, mode),
+        .Digit8 => en_encode_legacy_char(mut out, 56u32, mods, text, Option<u32>.None, config, mode),
+        .Digit9 => en_encode_legacy_char(mut out, 57u32, mods, text, Option<u32>.None, config, mode),
+        .Decimal => en_encode_legacy_char(mut out, 46u32, mods, text, Option<u32>.None, config, mode),
+        .Divide => en_encode_legacy_char(mut out, 47u32, mods, text, Option<u32>.None, config, mode),
+        .Multiply => en_encode_legacy_char(mut out, 42u32, mods, text, Option<u32>.None, config, mode),
+        .Subtract => en_encode_legacy_char(mut out, 45u32, mods, text, Option<u32>.None, config, mode),
+        .Add => en_encode_legacy_char(mut out, 43u32, mods, text, Option<u32>.None, config, mode),
         .Enter => en_encode_legacy_enter(mut out, mods, config, allow_mok),
-        .Equal => en_encode_legacy_char(mut out, 61u32, mods, text, Option<u32>.None, config, allow_mok),
-        .Separator => en_encode_legacy_char(mut out, 44u32, mods, text, Option<u32>.None, config, allow_mok),
+        .Equal => en_encode_legacy_char(mut out, 61u32, mods, text, Option<u32>.None, config, mode),
+        .Separator => en_encode_legacy_char(mut out, 44u32, mods, text, Option<u32>.None, config, mode),
         .Left => en_legacy_cursor_key(mut out, 'D', mods, config.modes.app_cursor),
         .Right => en_legacy_cursor_key(mut out, 'C', mods, config.modes.app_cursor),
         .Up => en_legacy_cursor_key(mut out, 'A', mods, config.modes.app_cursor),
@@ -1004,7 +1029,7 @@ priv fn en_encode_legacy(
         return
     }
     match key {
-        .Char(cp) => en_encode_legacy_char(mut out, cp, mods, text, shifted, config, true),
+        .Char(cp) => en_encode_legacy_char(mut out, cp, mods, text, shifted, config, .Char),
         .Enter => en_encode_legacy_enter(mut out, mods, config, true),
         .Tab => en_encode_legacy_tab(mut out, mods, config, true),
         .Backspace => en_encode_legacy_backspace(mut out, mods, config, true),
@@ -1083,7 +1108,7 @@ priv fn en_kitty_char(
     let need_csi: bool = rall || dis_mod || bad_combo || non_ascii_mod || (cp != 0u32 && ev_code != 0u64)
     if !need_csi {
         if is_release { return }
-        en_encode_legacy_char(mut out, cp_in, mods, text, shifted, config, false)
+        en_encode_legacy_char(mut out, cp_in, mods, text, shifted, config, .KittyChar)
         return
     }
     let shifted_eff: Option<u32> = Option<u32>.None
@@ -1239,20 +1264,15 @@ priv fn en_mouse_allowed(ev: MouseEvent, tracking: MouseTracking) -> bool {
             if ev.button is .Extra(_) { return false }
             true
         },
-        .Normal => {
-            if ev.action is .Move { return false }
-            if ev.action is .Release { return !en_mouse_is_wheel(ev.button) }
-            !(ev.button is .None)
+        .Normal | .Button | .Any => match ev.action {
+            .Press => !(ev.button is .None),
+            .Release => !en_mouse_is_wheel(ev.button),
+            .Move => !en_mouse_is_wheel(ev.button) && match tracking {
+                .Normal => false,
+                .Button => !(ev.button is .None),
+                _ => true,
+            },
         },
-        .Button => {
-            if ev.action is .Move {
-                if ev.button is .None { return false }
-                return !en_mouse_is_wheel(ev.button)
-            }
-            if ev.action is .Release { return !en_mouse_is_wheel(ev.button) }
-            !(ev.button is .None)
-        },
-        .Any => true,
     }
 }
 

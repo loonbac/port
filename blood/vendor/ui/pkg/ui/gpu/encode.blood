@@ -192,15 +192,20 @@ priv fn resolve_backdrop_lin_y(decl: ui.engine.Decl, shown: ui.engine.Shown, the
 }
 
 @inline
+priv fn color_to_rgba(c: ui.Color, alpha: f32) -> [u8; 4] {
+    [
+        ui.linear_to_srgb_u8(c.r),
+        ui.linear_to_srgb_u8(c.g),
+        ui.linear_to_srgb_u8(c.b),
+        alpha_u8(c.a * alpha),
+    ]
+}
+
+@inline
 @budget(max_heap_allocs: 0)
 priv fn resolve_ink_rgba_state(st: ui.Style, state: u8, theme: ui.tokens.Theme, alpha: f32) -> [u8; 4] {
     match resolve_ink_color(st, state) {
-        .Some(c) => [
-            ui.linear_to_srgb_u8(c.r),
-            ui.linear_to_srgb_u8(c.g),
-            ui.linear_to_srgb_u8(c.b),
-            alpha_u8(c.a * alpha),
-        ]
+        .Some(c) => color_to_rgba(c, alpha)
         .None => {
             let c = THEME_TEXT_BYTES[theme_ix(theme)]
             [c[0u64], c[1u64], c[2u64], alpha_u8(alpha)]
@@ -231,7 +236,7 @@ priv fn resolve_ink_with_luma(st: ui.Style, theme: ui.tokens.Theme, alpha: f32) 
 }
 
 @budget(max_heap_allocs: 0)
-pub fn tint_alpha_u8(tint: ui.IconTint, alpha: f32) -> u8 {
+priv fn tint_alpha_u8(tint: ui.IconTint, alpha: f32) -> u8 {
     match tint {
         .Native { alpha: na } => alpha_u8(na * alpha)
         .Color { color: c } => alpha_u8(c.a * alpha)
@@ -307,13 +312,18 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
         if i < shown.style.len() && has_gradient_border(shown.style[i]) { grad_borders += 1 }
         if i < shown.style.len() && has_gradient_shadow(shown.style[i]) { grad_shadows += 1 }
     }
-    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + 3)
+    // +2 for active/fading focus rings, +MAX_CARDS for optional rotation/stretch card markers.
+    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + 2u64 + MAX_CARDS)
     ui.engine.grow_vec(mut fb.live_targets, decl.live_boxes.len())
     let gt_from = shown.ghost_texts_from.to_u64()
     let gi_from = shown.ghost_icons_from.to_u64()
+    let gim_from = shown.ghost_images_from.to_u64()
     let gb_from = shown.ghost_bytes_from.to_u64()
     let ghost_runs = if shown.fade_texts.len() > gt_from { shown.fade_texts.len() - gt_from } else { 0u64 }
     let ghost_icons = if shown.fade_icons.len() > gi_from { shown.fade_icons.len() - gi_from } else { 0u64 }
+    let ghost_images = if shown.fade_images.len() > gim_from {
+        shown.fade_images.len() - gim_from
+    } else { 0 }
     let ghost_bytes = if shown.fade_bytes.len() > gb_from { shown.fade_bytes.len() - gb_from } else { 0u64 }
     let ml_fields: u64 = 0
     let locale_marks: u64 = 0
@@ -322,15 +332,15 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
         if mk.extra == ui.engine.MARK_LOCALE && mk.value_len > 0u32 { locale_marks += 1 }
     }
     if decl.bytes.len() > 0 || shown.field_text.len() > 0 || ghost_runs > 0 || decl.paint_texts.len() > 0 {
-        let base_runs = ui.sat_add_u64(ui.sat_add_u64(decl.len(), decl.paint_texts.len()), ghost_runs)
-        ui.engine.grow_vec(mut fb.runs, ui.sat_add_u64(base_runs, locale_marks))
+        let base_runs = std.u64.saturating_add(std.u64.saturating_add(decl.len(), decl.paint_texts.len()), ghost_runs)
+        ui.engine.grow_vec(mut fb.runs, std.u64.saturating_add(base_runs, locale_marks))
     }
     if shown.field_text.len() > 0 || ghost_bytes > 0 {
-        ui.engine.grow_vec(mut fb.text, ui.sat_add_u64(ui.sat_add_u64(decl.bytes.len(), shown.field_text.len()), ghost_bytes))
+        ui.engine.grow_vec(mut fb.text, std.u64.saturating_add(std.u64.saturating_add(decl.bytes.len(), shown.field_text.len()), ghost_bytes))
     }
     ui.engine.grow_vec(mut fb.icons, decl.icons.len() + ghost_icons)
     ui.engine.grow_vec(mut fb.tris, std.num.max<u64>(decl.tris.len(), shown.tris.len()))
-    ui.engine.grow_vec(mut fb.images, decl.images.len())
+    ui.engine.grow_vec(mut fb.images, decl.images.len() + ghost_images)
     ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()))
     let ghost_field_clips: u64 = 0
     if ghost_runs > 0 {
@@ -340,7 +350,11 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
         }
     }
     let pt_clip_bound = std.num.min<u64>(decl.paint_texts.len(), shown.id.len())
-    let stretch_clip_n: u64 = if shown.stretch_x != 0.0 || shown.stretch_y != 0.0 || shown.stretch_fade_top > 0.0 { 1u64 } else { 0u64 }
+    let stretch_clip_n: u64 = 0u64
+    let cards = shown.cards()
+    for ck in 0u64..cards.len() {
+        if cards[ck].is_stretch() { stretch_clip_n += 1u64 }
+    }
     ui.engine.grow_vec(mut fb.clips, std.num.min<u64>(shown.clips.len() + rounded_clips + ax_run_clips + shown.field_slides.len() + ml_fields + ghost_field_clips + decl.paints.len() + shown.field_paints.len() + pt_clip_bound + stretch_clip_n, ui.engine.MAX_CLIPS))
     fb.clip_index.ensure()
 }
@@ -531,11 +545,16 @@ struct BandBox {
 struct LayerBand {
     band: u32 = 0u32
     count: u32 = 0u32
+    /// Band steps held back for upcoming card open/close boundaries so a card marker
+    /// (including `group_opacity` with `shown.alpha[root] == 1.0`) is never dropped at 255.
+    reserved: u32 = 0u32
     boxes: [BandBox; 16] = [BandBox {}; 16]
 }
 
-/// Tracks independent `base` and `ov` draw bands (reused by layout-lint band replay), plus node-ordered sidecar cursors used only during `encode_gpu`.
-pub struct DrawBands {
+/// Tracks independent `base` and `ov` draw bands, plus node-ordered sidecar cursors used only
+/// during `encode_gpu`.
+priv struct DrawBands {
+    priv card_open: u64 = MAX_CARDS
     rotation_first: u32 = 0u32
     rotation_run: u64 = 0u64
     base: LayerBand = LayerBand {}
@@ -611,7 +630,8 @@ pub fn clip_aabb(x0: f32, y0: f32, x1: f32, y1: f32, clip: ui.Rect) -> (f32, f32
 
 @budget(max_heap_allocs: 0)
 fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f32) -> u32 {
-    if !(x1 > x0 && y1 > y0) || lb.band >= ui.engine.MAX_DRAW_BAND { return lb.band }
+    let cap = if lb.reserved < ui.engine.MAX_DRAW_BAND { ui.engine.MAX_DRAW_BAND - lb.reserved } else { 0u32 }
+    if !(x1 > x0 && y1 > y0) || lb.band >= cap { return lb.band }
     let n = lb.count.to_u64()
     let clash = false
     for k in 0u64..n {
@@ -624,7 +644,7 @@ fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f
     if clash {
         lb.band += 1u32
         lb.count = 0u32
-        if lb.band >= ui.engine.MAX_DRAW_BAND { return lb.band }
+        if lb.band >= cap { return lb.band }
     }
     if rank > 0u8 {
         let cur = lb.count.to_u64()
@@ -637,10 +657,15 @@ fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f
             let has_best = false
             for k in 0u64..BAND_BOX_CAP {
                 let b = lb.boxes[k]
-                let ux0 = std.num.min<f32>(b.x0, x0).to_f64()
-                let uy0 = std.num.min<f32>(b.y0, y0).to_f64()
-                let ux1 = std.num.max<f32>(b.x1, x1).to_f64()
-                let uy1 = std.num.max<f32>(b.y1, y1).to_f64()
+                if x0 >= b.x0 && y0 >= b.y0 && x1 <= b.x1 && y1 <= b.y1 {
+                    if rank > b.max_rank { lb.boxes[k].max_rank = rank }
+                    return lb.band
+                }
+                // `!(x1 > x0 && y1 > y0)` excludes NaN on entry and for every recorded box.
+                let ux0 = (if x0 < b.x0 { x0 } else { b.x0 }).to_f64()
+                let uy0 = (if y0 < b.y0 { y0 } else { b.y0 }).to_f64()
+                let ux1 = (if x1 > b.x1 { x1 } else { b.x1 }).to_f64()
+                let uy1 = (if y1 > b.y1 { y1 } else { b.y1 }).to_f64()
                 let add = (ux1 - ux0) * (uy1 - uy0)
                     - (b.x1.to_f64() - b.x0.to_f64()) * (b.y1.to_f64() - b.y0.to_f64())
                 if !has_best || add < best_add {
@@ -652,10 +677,10 @@ fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f
             let m = lb.boxes[best]
             let mr = if rank > m.max_rank { rank } else { m.max_rank }
             lb.boxes[best] = BandBox {
-                x0: std.num.min<f32>(m.x0, x0)
-                y0: std.num.min<f32>(m.y0, y0)
-                x1: std.num.max<f32>(m.x1, x1)
-                y1: std.num.max<f32>(m.y1, y1)
+                x0: if x0 < m.x0 { x0 } else { m.x0 }
+                y0: if y0 < m.y0 { y0 } else { m.y0 }
+                x1: if x1 > m.x1 { x1 } else { m.x1 }
+                y1: if y1 > m.y1 { y1 } else { m.y1 }
                 max_rank: mr
             }
         }
@@ -665,13 +690,13 @@ fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-pub fn band_current(bands: DrawBands, overlay: bool) -> u32 {
+priv fn band_current(bands: DrawBands, overlay: bool) -> u32 {
     if overlay { bands.ov.band } else { bands.base.band }
 }
 
 @inline
 @budget(max_heap_allocs: 0)
-pub fn band_place_aabb(mut bands: DrawBands, overlay: bool, rank: u8, x0: f32, y0: f32, x1: f32, y1: f32, clip: ui.Rect) -> u32 {
+priv fn band_place_aabb(mut bands: DrawBands, overlay: bool, rank: u8, x0: f32, y0: f32, x1: f32, y1: f32, clip: ui.Rect) -> u32 {
     let (cx0, cy0, cx1, cy1) = clip_aabb(x0, y0, x1, y1, clip)
     if overlay {
         LayerBand.place(mut bands.ov, rank, cx0, cy0, cx1, cy1)
@@ -682,7 +707,7 @@ pub fn band_place_aabb(mut bands: DrawBands, overlay: bool, rank: u8, x0: f32, y
 
 @inline
 @budget(max_heap_allocs: 0)
-pub fn band_place_rect(mut bands: DrawBands, overlay: bool, rank: u8, r: ui.Rect, clip: ui.Rect) -> u32 {
+priv fn band_place_rect(mut bands: DrawBands, overlay: bool, rank: u8, r: ui.Rect, clip: ui.Rect) -> u32 {
     band_place_aabb(mut bands, overlay, rank, r.x, r.y, r.right(), r.bottom(), clip)
 }
 
@@ -699,7 +724,7 @@ pub fn quad_flags_for_band(band: u32, overlay: bool) -> u32 {
 
 @inline
 @budget(max_heap_allocs: 0)
-fn quad_band_flags(mut bands: DrawBands, overlay: bool, r: ui.Rect, clip: ui.Rect, advance: bool) -> u32 {
+priv fn quad_band_flags(mut bands: DrawBands, overlay: bool, r: ui.Rect, clip: ui.Rect, advance: bool) -> u32 {
     let band: u32 = if advance {
         band_place_rect(mut bands, overlay, RANK_QUAD, r, clip)
     } else {
@@ -709,7 +734,7 @@ fn quad_band_flags(mut bands: DrawBands, overlay: bool, r: ui.Rect, clip: ui.Rec
 }
 
 @budget(max_heap_allocs: 0)
-fn push_shifted_strokes(src: Vec<StrokeInst>, rec: ui.canvas.Rec, shown: ui.engine.Shown, mut bands: DrawBands, mut dst: Vec<StrokeInst>) {
+priv fn push_shifted_strokes(src: Vec<StrokeInst>, rec: ui.canvas.Rec, shown: ui.engine.Shown, mut bands: DrawBands, mut dst: Vec<StrokeInst>) {
     let node = rec.node.to_u64()
     if node >= shown.presented.len() { return }
     let at = shown.presented[node]
@@ -768,7 +793,7 @@ priv fn stable_partition_base_first<T>(mut v: Vec<T>, is_overlay: T -> bool) {
 
 @inline
 @budget(max_heap_allocs: 0)
-pub fn tri_node_at(shown: ui.engine.Shown, idx: u64) -> u64 {
+priv fn tri_node_at(shown: ui.engine.Shown, idx: u64) -> u64 {
     if idx < shown.tri_nodes.len() { shown.tri_nodes[idx].to_u64() } else { std.u64.MAX - 1u64 }
 }
 
@@ -831,6 +856,27 @@ priv fn emit_tris_before(shown: ui.engine.Shown, limit_node: u64, mut bands: Dra
     }
 }
 
+/// Emits one live or ghost `ImageInst` for `shown` row `node`, returning its draw band if visible.
+@inline
+priv fn emit_image(shown: ui.engine.Shown, node: u64, image: ui.ImageId,
+    mut bands: DrawBands, mut fb: FrameBuffers) -> Option<u32> {
+    let clip = safe_clip(shown.clip[node])
+    if !touches_clip(shown.presented[node], clip, 0.0) { return .None }
+    let at = shown.presented[node]
+    let alpha = shown.alpha[node]
+    let overlay = shown.style[node].overlay
+    let band: u32 = if at.w > 0.0 && at.h > 0.0 && alpha > 0.0 {
+        band_place_rect(mut bands, overlay, RANK_IMAGE, at, clip)
+    } else {
+        band_current(bands, overlay)
+    }
+    let flags: u32 = (if overlay { ui.engine.QUAD_OVERLAY } else { 0 })
+        | (band << ui.engine.IMAGE_DRAW_BAND_SHIFT)
+    let inst = ui.engine.image_inst(at, clip, image, flags, alpha)
+    fb.images.push(apply_image_clip(inst, clip, shown.clip_radii_at(node), mut fb))
+    .Some(band)
+}
+
 @inline
 @budget(max_heap_allocs: 0)
 priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_node: u64,
@@ -843,21 +889,8 @@ priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_n
         if node >= limit_node { break }
         bands.img_cur += 1u64
         if node < n && !im.image.is_none() {
-            let clip = safe_clip(shown.clip[node])
-            if touches_clip(shown.presented[node], clip, 0.0) {
-                let at = shown.presented[node]
-                let alpha = shown.alpha[node]
-                let overlay = shown.style[node].overlay
-                let band: u32 = if at.w > 0.0 && at.h > 0.0 && alpha > 0.0 {
-                    band_place_rect(mut bands, overlay, RANK_IMAGE, at, clip)
-                } else {
-                    band_current(bands, overlay)
-                }
+            if emit_image(shown, node, im.image, mut bands, mut fb) is .Some(band) {
                 if ui.trace_active(trace) { ui.trace_img(mut trace, idx, band) }
-                let flags: u32 = (if overlay { ui.engine.QUAD_OVERLAY } else { 0u32 })
-                    | (band << ui.engine.IMAGE_DRAW_BAND_SHIFT)
-                let inst = ui.engine.image_inst(at, clip, im.image, flags, alpha)
-                fb.images.push(apply_image_clip(inst, clip, shown.clip_radii_at(node), mut fb))
             }
         }
     }
@@ -887,15 +920,15 @@ pub fn is_glass_style(st: ui.Style) -> bool {
 }
 
 @derive(Copy, Eq)
-pub enum FocusRing { Off, On }
+priv enum FocusRing { Off, On }
 
 @derive(Copy, Eq)
-pub enum SurfaceBody { Absent, Present }
+priv enum SurfaceBody { Absent, Present }
 
 /// Conservative bounding rect of a surface quad including its optional focus ring and
-/// `f16`-quantized drop shadow reach, used by both encoding and layout contrast inspection.
+/// `f16`-quantized drop shadow reach.
 @budget(max_heap_allocs: 0)
-pub fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, body: SurfaceBody) -> ui.Rect {
+priv fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, body: SurfaceBody) -> ui.Rect {
     let reach = if focus is .On { at.inset(-FOCUS_OUTSET) } else { at }
     let is_glass = is_glass_style(st)
     if body is .Present && !st.vibrancy && (st.gradient is .Some(_) || !is_glass) {
@@ -1051,6 +1084,21 @@ priv struct GhostTextCtx {
     bytes_from: u32 = 0u32
     bytes_len: u64 = 0u64
     exiting_from: u64 = 0u64
+    priv invalid_images: [u64]
+    priv invalid_img_overflow: u64 = 0
+}
+
+@inline
+priv fn ghost_image_stale(
+    image: ui.ImageId,
+    stamp: u64,
+    invalid_images: [u64],
+    invalid_overflow: u64,
+) -> bool {
+    if image.is_none() || image.is_external() { return true }
+    let idx = image.raw.to_u64() - 1
+    let cutoff = if idx < invalid_images.len() { invalid_images[idx] } else { invalid_overflow }
+    stamp <= cutoff
 }
 
 @inline(always)
@@ -1138,27 +1186,51 @@ priv fn emit_icons_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
         }
     }
     let gi_from = shown.ghost_icons_from.to_u64()
-    if !gctx.can_splice || gi_from >= shown.fade_icons.len() { return }
-    // `shown.fade_icons[gi_from..]` can be out of node order after ghost victim eviction in
-    // `slab_motion.ghost`, so traverse `shown.ghost_payload` by ascending slot when present.
-    if shown.ghost_payload.len() > 0u64 {
+    let gim_from = shown.ghost_images_from.to_u64()
+    let has_ghost_icon = gctx.can_splice && gi_from < shown.fade_icons.len()
+    let has_ghost_img = gim_from < shown.fade_images.len()
+    if !has_ghost_icon && !has_ghost_img { return }
+    // `fade_icons[gi_from..]` and `fade_images[gim_from..]` can be out of node order after ghost
+    // victim eviction, so traverse `shown.ghost_payload` by ascending slot when present. Each
+    // ghost slot holds at most one icon or image, so both share `bands.ghost_icon_cur`.
+    if shown.ghost_payload.len() > 0 {
         while bands.ghost_icon_cur < shown.ghost_payload.len() {
             let slot = bands.ghost_icon_cur
             let node = gctx.exiting_from + slot
             if node >= limit_node { break }
-            bands.ghost_icon_cur += 1u64
+            bands.ghost_icon_cur += 1
             if node < n || node >= pn || node >= shown.kind.len() { continue }
-            if !(shown.kind[node] is ui.engine.Kind.Icon) { continue }
             let p = shown.ghost_payload[slot]
-            if p == ui.NO_NODE || p.to_u64() < gi_from || p.to_u64() >= shown.fade_icons.len() { continue }
-            let ic = shown.fade_icons[p.to_u64()]
-            if ic.node.to_u64() != node || ic.spec.kind is ui.IconKind.Prewarm { continue }
-            if !ghost_byte_span_ok(gctx, ic.byte_off, ic.byte_len) { continue }
-            let off = gctx.base + (ic.byte_off - gctx.bytes_from)
-            emit_icon(ic.spec, shown.presented[node], safe_clip(shown.clip[node]), shown.clip_radii_at(node),
-                shown.style[node], 0u8, shown.alpha[node], off, ic.byte_len, theme, mut bands, mut fb)
+            if p == ui.NO_NODE { continue }
+            let k = shown.kind[node]
+            if k is .Spacer && has_ghost_img {
+                if p.to_u64() < gim_from || p.to_u64() >= shown.fade_images.len() { continue }
+                let im = shown.fade_images[p.to_u64()]
+                if im.node.to_u64() != node { continue }
+                if ghost_image_stale(
+                    im.image, im.stamp, gctx.invalid_images, gctx.invalid_img_overflow,
+                ) {
+                    continue
+                }
+                let before = fb.images.len()
+                if emit_image(shown, node, im.image, mut bands, mut fb) is .Some(_) {
+                    if fb.ghost_images_from == fb.ghost_images_end {
+                        fb.ghost_images_from = before
+                    }
+                    fb.ghost_images_end = fb.images.len()
+                }
+            } else if k is .Icon && has_ghost_icon {
+                if p.to_u64() < gi_from || p.to_u64() >= shown.fade_icons.len() { continue }
+                let ic = shown.fade_icons[p.to_u64()]
+                if ic.node.to_u64() != node || ic.spec.kind is .Prewarm { continue }
+                if !ghost_byte_span_ok(gctx, ic.byte_off, ic.byte_len) { continue }
+                let off = gctx.base + (ic.byte_off - gctx.bytes_from)
+                emit_icon(ic.spec, shown.presented[node], safe_clip(shown.clip[node]),
+                    shown.clip_radii_at(node), shown.style[node], 0, shown.alpha[node],
+                    off, ic.byte_len, theme, mut bands, mut fb)
+            }
         }
-    } else {
+    } else if has_ghost_icon {
         while bands.ghost_icon_cur < shown.fade_icons.len() {
             let ic = shown.fade_icons[bands.ghost_icon_cur]
             if ic.node == ui.NO_NODE {
@@ -1177,16 +1249,17 @@ priv fn emit_icons_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
     }
 }
 
-/// Drains images, live/ghost icons, and base/overlay canvas strokes with `node < limit_node`
-/// in unified ascending node order so cross-kind overlaps (e.g. an icon before an image) advance
-/// bands identically to declaration order.
+/// Drains live/ghost images, live/ghost icons, and base/overlay canvas strokes with
+/// `node < limit_node` in unified ascending node order so cross-kind overlaps (e.g. an icon before
+/// an image) advance bands identically to declaration order.
 @inline
 @budget(max_heap_allocs: 0)
 priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
     gctx: GhostTextCtx, limit_node: u64, mut bands: DrawBands, mut fb: FrameBuffers,
     mut trace: ui.BandTrace) {
-    let has_ghost = gctx.can_splice && shown.ghost_icons_from.to_u64() < shown.fade_icons.len()
-    let use_payload = has_ghost && shown.ghost_payload.len() > 0u64
+    let has_ghost_icon = gctx.can_splice && shown.ghost_icons_from.to_u64() < shown.fade_icons.len()
+    let has_ghost_img = shown.ghost_images_from.to_u64() < shown.fade_images.len()
+    let use_payload = (has_ghost_icon || has_ghost_img) && shown.ghost_payload.len() > 0
     loop {
         let next = limit_node
         if bands.img_cur < decl.images.len() {
@@ -1202,7 +1275,7 @@ priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme
                 let nd = gctx.exiting_from + bands.ghost_icon_cur
                 if nd < next { next = nd }
             }
-        } else if has_ghost {
+        } else if has_ghost_icon {
             while bands.ghost_icon_cur < shown.fade_icons.len()
                 && shown.fade_icons[bands.ghost_icon_cur].node == ui.NO_NODE {
                 bands.ghost_icon_cur += 1u64
@@ -1237,29 +1310,93 @@ priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme
     }
 }
 
-// Isolate one moving subtree in consecutive draw bands. The transparent marker
-// carries its pose through the existing host ABI, outside the content range.
+// Pack a 64-bit stable card key into unused f16 lanes of a transparent card marker
+// using exact integer chunks (0..=2047) so f16 never rounds or emits NaN; shadow.w stays 0.
 @budget(max_heap_allocs: 0)
-priv fn rotation_boundary(shown: Shown, i: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
-    let root = shown.rotation_from
-    let is_stretch = shown.stretch_x != 0.0 || shown.stretch_y != 0.0 || shown.stretch_fade_top > 0.0
-    let st = shown.style[root]
-    let overlay = if is_stretch { shown.stretch_overlay } else { st.overlay }
+priv fn card_marker_with_key(m: ui.engine.QuadInst, key: u64) -> ui.engine.QuadInst {
+    let r0 = (key & 2047u64).to_f32().to_f16()
+    let r1 = ((key >> 11u64) & 2047u64).to_f32().to_f16()
+    let r2 = ((key >> 22u64) & 2047u64).to_f32().to_f16()
+    let r3 = ((key >> 33u64) & 2047u64).to_f32().to_f16()
+    let s0 = ((key >> 44u64) & 1023u64).to_f32().to_f16()
+    let s1 = ((key >> 54u64) & 1023u64).to_f32().to_f16()
+    let z = (0.0f32).to_f16()
+    ui.engine.QuadInst {
+        radii: std.simd.f16x4.from_array([r0, r1, r2, r3])
+        shadow: std.simd.f16x4.from_array([s0, s1, z, z])
+        ..m
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn card_is_overlay(shown: Shown, c: ui.engine.CardSlot) -> bool {
+    if c.is_stretch() { c.stretch_overlay } else { shown.style[c.from].overlay }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn has_card_boundary(shown: Shown, i: u64) -> bool {
+    let cards = shown.cards()
+    for k in 0u64..cards.len() {
+        if i == cards[k].from || i == cards[k].to { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn card_step_band(mut bands: DrawBands, overlay: bool) {
+    if overlay {
+        if bands.ov.reserved > 0u32 { bands.ov.reserved -= 1u32 }
+        if bands.ov.band < MAX_DRAW_BAND {
+            bands.ov.band += 1u32
+            bands.ov.count = 0u32
+        }
+    } else {
+        if bands.base.reserved > 0u32 { bands.base.reserved -= 1u32 }
+        if bands.base.band < MAX_DRAW_BAND {
+            bands.base.band += 1u32
+            bands.base.count = 0u32
+        }
+    }
+}
+
+// Isolate one disjoint card subtree in consecutive draw bands. The transparent marker
+// carries its pose and stable slot key through the existing host ABI.
+@budget(max_heap_allocs: 0)
+priv fn card_open_slot(shown: Shown, k: u64, mut bands: DrawBands, fb: FrameBuffers) {
+    if shown.card_slots[k].from >= shown.style.len() { return }
+    let overlay = card_is_overlay(shown, shown.card_slots[k])
     let band = band_current(bands, overlay)
     if band >= MAX_DRAW_BAND { return }
-    if i == root {
-        bands.rotation_first = band + 1u32
-        bands.rotation_run = fb.runs.len()
-    } else if bands.rotation_first > 0u32 {
-        let at = if is_stretch { shown.stretch_rect } else { shown.presented[root] }
+    bands.card_open = k
+    bands.rotation_first = band + 1u32
+    bands.rotation_run = fb.runs.len()
+    card_step_band(mut bands, overlay)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn card_close_slot(shown: Shown, k: u64, mut bands: DrawBands, mut fb: FrameBuffers, mut trace: ui.BandTrace) {
+    let first = bands.rotation_first
+    bands.card_open = MAX_CARDS
+    bands.rotation_first = 0u32
+    let c_from = shown.card_slots[k].from
+    if c_from >= shown.style.len() { return }
+    let is_stretch = shown.card_slots[k].is_stretch()
+    let st = shown.style[c_from]
+    let overlay = if is_stretch { shown.card_slots[k].stretch_overlay } else { st.overlay }
+    let band = band_current(bands, overlay)
+    if first > 0u32 && band >= first {
+        let at = if is_stretch { shown.card_slots[k].stretch_rect } else { shown.presented[c_from] }
         let stretch_cix = ui.engine.NO_CLIP
         let emit_marker = true
         if is_stretch {
-            let sc = shown.stretch_clip
+            let sc = shown.card_slots[k].stretch_clip
+            let scr = shown.card_slots[k].stretch_clip_radii
             if !finite_rect(sc) || !(sc.w > 0.0 && sc.h > 0.0) {
                 emit_marker = false
-            } else if sc != at || ui.has_clip_radii(shown.stretch_clip_radii) {
-                let cix = intern_fb_clip(mut fb, sc, shown.stretch_clip_radii)
+            } else if sc != at || ui.has_clip_radii(scr) {
+                let cix = intern_fb_clip(mut fb, sc, scr)
                 if cix.to_u64() < ui.engine.MAX_CLIPS {
                     stretch_cix = cix
                 } else {
@@ -1276,30 +1413,30 @@ priv fn rotation_boundary(shown: Shown, i: u64, mut bands: DrawBands, mut fb: Fr
                 fb.runs[j].rect = std.simd.f32x4.from_array([r[0] - at.x, r[1] - at.y, r[2], r[3]])
                 fb.runs[j].shift = std.simd.f32x2.from_array([by[0] + at.x, by[1] + at.y])
             }
-            let flags = quad_flags_for_band(bands.rotation_first, overlay)
+            let flags = quad_flags_for_band(first, overlay)
+            let c_key = shown.card_slots[k].key
             if is_stretch {
                 let data = ui.Rect.new(
-                    shown.stretch_x, shown.stretch_y, shown.stretch_fade_top, band.to_f32(),
+                    shown.card_slots[k].stretch_x, shown.card_slots[k].stretch_y,
+                    shown.card_slots[k].stretch_fade_top, band.to_f32(),
                 )
-                let m = quad(at, data, 0x53545200u32, flags, 0.0, 0.0,
-                    ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 0.0)
+                let m = card_marker_with_key(quad(at, data, 0x53545200u32, flags, 0.0, 0.0,
+                    ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 0.0), c_key)
                 if stretch_cix != ui.engine.NO_CLIP { m = m.with_clip_ix(stretch_cix) }
                 fb.quads.push(m)
             } else {
                 let data = ui.Rect.new(st.rotation, st.anchor_x, st.anchor_y, band.to_f32())
-                let ga = if shown.group_alpha >= 0.0 && shown.group_alpha <= 1.0 { shown.group_alpha } else { 1.0 }
-                fb.quads.push(quad(at, data, 0x524f5400u32, flags, 0.0, ga,
-                    ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 0.0))
+                let ga = sanitize_group_alpha(shown.card_slots[k].group_alpha)
+                let m = card_marker_with_key(quad(at, data, ui.ROT_CARD_KIND, flags, 0.0, ga,
+                    ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 0.0), c_key)
+                fb.quads.push(m)
+                if ui.trace_active(trace) {
+                    ui.trace_card(mut trace, overlay, first, band, ga)
+                }
             }
         }
     }
-    if overlay {
-        bands.ov.band += 1u32
-        bands.ov.count = 0u32
-    } else {
-        bands.base.band += 1u32
-        bands.base.count = 0u32
-    }
+    card_step_band(mut bands, overlay)
 }
 
 @inline
@@ -1368,33 +1505,83 @@ priv fn flush_focus_layers(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: 
         emit_focus_layer_for(shown, theme, shown.focus_anchor.to_u64(), shown.focus_layer_alpha, mut bands, mut fb)
     }
 }
+/// Emits `shown.field_paints` (selection, caret, preedit marks) for live node `target` after its
+/// surface and before its own `TextRun`, returning the next unconsumed index into `field_paints`.
+priv fn emit_field_paints_at(
+    decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
+    target: u64, start: u64, mut bands: DrawBands, mut fb: FrameBuffers,
+) -> u64 {
+    let fi = start
+    while fi < shown.field_paints.len() && shown.field_paints[fi].node.to_u64() < target {
+        fi += 1
+    }
+    if target >= shown.id.len() || target >= shown.exiting_from.to_u64()
+        || decl.id[target] != shown.id[target] {
+        while fi < shown.field_paints.len() && shown.field_paints[fi].node.to_u64() == target {
+            fi += 1
+        }
+        return fi
+    }
+    while fi < shown.field_paints.len() && shown.field_paints[fi].node.to_u64() == target {
+        let item = shown.field_paints[fi]
+        fi += 1
+        let mark = item.mark
+        if item.caret_ink && target < shown.style.len() && target < shown.state.len()
+            && shown.style[target].caret_ink is .None {
+            let state = paint_state(shown.state[target], shown.focus_visible)
+            let fill = match resolve_ink_color(shown.style[target], state) {
+                .Some(c) => ui.Color { a: CARET_INK_ALPHA, ..c }
+                .None => caret_ink_for_luma(
+                    resolve_backdrop_lin_y(decl, shown, theme, target, true),
+                )
+            }
+            mark = ui.PaintRect { fill, ..mark }
+        }
+        emit_paint_rect(mark, target, shown, true, mut bands, mut fb)
+    }
+    fi
+}
+
 /// Runs between successive live groups. With no bindings, this is one
 /// ordinary pass, with no per-node binding lookup or instance snapshots.
 @budget(max_heap_allocs: 0)
 priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
     gctx: GhostTextCtx, first: u64, end: u64, mut slide: u64, mut field_slide: u64,
-    mut bands: DrawBands, mut fb: FrameBuffers, mut trace: ui.BandTrace) {
+    mut field_paint: u64, mut bands: DrawBands, mut fb: FrameBuffers, mut trace: ui.BandTrace) {
     let n = decl.len()
+    let card_n = shown.cards().len()
     for i in first..end {
-        let at_rot_end = shown.rotation_end > 0u64 && i == shown.rotation_end
+        let at_card_end = bands.card_open < card_n
+            && shown.card_slots[bands.card_open].to == i
         if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
-            let min_a = if at_rot_end { shown.rotation_from } else { 0u64 }
+            let min_a = if at_card_end { shown.card_slots[bands.card_open].from } else { 0u64 }
             flush_focus_layers(decl, shown, theme, gctx, i, min_a, mut bands, mut fb, mut trace)
         }
-        if shown.rotation_end > 0u64 && (i == shown.rotation_from || at_rot_end) {
+        if card_n > 0u64 && has_card_boundary(shown, i) {
             emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb, mut trace)
-            rotation_boundary(shown, i, mut bands, mut fb)
-            if at_rot_end && (bands.focus_end > 0u64 || bands.focus_fade_end > 0u64) {
-                flush_focus_layers(decl, shown, theme, gctx, i, 0u64, mut bands, mut fb, mut trace)
+            // Close before opening so adjacent sibling cards (prev.to == next.from) never collide,
+            // and flush enclosing focus layers between the closed card and the next opened card.
+            if at_card_end {
+                let open_k = bands.card_open
+                card_close_slot(shown, open_k, mut bands, mut fb, mut trace)
+                if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
+                    flush_focus_layers(decl, shown, theme, gctx, i, 0u64, mut bands, mut fb, mut trace)
+                }
+            }
+            for k in 0u64..card_n {
+                if shown.card_slots[k].from == i {
+                    card_open_slot(shown, k, mut bands, fb)
+                    break
+                }
             }
         }
         let live = i < n
         let k = shown.kind[i]
         let is_btn = k is ui.engine.Kind.Button
-        let (is_ml_field_live, _) = if live && is_btn && decl.msg[i] is .None {
-            ui.engine.field_flags(decl, i)
+        let field_live = if live && is_btn && decl.msg[i] is .None {
+            field_mark_info(decl, i)
         } else {
-            (false, false)
+            FieldMarkInfo {}
         }
         let has_surface = !(k is ui.engine.Kind.Text | ui.engine.Kind.Spacer | ui.engine.Kind.Icon | ui.engine.Kind.Surface { slot: _ })
         let has_preedit = live && shown.field_preedit_node.to_u64() == i && shown.field_text.len() > 0u64
@@ -1437,13 +1624,18 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
         } else if live && ui.trace_active(trace) {
             ui.trace_quad(mut trace, i, band_current(bands, shown.style[i].overlay))
         }
+        if live && field_paint < shown.field_paints.len() && shown.field_paints[field_paint].node.to_u64() <= i {
+            field_paint = emit_field_paints_at(
+                decl, shown, theme, i, field_paint, mut bands, mut fb,
+            )
+        }
         if is_run {
             let f = if live { decl.font[i] } else { ghost_ft.font }
             // A non-positive, NaN or infinite point size draws zero pixels, never 6 pt text.
             let size_pt = f.effective_pt()
             if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { continue }
             let is_ml_field = if live {
-                is_ml_field_live
+                field_live.multiline
             } else {
                 is_btn && (ghost_ft.flags & FADE_TEXT_MULTILINE) != 0u8
             }
@@ -1457,7 +1649,17 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             if !touches_clip(if is_btn { at } else { tr }, clip, 16.0 * f.effective_scale()) { continue }
             let overlay = shown.style[i].overlay
             fb.glyph_layers |= if overlay { 2u8 } else { 1u8 }
-            let (rgba, ink_lin) = resolve_ink_with_luma_state(shown.style[i], state, theme, alpha)
+            let use_muted_hint = if live {
+                field_live.placeholder && !has_preedit && resolve_ink_color(shown.style[i], state) is .None
+            } else {
+                is_btn && (ghost_ft.flags & FADE_TEXT_PLACEHOLDER) != 0 && resolve_ink_color(shown.style[i], state) is .None
+            }
+            let (rgba, ink_lin) = if use_muted_hint {
+                let m = theme_palette(theme).muted
+                (color_to_rgba(m, alpha), lin_y(m))
+            } else {
+                resolve_ink_with_luma_state(shown.style[i], state, theme, alpha)
+            }
             let face: u8 = ui.engine.effective_face(f, shown.style[i])
             let al_enum = match shown.style[i].text_align {
                 .Some(a) => a
@@ -1608,7 +1810,7 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
                 } else {
                     clip_to(run_clip, shifted_tr)
                 }
-                ui.trace_text(mut trace, i, run_band, vis)
+                ui.trace_text(mut trace, i, run_band, vis, use_muted_hint)
             }
             if live && decl.marks.len() > 0u64 && rgba[3u64] > 0u8 && run_len > 0u32 {
                 while bands.mark_cur < decl.marks.len() && decl.marks[bands.mark_cur].node.to_u64() < i {
@@ -1684,6 +1886,7 @@ priv fn unscaled_origin(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) ->
 @derive(Copy)
 priv struct EncodeAt {
     priv row: u64 = 0, priv binding: u64 = 0, priv slide: u64 = 0, priv field_slide: u64 = 0,
+    priv field_paint: u64 = 0,
 }
 
 @budget(max_heap_allocs: 0)
@@ -1697,7 +1900,8 @@ priv fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.t
             if i >= end { break }
             if cur.row < i {
                 encode_rows(decl, shown, theme, gctx, cur.row, i,
-                    mut cur.slide, mut cur.field_slide, mut bands, mut fb, mut trace)
+                    mut cur.slide, mut cur.field_slide, mut cur.field_paint,
+                    mut bands, mut fb, mut trace)
             }
             if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
                 flush_focus_layers(decl, shown, theme, gctx, i, 0u64, mut bands, mut fb, mut trace)
@@ -1712,28 +1916,52 @@ priv fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.t
                 let cur_b = band_current(bands, shown.style[i].overlay)
                 ui.trace_quad_from(mut trace, i, fb.quads, q0, cur_b)
             }
+            if i < decl.len() && cur.field_paint < shown.field_paints.len() && shown.field_paints[cur.field_paint].node.to_u64() <= i {
+                cur.field_paint = emit_field_paints_at(
+                    decl, shown, theme, i, cur.field_paint, mut bands, mut fb,
+                )
+            }
             cur.row = i + 1
             cur.binding = j + 1
         }
     }
     if cur.row < end {
         encode_rows(decl, shown, theme, gctx, cur.row, end,
-            mut cur.slide, mut cur.field_slide, mut bands, mut fb, mut trace)
+            mut cur.slide, mut cur.field_slide, mut cur.field_paint,
+            mut bands, mut fb, mut trace)
     }
     cur.row = end
 }
 
 /// Encodes a committed `ui` frame into `fb` using `theme` tokens, allocating nothing warm.
 /// A ghost row has no live declaration behind it, so it draws its kept `Style` plus any snapshotted
-/// text or icon payload stored in `shown.fade_texts`/`fade_icons`/`fade_bytes`.
+/// text, icon, or uploaded-image payload (`shown.fade_texts`/`fade_icons`/`fade_bytes` for text
+/// and icons).
 @budget(max_heap_allocs: 0)
 pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme, mut fb: ui.engine.FrameBuffers) {
     let trace = ui.trace_off()
-    encode_gpu_traced(decl, shown, theme, mut fb, mut trace)
+    let none: [u64; 0] = []
+    encode_gpu_traced(decl, shown, theme, none, 0, mut fb, mut trace)
+}
+
+/// Like `encode_gpu`, skipping exiting ghost images whose slot was invalidated at or after their
+/// snapshot stamp and recording emitted ghost bounds on `fb`.
+@budget(max_heap_allocs: 0)
+priv fn encode_gpu_filtered(
+    decl: ui.engine.Decl,
+    shown: ui.engine.Shown,
+    theme: ui.tokens.Theme,
+    invalid_images: [u64],
+    invalid_overflow: u64,
+    mut fb: ui.engine.FrameBuffers,
+) {
+    let trace = ui.trace_off()
+    encode_gpu_traced(decl, shown, theme, invalid_images, invalid_overflow, mut fb, mut trace)
 }
 
 priv fn encode_gpu_traced(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
-    mut fb: ui.engine.FrameBuffers, mut trace: ui.BandTrace) {
+    invalid_images: [u64], invalid_overflow: u64, mut fb: ui.engine.FrameBuffers,
+    mut trace: ui.BandTrace) {
     fb.clear()
     fb.clip_index.reset()
     // Copy shown.clips into slots 0..clip_n first so StrokeInst/TriInst indices remain stable;
@@ -1751,7 +1979,7 @@ priv fn encode_gpu_traced(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
     }
     let gb_from = shown.ghost_bytes_from.to_u64()
     let gb_len = if shown.fade_bytes.len() > gb_from { shown.fade_bytes.len() - gb_from } else { 0u64 }
-    let live_text_len = ui.sat_add_u64(decl.bytes.len(), shown.field_text.len())
+    let live_text_len = std.u64.saturating_add(decl.bytes.len(), shown.field_text.len())
     let max_u32 = std.u32.MAX.to_u64()
     let can_splice_ghost = gb_len > 0u64 && live_text_len <= max_u32 && gb_len <= max_u32 - live_text_len
     let gctx = GhostTextCtx {
@@ -1760,6 +1988,8 @@ priv fn encode_gpu_traced(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
         bytes_from: shown.ghost_bytes_from
         bytes_len: gb_len
         exiting_from: shown.exiting_from.to_u64()
+        invalid_images
+        invalid_img_overflow: invalid_overflow
     }
     if shown.field_text.len() > 0u64 || can_splice_ghost {
         fb.text.push_bytes(decl.bytes.view_of())
@@ -1783,7 +2013,17 @@ priv fn encode_gpu_traced(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
     } else {
         0u64
     }
+    let base_res: u32 = 0u32
+    let ov_res: u32 = 0u32
+    let card_n = shown.cards().len()
+    for ck in 0u64..card_n {
+        if shown.card_slots[ck].from < shown.style.len() {
+            if card_is_overlay(shown, shown.card_slots[ck]) { ov_res += 2u32 } else { base_res += 2u32 }
+        }
+    }
     let bands = DrawBands {
+        base: LayerBand { reserved: base_res }
+        ov: LayerBand { reserved: ov_res }
         ghost_icon_cur: gi_init
         ov_tri_start: ov_t_start
         ov_tri_cur: ov_t_start
@@ -1793,19 +2033,16 @@ priv fn encode_gpu_traced(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
         focus_end
         focus_fade_end
     }
-    fb.live_valid = shown.rotation_end == 0u64 && live_bindings_ok(decl, shown)
+    fb.live_valid = card_n == 0u64 && live_bindings_ok(decl, shown)
     let pi: u64 = 0
-    let fi: u64 = 0
     let ti: u64 = 0
-    while pi < decl.paints.len() || fi < shown.field_paints.len() || ti < decl.paint_texts.len() {
+    while pi < decl.paints.len() || ti < decl.paint_texts.len() {
         let pn = if pi < decl.paints.len() { decl.paints[pi].node.to_u64() } else { std.u64.MAX }
-        let fn_ = if fi < shown.field_paints.len() { shown.field_paints[fi].node.to_u64() } else { std.u64.MAX }
         let tn = if ti < decl.paint_texts.len() { decl.paint_texts[ti].node.to_u64() } else { std.u64.MAX }
-        let target = std.num.min<u64>(pn, std.num.min<u64>(fn_, tn))
+        let target = std.num.min<u64>(pn, tn)
         if target >= n || target >= shown.id.len() || target >= shown.exiting_from.to_u64()
             || target + 1 < cur.row || decl.id[target] != shown.id[target] {
             while pi < decl.paints.len() && decl.paints[pi].node.to_u64() == target { pi += 1 }
-            while fi < shown.field_paints.len() && shown.field_paints[fi].node.to_u64() == target { fi += 1 }
             while ti < decl.paint_texts.len() && decl.paint_texts[ti].node.to_u64() == target { ti += 1 }
             continue
         }
@@ -1823,35 +2060,22 @@ priv fn encode_gpu_traced(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
             }
             pi += 1
         }
-        while fi < shown.field_paints.len() && shown.field_paints[fi].node.to_u64() == target {
-            let item = shown.field_paints[fi]
-            fi += 1
-            let mark = item.mark
-            if item.caret_ink && target < shown.style.len() && target < shown.state.len()
-                && shown.style[target].caret_ink is .None {
-                let state = paint_state(shown.state[target], shown.focus_visible)
-                let fill = match resolve_ink_color(shown.style[target], state) {
-                    .Some(c) => ui.Color { a: CARET_INK_ALPHA, ..c }
-                    .None => caret_ink_for_luma(resolve_backdrop_lin_y(decl, shown, theme, target, true))
-                }
-                mark = ui.PaintRect { fill, ..mark }
-            }
-            emit_paint_rect(mark, target, shown, true, mut bands, mut fb)
-        }
         if ti < decl.paint_texts.len() && decl.paint_texts[ti].node.to_u64() == target {
             ti = emit_paint_texts_at(decl, shown, theme, target, ti, mut bands, mut fb)
         }
     }
     encode_through(decl, shown, theme, gctx, shown.id.len(), mut cur, mut bands, mut fb, mut trace)
     emit_sidecars_before(decl, shown, theme, gctx, std.u64.MAX, mut bands, mut fb, mut trace)
-    let tail_rot_end = shown.rotation_end > 0u64 && shown.rotation_end == shown.id.len()
+    let tail_card_end = bands.card_open < card_n
+        && shown.card_slots[bands.card_open].to >= shown.id.len()
     if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
-        let min_a = if tail_rot_end { shown.rotation_from } else { 0u64 }
+        let min_a = if tail_card_end { shown.card_slots[bands.card_open].from } else { 0u64 }
         flush_focus_layers(decl, shown, theme, gctx, std.u64.MAX, min_a,
             mut bands, mut fb, mut trace)
     }
-    if tail_rot_end {
-        rotation_boundary(shown, shown.rotation_end, mut bands, mut fb)
+    if tail_card_end {
+        let open_k = bands.card_open
+        card_close_slot(shown, open_k, mut bands, mut fb, mut trace)
         if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
             flush_focus_layers(decl, shown, theme, gctx, std.u64.MAX, 0u64,
                 mut bands, mut fb, mut trace)
@@ -1895,6 +2119,35 @@ priv fn field_run_clip(
 
 namespace ui
 
+/// Encoded non-stretch card marker `QuadInst.kind` (matches `VK_CARD_ROTATE` in `vulkan_android.c`).
+priv const ROT_CARD_KIND: u32 = 0x524f5400u32
+
+/// One non-stretch card's isolated draw-band range and composited `group_alpha`.
+@derive(Copy)
+priv struct CardBand {
+    priv overlay: bool = false,
+    priv first: u8 = 0u8,
+    priv last: u8 = 0u8,
+    priv alpha: f32 = 1.0,
+}
+
+/// Decodes a `ROT_CARD_KIND` marker quad into its `(overlay, first..=last, alpha)` range, matching
+/// `card_marker_bands`, `vk_unpack_f16x4` (non-finite `f16` -> `0.0`), and `card_marker_alpha` in
+/// `pkg/ui/android/host/vulkan_android.c`.
+@inline
+priv fn decode_rot_card_marker(q: ui.engine.QuadInst) -> Option<CardBand> {
+    if q.kind != ROT_CARD_KIND { return .None }
+    let last_f = std.simd.f32x4.to_array(q.clip)[3u64]
+    if !(last_f >= 0.0 && last_f <= 255.0) { return .None }
+    let first = (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+    let last = last_f.to_u32()
+    if last < first { return .None }
+    let b0 = std.simd.f16x4.to_array(q.border)[0u64].to_f32()
+    let alpha = ui.clamp01(ui.nonneg_f32(b0))
+    let overlay = (q.flags & ui.engine.QUAD_OVERLAY) != 0u32
+    .Some(CardBand { overlay, first: first.to_u8(), last: last.to_u8(), alpha })
+}
+
 /// Per-item 8-bit draw bands and clipped text rects recorded directly during `encode_gpu`.
 /// Lives in `namespace ui` so `encode_gpu_traced` (same file) and `layout_lint.blood` (same
 /// namespace) share one encoder pass without adding public `ui.engine` exports.
@@ -1906,6 +2159,9 @@ priv struct BandTrace {
     priv icon_band: Vec<u8>,
     priv paint_band: Vec<u8>,
     priv text_vis: Vec<ui.Rect>,
+    priv text_muted: Vec<bool>,
+    priv cards: [CardBand; 4],
+    priv card_len: u8,
 }
 
 @inline
@@ -1918,6 +2174,9 @@ priv fn trace_off() -> BandTrace {
         icon_band: Vec.new<u8>(),
         paint_band: Vec.new<u8>(),
         text_vis: Vec.new<ui.Rect>(),
+        text_muted: [],
+        cards: [CardBand {}; 4],
+        card_len: 0u8,
     }
 }
 
@@ -1952,9 +2211,10 @@ priv fn trace_paint_from(
 }
 
 @inline
-priv fn trace_text(mut t: BandTrace, i: u64, band: u32, vis: ui.Rect) {
+priv fn trace_text(mut t: BandTrace, i: u64, band: u32, vis: ui.Rect, muted: bool) {
     t.text_band[i] = band.to_u8()
     t.text_vis[i] = vis
+    t.text_muted[i] = muted
 }
 
 @inline
@@ -1970,6 +2230,16 @@ priv fn trace_icon_from(
             | (ir.weight & ui.engine.ICON_BAND_HI_MASK)
     } else {
         fallback.to_u8()
+    }
+}
+
+@inline
+priv fn trace_card(mut t: BandTrace, overlay: bool, first: u32, last: u32, alpha: f32) {
+    if !(alpha < 1.0) { return }
+    let ix = t.card_len.to_u64()
+    if ix < t.cards.len() {
+        t.cards[ix] = CardBand { overlay, first: first.to_u8(), last: last.to_u8(), alpha }
+        t.card_len = (ix + 1u64).to_u8()
     }
 }
 
@@ -1990,8 +2260,12 @@ priv fn encode_gpu_bands(
         icon_band: Vec.filled(decl.icons.len(), 0u8),
         paint_band: Vec.filled(decl.paints.len(), 0u8),
         text_vis: Vec.filled(n, ui.Rect.zero()),
+        text_muted: Vec.filled(n, false),
+        cards: [CardBand {}; 4],
+        card_len: 0u8,
     }
     fb.ensure_for(decl, shown)
-    ui.engine.encode_gpu_traced(decl, shown, theme, mut fb, mut trace)
+    let none: [u64; 0] = []
+    ui.engine.encode_gpu_traced(decl, shown, theme, none, 0, mut fb, mut trace)
     trace
 }
