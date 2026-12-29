@@ -58,7 +58,7 @@ cp -aL "$BIN_SRC" "$PKG/bin/port"
 chmod +x "$PKG/bin/port"
 # Un binario construido por Nix trae el intérprete parcheado al store: el
 # tarball no arrancaría fuera de Nix. Se rechaza salvo ALLOW explícito.
-INTERP="$(readelf -l "$PKG/bin/port" 2>/dev/null | grep Requesting | sed -n 's/.*\[\(.*\)\].*/\1/p' | head -1)"
+INTERP="$(readelf -l "$PKG/bin/port" 2>/dev/null | grep Requesting | awk -F'interpreter: ' '{print $2}' | tr -d '] ' | head -1)"
 case "$INTERP" in /nix/store/*) [ "${PORTABLE_ALLOW_NIXSTORE:-0}" = "1" ] || { echo "el binario trae intérprete del store de nix ($INTERP): reconstruilo con scripts/build-blood.sh o exportá PORTABLE_ALLOW_NIXSTORE=1" >&2; exit 1; } ;; esac
 
 # --- Librerías bundleadas -----------------------------------------------------
