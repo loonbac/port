@@ -74,7 +74,10 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
   - Pruebas completas: `blood test` desde `blood/`
   - Lint / tipos: `blood check` desde `blood/` (no hay linter separado en la era Blood)
   - Build: `scripts/build-blood.sh [salida]` (defecto `dist/port-blood`, entry
-    `port.ui.main.main`) o `nix build .#port-blood` (binario en `result/bin/port`)
+    `port.ui.main.main`); tarball portable genérico (sin nix):
+    `scripts/package-portable.sh` → `dist/port-<versión>-linux-x86_64.tar.gz`
+    (auto-contenido, rpath `$ORIGIN`); o `nix build .#port-blood` (binario en
+    `result/bin/port`, solo NixOS)
 - **Checks:** `blood pkg lock`, `blood pkg fetch`, `blood check` y `blood test` sobre el
   workspace `blood/`; puerta actual: el workflow remoto
   `.github/workflows/ci-blood.yml` (ubuntu-24.04, instala Blood 0.0.26 verificado por
