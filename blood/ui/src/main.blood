@@ -834,7 +834,7 @@ priv fn menu_toggle(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Install one marketplace module into the hot dir and load it now.
-priv fn menu_install(mut s: AppState, item: MenuItem) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, port.hot_plugins.loader.Dl, std.mem.Arena } {
+priv fn menu_install(mut s: AppState, item: MenuItem) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Process, port.term_core.sysinfo.PosixSysinfo } {
     let entry = port.ui.marketplace.ModuleEntry { id: item.id.clone(), file: item.file.clone(), sidecar: item.sidecar.clone() }
     let _ = try { port.plugin_api.config.ConfigFile.set_enabled(port.plugin_api.config.ConfigFile.default_path(), item.id.clone(), true)? } catch { _ => {} }
     if port.ui.marketplace.install_module(item.source.clone(), entry, s.hot_dir.clone()) {
@@ -865,7 +865,7 @@ priv fn menu_confirm_add(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.s
     menu_refresh(mut s)
 }
 
-priv fn menu_key(mut s: AppState, key: port.term_core.input.Key) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, port.hot_plugins.loader.Dl, std.mem.Arena } {
+priv fn menu_key(mut s: AppState, key: port.term_core.input.Key) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, port.hot_plugins.loader.Dl, std.mem.Arena, port.term_core.sysinfo.PosixSysinfo } {
     if s.menu_input {
         if key.key == "Escape" {
             s.menu_input = false
@@ -1099,6 +1099,18 @@ priv fn copy_selection_text(mut s: AppState, mut sh: ui.Window) needs { ui.Windo
     }
 }
 
+/// Child-process probe for one hot image (`--probe-hot <path>`): loads it,
+/// installs its state box and ticks once. Exits 0 only if the image runs
+/// against this runtime; an incompatible ABI traps here, in the child.
+priv fn probe_hot(path: str) -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena } {
+    let loaded = port.hot_plugins.loader.LoadedPlugin.load(path)
+    let .Some(p) = loaded else { return 3u8 }
+    let _ = p.start()
+    let _ = p.call_hook(port.ui.hot_plugins.HOOK_OP_TICK, 0u64)
+    p.unload()
+    0u8
+}
+
 /// Opens the OSC 8 hyperlink at `cell` via xdg-open (Ctrl+click on
 /// selection release in the direct loop). Only web/file/mail URIs pass
 /// the term_view.openable_link gate. Returns true when spawned.
@@ -1293,7 +1305,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
 /// so key/text must be decoded from the HostEvent directly). `sh` is used for
 /// the clipboard copy on selection release, the `Ctrl+Shift+C`/`Ctrl+Shift+V`
 /// edit chords, middle-click paste, and the IME commit text.
-priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { port.hot_plugins.loader.Dl, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, std.mem.Arena } {
+priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut sh: ui.Window) needs { port.hot_plugins.loader.Dl, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, std.mem.Arena, port.term_core.sysinfo.PosixSysinfo } {
     if ev.kind == ui.engine.EV_RESIZE {
         let w = ev.a.to_f32() / 16.0
         let h = ev.b.to_f32() / 16.0
@@ -1816,6 +1828,13 @@ priv fn main_inner() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, po
     // `std.os.args()` omits argv[0], while `port.app.cli.parse` expects the
     // program name at index 0 (as its tests pass it), so prepend a synthetic one.
     let raw = std.os.args()
+    if raw.len() >= 2u64 && raw[0] == "--probe-hot" {
+        provide { port.hot_plugins.loader.Dl } {
+            provide { std.mem.Arena } {
+                return probe_hot(raw[1].clone())
+            }
+        }
+    }
     let args: Vec<str> = ["port"]
     for a in raw {
         args.push(a.clone())
