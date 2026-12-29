@@ -1079,7 +1079,10 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         destroy_shell(s, false);
         return 0uLL;
     }
-    if (s->is_panel && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
+    // PORT (blood/ui): enable premultiplied alpha for standard Wayland
+    // windows too, so an opacity < 1 root lets the desktop show
+    // through (opaque content is unchanged: alpha stays 1).
+    if (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap) {
         ui_gpu_enable_transparency(s->gpu);
     }
     ui_gpu_set_theme(s->gpu, s->theme_light);
