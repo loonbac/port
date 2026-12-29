@@ -1,6 +1,6 @@
 //! Loader for `--emit dylib` hot plugin images.
 //!
-//! Blood 0.0.24 has no `std.hot` load helper: the host opens the image with
+//! Blood 0.0.25 has no `std.hot` load helper: the host opens the image with
 //! libc `dlopen`, resolves the `@export("plugin_hook")` entry with `dlsym`,
 //! and calls it through a C function pointer (`@indirect`, which needs the
 //! `std.Unsafe` capability). The image's own runtime state (arena, TLS, and
