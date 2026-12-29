@@ -54,7 +54,7 @@ jobs:
           # Reintentos: apt.llvm.org tuvo caídas de DNS transitorias en CI.
           ok=""
           for i in 1 2 3; do
-            if curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg; then ok=1; break; fi
+            if curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/llvm.gpg; then ok=1; break; fi
             sleep 5
           done
           [ -n "$ok" ]
