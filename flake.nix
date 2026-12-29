@@ -191,6 +191,9 @@
             installPhase = ''
               runHook preInstall
               install -Dm755 "$TMPDIR/port" "$out/bin/port"
+              # Sidecar del host junto al binario: activa el chequeo de hash de
+              # las dylibs hot en runtime (`/proc/self/exe` + `.state-abi.json`).
+              install -Dm644 "$TMPDIR/port.state-abi.json" "$out/bin/port.state-abi.json"
               # El binario enlaza contra `libwgpu_native.so` (DT_NEEDED) y este
               # .so hace dlopen de `libvulkan.so.1` en ejecución. DT_RUNPATH no
               # es transitivo: un dlopen solo consulta el RUNPATH del propio
