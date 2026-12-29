@@ -998,18 +998,30 @@ priv fn send_key(session: u64, core_key: port.term_core.input.Key) needs { pty.P
 /// registry's input hooks + the externals' declared bindings, then the PTY
 /// (Rust `app/input.rs` order, with the hot tier in front). The frame is
 /// refreshed by the caller.
-priv fn route_packed_key(mut s: AppState, packed: u32) needs { port.hot_plugins.loader.Dl, std.sys.Clock, std.sys.Stdio, std.sys.Process, pty.PtySys, std.os.Libc } {
+priv fn route_packed_key(mut s: AppState, packed: u32) -> Option<port.ui.registry_wire.AppliedAppearance> needs { port.hot_plugins.loader.Dl, std.sys.Clock, std.sys.Stdio, std.sys.Process, pty.PtySys, std.os.Libc } {
     let dispatched = port.ui.hot_plugins.dispatch_key(s.hot[0..s.hot.len()], packed)
     match dispatched {
-        .Some(routed) => {
-            if port.ui.term_view.core_key_from_packed(routed) is .Some(core_key) {
-                if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+        .Some(hot_routed) => {
+            if port.ui.term_view.core_key_from_packed(hot_routed) is .Some(core_key) {
+                let routed = port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone())
+                if !routed.consumed {
                     send_key(s.session, core_key)
                 }
+                return routed.appearance
             }
         }
         .None => {},
     }
+    .None
+}
+
+/// Applies a fresh appearance snapshot after an external invoke: repaint
+/// with the new values and re-derive the measured metrics/grid so a font
+/// size change (e.g. font-zoom) applies on the next frame, not at reload.
+priv fn apply_live_appearance(mut s: AppState, mut sh: ui.Window, ap: port.ui.registry_wire.AppliedAppearance) needs { pty.PtySys, std.os.Libc, ui.WindowHost } {
+    s.appearance = ap.clone()
+    s.metrics = measured_metrics(sh, s.face, s.appearance.font_size, s.appearance.pad_left + s.inset_l, s.appearance.pad_top + s.inset_t, s.appearance.pad_right, s.appearance.pad_bottom)
+    resize_grid(mut sh, mut s, s.win_w, s.win_h)
 }
 
 priv fn send_wheel(session: u64, lines: i64, cell: port.term_core.session_selection.CellPos, shift: bool) needs { pty.PtySys, std.os.Libc } {
@@ -1166,8 +1178,12 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             if port.ui.term_view.core_key_from_packed(packed) is .Some(core_key) {
                 // Hooks first: a plugin that consumes the key keeps it from
                 // the PTY (Rust `app/input.rs`).
-                if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                let routed = port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone())
+                if !routed.consumed {
                     send_key(s.session, core_key)
+                }
+                if routed.appearance is .Some(ap) {
+                    s.appearance = ap
                 }
             }
             s.frame = refresh_frame(s.session)
@@ -1177,8 +1193,12 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             port.ui.term_view.pack_text_into(mut packed_keys, text, ui.Mods {})
             for i in 0..packed_keys.len() {
                 if port.ui.term_view.core_key_from_packed(packed_keys[i]) is .Some(core_key) {
-                    if !port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone()) {
+                    let routed = port.ui.registry_wire.route_key(s.registry, s.externals.clone(), core_key.clone())
+                    if !routed.consumed {
                         send_key(s.session, core_key)
+                    }
+                    if routed.appearance is .Some(ap) {
+                        s.appearance = ap
                     }
                 }
             }
@@ -1351,7 +1371,10 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
                 // Hooks first: a hot dylib or a registry plugin that consumes
                 // the key keeps it from the PTY (Rust `app/input.rs`).
                 let packed = port.ui.term_view.packed_from_core_key(core_key)
-                route_packed_key(mut s, packed)
+                if route_packed_key(mut s, packed) is .Some(ap) {
+                    apply_live_appearance(mut s, mut sh, ap)
+                    scene.invalidate()
+                }
                 s.frame = refresh_frame(s.session)
             }
         }
@@ -1378,7 +1401,10 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
                 return
             }
             let packed = port.ui.term_view.packed_from_core_key(core_key)
-            route_packed_key(mut s, packed)
+            if route_packed_key(mut s, packed) is .Some(ap) {
+                apply_live_appearance(mut s, mut sh, ap)
+                scene.invalidate()
+            }
             s.frame = refresh_frame(s.session)
         }
         return
@@ -1410,7 +1436,10 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
             let packed_keys: Vec<u32> = []
             port.ui.term_view.pack_text_into(mut packed_keys, text, ui.Mods {})
             for i in 0..packed_keys.len() {
-                route_packed_key(mut s, packed_keys[i])
+                if route_packed_key(mut s, packed_keys[i]) is .Some(ap) {
+                    apply_live_appearance(mut s, mut sh, ap)
+                    scene.invalidate()
+                }
             }
             s.frame = refresh_frame(s.session)
         }

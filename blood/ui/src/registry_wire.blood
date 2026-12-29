@@ -448,38 +448,75 @@ pub fn shutdown_externals(move handles: Vec<u64>) needs { std.sys.Process } {
     }
 }
 
+/// Result of routing one key: whether a plugin consumed it, plus the fresh
+/// appearance snapshot when an external was invoked (so the window can
+/// repaint without waiting for a config reload).
+pub struct RouteResult {
+    pub consumed: bool
+    pub appearance: Option<AppliedAppearance>
+}
+
 /// Rust `app/input.rs`, plugin half: dispatch the key through the input
 /// hooks first; a plugin that consumes it keeps it from the PTY. Otherwise
 /// the externals' declared bindings are resolved locally (no pipe is
 /// touched unless a combination matches) and the owning plugin's action is
-/// invoked over the pipe. Returns true when the key was consumed.
-pub fn route_key(registry: u64, move externals: Vec<u64>, move key: port.term_core.input.Key) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+/// invoked over the pipe. Returns whether the key was consumed and, when an
+/// external ran, the recomposed appearance after refreshing its declaration.
+pub fn route_key(registry: u64, move externals: Vec<u64>, move key: port.term_core.input.Key) -> RouteResult needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let r = std.hot.box_take<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry)
     let action = port.plugin_api.registry_hooks.PluginRegistry.dispatch_key(mut r, key.clone())
     if action == port.plugin_api.hooks.KeyAction.Consume {
         std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
-        return true
+        return RouteResult { consumed: true, appearance: .None }
     }
     let hit = port.plugin_api.host_process.resolve_action(r.externals.clone(), key.key.clone(), key.ctrl, key.alt, key.shift)
-    std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
     match hit {
         .Some((plugin_id, action)) => {
-            invoke_external(externals, plugin_id, action)
-            true
+            invoke_external(mut r, externals, plugin_id, action)
+            let ap = appearance_of(mut r)
+            std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
+            RouteResult { consumed: true, appearance: .Some(ap) }
         }
-        .None => false,
+        .None => {
+            std.hot.box_put<port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>>(registry, move r)
+            RouteResult { consumed: false, appearance: .None }
+        },
     }
 }
 
 /// Invokes one live external plugin's action. The process keeps running; a
-/// plugin that answers nothing in time degrades to no-op.
-pub fn invoke_external(move handles: Vec<u64>, plugin_id: str, move action: str) needs { std.sys.Process, std.sys.Clock } {
+/// plugin that answers nothing in time degrades to no-op. On a successful
+/// invoke the plugin's declaration is re-read and its registry snapshot
+/// replaced in place, so appearance/bindings changed by the action reach the
+/// registry without a config reload; a failed invoke or re-read keeps the
+/// previous snapshot.
+pub fn invoke_external(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>, move handles: Vec<u64>, plugin_id: str, move action: str) needs { std.sys.Process, std.sys.Clock } {
     for h in handles {
         let p = std.hot.box_take<port.plugin_api.host_process.ExternalPlugin>(h)
         let manifest = port.plugin_api.host_process.ExternalPlugin.manifest_of(p)
         if manifest.id == plugin_id {
-            let _ = port.plugin_api.host_process.ExternalPlugin.invoke(mut p, action.clone())
-            std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move p)
+            let result = port.plugin_api.host_process.ExternalPlugin.invoke(mut p, action.clone())
+            match result {
+                .Some(_) => {
+                    let refreshed = port.plugin_api.host_process.ExternalPlugin.refresh_declaration_kept(p)
+                    let decl = port.plugin_api.host_process.ExternalPlugin.declaration(refreshed)
+                    std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move refreshed)
+                    let updated: Vec<port.plugin_api.host_process.ExternalDeclaration> = []
+                    let i = 0u64
+                    while i < r.externals.len() {
+                        if r.externals[i].id == plugin_id {
+                            updated.push(decl.clone())
+                        } else {
+                            updated.push(r.externals[i].clone())
+                        }
+                        i += 1u64
+                    }
+                    port.plugin_api.registry.PluginRegistry.set_externals(mut r, move updated)
+                }
+                .None => {
+                    std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move p)
+                },
+            }
             break
         }
         std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move p)

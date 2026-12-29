@@ -165,7 +165,7 @@ pub fn ExternalPlugin.refresh_declaration(move e: ExternalPlugin) -> ExternalPlu
 /// Like `refresh_declaration`, but keeps the plugin (whole) when the
 /// re-read fails, like `configure_externals` does in Rust: un fallo al
 /// releer no apaga el plugin; se conserva lo que ya había.
-priv fn ExternalPlugin.refresh_declaration_kept(move e: ExternalPlugin) -> ExternalPlugin needs { std.sys.Process, std.sys.Clock } {
+pub fn ExternalPlugin.refresh_declaration_kept(move e: ExternalPlugin) -> ExternalPlugin needs { std.sys.Process, std.sys.Clock } {
     let handshaken = ExternalPlugin.handshake_owned(e)
     match handshaken {
         .Ok(p) => return p,
