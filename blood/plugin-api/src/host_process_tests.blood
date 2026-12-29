@@ -183,3 +183,35 @@ test "a_missing_executable_is_an_error_not_a_panic" {
         assert failed
     }
 }
+
+/// A Rust-era plugin (serde serializes absent Option fields as `null`, not
+/// omitted) must still decode its Ready appearance, and the declaration
+/// snapshot + registry composition must pick up the post-Configure opacity.
+test "rust_ready_with_null_fields_and_configure_refresh_effective_opacity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-probe-rust-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("probe")?
+        // Speaks the exact JSON of the Rust SDK: Ready with all four
+        // Appearance fields (nulls for the absent ones), Configure -> Ack,
+        // and Ready again (refreshed opacity) after Configure.
+        let script = "#!/bin/sh\nopacity=0.85\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *hello*)\n      printf '{\"t\":\"ready\",\"name\":\"Transparency\",\"version\":\"0.1.0\",\"capabilities\":[\"appearance\"],\"bindings\":[],\"appearance\":{\"opacity\":%s,\"font_family\":null,\"font_size\":null,\"background\":null}}\\n' \"$$opacity\"\n      ;;\n    *configure*)\n      opacity=$(printf '%s' \"$$line\" | sed -n 's/.*\"opacity\":\"\\([^\"]*\\)\".*/\\1/p')\n      printf '{\"t\":\"ack\"}\\n'\n      ;;\n  esac\ndone\n"
+        if !port.plugin_api.host.write_executable(path.clone(), script) {
+            assert false
+        }
+        let plugin = port.plugin_api.host_process.ExternalPlugin.start(manifest(path))?
+        let before = port.plugin_api.host_process.ExternalPlugin.appearance(plugin)
+        assert before.opacity == .Some(0.85)
+        let block = port.plugin_api.config.PluginConfig.new()
+        block.set("opacity", "0.4")
+        let configs: Map<str, port.plugin_api.config.PluginConfig> = Map.new()
+        let _ = configs.put("probe", block)
+        let plugin = port.plugin_api.host_process.ExternalPlugin.configure_from_config(plugin, configs)
+        let decl = port.plugin_api.host_process.ExternalPlugin.declaration(plugin)
+        let registry = port.plugin_api.registry_mocks.new_registry()
+        port.plugin_api.registry.PluginRegistry.set_externals(mut registry, [decl])
+        let effective = port.plugin_api.registry_hooks.PluginRegistry.effective_opacity(mut registry)
+        port.plugin_api.host_process.ExternalPlugin.shutdown(plugin)
+        assert effective == 0.4
+    }
+}

@@ -189,3 +189,41 @@ test "reconcile_plan_diffs_running_against_desired" (seed: u64, mut t: std.Tape)
     assert drop.stop.len() == 2u64 && drop.stop[0] == "b" && drop.stop[1] == "a"
     assert drop.start.len() == 0u64
 }
+
+test "config_reload_refreshes_surviving_external_appearance" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-wire-reload-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("probe")?
+        let script = "#!/bin/sh\nopacity=0.85\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *hello*)\n      printf '{\"t\":\"ready\",\"name\":\"Transparency\",\"version\":\"0.1.0\",\"capabilities\":[\"appearance\"],\"bindings\":[],\"appearance\":{\"opacity\":%s,\"font_family\":null,\"font_size\":null,\"background\":null}}\\n' \"$$opacity\"\n      ;;\n    *configure*)\n      opacity=$(printf '%s' \"$$line\" | sed -n 's/.*\"opacity\":\"\\([^\"]*\\)\".*/\\1/p')\n      printf '{\"t\":\"ack\"}\\n'\n      ;;\n  esac\ndone\n"
+        if !port.plugin_api.host.write_executable(path.clone(), script) {
+            assert false
+        }
+        let m = port.plugin_sdk.protocol.PluginManifest {
+            id: "probe",
+            name: "Probe",
+            version: "0.1.0",
+            executable: path.clone(),
+            source: "test",
+            capabilities: [port.plugin_sdk.protocol.Capability.Appearance],
+        }
+        let registry = port.ui.registry_wire.new_registry()
+        let first = port.plugin_api.config.PluginConfig.new()
+        first.set("opacity", "0.4")
+        let configs: Map<str, port.plugin_api.config.PluginConfig> = Map.new()
+        let _ = configs.put("probe", first)
+        let handles = port.ui.registry_wire.sync_externals_with(mut registry, [], [m.clone()], configs)
+        assert port.ui.registry_wire.appearance_of(mut registry).opacity == 0.4
+
+        let second = port.plugin_api.config.PluginConfig.new()
+        second.set("opacity", "0.2")
+        let fresh: Map<str, port.plugin_api.config.PluginConfig> = Map.new()
+        let _ = fresh.put("probe", second)
+        let handles = port.ui.registry_wire.sync_externals_with(mut registry, handles, [m], fresh)
+        let opacity = port.ui.registry_wire.appearance_of(mut registry).opacity
+        port.ui.registry_wire.shutdown_externals(handles)
+        assert opacity == 0.2
+    }
+}

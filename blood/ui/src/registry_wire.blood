@@ -377,6 +377,20 @@ priv fn contains_id(ids: [str], id: str) -> bool {
 /// is written back, like every PluginRegistry method).
 pub fn sync_externals(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>, move handles: Vec<u64>, configs: Map<str, port.plugin_api.config.PluginConfig>) -> Vec<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let manifests = port.plugin_api.host.enabled_manifests(port.plugin_api.host.installed(), configs)
+    sync_externals_with(mut r, move handles, manifests, configs)
+}
+
+/// Reconcile the live external set against an explicit manifest list.
+///
+/// The manifest list is the only difference from `sync_externals` (which
+/// discovers the installed+enabled manifests): keeping it as a seam lets
+/// tests drive the reconcile with a fake probe manifest without touching the
+/// global plugins directory. Surviving plugins are reconfigured from the
+/// fresh blocks and their declarations re-snapshotted from the live process
+/// (Rust's `configure_externals` on every config reload + live `Arc`
+/// appearance read); without that a config change such as `opacity` never
+/// reaches the registry after start-up.
+pub fn sync_externals_with(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, UiService>, move handles: Vec<u64>, move manifests: Vec<port.plugin_sdk.protocol.PluginManifest>, configs: Map<str, port.plugin_api.config.PluginConfig>) -> Vec<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let desired_ids: Vec<str> = []
     let di = 0u64
     while di < manifests.len() {
@@ -390,29 +404,23 @@ pub fn sync_externals(mut r: port.plugin_api.registry.PluginRegistry<UiPlugin, U
         std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move p)
     }
     let plan = reconcile_plan(running_ids, desired_ids)
-    // Stop the newly disabled processes; keep the rest.
+    // Stop the newly disabled processes; reconfigure the survivors and
+    // re-snapshot their declarations from the live plugin so config changes
+    // (opacity, family, size...) are what the registry composes.
     let kept: Vec<u64> = []
+    let decls: Vec<port.plugin_api.host_process.ExternalDeclaration> = []
     for h in handles {
         let p = std.hot.box_take<port.plugin_api.host_process.ExternalPlugin>(h)
         let id = port.plugin_api.host_process.ExternalPlugin.manifest_of(p).id.clone()
         if contains_id(plan.stop[0..plan.stop.len()], id) {
             port.plugin_api.host_process.ExternalPlugin.shutdown(p)
         } else {
-            std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move p)
+            let configured = port.plugin_api.host_process.ExternalPlugin.configure_from_config(p, configs)
+            let decl = port.plugin_api.host_process.ExternalPlugin.declaration(configured)
+            std.hot.box_put<port.plugin_api.host_process.ExternalPlugin>(h, move configured)
             kept.push(h)
+            decls.push(decl)
         }
-    }
-    // Deregister by the SAME id the declaration was registered under:
-    // keep the survivors in order, then start and register the newly
-    // enabled ones (appended in manifest order, like the boot loop did).
-    let decls: Vec<port.plugin_api.host_process.ExternalDeclaration> = []
-    let ri = 0u64
-    while ri < r.externals.len() {
-        let d = r.externals[ri].clone()
-        if !contains_id(plan.stop[0..plan.stop.len()], d.id.clone()) {
-            decls.push(d)
-        }
-        ri += 1u64
     }
     let si = 0u64
     while si < manifests.len() {
