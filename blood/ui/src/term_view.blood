@@ -255,14 +255,15 @@ pub fn hud_lines(stats: port.term_core.overlay.Stats) -> Vec<str> {
 
 /// FNV-1a signature over every input `row_segments_with_policy` reads:
 /// run texts/styles/widths, columns, cursor cell on this row, selection
-/// span, and the policy's highlight inputs. Equal signatures must yield
-/// equal segment lists; any input change flips the signature.
+/// span, preedit text, and the policy's highlight inputs. Equal signatures
+/// must yield equal segment lists; any input change flips the signature.
 pub fn row_signature(
     row: port.term_core.frame.Row,
     columns: u64,
     cursor: Option<port.term_core.frame.Cursor>,
     row_index: u64,
     policy: port.term_core.session_mouse.MousePolicy,
+    preedit: str,
 ) -> u64 {
     let h = 14695981039346656037u64
     h = sig_mix(h, columns)
@@ -317,6 +318,10 @@ pub fn row_signature(
             h = sig_mix(h, run.text.byte(i).to_u64())
         }
         h = sig_mix(h, 0xffu64)
+    }
+    h = sig_mix(h, preedit.len())
+    for i in 0..preedit.len() {
+        h = sig_mix(h, preedit.byte(i).to_u64())
     }
     h
 }
@@ -492,7 +497,7 @@ pub fn row_segments(
     cursor: Option<port.term_core.frame.Cursor>,
     row_index: u64,
 ) -> Vec<port.ui.term_view.Segment> {
-    row_segments_with_policy(row, columns, cursor, row_index, port.term_core.session_mouse.MousePolicy.default())
+    row_segments_with_policy(row, columns, cursor, row_index, port.term_core.session_mouse.MousePolicy.default(), "")
 }
 
 /// Same as `row_segments`, using the session's applied mouse policy for the
@@ -503,10 +508,12 @@ pub fn row_segments_with_policy(
     cursor: Option<port.term_core.frame.Cursor>,
     row_index: u64,
     policy: port.term_core.session_mouse.MousePolicy,
+    preedit: str,
 ) -> Vec<port.ui.term_view.Segment> {
     let out: Vec<port.ui.term_view.Segment> = []
     let cur_col: Option<u64> = .None
     let cur_shape = port.term_core.frame.CursorShape.Block
+    let cursor_style = port.term_core.frame.Style.plain()
     if cursor is .Some(c) {
         if c.visible && row_index == c.row && !(c.shape is .Hidden) {
             cur_col = .Some(c.column)
@@ -537,7 +544,11 @@ pub fn row_segments_with_policy(
                 let byte_a = byte_offset_for_column(r.text, a - run_start)
                 let byte_b = byte_offset_for_column(r.text, b - run_start)
                 if byte_b > byte_a {
-                    push_piece_segments(mut out, r.text[byte_a..byte_b].clone(), style_for_column(r.style, a, cur_col, cur_shape, row.selection, policy), a, b - a)
+                    let st = style_for_column(r.style, a, cur_col, cur_shape, row.selection, policy)
+                    if cur_col is .Some(cc) && a == cc {
+                        cursor_style = st
+                    }
+                    push_piece_segments(mut out, r.text[byte_a..byte_b].clone(), st, a, b - a)
                 }
             }
             k += 1u64
@@ -562,9 +573,22 @@ pub fn row_segments_with_policy(
                 for _ in a..b {
                     piece.push(" ")
                 }
-                push_piece_segments(mut out, piece, style_for_column(port.term_core.frame.Style.plain(), a, cur_col, cur_shape, row.selection, policy), a, b - a)
+                let st = style_for_column(port.term_core.frame.Style.plain(), a, cur_col, cur_shape, row.selection, policy)
+                if cur_col is .Some(cc) && a == cc {
+                    cursor_style = st
+                }
+                push_piece_segments(mut out, piece, st, a, b - a)
             }
             k += 1u64
+        }
+    }
+    // IME preedit: underlined segment right after the cursor cell
+    // (display-only; commits route to the PTY separately).
+    if preedit.len() > 0u64 {
+        if cur_col is .Some(cc) {
+            let pst = cursor_style
+            pst.underline = true
+            push_piece_segments(mut out, preedit.clone(), pst, cc + 1u64, port.ui.term_view.cell_count(preedit))
         }
     }
     out

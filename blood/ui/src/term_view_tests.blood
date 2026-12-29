@@ -295,6 +295,27 @@ test "row_segments_splits_cursor_cell_with_swapped_colors" (seed: u64, mut t: st
     assert segs[2].text == "d" && segs[2].style == plain
 }
 
+test "row_segments_with_policy_appends_underlined_preedit_on_cursor_row" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let plain = plain_style()
+    let row = port.term_core.frame.Row { runs: [run("abcd", plain)] }
+    let cur = port.term_core.frame.Cursor {
+        row: 0u64,
+        column: 2u64,
+        shape: port.term_core.frame.CursorShape.Block,
+        visible: true,
+    }
+    let policy = port.term_core.session_mouse.MousePolicy.default()
+    let segs = port.ui.term_view.row_segments_with_policy(row, 4u64, .Some(cur), 0u64, policy, "xy")
+    assert segs.len() == 4u64
+    assert segs[3].text == "xy" && segs[3].style.underline && segs[3].col == 3u64
+    let segs_other = port.ui.term_view.row_segments_with_policy(row, 4u64, .Some(cur), 1u64, policy, "xy")
+    assert segs_other.len() == 1u64 && segs_other[0].text == "abcd"
+    let segs_empty = port.ui.term_view.row_segments_with_policy(row, 4u64, .Some(cur), 0u64, policy, "")
+    assert segs_empty.len() == 3u64
+}
+
 test "row_segments_ignores_hidden_or_other_row_cursor" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t
@@ -546,7 +567,7 @@ test "row_segments_with_policy_highlights_selected_columns" (seed: u64, mut t: s
         highlight_opacity: 1.0,
         ..port.term_core.session_mouse.MousePolicy.default()
     }
-    let segs = port.ui.term_view.row_segments_with_policy(row, 4u64, .None, 0u64, policy)
+    let segs = port.ui.term_view.row_segments_with_policy(row, 4u64, .None, 0u64, policy, "")
     assert segs.len() == 3u64
     assert segs[0].text == "a" && segs[0].style == plain
     assert segs[1].text == "bc"
@@ -567,7 +588,7 @@ test "row_segments_with_policy_highlights_padding_for_line_selection" (seed: u64
         highlight_opacity: 1.0,
         ..port.term_core.session_mouse.MousePolicy.default()
     }
-    let segs = port.ui.term_view.row_segments_with_policy(row, 5u64, .None, 0u64, policy)
+    let segs = port.ui.term_view.row_segments_with_policy(row, 5u64, .None, 0u64, policy, "")
     assert segs.len() == 1u64
     assert segs[0].text == "ab   "
     assert segs[0].style.bg == port.term_core.frame.Rgb.new(255u8, 0u8, 0u8)
@@ -699,23 +720,23 @@ test "row_signature_tracks_every_segment_input" (seed: u64, mut t: std.Tape) {
     let plain = plain_style()
     let policy = port.term_core.session_mouse.MousePolicy.default()
     let row = port.term_core.frame.Row { runs: [run("hola", plain)] }
-    let base = port.ui.term_view.row_signature(row, 10u64, .None, 0u64, policy)
-    assert port.ui.term_view.row_signature(row, 10u64, .None, 0u64, policy) == base
+    let base = port.ui.term_view.row_signature(row, 10u64, .None, 0u64, policy, "")
+    assert port.ui.term_view.row_signature(row, 10u64, .None, 0u64, policy, "") == base
     let row_text = port.term_core.frame.Row { runs: [run("hola!", plain)] }
-    assert port.ui.term_view.row_signature(row_text, 10u64, .None, 0u64, policy) != base
+    assert port.ui.term_view.row_signature(row_text, 10u64, .None, 0u64, policy, "") != base
     let bold = port.term_core.frame.Style { fg: plain.fg, bg: plain.bg, bold: true, italic: plain.italic, underline: plain.underline, reverse: plain.reverse }
     let row_bold = port.term_core.frame.Row { runs: [run("hola", bold)] }
-    assert port.ui.term_view.row_signature(row_bold, 10u64, .None, 0u64, policy) != base
-    assert port.ui.term_view.row_signature(row, 11u64, .None, 0u64, policy) != base
+    assert port.ui.term_view.row_signature(row_bold, 10u64, .None, 0u64, policy, "") != base
+    assert port.ui.term_view.row_signature(row, 11u64, .None, 0u64, policy, "") != base
     let cur = port.term_core.frame.Cursor { row: 0u64, column: 2u64, shape: .Block, visible: true }
-    assert port.ui.term_view.row_signature(row, 10u64, .Some(cur), 0u64, policy) != base
+    assert port.ui.term_view.row_signature(row, 10u64, .Some(cur), 0u64, policy, "") != base
     let cur_else = port.term_core.frame.Cursor { row: 5u64, column: 2u64, shape: .Block, visible: true }
-    assert port.ui.term_view.row_signature(row, 10u64, .Some(cur_else), 0u64, policy) == base
+    assert port.ui.term_view.row_signature(row, 10u64, .Some(cur_else), 0u64, policy, "") == base
     let row_sel = port.term_core.frame.Row { runs: [run("hola", plain)], selection: .Some(port.term_core.frame.SelectionSpan { start: 1u64, end: 2u64 }) }
-    assert port.ui.term_view.row_signature(row_sel, 10u64, .None, 0u64, policy) != base
+    assert port.ui.term_view.row_signature(row_sel, 10u64, .None, 0u64, policy, "") != base
     let policy2 = policy
     policy2.highlight_opacity = 0.9
-    assert port.ui.term_view.row_signature(row, 10u64, .None, 0u64, policy2) != base
+    assert port.ui.term_view.row_signature(row, 10u64, .None, 0u64, policy2, "") != base
 }
 
 test "hud_bytes_formats_mib_kib_and_bytes" (seed: u64, mut t: std.Tape) {

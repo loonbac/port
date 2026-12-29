@@ -48,9 +48,9 @@
 //!   or the overlay canvas, deferred); the plugin-painted overlay hook and
 //!   the session lifecycle notifications (cwd/app/agent/frame) are not
 //!   wired in this slice. Gap vs bterm: `pkg/ui/terminal` is not used, so
-//!   there is no IME preedit rendering (commits ARE routed to the PTY via
-//!   `field_ime_text`; preedit text is ignored — showing it would need
-//!   synthetic cursor-cell segments). Mouse reporting to programs, selection
+//!   IME preedit text renders as an underlined segment right after the
+//!   cursor cell (direct loop only, via `field_ime_text`; commits route
+//!   to the PTY through the same path). Mouse reporting to programs, selection
 //!   granularity and highlight are wired (T6 L58).
 //! - Images (T6 polish): RGBA and PNG-encoded kitty images are decoded (PNG
 //!   via `pkg/image` through `term_view.decode_png`) and uploaded to the GPU
@@ -171,6 +171,9 @@ pub struct AppState {
     menu_items: Vec<MenuItem>
     menu_input: bool
     menu_input_text: str
+    // IME preedit text currently composing (direct loop only; commits
+    // already route to the PTY, preedit is display-only here).
+    ime_preedit: str
 }
 
 priv fn default_cfg() -> port.term_core.pty.PtyConfig needs { std.sys.Env } {
@@ -483,11 +486,11 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
             let ri = 0u64
             while ri < s.frame.rows.len() {
                 let row = s.frame.rows[ri]
-                let sig = port.ui.term_view.row_signature(row, s.frame.columns, eff_cursor, ri, s.mouse_policy)
+                let sig = port.ui.term_view.row_signature(row, s.frame.columns, eff_cursor, ri, s.mouse_policy, s.ime_preedit)
                 if cache[ri].valid && cache[ri].sig == sig {
                     seg_rows.push(port.ui.term_view.clone_segments(cache[ri].segs))
                 } else {
-                    let segs = port.ui.term_view.row_segments_with_policy(row, s.frame.columns, eff_cursor, ri, s.mouse_policy)
+                    let segs = port.ui.term_view.row_segments_with_policy(row, s.frame.columns, eff_cursor, ri, s.mouse_policy, s.ime_preedit)
                     cache[ri].sig = sig
                     cache[ri].valid = true
                     cache[ri].segs = port.ui.term_view.clone_segments(segs)
@@ -499,7 +502,7 @@ priv fn draw(s: AppState, mut v: ui.View<Msg>) {
         } else {
             let ri = 0u64
             while ri < s.frame.rows.len() {
-                seg_rows.push(port.ui.term_view.row_segments_with_policy(s.frame.rows[ri], s.frame.columns, eff_cursor, ri, s.mouse_policy))
+                seg_rows.push(port.ui.term_view.row_segments_with_policy(s.frame.rows[ri], s.frame.columns, eff_cursor, ri, s.mouse_policy, s.ime_preedit))
                 ri += 1u64
             }
         }
@@ -1274,7 +1277,7 @@ priv fn run_terminal() -> u8 needs { port.hot_plugins.loader.Dl, std.mem.Arena, 
         .Ok(handle) => handle,
         .Err(_) => 0u64,
     }
-    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size, loaded.appearance.pad_left, loaded.appearance.pad_top, loaded.appearance.pad_right, loaded.appearance.pad_bottom), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, paint_box: paint_box, win_w: port.ui.term_view.INITIAL_W, win_h: port.ui.term_view.INITIAL_H, exited_pending: [], inset_l: 0.0, inset_t: 0.0, menu_open: false, menu_sel: 0u64, menu_items: [], menu_input: false, menu_input_text: "" }
+    let state = AppState { session, registry: loaded.registry, externals: loaded.externals, appearance: loaded.appearance, mouse_policy: mouse_policy, frame: frame, dragging: false, program_button: .None, pointer_cell: port.term_core.session_selection.CellPos.new(1, 1), clicks: port.ui.term_view.ClickTracker.new(), face: ui.FACE_MONO, bold_face: ui.FACE_MONO, title: "", metrics: port.ui.registry_wire.applied_metrics(loaded.appearance.font_size, loaded.appearance.pad_left, loaded.appearance.pad_top, loaded.appearance.pad_right, loaded.appearance.pad_bottom), images: [], hot: hot, hot_dir: hot_dir, host_hash: host_hash, seg_cache: seg_cache, paint_box: paint_box, win_w: port.ui.term_view.INITIAL_W, win_h: port.ui.term_view.INITIAL_H, exited_pending: [], inset_l: 0.0, inset_t: 0.0, menu_open: false, menu_sel: 0u64, menu_items: [], menu_input: false, menu_input_text: "", ime_preedit: "" }
     let code = run_window(mut state)
     // Unload every hot image now that the window closed (before the process
     // may continue on other paths).
@@ -1366,6 +1369,18 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
             route_packed_key(mut s, packed)
             s.frame = refresh_frame(s.session)
         }
+        return
+    }
+    if ev.kind == ui.engine.EV_COMMIT {
+        s.ime_preedit = ""
+    }
+    if ev.kind == ui.engine.EV_PREEDIT {
+        if ev.mods == 0u32 {
+            s.ime_preedit = ""
+        } else {
+            s.ime_preedit = ui.field_ime_text(sh.host_handle(), ev)
+        }
+        s.frame = refresh_frame(s.session)
         return
     }
     if s.menu_open && ev.kind == ui.engine.EV_COMMIT {
