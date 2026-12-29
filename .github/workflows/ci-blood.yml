@@ -51,7 +51,13 @@ jobs:
           # pueda cargarse si alguna vez se ejecuta algo más que `--version`.
           # Ubuntu 24.04 trae clang 18: no soporta `#embed` (C23) que usa
           # `pkg/ui/linux/shaders_wgsl.h`; se instala clang 20 de apt.llvm.org.
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          # Reintentos: apt.llvm.org tuvo caídas de DNS transitorias en CI.
+          ok=""
+          for i in 1 2 3; do
+            if curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg; then ok=1; break; fi
+            sleep 5
+          done
+          [ -n "$ok" ]
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
