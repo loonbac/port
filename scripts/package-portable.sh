@@ -56,6 +56,14 @@ if [ -z "$BIN_SRC" ]; then
 fi
 cp -aL "$BIN_SRC" "$PKG/bin/port"
 chmod +x "$PKG/bin/port"
+# Sidecar del host junto al binario: sin él el gate de hash de las dylibs hot
+# degrada a solo-schema y una imagen vieja puede crashear al primer tick.
+SIDECAR_SRC="$BIN_SRC.state-abi.json"
+if [ -f "$SIDECAR_SRC" ]; then
+  cp -aL "$SIDECAR_SRC" "$PKG/bin/port.state-abi.json"
+else
+  echo "aviso: no se encontró $SIDECAR_SRC; el tarball queda sin sidecar de host" >&2
+fi
 # Un binario construido por Nix trae el intérprete parcheado al store: el
 # tarball no arrancaría fuera de Nix. Se rechaza salvo ALLOW explícito.
 INTERP="$(readelf -l "$PKG/bin/port" 2>/dev/null | grep Requesting | awk -F'interpreter: ' '{print $2}' | tr -d '] ' | head -1)"

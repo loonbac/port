@@ -86,10 +86,18 @@ export HOME="${HOME:-$WORK}"
 export BLOOD_CC="$(command -v "${BLOOD_CC:-clang}")"
 mkdir -p "$(dirname "$OUT")"
 TMP_OUT="$OUT.tmp.$$"
-trap 'chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"; rm -f "$TMP_OUT"' EXIT
+TMP_SIDECAR="$TMP_OUT.state-abi.json"
+trap 'chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"; rm -f "$TMP_OUT" "$TMP_SIDECAR"' EXIT
 (
   cd "$WORK/blood/ui"
   "$BLOOD_BIN" build -o "$TMP_OUT" --export-rt --state-type port.hot_plugins.PluginState
 )
 mv -f "$TMP_OUT" "$OUT"
+# El sidecar del host (<salida>.state-abi.json) es lo que activa el chequeo de
+# hash de las dylibs hot; el binario lo busca junto a /proc/self/exe.
+if [ -f "$TMP_SIDECAR" ]; then
+  mv -f "$TMP_SIDECAR" "$OUT.state-abi.json"
+else
+  echo "aviso: blood no emitió $TMP_SIDECAR; el binario queda sin sidecar de host" >&2
+fi
 echo "==> $OUT"
