@@ -39,6 +39,18 @@ test "sidecar_acceptable_requires_the_schema_and_known_hash" (seed: u64, mut t: 
     assert !(port.ui.hot_plugins.sidecar_acceptable(.None, .None))
 }
 
+test "sidecar_needs_probe_only_when_schema_ok_and_hash_differs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    let good = port.ui.hot_plugins.HotStateAbi { schema: "blood.hot_state_abi.v3", hash: "h1" }
+    let bad_schema = port.ui.hot_plugins.HotStateAbi { schema: "blood.hot_state_abi.v9", hash: "h1" }
+    assert port.ui.hot_plugins.sidecar_needs_probe(.Some(good.clone()), .None)
+    assert port.ui.hot_plugins.sidecar_needs_probe(.Some(good.clone()), .Some("h2"))
+    assert !port.ui.hot_plugins.sidecar_needs_probe(.Some(good.clone()), .Some("h1"))
+    assert !port.ui.hot_plugins.sidecar_needs_probe(.Some(bad_schema), .None)
+    assert !port.ui.hot_plugins.sidecar_needs_probe(.None, .None)
+}
+
 test "gating_follows_the_config_enabled_block" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t

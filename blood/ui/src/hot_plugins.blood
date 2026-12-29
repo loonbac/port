@@ -21,12 +21,15 @@
 //!   `enabled` in the file (or dropping in a new image) applies in real time.
 //! - Sidecar: the `blood build ... --emit dylib --state-type` sidecar
 //!   `<image>.state-abi.json` (`{"schema":"blood.hot_state_abi.v3",
-//!   "hash":"<64 hex>"}`). The schema is always enforced. The hash is
+//!   "hash":"<hex>"}`). The schema is always enforced. The hash is
 //!   enforced when the host's own sidecar is found next to the executable
-//!   (`/proc/self/exe` + `.state-abi.json`): Blood 0.0.26 cannot embed the
-//!   host hash in the binary, so without that sidecar the hash check
-//!   degrades to best-effort (schema-only) and the `std.hot` box tag (which
-//!   binds the structural state ABI) stays the runtime guard.
+//!   (`/proc/self/exe` + `.state-abi.json`, shipped next to the binary by
+//!   build-blood.sh / the nix package / the portable tarball): Blood 0.0.26
+//!   cannot embed the host hash in the binary. A hash mismatch (private
+//!   plugin state, or no host sidecar) falls back to a subprocess probe
+//!   (load + install + one tick in a `--probe-hot` child): an image built
+//!   against an incompatible ABI traps in the child and is refused with a
+//!   log, never in this process.
 //! - Hook protocol: the prototype entry `@export("plugin_hook")`
 //!   `(state: u64, op: u64, arg: u64) -> u64` with op 0 = install (create the
 //!   `std.hot` state box, answer is the handle) and op 1 = tick. The window
@@ -117,6 +120,37 @@ pub fn sidecar_acceptable(sc: Option<HotStateAbi>, host_hash: Option<str>) -> bo
     } else {
         false
     }
+}
+
+/// Whether the load decision for this sidecar needs the subprocess probe:
+/// schema is fine but the state-layout hash differs from the host's (or no
+/// host sidecar is known). A private-state plugin built with the current
+/// Blood legitimately hashes differently from the host's own state type;
+/// only a live probe (load + install + one tick in a child process) can
+/// tell it apart from a dylib built against an incompatible ABI, whose
+/// first tick would trap this process. Wrong schema or missing sidecar
+/// never probes: refused outright.
+pub fn sidecar_needs_probe(sc: Option<HotStateAbi>, host_hash: Option<str>) -> bool {
+    let .Some(s) = sc else { return false }
+    if s.schema != HOT_STATE_ABI_SCHEMA {
+        return false
+    }
+    match host_hash {
+        .Some(h) => s.hash != h,
+        .None => true,
+    }
+}
+
+/// Probes one image in a child PORT process (`--probe-hot`): the child
+/// dlopens it, installs its state box and ticks once. A dylib built
+/// against an incompatible ABI traps inside the child (nonzero exit via
+/// the Nonzero failure of `Process.run`), never in this process.
+priv fn probe_image(path: str) -> bool needs { std.sys.Process, port.term_core.sysinfo.PosixSysinfo, std.mem.Arena } {
+    let .Some(exe) = self_exe_path() else { return false }
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "--probe-hot")
+    std.sys.arg(mut cmd, path)
+    try { std.sys.Process.run(cmd)?; true } catch { _ => false }
 }
 
 /// The id a hot plugin image answers to in the config file: its file name
@@ -272,18 +306,34 @@ priv fn contains_entry_path(entries: [HotEntry], path: str) -> bool {
     false
 }
 
+/// Reads and parses one sidecar file (`.None` when missing or malformed).
+priv fn read_sidecar(path: str) -> Option<HotStateAbi> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    parse_sidecar(text)
+}
+
 /// Reads and verifies one image's sidecar against the host hash.
 pub fn sidecar_file_ok(path: str, host_hash: Option<str>) -> bool needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return false }
-    sidecar_acceptable(parse_sidecar(text), host_hash)
+    sidecar_acceptable(read_sidecar(path), host_hash)
 }
 
 /// Loads and starts one verified image. `.None` (with a stderr log) when the
 /// sidecar is missing/rejected or the image fails to load.
-pub fn load_candidate(c: Candidate, host_hash: Option<str>) -> Option<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+pub fn load_candidate(c: Candidate, host_hash: Option<str>) -> Option<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio, std.sys.Process, port.term_core.sysinfo.PosixSysinfo } {
     let sidecar = c.path.clone()
     sidecar.push(".state-abi.json")
-    if !sidecar_file_ok(sidecar, host_hash) {
+    let sc = read_sidecar(sidecar)
+    if sidecar_needs_probe(sc.clone(), host_hash) {
+        // Hash distinto del host (o sin host sidecar): el plugin puede tener
+        // estado privado legítimo — se acepta solo si la sonda en subproceso
+        // sobrevive load+install+tick (una dylib de ABI vieja trapea ahí).
+        if !probe_image(c.path.clone()) {
+            let line = "hot plugin no cargado (state-abi): "
+            line.push(c.id.clone())
+            std.sys.Stdio.eprintln(line)
+            return .None
+        }
+    } else if !sidecar_acceptable(sc, host_hash) {
         let line = "hot plugin no cargado (state-abi): "
         line.push(c.id.clone())
         std.sys.Stdio.eprintln(line)
@@ -306,7 +356,7 @@ pub fn load_candidate(c: Candidate, host_hash: Option<str>) -> Option<HotEntry> 
 
 /// Discovery at startup: every enabled, sidecar-verified image in `dir`,
 /// loaded and started.
-pub fn load_all(move dir: str, configs: Map<str, port.plugin_api.config.PluginConfig>, host_hash: Option<str>) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+pub fn load_all(move dir: str, configs: Map<str, port.plugin_api.config.PluginConfig>, host_hash: Option<str>) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio, std.sys.Process, port.term_core.sysinfo.PosixSysinfo } {
     sync_all([], dir, configs, host_hash)
 }
 
@@ -315,7 +365,7 @@ pub fn load_all(move dir: str, configs: Map<str, port.plugin_api.config.PluginCo
 /// rest, and loads the images that appeared (the real-time enable/disable
 /// path: flip `enabled` in the config block and the next config reload tick
 /// applies it).
-pub fn sync_all(move entries: Vec<HotEntry>, dir: str, configs: Map<str, port.plugin_api.config.PluginConfig>, host_hash: Option<str>) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+pub fn sync_all(move entries: Vec<HotEntry>, dir: str, configs: Map<str, port.plugin_api.config.PluginConfig>, host_hash: Option<str>) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio, std.sys.Process, port.term_core.sysinfo.PosixSysinfo } {
     let candidates = gated(scan_images(dir), configs)
     let kept: Vec<HotEntry> = []
     for e in move entries {
@@ -343,7 +393,7 @@ pub fn sync_all(move entries: Vec<HotEntry>, dir: str, configs: Map<str, port.pl
 /// with the `std.hot` state handle surviving the swap), then give every
 /// loaded image its tick hook (op 1, before the PTY pump) so it can mutate
 /// its state. Returns the refreshed entry list.
-pub fn tick_all(move entries: Vec<HotEntry>, paint_box: u64) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+pub fn tick_all(move entries: Vec<HotEntry>, paint_box: u64) -> Vec<HotEntry> needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio, std.sys.Process, port.term_core.sysinfo.PosixSysinfo } {
     let out: Vec<HotEntry> = []
     for e in move entries {
         let ticked = tick_entry(e, paint_box)
@@ -352,15 +402,23 @@ pub fn tick_all(move entries: Vec<HotEntry>, paint_box: u64) -> Vec<HotEntry> ne
     out
 }
 
-priv fn tick_entry(move e: HotEntry, paint_box: u64) -> HotEntry needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+priv fn tick_entry(move e: HotEntry, paint_box: u64) -> HotEntry needs { port.hot_plugins.loader.Dl, std.mem.Arena, std.sys.Fs, std.sys.Stdio, std.sys.Process, port.term_core.sysinfo.PosixSysinfo } {
     let path = e.plugin.path.clone()
     let current = mtime_of(path)
     if current == e.mtime_ns {
         e.plugin.call_hook(HOOK_OP_TICK, paint_box)
         return e
     }
-    if e.plugin.reload(path) {
-        let line = "hot plugin recargado: "
+    // Reload gate: probe the new image in a child first — swapping in an
+    // incompatible dylib must not trap this process on the next tick.
+    if probe_image(path.clone()) {
+        if e.plugin.reload(path) {
+            let line = "hot plugin recargado: "
+            line.push(e.plugin.path.clone())
+            std.sys.Stdio.eprintln(line)
+        }
+    } else {
+        let line = "hot plugin no recargado (probe): "
         line.push(e.plugin.path.clone())
         std.sys.Stdio.eprintln(line)
     }
