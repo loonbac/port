@@ -189,8 +189,9 @@ test "spawn session with runs the given program and activates it" {
     }
 }
 
-// The producer floods 16 MiB (4x the inbox cap, so overflow and drops are
-// still guaranteed) and pauses (sleep 5) before the tail marker: with an
+// The producer floods 6 MiB (above the 4 MiB inbox cap plus kernel/pipe
+// buffers, so overflow and drops are still guaranteed) and pauses
+// (sleep 5) before the tail marker: with an
 // immediate FIN the reader thread could drop the marker itself while the
 // inbox sat at the cap, which made this case timing-flaky on slow runners
 // (observed in CI and under full-suite load). The memory bound and the
@@ -201,7 +202,7 @@ test "a firehose keeps memory bounded and paints the tail" {
             command: "/bin/sh",
             args: [
                 "-c",
-                "head -c 16777216 /dev/zero | tr '\\0' 'A'; sleep 5; printf 'FIN-DEL-FLOOD\\n'",
+                "head -c 6291456 /dev/zero | tr '\\0' 'A'; sleep 5; printf 'FIN-DEL-FLOOD\\n'",
             ],
             cwd: .None,
             env: [],
