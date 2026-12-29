@@ -33,8 +33,18 @@ esac
 
 # clang/lld del sistema (o $BLOOD_CC); nix shell solo como comodidad si hay nix.
 have_clang=0; have_lld=0
-command -v clang >/dev/null 2>&1 && have_clang=1
-if [ -n "${BLOOD_CC:-}" ] && command -v "${BLOOD_CC}" >/dev/null 2>&1; then have_clang=1; fi
+if [ -n "${BLOOD_CC:-}" ]; then
+  # Un BLOOD_CC explícito inválido es error, no se descarta en silencio.
+  resolved_cc="$(command -v "${BLOOD_CC}" 2>/dev/null || true)"
+  if [ -z "$resolved_cc" ] || [ ! -x "$resolved_cc" ]; then
+    echo "BLOOD_CC=${BLOOD_CC} no es un ejecutable válido (¿typo en el nombre o la ruta?)" >&2
+    exit 1
+  fi
+  BLOOD_CC="$resolved_cc"
+  have_clang=1
+elif command -v clang >/dev/null 2>&1; then
+  have_clang=1
+fi
 command -v ld.lld >/dev/null 2>&1 && have_lld=1
 if [ "$have_clang" -eq 0 ] || [ "$have_lld" -eq 0 ]; then
   if [ "${BLOOD_BUILD_REEXEC:-0}" = "1" ]; then
