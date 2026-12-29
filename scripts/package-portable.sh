@@ -95,7 +95,7 @@ resolve_lib() {
     fi
   done
   # 2) Sistema vía ldconfig.
-  candidate="$(ldconfig -p 2>/dev/null | awk -v s="$soname" '$1 == s {print $NF; exit}')"
+  candidate="$(ldconfig -p 2>/dev/null | awk -v s="$soname" '$1 == s || (s == "libbz2.so.1" && $1 == "libbz2.so.1.0") {print $NF; exit}')"
   if [ -n "$candidate" ]; then
     echo "$candidate"
     return 0
@@ -116,7 +116,11 @@ resolve_lib() {
   #     de Ubuntu, sin symlink -dev): cubre lo que ldconfig no liste.
   for dir in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib /lib/x86_64-linux-gnu /run/current-system/sw/lib /run/opengl-driver/lib; do
     [ -d "$dir" ] || continue
-    for f in "$dir"/*.so*; do [ -f "$f" ] || continue; [ "$(readelf -d "$f" 2>/dev/null | grep SONAME | sed -n 's/.*\[\(.*\)\].*/\1/p' | head -1)" = "$soname" ] && { echo "$f"; return 0; }; done
+    for f in "$dir"/*.so*; do
+      [ -f "$f" ] || continue
+      actual="$(readelf -d "$f" 2>/dev/null | grep SONAME | sed -n 's/.*\[\(.*\)\].*/\1/p' | head -1)"
+      if [ "$actual" = "$soname" ] || { [ "$soname" = "libbz2.so.1" ] && [ "$actual" = "libbz2.so.1.0" ]; }; then echo "$f"; return 0; fi
+    done
   done
   # 5) Store de nix (solo dev machines con PORTABLE_ALLOW_NIXSTORE=1): el
   #    ldconfig de nixpkgs no siempre tiene caché usable fuera de un build.
@@ -134,7 +138,7 @@ resolve_lib() {
       libgraphite2.so.3) pat='*graphite2-*/lib/'"$soname" ;;
       libexpat.so.1) pat='*expat-*/lib/'"$soname" ;;
       libz.so.1) pat='*zlib-*/lib/'"$soname" ;;
-      libbz2.so.1) pat='*bzip2-*/lib/'"$soname" ;;
+      libbz2.so.1) pat='*bzip2*/lib/libbz2.so.1.0*' ;;
       *) pat='*/lib/'"$soname" ;;
     esac
     for f in /nix/store/$pat; do
@@ -168,8 +172,14 @@ for soname in "${SONAMES[@]}"; do
   # resolver roto copió una vez libxcb disfrazada de libXau).
   actual="$(readelf -d "$PKG/lib/$soname" 2>/dev/null | grep SONAME | sed -n 's/.*\[\(.*\)\].*/\1/p' | head -1)"
   if [ -n "$actual" ] && [ "$actual" != "$soname" ]; then
-    echo "la copia de $soname desde $src tiene SONAME $actual" >&2
-    exit 1
+    if [ "$soname" = "libbz2.so.1" ] && [ "$actual" = "libbz2.so.1.0" ]; then
+      # Ubuntu/Debian: SONAME libbz2.so.1.0; el DT_NEEDED puede ser cualquiera
+      # de los dos nombres según cómo enlazó freetype, así que van ambos.
+      ln -s "$soname" "$PKG/lib/$actual"
+    else
+      echo "la copia de $soname desde $src tiene SONAME $actual" >&2
+      exit 1
+    fi
   fi
 done
 [ "$missing" -eq 0 ] || exit 1
