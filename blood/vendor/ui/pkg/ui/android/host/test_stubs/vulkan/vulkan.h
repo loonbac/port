@@ -706,6 +706,8 @@ typedef struct VkPhysicalDeviceMemoryProperties {
 // against objects compiled with real Khronos Vulkan headers.
 typedef struct VkPhysicalDeviceLimits {
     uint32_t maxImageDimension2D;
+    uint32_t maxFramebufferWidth;
+    uint32_t maxFramebufferHeight;
 } VkPhysicalDeviceLimits;
 
 // WARNING: partial, source-only, non-ABI-compatible subset of VkPhysicalDeviceProperties

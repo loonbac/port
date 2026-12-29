@@ -1,5 +1,5 @@
-/// WGSL and HLSL declaration emitters and identifier checks, sharing `c_layout.blood`'s C/Blood
-/// `Placement` and `type_spell.blood`'s `Lane`/`Spelled` types rather than duplicating layout math.
+/// Metal, WGSL, and HLSL identifier checks, plus WGSL and HLSL declaration emitters sharing
+/// `c_layout.blood`'s C/Blood `Placement` and `type_spell.blood`'s `Lane`/`Spelled` types.
 ///
 /// - **WGSL (`storage` rules):** `u32`, `i32`, `f32`, `f16`, `vec2`/`vec3`/`vec4`, `array<T, N>`,
 ///   `@repr(C)` structs (with `@align` / `@size` emitted only where needed to match Blood's offset,
@@ -64,22 +64,35 @@ priv fn is_wgsl_reserved(name: str) -> bool {
     }
 }
 
+/// ISO C++14 keywords and alternative operator tokens absent from `is_c_keyword` (excluding
+/// context-sensitive `final` and `override`). Shared by Metal (C++14-based) and HLSL.
+priv fn is_cpp14_keyword(name: str) -> bool {
+    match name {
+        "and" | "and_eq" | "bitand" | "bitor" | "catch" | "char16_t" | "char32_t" | "class"
+        | "compl" | "const_cast" | "decltype" | "delete" | "dynamic_cast" | "explicit"
+        | "export" | "friend" | "mutable" | "namespace" | "new" | "noexcept" | "not"
+        | "not_eq" | "operator" | "or" | "or_eq" | "private" | "protected" | "public"
+        | "reinterpret_cast" | "static_cast" | "template" | "this" | "throw" | "try"
+        | "typeid" | "typename" | "using" | "virtual" | "wchar_t" | "xor" | "xor_eq" => true
+        _ => false
+    }
+}
+
 /// HLSL keywords (Microsoft HLSL / DXC SM 6.x): language keywords and modifiers, resource and
-/// built-in types, and C++ keywords reserved conservatively for HLSL/DXC portability. C
-/// keywords are checked separately by `is_c_keyword`.
+/// built-in types, and C++20 keywords reserved for HLSL/DXC portability. C and C++14 keywords are
+/// checked separately by `is_c_keyword` and `is_cpp14_keyword`.
 priv fn is_hlsl_keyword(name: str) -> bool {
     match name {
         // HLSL language keywords and modifiers (excluding contextual names DXC re-lexes as fields).
-        "asm" | "asm_fragment" | "cbuffer" | "centroid" | "class" | "column_major" | "compile"
-        | "compile_fragment" | "CompileShader" | "discard" | "export" | "fxgroup"
-        | "globallycoherent" | "groupshared" | "in" | "inout" | "interface" | "line" | "lineadj"
-        | "linear" | "matrix" | "namespace" | "nointerpolation" | "noperspective" | "null" | "NULL"
-        | "out" | "packoffset" | "pass" | "pixelfragment" | "point" | "precise" | "row_major"
-        | "sample" | "sampler" | "sampler1D" | "sampler2D" | "sampler3D" | "samplerCUBE"
-        | "sampler_state" | "shared" | "snorm" | "stateblock" | "stateblock_state" | "string"
-        | "tbuffer" | "technique" | "Technique" | "technique10" | "technique11" | "template"
-        | "texture" | "triangle" | "triangleadj" | "uniform" | "unorm" | "vector"
-        | "vertexfragment"
+        "asm" | "asm_fragment" | "cbuffer" | "centroid" | "column_major" | "compile"
+        | "compile_fragment" | "CompileShader" | "discard" | "fxgroup" | "globallycoherent"
+        | "groupshared" | "in" | "inout" | "interface" | "line" | "lineadj" | "linear"
+        | "matrix" | "nointerpolation" | "noperspective" | "null" | "NULL" | "out" | "packoffset"
+        | "pass" | "pixelfragment" | "point" | "precise" | "row_major" | "sample" | "sampler"
+        | "sampler1D" | "sampler2D" | "sampler3D" | "samplerCUBE" | "sampler_state" | "shared"
+        | "snorm" | "stateblock" | "stateblock_state" | "string" | "tbuffer" | "technique"
+        | "Technique" | "technique10" | "technique11" | "texture" | "triangle" | "triangleadj"
+        | "uniform" | "unorm" | "vector" | "vertexfragment"
         // Resource, stream, state, packed, raytracing, and work-graph built-in types.
         | "AppendStructuredBuffer" | "BlendState" | "Buffer" | "BuiltInTriangleIntersectionAttributes"
         | "BuiltInTrianglePositions" | "ByteAddressBuffer" | "ComputeShader" | "ConstantBuffer"
@@ -106,33 +119,27 @@ priv fn is_hlsl_keyword(name: str) -> bool {
         | "Texture2DMSArray" | "Texture3D" | "TextureBuffer" | "TextureCube" | "TextureCubeArray"
         | "ThreadNodeInputRecord" | "ThreadNodeOutputRecords" | "TriangleHitGroup"
         | "TriangleStream" | "uint8_t4_packed" | "VertexShader"
-        // C++ keywords reserved conservatively for HLSL/DXC compatibility.
-        | "and" | "and_eq" | "bitand" | "bitor" | "catch" | "char8_t" | "char16_t" | "char32_t"
-        | "co_await" | "co_return" | "co_yield" | "compl" | "concept" | "const_cast" | "consteval"
-        | "constinit" | "decltype" | "delete" | "dynamic_cast" | "explicit" | "friend" | "mutable"
-        | "new" | "noexcept" | "not" | "not_eq" | "operator" | "or" | "or_eq" | "private"
-        | "protected" | "public" | "reinterpret_cast" | "requires" | "static_cast" | "this"
-        | "throw" | "try" | "typeid" | "typename" | "using" | "virtual" | "wchar_t" | "xor"
-        | "xor_eq" => true,
+        // C++20 keywords reserved conservatively for HLSL/DXC compatibility.
+        | "char8_t" | "co_await" | "co_return" | "co_yield" | "concept" | "consteval"
+        | "constinit" | "requires" => true,
         _ => false
     }
 }
 
-/// A vector width (`1`..`4`) or matrix shape (`1`..`4` `x` `1`..`4`).
-priv fn hlsl_shape_ok(shape: str) -> bool {
-    if shape.len() == 0 { return false }
-    let rows: u8 = shape.byte(0)
-    if rows < '1' || rows > '4' { return false }
-    if shape.len() == 1 { return true }
-    if shape.len() != 3 || shape.byte(1) != 'x' { return false }
-    let cols: u8 = shape.byte(2)
-    cols >= '1' && cols <= '4'
+/// A vector width in `lo..='4'` or matrix shape `lo..='4'` `x` `lo..='4'`.
+priv fn shader_shape_ok(shape: str, lo: u8) -> bool {
+    let n = shape.len()
+    if n == 0 { return false }
+    let rows = shape.byte(0)
+    if rows < lo || rows > '4' { return false }
+    if n == 1 { return true }
+    n == 3 && shape.byte(1) == 'x' && shape.byte(2) >= lo && shape.byte(2) <= '4'
 }
 
 priv fn hlsl_match_base(name: str, base: str) -> bool {
     if !name.starts_with(base) { return false }
     let bl: u64 = base.len()
-    bl == name.len() || hlsl_shape_ok(name[bl..name.len()])
+    bl == name.len() || shader_shape_ok(name[bl..name.len()], '1')
 }
 
 /// HLSL built-in scalar, vector (`float3`) and matrix (`float4x4`) type names: one of the
@@ -151,19 +158,74 @@ priv fn is_hlsl_builtin_type(name: str) -> bool {
     }
 }
 
+/// Metal Shading Language address-space qualifiers, function qualifiers, the MSL 3.2+
+/// `coherent` qualifier, and the `as_type` and `addrspace_cast` cast keywords (excluding
+/// attribute-only function qualifiers such as `object`, `mesh`, `visible`, and `stitchable`).
+/// C and C++14 keywords are checked by `c_ident_ok` and `is_cpp14_keyword`.
+priv fn is_metal_keyword(name: str) -> bool {
+    match name {
+        "device" | "constant" | "thread" | "threadgroup" | "threadgroup_imageblock"
+        | "ray_data" | "object_data" | "coherent" | "kernel" | "vertex" | "fragment"
+        | "as_type" | "addrspace_cast" => true
+        _ => false
+    }
+}
+
+priv fn is_metal_vec_base(base: str) -> bool {
+    match base {
+        "bool" | "char" | "uchar" | "short" | "ushort" | "int" | "uint" | "long" | "ulong"
+        | "half" | "bfloat" | "float" => true
+        _ => false
+    }
+}
+
+/// Metal built-in scalar (`half`, `bfloat`, `uchar`, `ushort`, `uint`, `ulong`), 2..4-lane
+/// vector (`float4`), packed vector (`packed_float3`), and `half`/`float` 2..4 by 2..4 matrix
+/// (`float4x4`) type names. Caller must have validated ASCII identifier bytes via `c_ident_ok`.
+priv fn is_metal_builtin_type(name: str) -> bool {
+    let n = name.len()
+    if n < 4 { return false }
+    match name {
+        "half" | "bfloat" | "uchar" | "ushort" | "uint" | "ulong" => return true
+        _ => ()
+    }
+    if n >= 7 && shader_shape_ok(name[(n - 3)..n], '2') {
+        let head = name[0..(n - 3)]
+        return head == "half" || head == "float"
+    }
+    let last = name.byte(n - 1)
+    if last < '2' || last > '4' { return false }
+    let stem = name[0..(n - 1)]
+    if stem.starts_with("packed_") {
+        is_metal_vec_base(stem[7..stem.len()])
+    } else {
+        is_metal_vec_base(stem)
+    }
+}
+
 priv fn shader_check_ident(d: Dialect, name: str, what: str, field: str) fails { std.meta.Refused } {
     match d {
-        Dialect.Wgsl => {
+        .Wgsl => {
             if !is_ascii_ident(name) || name == "_" || name.starts_with("__") || is_wgsl_reserved(name) {
                 fail refuse(field, "${what} `${name}` is not a legal non-reserved WGSL identifier")
             }
         }
-        Dialect.Hlsl => {
-            if !is_ascii_ident(name) || is_c_keyword(name) || is_hlsl_keyword(name) || is_hlsl_builtin_type(name) {
+        .Hlsl => {
+            let bad = !is_ascii_ident(name) || is_c_keyword(name) || is_cpp14_keyword(name)
+                || is_hlsl_keyword(name) || is_hlsl_builtin_type(name)
+            if bad {
                 fail refuse(field, "${what} `${name}` is not a legal non-keyword HLSL identifier")
             }
         }
-        Dialect.C | Dialect.Metal => {
+        .Metal => {
+            let bad = !c_ident_ok(name) || is_cpp14_keyword(name) || is_metal_keyword(name)
+                || is_metal_builtin_type(name)
+            if bad {
+                let msg = "${what} `${name}` is not a legal non-keyword Metal identifier"
+                fail refuse(field, msg)
+            }
+        }
+        .C => {
             if !c_ident_ok(name) {
                 fail refuse(field, "${what} `${name}` is not a legal non-keyword C identifier")
             }

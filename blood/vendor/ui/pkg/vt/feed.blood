@@ -2168,7 +2168,6 @@ priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
             if b0 == 0x0Du8 { s.cursor.col = 0u64; s.cursor.pending_wrap = false; i += 1u64; continue }
             if b0 == 0x08u8 { s.cursor.pending_wrap = false; if s.cursor.col > 0u64 { s.cursor.col -= 1u64 }; i += 1u64; continue }
             if b0 == 0x09u8 {
-                s.cursor.pending_wrap = false
                 if s.cursor.col + 1u64 < s.cols {
                     let tc: u64 = s.cursor.col + 1u64
                     while tc + 1u64 < s.cols && !s.has_tab(tc) { tc += 1u64 }

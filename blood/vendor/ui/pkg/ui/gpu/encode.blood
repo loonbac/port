@@ -276,15 +276,10 @@ priv fn has_gradient_border(st: ui.Style) -> bool {
 @inline
 @budget(max_heap_allocs: 0)
 priv fn has_visible_shadow(st: ui.Style, alpha: f32) -> bool {
-    let sblur_raw = st.shadow_blur
-    let sblur_q = sblur_raw.to_f16().to_f32()
+    let sblur_q = half_border_w(st.shadow_blur).to_f16().to_f32()
     let shadow_alpha = ui.clamp01(ui.nonneg_f32(st.shadow_alpha))
-    let sa_q = (shadow_alpha * alpha).to_f16().to_f32()
-    let dy = st.shadow_dy
-    let dy_q = dy.to_f16().to_f32()
-    std.f32.is_finite(sblur_raw) && std.f32.is_finite(sblur_q) && std.f32.is_finite(sa_q)
-        && std.f32.is_finite(dy) && std.f32.is_finite(dy_q)
-        && sblur_q > 0.01 && sa_q > 0.001
+    let sa_q = ui.clamp01(half_mul_alpha(shadow_alpha, alpha)).to_f16().to_f32()
+    sblur_q > 0.01 && sa_q > 0.001
 }
 
 /// True when a gradient needs a separate clear-fill rect to cast its drop shadow.
@@ -312,7 +307,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
         if i < shown.style.len() && has_gradient_border(shown.style[i]) { grad_borders += 1 }
         if i < shown.style.len() && has_gradient_shadow(shown.style[i]) { grad_shadows += 1 }
     }
-    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + 1)
+    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + 3)
     ui.engine.grow_vec(mut fb.live_targets, decl.live_boxes.len())
     let gt_from = shown.ghost_texts_from.to_u64()
     let gi_from = shown.ghost_icons_from.to_u64()
@@ -320,8 +315,15 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     let ghost_runs = if shown.fade_texts.len() > gt_from { shown.fade_texts.len() - gt_from } else { 0u64 }
     let ghost_icons = if shown.fade_icons.len() > gi_from { shown.fade_icons.len() - gi_from } else { 0u64 }
     let ghost_bytes = if shown.fade_bytes.len() > gb_from { shown.fade_bytes.len() - gb_from } else { 0u64 }
+    let ml_fields: u64 = 0
+    let locale_marks: u64 = 0
+    for mk in decl.marks {
+        if mk.multiline_field { ml_fields += 1 }
+        if mk.extra == ui.engine.MARK_LOCALE && mk.value_len > 0u32 { locale_marks += 1 }
+    }
     if decl.bytes.len() > 0 || shown.field_text.len() > 0 || ghost_runs > 0 || decl.paint_texts.len() > 0 {
-        ui.engine.grow_vec(mut fb.runs, ui.sat_add_u64(ui.sat_add_u64(decl.len(), decl.paint_texts.len()), ghost_runs))
+        let base_runs = ui.sat_add_u64(ui.sat_add_u64(decl.len(), decl.paint_texts.len()), ghost_runs)
+        ui.engine.grow_vec(mut fb.runs, ui.sat_add_u64(base_runs, locale_marks))
     }
     if shown.field_text.len() > 0 || ghost_bytes > 0 {
         ui.engine.grow_vec(mut fb.text, ui.sat_add_u64(ui.sat_add_u64(decl.bytes.len(), shown.field_text.len()), ghost_bytes))
@@ -330,8 +332,6 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     ui.engine.grow_vec(mut fb.tris, std.num.max<u64>(decl.tris.len(), shown.tris.len()))
     ui.engine.grow_vec(mut fb.images, decl.images.len())
     ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()))
-    let ml_fields: u64 = 0
-    for mk in decl.marks { if mk.multiline_field { ml_fields += 1 } }
     let ghost_field_clips: u64 = 0
     if ghost_runs > 0 {
         for gi in gt_from..shown.fade_texts.len() {
@@ -340,7 +340,8 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
         }
     }
     let pt_clip_bound = std.num.min<u64>(decl.paint_texts.len(), shown.id.len())
-    ui.engine.grow_vec(mut fb.clips, std.num.min<u64>(shown.clips.len() + rounded_clips + ax_run_clips + shown.field_slides.len() + ml_fields + ghost_field_clips + decl.paints.len() + shown.field_paints.len() + pt_clip_bound, ui.engine.MAX_CLIPS))
+    let stretch_clip_n: u64 = if shown.stretch_x != 0.0 || shown.stretch_y != 0.0 || shown.stretch_fade_top > 0.0 { 1u64 } else { 0u64 }
+    ui.engine.grow_vec(mut fb.clips, std.num.min<u64>(shown.clips.len() + rounded_clips + ax_run_clips + shown.field_slides.len() + ml_fields + ghost_field_clips + decl.paints.len() + shown.field_paints.len() + pt_clip_bound + stretch_clip_n, ui.engine.MAX_CLIPS))
     fb.clip_index.ensure()
 }
 
@@ -485,6 +486,7 @@ fn touches_clip(at: ui.Rect, clip: ui.Rect, pad: f32) -> bool {
 }
 
 const FOCUS_OUTSET: f32 = 3.5
+priv const FOCUS_STATE_LAYER_ALPHA: f32 = 0.10
 
 /// Metal's quad_vs pads by 1.5 pt, or 2.4 blur radii + |dy| + 2 pt
 /// for a shadow. Leave room for the border and the outset focus ring too.
@@ -493,9 +495,12 @@ const FOCUS_OUTSET: f32 = 3.5
 fn quad_reach(st: ui.Style, focus: bool) -> f32 {
     let pad: f32 = 1.5
     if focus { pad += FOCUS_OUTSET }
-    if st.shadow_alpha > 0.0 && st.shadow_blur > 0.0 {
-        let dy = st.shadow_dy.abs()
-        let shadow = st.shadow_blur * 2.5 + std.num.max<f32>(dy, dy.to_f16().to_f32()) + 2.0
+    let sblur = half_border_w(st.shadow_blur)
+    if ui.nonneg_f32(st.shadow_alpha) > 0.0 && sblur > 0.0 {
+        let dy = half_signed(st.shadow_dy).abs()
+        let sblur_q = sblur.to_f16().to_f32()
+        let shadow = std.num.max<f32>(sblur, sblur_q) * 2.5
+            + std.num.max<f32>(dy, dy.to_f16().to_f32()) + 2.0
         if shadow > pad { pad = shadow }
     }
     pad + ui.nonneg_f32(st.border_w)
@@ -549,6 +554,37 @@ pub struct DrawBands {
     saw_ov_stroke: bool = false
     strokes_mixed: bool = false
     clip_n: u64 = 0u64
+    focus_end: u64 = 0u64
+    focus_fade_end: u64 = 0u64
+    mark_cur: u64 = 0u64
+}
+
+/// Magic tag in `TextRun.clip` lane 0 of a zero-size, transparent locale marker run
+/// (`"LOC\0"`). Lanes 1 and 2 hold the target text run's `(byte_off, byte_len)` and
+/// `byte_off`/`byte_len` on the marker itself point at the BCP-47 tag in frame text.
+/// Hosts that do not read locale markers skip it because `size_milli == 0` and `rgba[3] == 0`.
+priv const RUN_LOCALE_MAGIC: u32 = 0x4c4f4300u32
+
+@budget(max_heap_allocs: 0)
+priv fn locale_marker_run(text_at: u32, text_len: u32, loc_at: u32, loc_len: u32) -> ui.engine.TextRun {
+    ui.engine.TextRun {
+        rect: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        clip: std.simd.f32x4.from_array([
+            std.f32.from_bits(RUN_LOCALE_MAGIC),
+            std.f32.from_bits(text_at),
+            std.f32.from_bits(text_len),
+            0.0,
+        ])
+        byte_off: loc_at
+        byte_len: loc_len
+        size_milli: 0u16
+        face: 0u8
+        align: 0u8
+        rgba: [0u8, 0u8, 0u8, 0u8]
+        shift: std.simd.f32x2.from_array([0.0, 0.0])
+        loose: 0.0
+        fade_y: 0.0
+    }
 }
 
 @inline
@@ -797,10 +833,12 @@ priv fn emit_tris_before(shown: ui.engine.Shown, limit_node: u64, mut bands: Dra
 
 @inline
 @budget(max_heap_allocs: 0)
-priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_node: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
+priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_node: u64,
+    mut bands: DrawBands, mut fb: FrameBuffers, mut trace: ui.BandTrace) {
     let n = shown.presented.len()
     while bands.img_cur < decl.images.len() {
-        let im = decl.images[bands.img_cur]
+        let idx = bands.img_cur
+        let im = decl.images[idx]
         let node = im.node.to_u64()
         if node >= limit_node { break }
         bands.img_cur += 1u64
@@ -815,6 +853,7 @@ priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_n
                 } else {
                     band_current(bands, overlay)
                 }
+                if ui.trace_active(trace) { ui.trace_img(mut trace, idx, band) }
                 let flags: u32 = (if overlay { ui.engine.QUAD_OVERLAY } else { 0u32 })
                     | (band << ui.engine.IMAGE_DRAW_BAND_SHIFT)
                 let inst = ui.engine.image_inst(at, clip, im.image, flags, alpha)
@@ -861,9 +900,9 @@ pub fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, bo
     let is_glass = is_glass_style(st)
     if body is .Present && !st.vibrancy && (st.gradient is .Some(_) || !is_glass) {
         if has_visible_shadow(st, alpha) {
-            let sblur_raw = st.shadow_blur
+            let sblur_raw = half_border_w(st.shadow_blur)
             let sblur_q = sblur_raw.to_f16().to_f32()
-            let dy = st.shadow_dy
+            let dy = half_signed(st.shadow_dy)
             let dy_q = dy.to_f16().to_f32()
             let sblur = std.num.max<f32>(sblur_raw, sblur_q) * 2.5 + 2.0
             let dy_lo = std.num.min<f32>(0.0, std.num.min<f32>(dy, dy_q))
@@ -893,7 +932,7 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
     keep_clear: bool, at: ui.Rect, clip: ui.Rect, clip_r: [f32; 4], alpha: f32, mut bands: DrawBands, mut fb: FrameBuffers, state: u8 = 0u8) -> bool {
     // Zero-area or NaN bounds paint nothing (prevents 1 px squircle AA hairlines and bogus band/glass bits).
     if !(at.w > 0.0 && at.h > 0.0) { return false }
-    let focus = shown.focus_anchor.to_u64() == i
+    let focus = shown.focus_anchor.to_u64() == i && !shown.focus_state_layer
     if !touches_clip(at, clip, quad_reach(shown.style[i], focus)) { return false }
     let clear = ui.Color.clear()
     let overlay = shown.style[i].overlay
@@ -969,10 +1008,18 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
             ui.engine.quad(at, clip, ui.engine.QUAD_RECT, flags, eff_radius, border_w, fill, b_col, shown.style[i].shadow_blur, shown.style[i].shadow_dy, shadow_alpha, alpha)
         } else {
             let kind: u32 = if shown.style[i].glass is ui.Glass.Pill { ui.engine.QUAD_GLASS_PILL } else { ui.engine.QUAD_GLASS }
-            let rim_ink = if state_border is .Some(_) || border_w > 0.0 { b_col } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.16) }
+            let rim_ink = if state_border is .Some(_) || border_w > 0.0 {
+                b_col
+            } else {
+                ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
+            }
             let rim = match shown.style[i].glass_rim {
                 .Some(r) => r
-                .None => ui.GlassRim { width: if border_w > 0.0 { border_w } else { 1.0 } }
+                .None => if border_w > 0.0 {
+                    ui.GlassRim { width: border_w }
+                } else {
+                    ui.GlassRim {}
+                }
             }
             ui.engine.glass_quad(at, clip, kind, flags, eff_radius, fill, rim_ink, rim, alpha)
         }
@@ -1070,17 +1117,24 @@ priv fn emit_icon(spec: ui.IconSpec, at: ui.Rect, clip: ui.Rect, ic_r: [f32; 4],
 @inline
 @budget(max_heap_allocs: 0)
 priv fn emit_icons_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
-    gctx: GhostTextCtx, limit_node: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
+    gctx: GhostTextCtx, limit_node: u64, mut bands: DrawBands, mut fb: FrameBuffers,
+    mut trace: ui.BandTrace) {
     let n = decl.len()
     let pn = shown.presented.len()
     while bands.icon_cur < decl.icons.len() {
-        let ic = decl.icons[bands.icon_cur]
+        let idx = bands.icon_cur
+        let ic = decl.icons[idx]
         let node = ic.node.to_u64()
         if node >= limit_node { break }
         bands.icon_cur += 1u64
         if node < pn && node < n && decl.text_len[node] > 0u32 {
+            let ic0 = fb.icons.len()
             emit_icon(ic.spec, shown.presented[node], safe_clip(shown.clip[node]), shown.clip_radii_at(node),
                 shown.style[node], paint_state(shown.state[node], shown.focus_visible), shown.alpha[node], decl.text_at[node], decl.text_len[node], theme, mut bands, mut fb)
+            if ui.trace_active(trace) {
+                let cur_b = band_current(bands, ic.spec.overlay || shown.style[node].overlay)
+                ui.trace_icon_from(mut trace, idx, fb.icons, ic0, cur_b)
+            }
         }
     }
     let gi_from = shown.ghost_icons_from.to_u64()
@@ -1129,7 +1183,8 @@ priv fn emit_icons_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
 @inline
 @budget(max_heap_allocs: 0)
 priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
-    gctx: GhostTextCtx, limit_node: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
+    gctx: GhostTextCtx, limit_node: u64, mut bands: DrawBands, mut fb: FrameBuffers,
+    mut trace: ui.BandTrace) {
     let has_ghost = gctx.can_splice && shown.ghost_icons_from.to_u64() < shown.fade_icons.len()
     let use_payload = has_ghost && shown.ghost_payload.len() > 0u64
     loop {
@@ -1176,9 +1231,9 @@ priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme
         if next >= limit_node { break }
         let step = next + 1u64
         emit_tris_before(shown, step, mut bands, mut fb)
-        emit_images_before(decl, shown, step, mut bands, mut fb)
+        emit_images_before(decl, shown, step, mut bands, mut fb, mut trace)
         emit_strokes_before(shown, step, mut bands, mut fb)
-        emit_icons_before(decl, shown, theme, gctx, step, mut bands, mut fb)
+        emit_icons_before(decl, shown, theme, gctx, step, mut bands, mut fb, mut trace)
     }
 }
 
@@ -1187,27 +1242,58 @@ priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme
 @budget(max_heap_allocs: 0)
 priv fn rotation_boundary(shown: Shown, i: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
     let root = shown.rotation_from
+    let is_stretch = shown.stretch_x != 0.0 || shown.stretch_y != 0.0 || shown.stretch_fade_top > 0.0
     let st = shown.style[root]
-    let band = band_current(bands, st.overlay)
+    let overlay = if is_stretch { shown.stretch_overlay } else { st.overlay }
+    let band = band_current(bands, overlay)
     if band >= MAX_DRAW_BAND { return }
     if i == root {
         bands.rotation_first = band + 1u32
         bands.rotation_run = fb.runs.len()
     } else if bands.rotation_first > 0u32 {
-        // Snap glyphs in texture pixels. Apply the moving origin after snapping.
-        let at = shown.presented[root]
-        for j in bands.rotation_run..fb.runs.len() {
-            let r = std.simd.f32x4.to_array(fb.runs[j].rect)
-            let by = std.simd.f32x2.to_array(fb.runs[j].shift)
-            fb.runs[j].rect = std.simd.f32x4.from_array([r[0] - at.x, r[1] - at.y, r[2], r[3]])
-            fb.runs[j].shift = std.simd.f32x2.from_array([by[0] + at.x, by[1] + at.y])
+        let at = if is_stretch { shown.stretch_rect } else { shown.presented[root] }
+        let stretch_cix = ui.engine.NO_CLIP
+        let emit_marker = true
+        if is_stretch {
+            let sc = shown.stretch_clip
+            if !finite_rect(sc) || !(sc.w > 0.0 && sc.h > 0.0) {
+                emit_marker = false
+            } else if sc != at || ui.has_clip_radii(shown.stretch_clip_radii) {
+                let cix = intern_fb_clip(mut fb, sc, shown.stretch_clip_radii)
+                if cix.to_u64() < ui.engine.MAX_CLIPS {
+                    stretch_cix = cix
+                } else {
+                    emit_marker = false
+                }
+            }
         }
-        let data = ui.Rect.new(st.rotation, st.anchor_x, st.anchor_y, band.to_f32())
-        let flags = quad_flags_for_band(bands.rotation_first, st.overlay)
-        fb.quads.push(quad(shown.presented[root], data, 0x524f5400u32, flags, 0.0, 0.0,
-            ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 0.0))
+        if emit_marker {
+            // Snap glyphs in texture pixels. Apply the moving origin after snapping.
+            for j in bands.rotation_run..fb.runs.len() {
+                if fb.runs[j].size_milli == 0u16 { continue }
+                let r = std.simd.f32x4.to_array(fb.runs[j].rect)
+                let by = std.simd.f32x2.to_array(fb.runs[j].shift)
+                fb.runs[j].rect = std.simd.f32x4.from_array([r[0] - at.x, r[1] - at.y, r[2], r[3]])
+                fb.runs[j].shift = std.simd.f32x2.from_array([by[0] + at.x, by[1] + at.y])
+            }
+            let flags = quad_flags_for_band(bands.rotation_first, overlay)
+            if is_stretch {
+                let data = ui.Rect.new(
+                    shown.stretch_x, shown.stretch_y, shown.stretch_fade_top, band.to_f32(),
+                )
+                let m = quad(at, data, 0x53545200u32, flags, 0.0, 0.0,
+                    ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 0.0)
+                if stretch_cix != ui.engine.NO_CLIP { m = m.with_clip_ix(stretch_cix) }
+                fb.quads.push(m)
+            } else {
+                let data = ui.Rect.new(st.rotation, st.anchor_x, st.anchor_y, band.to_f32())
+                let ga = if shown.group_alpha >= 0.0 && shown.group_alpha <= 1.0 { shown.group_alpha } else { 1.0 }
+                fb.quads.push(quad(at, data, 0x524f5400u32, flags, 0.0, ga,
+                    ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 0.0))
+            }
+        }
     }
-    if st.overlay {
+    if overlay {
         bands.ov.band += 1u32
         bands.ov.count = 0u32
     } else {
@@ -1216,16 +1302,91 @@ priv fn rotation_boundary(shown: Shown, i: u64, mut bands: DrawBands, mut fb: Fr
     }
 }
 
+@inline
+priv fn focus_layer_end(decl: ui.engine.Decl, shown: ui.engine.Shown, anchor: u32, weight: f32) -> u64 {
+    if !shown.focus_state_layer || anchor == ui.NO_NODE || !(weight > 0.0) { return 0u64 }
+    let i = anchor.to_u64()
+    if i >= decl.len() || i >= shown.presented.len() || i >= shown.exiting_from.to_u64() { return 0u64 }
+    if shown.kind[i] is ui.engine.Kind.Text | ui.engine.Kind.Spacer | ui.engine.Kind.Icon | ui.engine.Kind.Surface { slot: _ } { return 0u64 }
+    let end = decl.end[i].to_u64()
+    if end <= i { i + 1u64 } else if end > shown.id.len() { shown.id.len() } else { end }
+}
+
+@inline
+priv fn emit_focus_layer_for(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, weight: f32,
+    mut bands: DrawBands, mut fb: FrameBuffers) {
+    let at = shown.presented[i]
+    if !(at.w > 0.0 && at.h > 0.0) { return }
+    let clip = safe_clip(shown.clip[i])
+    if !touches_clip(at, clip, 0.0) { return }
+    let alpha = shown.alpha[i]
+    let layer_a = FOCUS_STATE_LAYER_ALPHA * ui.clamp01(weight)
+    if !(alpha > 0.0) || !(layer_a > 0.0) { return }
+    let st = shown.style[i]
+    let clip_r = shown.clip_radii_at(i)
+    let (eff_radii, eff_squircle) = resolve_corners(st, at)
+    let eff_radius = eff_radii[0u64]
+    let asym = st.radii is .Some(_)
+    let flags: u32 = (if eff_squircle { ui.engine.QUAD_SQUIRCLE } else { 0u32 })
+        | quad_band_flags(mut bands, st.overlay, at, clip, true)
+    let base_ink = match st.color {
+        .Some(c) => if c.a > 0.0 { c } else { theme_palette(theme).text }
+        .None => theme_palette(theme).text
+    }
+    let ink = ui.Color { a: layer_a, ..base_ink }
+    let fq = ui.engine.quad(at, clip, ui.engine.QUAD_RECT, flags, eff_radius,
+        0.0, ink, ui.Color.clear(), 0.0, 0.0, 0.0, alpha)
+    let fq2 = if asym {
+        fq.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64])
+    } else { fq }
+    fb.quads.push(apply_quad_clip(fq2, clip, clip_r, mut fb))
+}
+
+/// Emits any pending focus state layer whose focused subtree has finished at or before `at_row`,
+/// after draining its sidecars so the tint paints over opaque children, images, icons, and text.
+@inline
+priv fn flush_focus_layers(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
+    gctx: GhostTextCtx, at_row: u64, min_anchor: u64, mut bands: DrawBands, mut fb: FrameBuffers,
+    mut trace: ui.BandTrace) {
+    let do_fade = bands.focus_fade_end > 0u64 && bands.focus_fade_end <= at_row
+        && shown.focus_fade_anchor.to_u64() >= min_anchor
+    let do_cur = bands.focus_end > 0u64 && bands.focus_end <= at_row
+        && shown.focus_anchor.to_u64() >= min_anchor
+    if !do_fade && !do_cur { return }
+    emit_sidecars_before(decl, shown, theme, gctx, at_row, mut bands, mut fb, mut trace)
+    let cur_first = do_fade && do_cur && shown.focus_anchor > shown.focus_fade_anchor
+    if cur_first {
+        bands.focus_end = 0u64
+        emit_focus_layer_for(shown, theme, shown.focus_anchor.to_u64(), shown.focus_layer_alpha, mut bands, mut fb)
+    }
+    if do_fade {
+        bands.focus_fade_end = 0u64
+        emit_focus_layer_for(shown, theme, shown.focus_fade_anchor.to_u64(), shown.focus_fade_alpha, mut bands, mut fb)
+    }
+    if do_cur && !cur_first {
+        bands.focus_end = 0u64
+        emit_focus_layer_for(shown, theme, shown.focus_anchor.to_u64(), shown.focus_layer_alpha, mut bands, mut fb)
+    }
+}
 /// Runs between successive live groups. With no bindings, this is one
 /// ordinary pass, with no per-node binding lookup or instance snapshots.
 @budget(max_heap_allocs: 0)
 priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
-    gctx: GhostTextCtx, first: u64, end: u64, mut slide: u64, mut field_slide: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
+    gctx: GhostTextCtx, first: u64, end: u64, mut slide: u64, mut field_slide: u64,
+    mut bands: DrawBands, mut fb: FrameBuffers, mut trace: ui.BandTrace) {
     let n = decl.len()
     for i in first..end {
-        if shown.rotation_end > 0u64 && (i == shown.rotation_from || i == shown.rotation_end) {
-            emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb)
+        let at_rot_end = shown.rotation_end > 0u64 && i == shown.rotation_end
+        if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
+            let min_a = if at_rot_end { shown.rotation_from } else { 0u64 }
+            flush_focus_layers(decl, shown, theme, gctx, i, min_a, mut bands, mut fb, mut trace)
+        }
+        if shown.rotation_end > 0u64 && (i == shown.rotation_from || at_rot_end) {
+            emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb, mut trace)
             rotation_boundary(shown, i, mut bands, mut fb)
+            if at_rot_end && (bands.focus_end > 0u64 || bands.focus_fade_end > 0u64) {
+                flush_focus_layers(decl, shown, theme, gctx, i, 0u64, mut bands, mut fb, mut trace)
+            }
         }
         let live = i < n
         let k = shown.kind[i]
@@ -1253,15 +1414,28 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             }
         }
         let is_run = (live && (k is ui.engine.Kind.Text || is_btn) && (decl.text_len[i] > 0u32 || has_preedit)) || has_ghost_run
-        if !has_surface && !is_run { continue }
+        if !has_surface && !is_run {
+            if live && ui.trace_active(trace) {
+                emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb, mut trace)
+                ui.trace_quad(mut trace, i, band_current(bands, shown.style[i].overlay))
+            }
+            continue
+        }
         let state: u8 = if live { paint_state(shown.state[i], shown.focus_visible) } else { 0u8 }
-        emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb)
+        emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb, mut trace)
         let at = shown.presented[i]
         let clip = safe_clip(shown.clip[i])
         let clip_r = shown.clip_radii_at(i)
         let alpha = shown.alpha[i]
         if has_surface {
+            let q0 = fb.quads.len()
             let _ = emit_surface(shown, theme, i, is_btn, false, at, clip, clip_r, alpha, mut bands, mut fb, state)
+            if live && ui.trace_active(trace) {
+                let cur_b = band_current(bands, shown.style[i].overlay)
+                ui.trace_quad_from(mut trace, i, fb.quads, q0, cur_b)
+            }
+        } else if live && ui.trace_active(trace) {
+            ui.trace_quad(mut trace, i, band_current(bands, shown.style[i].overlay))
         }
         if is_run {
             let f = if live { decl.font[i] } else { ghost_ft.font }
@@ -1291,26 +1465,39 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             }
             let has_field = false
             let wide_field = false
+            let ml_top = 0.0f32
             let run_tr = tr
+            let zoom = shown.scale_at(i)
+            let zoom_y = shown.scale_y_at(i)
             if live {
                 while field_slide < shown.field_slides.len() && shown.field_slides[field_slide].node.to_u64() < i { field_slide += 1 }
                 has_field = field_slide < shown.field_slides.len() && shown.field_slides[field_slide].node.to_u64() == i
                 wide_field = has_field && shown.field_slides[field_slide].min_w > tr.w
                 if wide_field { run_tr = ui.Rect { w: shown.field_slides[field_slide].min_w, ..tr } }
+                if has_field && is_ml_field {
+                    let fs = shown.field_slides[field_slide]
+                    let (top, rh) = multiline_field_slide(tr.h, fs.top_inset, fs.dy, zoom_y)
+                    ml_top = top
+                    run_tr = ui.Rect { h: rh, ..run_tr }
+                }
             } else if (ghost_ft.flags & FADE_TEXT_FIELD) != 0u8 {
                 wide_field = ghost_ft.min_w > tr.w
                 if wide_field { run_tr = ui.Rect { w: ghost_ft.min_w, ..tr } }
+                if is_ml_field {
+                    let (top, rh) = multiline_field_slide(
+                        tr.h, ghost_ft.top_inset, ghost_ft.slide_dy, zoom_y,
+                    )
+                    ml_top = top
+                    run_tr = ui.Rect { h: rh, ..run_tr }
+                }
             }
             let was_field = !live && (ghost_ft.flags & FADE_TEXT_FIELD) != 0u8
-            let zoom = shown.scale_at(i)
-            let zoom_y = shown.scale_y_at(i)
             if (has_field || was_field) && !is_ml_field {
                 run_tr = single_line_field_text_band(run_tr, size_pt, zoom, zoom_y)
             }
             // A field's text is clipped to its own rounded box, then to its text rect.
             let (run_clip, run_r) = if has_field || is_ml_field || was_field {
-                let (own, own_r) = ui.engine.clip_rounded_to(clip, clip_r, at, resolve_corner_radii(shown.style[i], at))
-                ui.engine.clip_rounded_to(own, own_r, tr, [0.0, 0.0, 0.0, 0.0])
+                field_run_clip(clip, clip_r, at, shown.style[i], tr, ml_top)
             } else { (clip, clip_r) }
             let base_align: u8 = if wide_field { 0u8 } else { align_code(al_enum) }
             let bg_lin = if live {
@@ -1365,23 +1552,81 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             let sh = std.simd.f32x2.to_array(run.shift)
             let shifted_tr = ui.Rect.new(run_tr.x + sh[0u64], run_tr.y + sh[1u64], run_tr.w, run_tr.h)
             if zoom != 1.0 || zoom_y != 1.0 {
-                if live && zoom == zoom_y {
-                    if unscaled_origin(decl, shown, i) is .Some((ux, uy)) {
-                        let rest_x = ux + (run_tr.x - at.x)
-                        let rest_y = uy + (run_tr.y - at.y)
-                        run.rect = std.simd.f32x4.from_array([rest_x, rest_y, run_tr.w, run_tr.h])
-                        run.shift = std.simd.f32x2.from_array([run_tr.x - rest_x + sh[0u64], run_tr.y - rest_y + sh[1u64]])
-                    } else {
-                        run.loose = 1.0
+                let snapped = false
+                if shown.snap_scaled_text_origin && live && zoom == zoom_y
+                    && unscaled_origin(decl, shown, i) is .Some((ux, uy)) {
+                    let rw = at.w / zoom
+                    let rh = at.h / zoom
+                    let pl = pad.left / zoom
+                    let pt = pad.top / zoom
+                    let pr = pad.right / zoom
+                    let pb = pad.bottom / zoom
+                    let pad_ok = (is_btn && !pad.specified)
+                        || (std.f32.is_finite(pl) && std.f32.is_finite(pt)
+                            && std.f32.is_finite(pr) && std.f32.is_finite(pb))
+                    if std.f32.is_finite(rw) && std.f32.is_finite(rh) && pad_ok {
+                        let rest_at = ui.Rect.new(ux, uy, rw, rh)
+                        let rest_pad = if is_btn && !pad.specified {
+                            pad
+                        } else {
+                            ui.Insets {
+                                left: pl, top: pt, right: pr, bottom: pb, specified: pad.specified,
+                            }
+                        }
+                        let rest_tr = if is_btn {
+                            if is_ml_field {
+                                editor_text_rect_in(rest_at, rest_pad, shown.cell_medium)
+                            } else {
+                                button_text_rect_in(rest_at, rest_pad, shown.cell_medium)
+                            }
+                        } else { inset_rect(rest_at, rest_pad) }
+                        if has_field && !is_ml_field {
+                            rest_tr = single_line_field_text_band(rest_tr, size_pt, 1.0, 1.0)
+                        }
+                        let sx = run_tr.x - rest_tr.x + sh[0u64]
+                        let sy = run_tr.y - rest_tr.y + sh[1u64]
+                        if std.f32.is_finite(rest_tr.x) && std.f32.is_finite(rest_tr.y)
+                            && std.f32.is_finite(sx) && std.f32.is_finite(sy) {
+                            run.rect = std.simd.f32x4.from_array(
+                                [rest_tr.x, rest_tr.y, run_tr.w, run_tr.h],
+                            )
+                            run.shift = std.simd.f32x2.from_array([sx, sy])
+                            snapped = true
+                        }
                     }
-                } else {
-                    run.loose = 1.0
                 }
+                if !snapped { run.loose = 1.0 }
             }
             let run_band: u32 = if rgba[3u64] > 0u8 && shifted_tr.w > 0.0 && shifted_tr.h > 0.0 {
                 band_place_rect(mut bands, overlay, RANK_GLYPH, shifted_tr, run_clip)
             } else {
                 band_current(bands, overlay)
+            }
+            if live && ui.trace_active(trace) {
+                let vis = if is_no_clip(run_clip) {
+                    shifted_tr
+                } else {
+                    clip_to(run_clip, shifted_tr)
+                }
+                ui.trace_text(mut trace, i, run_band, vis)
+            }
+            if live && decl.marks.len() > 0u64 && rgba[3u64] > 0u8 && run_len > 0u32 {
+                while bands.mark_cur < decl.marks.len() && decl.marks[bands.mark_cur].node.to_u64() < i {
+                    bands.mark_cur += 1u64
+                }
+                let loc_at: u32 = 0u32
+                let loc_len: u32 = 0u32
+                while bands.mark_cur < decl.marks.len() && decl.marks[bands.mark_cur].node.to_u64() == i {
+                    let mk = decl.marks[bands.mark_cur]
+                    if mk.extra == ui.engine.MARK_LOCALE && mk.value_len > 0u32 {
+                        loc_at = mk.value_at
+                        loc_len = mk.value_len
+                    }
+                    bands.mark_cur += 1u64
+                }
+                if loc_len > 0u32 {
+                    fb.runs.push(locale_marker_run(run_at, run_len, loc_at, loc_len))
+                }
             }
             fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb, zoom, f.run_style(), zoom_y))
         }
@@ -1389,8 +1634,8 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
 }
 
 // Recover the unscaled resting origin of a uniformly scaled live node by inverting
-// its enclosing `style.scale` ancestor chain, keeping scroll and motion offsets intact.
-// Returns `.None` when any ancestor applies a non-uniform stretch.
+// its enclosing uniform-scale ancestor chain, keeping scroll and motion offsets intact.
+// Returns `.None` for non-uniform, composed, or child-scaled `set_scale_xy` steps.
 priv fn unscaled_origin(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) -> Option<(f32, f32)> {
     let n = decl.parent.len()
     if i >= n { return .None }
@@ -1405,24 +1650,28 @@ priv fn unscaled_origin(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) ->
         let cs = shown.scale_at(cur)
         if shown.scale_y_at(cur) != cs { return .None }
         let p = decl.parent[cur]
-        let ps = if p == ui.NO_NODE || p.to_u64() >= n { 1.0f32 } else { shown.scale_at(p.to_u64()) }
+        if p != ui.NO_NODE && p.to_u64() >= n { return .None }
+        let .Some((ax, ay)) = unscale_anchor(shown, cur, p) else { return .None }
+        let ps = if p == ui.NO_NODE { 1.0f32 } else { shown.scale_at(p.to_u64()) }
         if cs != ps {
-            if !(ps > 0.0) || !(cs > 0.0) { return .None }
+            if !(ps > 0.0) || !std.f32.is_finite(ps) || !(cs > 0.0) || !std.f32.is_finite(cs) {
+                return .None
+            }
             let local = cs / ps
+            if !(local > 0.0) || !std.f32.is_finite(local) { return .None }
             let cp = shown.presented[cur]
-            let st = shown.style[cur]
             let pre_w = cp.w / local
             let pre_h = cp.h / local
-            let pre_x = cp.x - pre_w * (1.0 - local) * st.anchor_x
-            let pre_y = cp.y - pre_h * (1.0 - local) * st.anchor_y
+            let pre_x = cp.x - pre_w * (1.0 - local) * ax
+            let pre_y = cp.y - pre_h * (1.0 - local) * ay
             rx = pre_x + (rx - cp.x) / local
             ry = pre_y + (ry - cp.y) / local
         }
-        if ps == 1.0 {
-            if std.f32.is_finite(rx) && std.f32.is_finite(ry) { return .Some((rx, ry)) }
-            return .None
+        if p == ui.NO_NODE {
+            return if std.f32.is_finite(rx) && std.f32.is_finite(ry) {
+                .Some((rx, ry))
+            } else { .None }
         }
-        if p == ui.NO_NODE || p.to_u64() >= n { return .None }
         cur = p.to_u64()
         steps += 1u64
     }
@@ -1433,27 +1682,44 @@ priv fn unscaled_origin(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) ->
 // Ordinary rows and live backgrounds each advance once, even when a group
 // owns both a live binding and many rectangles.
 @derive(Copy)
-struct EncodeAt { row: u64 = 0, binding: u64 = 0, slide: u64 = 0, field_slide: u64 = 0 }
+priv struct EncodeAt {
+    priv row: u64 = 0, priv binding: u64 = 0, priv slide: u64 = 0, priv field_slide: u64 = 0,
+}
 
 @budget(max_heap_allocs: 0)
-fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
-    gctx: GhostTextCtx, end: u64, mut cur: EncodeAt, mut bands: DrawBands, mut fb: FrameBuffers) {
+priv fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
+    gctx: GhostTextCtx, end: u64, mut cur: EncodeAt, mut bands: DrawBands, mut fb: FrameBuffers,
+    mut trace: ui.BandTrace) {
     if fb.live_valid {
         for j in cur.binding..decl.live_boxes.len() {
             let item = decl.live_boxes[j]
             let i = item.node.to_u64()
             if i >= end { break }
-            if cur.row < i { encode_rows(decl, shown, theme, gctx, cur.row, i, mut cur.slide, mut cur.field_slide, mut bands, mut fb) }
+            if cur.row < i {
+                encode_rows(decl, shown, theme, gctx, cur.row, i,
+                    mut cur.slide, mut cur.field_slide, mut bands, mut fb, mut trace)
+            }
+            if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
+                flush_focus_layers(decl, shown, theme, gctx, i, 0u64, mut bands, mut fb, mut trace)
+            }
             let at = shown.presented[i]
-            emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb)
+            emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb, mut trace)
+            let q0 = fb.quads.len()
             if at.w > 0.0 && at.h > 0.0 && emit_surface(shown, theme, i, false, true, at, safe_clip(shown.clip[i]), shown.clip_radii_at(i), shown.alpha[i], mut bands, mut fb, paint_state(shown.state[i], shown.focus_visible)) {
                 record_live(mut fb, item, shown)
+            }
+            if ui.trace_active(trace) && i < decl.len() {
+                let cur_b = band_current(bands, shown.style[i].overlay)
+                ui.trace_quad_from(mut trace, i, fb.quads, q0, cur_b)
             }
             cur.row = i + 1
             cur.binding = j + 1
         }
     }
-    if cur.row < end { encode_rows(decl, shown, theme, gctx, cur.row, end, mut cur.slide, mut cur.field_slide, mut bands, mut fb) }
+    if cur.row < end {
+        encode_rows(decl, shown, theme, gctx, cur.row, end,
+            mut cur.slide, mut cur.field_slide, mut bands, mut fb, mut trace)
+    }
     cur.row = end
 }
 
@@ -1462,6 +1728,12 @@ fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
 /// text or icon payload stored in `shown.fade_texts`/`fade_icons`/`fade_bytes`.
 @budget(max_heap_allocs: 0)
 pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme, mut fb: ui.engine.FrameBuffers) {
+    let trace = ui.trace_off()
+    encode_gpu_traced(decl, shown, theme, mut fb, mut trace)
+}
+
+priv fn encode_gpu_traced(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
+    mut fb: ui.engine.FrameBuffers, mut trace: ui.BandTrace) {
     fb.clear()
     fb.clip_index.reset()
     // Copy shown.clips into slots 0..clip_n first so StrokeInst/TriInst indices remain stable;
@@ -1505,6 +1777,12 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
     let ov_s_start: u64 = 0u64
     while ov_s_start < shown.lives.len() && !shown.lives[ov_s_start].overlay { ov_s_start += 1u64 }
     let gi_init: u64 = if shown.ghost_payload.len() > 0u64 { 0u64 } else { shown.ghost_icons_from.to_u64() }
+    let focus_end = focus_layer_end(decl, shown, shown.focus_anchor, shown.focus_layer_alpha)
+    let focus_fade_end = if shown.focus_fade_anchor != shown.focus_anchor {
+        focus_layer_end(decl, shown, shown.focus_fade_anchor, shown.focus_fade_alpha)
+    } else {
+        0u64
+    }
     let bands = DrawBands {
         ghost_icon_cur: gi_init
         ov_tri_start: ov_t_start
@@ -1512,6 +1790,8 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
         ov_stroke_start: ov_s_start
         ov_stroke_cur: ov_s_start
         clip_n
+        focus_end
+        focus_fade_end
     }
     fb.live_valid = shown.rotation_end == 0u64 && live_bindings_ok(decl, shown)
     let pi: u64 = 0
@@ -1529,10 +1809,18 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
             while ti < decl.paint_texts.len() && decl.paint_texts[ti].node.to_u64() == target { ti += 1 }
             continue
         }
-        if cur.row <= target { encode_through(decl, shown, theme, gctx, target + 1, mut cur, mut bands, mut fb) }
-        emit_sidecars_before(decl, shown, theme, gctx, target, mut bands, mut fb)
+        if cur.row <= target {
+            encode_through(decl, shown, theme, gctx, target + 1,
+                mut cur, mut bands, mut fb, mut trace)
+        }
+        emit_sidecars_before(decl, shown, theme, gctx, target, mut bands, mut fb, mut trace)
         while pi < decl.paints.len() && decl.paints[pi].node.to_u64() == target {
+            let q0 = fb.quads.len()
             emit_paint_rect(decl.paints[pi].mark, target, shown, false, mut bands, mut fb)
+            if ui.trace_active(trace) {
+                let cur_b = band_current(bands, shown.style[target].overlay)
+                ui.trace_paint_from(mut trace, pi, fb.quads, q0, cur_b)
+            }
             pi += 1
         }
         while fi < shown.field_paints.len() && shown.field_paints[fi].node.to_u64() == target {
@@ -1554,11 +1842,156 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
             ti = emit_paint_texts_at(decl, shown, theme, target, ti, mut bands, mut fb)
         }
     }
-    encode_through(decl, shown, theme, gctx, shown.id.len(), mut cur, mut bands, mut fb)
-    emit_sidecars_before(decl, shown, theme, gctx, std.u64.MAX, mut bands, mut fb)
-    if shown.rotation_end > 0u64 && shown.rotation_end == shown.id.len() {
+    encode_through(decl, shown, theme, gctx, shown.id.len(), mut cur, mut bands, mut fb, mut trace)
+    emit_sidecars_before(decl, shown, theme, gctx, std.u64.MAX, mut bands, mut fb, mut trace)
+    let tail_rot_end = shown.rotation_end > 0u64 && shown.rotation_end == shown.id.len()
+    if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
+        let min_a = if tail_rot_end { shown.rotation_from } else { 0u64 }
+        flush_focus_layers(decl, shown, theme, gctx, std.u64.MAX, min_a,
+            mut bands, mut fb, mut trace)
+    }
+    if tail_rot_end {
         rotation_boundary(shown, shown.rotation_end, mut bands, mut fb)
+        if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
+            flush_focus_layers(decl, shown, theme, gctx, std.u64.MAX, 0u64,
+                mut bands, mut fb, mut trace)
+        }
     }
     if bands.tris_mixed { stable_partition_base_first(mut fb.tris) { t => ui.canvas.tri_is_overlay(t) } }
     if bands.strokes_mixed { stable_partition_base_first(mut fb.strokes) { s => ui.canvas.stroke_is_overlay(s) } }
+}
+
+/// Scale-aware multiline field-slide `(ml_top, run_h)` matching `Shown.scale_y_at` (where `0.0` is
+/// a real collapsed vertical scale, not an inherit sentinel).
+@inline
+priv fn multiline_field_slide(tr_h: f32, top_inset: f32, dy: f32, zoom_y: f32) -> (f32, f32) {
+    if !(zoom_y > 0.0) || !std.f32.is_finite(zoom_y) { return (0.0, tr_h) }
+    let scaled_top = top_inset * zoom_y
+    let ml_top = if scaled_top > 0.0 && std.f32.is_finite(scaled_top) { scaled_top } else { 0.0 }
+    let run_h = if dy < 0.0 {
+        let eh = tr_h - dy * zoom_y
+        if std.f32.is_finite(eh) { eh } else { tr_h }
+    } else {
+        tr_h
+    }
+    (ml_top, run_h)
+}
+
+/// Clips a field's text run to its expanded top-inset box when `ml_top > 0.0`, otherwise to its
+/// own rounded box intersected with `tr`.
+@inline
+priv fn field_run_clip(
+    clip: ui.Rect, clip_r: [f32; 4], at: ui.Rect, st: ui.Style, tr: ui.Rect, ml_top: f32,
+) -> (ui.Rect, [f32; 4]) {
+    if ml_top > 0.0 {
+        let outer = ui.Rect { y: tr.y - ml_top, h: tr.h + ml_top, ..tr }
+        ui.engine.clip_rounded_to(clip, clip_r, outer, [0.0, 0.0, 0.0, 0.0])
+    } else {
+        let rad = ui.engine.resolve_corner_radii(st, at)
+        let (own, own_r) = ui.engine.clip_rounded_to(clip, clip_r, at, rad)
+        ui.engine.clip_rounded_to(own, own_r, tr, [0.0, 0.0, 0.0, 0.0])
+    }
+}
+
+namespace ui
+
+/// Per-item 8-bit draw bands and clipped text rects recorded directly during `encode_gpu`.
+/// Lives in `namespace ui` so `encode_gpu_traced` (same file) and `layout_lint.blood` (same
+/// namespace) share one encoder pass without adding public `ui.engine` exports.
+priv struct BandTrace {
+    priv active: bool,
+    priv quad_band: Vec<u8>,
+    priv text_band: Vec<u8>,
+    priv img_band: Vec<u8>,
+    priv icon_band: Vec<u8>,
+    priv paint_band: Vec<u8>,
+    priv text_vis: Vec<ui.Rect>,
+}
+
+@inline
+priv fn trace_off() -> BandTrace {
+    BandTrace {
+        active: false,
+        quad_band: Vec.new<u8>(),
+        text_band: Vec.new<u8>(),
+        img_band: Vec.new<u8>(),
+        icon_band: Vec.new<u8>(),
+        paint_band: Vec.new<u8>(),
+        text_vis: Vec.new<ui.Rect>(),
+    }
+}
+
+@inline(always)
+priv fn trace_active(t: BandTrace) -> bool { t.active }
+
+@inline
+priv fn quad_band_at(quads: Vec<ui.engine.QuadInst>, q0: u64, fallback: u32) -> u8 {
+    if quads.len() > q0 {
+        let fl = quads[q0].flags
+        ((fl & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT).to_u8()
+    } else {
+        fallback.to_u8()
+    }
+}
+
+@inline
+priv fn trace_quad(mut t: BandTrace, i: u64, band: u32) { t.quad_band[i] = band.to_u8() }
+
+@inline
+priv fn trace_quad_from(
+    mut t: BandTrace, i: u64, quads: Vec<ui.engine.QuadInst>, q0: u64, fallback: u32,
+) {
+    t.quad_band[i] = quad_band_at(quads, q0, fallback)
+}
+
+@inline
+priv fn trace_paint_from(
+    mut t: BandTrace, pi: u64, quads: Vec<ui.engine.QuadInst>, q0: u64, fallback: u32,
+) {
+    t.paint_band[pi] = quad_band_at(quads, q0, fallback)
+}
+
+@inline
+priv fn trace_text(mut t: BandTrace, i: u64, band: u32, vis: ui.Rect) {
+    t.text_band[i] = band.to_u8()
+    t.text_vis[i] = vis
+}
+
+@inline
+priv fn trace_img(mut t: BandTrace, idx: u64, band: u32) { t.img_band[idx] = band.to_u8() }
+
+@inline
+priv fn trace_icon_from(
+    mut t: BandTrace, idx: u64, icons: Vec<ui.engine.IconRun>, ic0: u64, fallback: u32,
+) {
+    t.icon_band[idx] = if icons.len() > ic0 {
+        let ir = icons[ic0]
+        ((ir.kind & ui.engine.ICON_BAND_LO_MASK) >> ui.engine.ICON_BAND_LO_SHIFT)
+            | (ir.weight & ui.engine.ICON_BAND_HI_MASK)
+    } else {
+        fallback.to_u8()
+    }
+}
+
+/// Encodes `(decl, shown)` into `fb` (reserving capacity first) and returns the recorded draw
+/// bands and clipped live text rects from the single `encode_gpu` pass.
+priv fn encode_gpu_bands(
+    decl: ui.engine.Decl,
+    shown: ui.engine.Shown,
+    theme: ui.tokens.Theme,
+    mut fb: ui.engine.FrameBuffers,
+) -> BandTrace {
+    let n = decl.len()
+    let trace = BandTrace {
+        active: true,
+        quad_band: Vec.filled(n, 0u8),
+        text_band: Vec.filled(n, 0u8),
+        img_band: Vec.filled(decl.images.len(), 0u8),
+        icon_band: Vec.filled(decl.icons.len(), 0u8),
+        paint_band: Vec.filled(decl.paints.len(), 0u8),
+        text_vis: Vec.filled(n, ui.Rect.zero()),
+    }
+    fb.ensure_for(decl, shown)
+    ui.engine.encode_gpu_traced(decl, shown, theme, mut fb, mut trace)
+    trace
 }

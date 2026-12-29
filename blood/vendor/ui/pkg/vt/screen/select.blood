@@ -147,6 +147,46 @@ priv fn sl_word_class(s: Screen, mut cache: PageReadCache, abs_row: u64, col: u6
     if is_word { 1u64 } else { 2u64 }
 }
 
+priv fn expand_wrapped_rows(
+    mut cache: PageReadCache,
+    pages: PageList,
+    start_row: u64,
+    end_row: u64,
+    total: u64,
+) -> (u64, u64) {
+    let lo = start_row
+    let hi = end_row
+    while lo > 0 && cm_cache_row_meta(mut cache, pages, lo - 1).is_wrapped() {
+        lo -= 1
+    }
+    while hi + 1 < total && cm_cache_row_meta(mut cache, pages, hi).is_wrapped() {
+        hi += 1
+    }
+    (lo, hi)
+}
+
+/// Return the inclusive `(lo, hi)` absolute row range of the soft-wrapped logical lines
+/// covering `sel`, regardless of `sel.kind` (endpoint columns are ignored).
+///
+/// Orders `sel` via `Selection.ordered`, returns `.None` when `s.pages.total_rows == 0` or
+/// the ordered start row is `>= s.pages.total_rows`, and clamps the ordered end row to
+/// `s.pages.total_rows - 1` before expanding across `ROW_WRAP` through a single-entry
+/// `PageReadCache` (zero heap allocation when `s.pages.cold_count == 0`).
+pub fn Screen.selection_line_range(s: Screen, sel: Selection) -> Option<(u64, u64)> {
+    let total = s.pages.total_rows
+    if total == 0 {
+        return .None
+    }
+    let (start, end) = sel.ordered()
+    if start.abs_row >= total {
+        return .None
+    }
+    let max_row = total - 1
+    let end_row = if end.abs_row > max_row { max_row } else { end.abs_row }
+    let cache = cm_cache_new()
+    .Some(expand_wrapped_rows(mut cache, s.pages, start.abs_row, end_row, total))
+}
+
 priv fn sl_bounds(s: Screen, mut cache: PageReadCache, sel: Selection) -> (u64, u64, u64, u64, SelectionKind) {
     let total: u64 = s.pages.total_rows
     let kind: SelectionKind = sel.kind
@@ -176,12 +216,9 @@ priv fn sl_bounds(s: Screen, mut cache: PageReadCache, sel: Selection) -> (u64, 
     if kind is .Line {
         start_col = 0u64
         end_col = max_col
-        while sr > 0u64 && cm_cache_row_meta(mut cache, s.pages, sr - 1u64).is_wrapped() {
-            sr -= 1u64
-        }
-        while er + 1u64 < total && cm_cache_row_meta(mut cache, s.pages, er).is_wrapped() {
-            er += 1u64
-        }
+        let (lo, hi) = expand_wrapped_rows(mut cache, s.pages, sr, er, total)
+        sr = lo
+        er = hi
     } else if kind is .Word {
         let cls_s: u64 = sl_word_class(s, mut cache, sr, start_col)
         while start_col > 0u64 && sl_word_class(s, mut cache, sr, start_col - 1u64) == cls_s {
@@ -249,7 +286,7 @@ priv fn sl_append_grapheme(mut out: std.bytes.Bytes, p: Page, idx: u32, html: bo
     let sc: [u32] = p.graphemes.get(idx)
     let j: u64 = 0u64
     while j < sc.len() {
-        if html { sl_push_html_scalar(mut out, sc[j]) } else { let _ = out.push_scalar(sc[j]) }
+        if html { fh_push_html_scalar(mut out, sc[j]) } else { let _ = out.push_scalar(sc[j]) }
         j += 1u64
     }
 }
@@ -269,26 +306,10 @@ priv fn sl_append_cell(mut out: std.bytes.Bytes, s: Screen, mut cache: PageReadC
     } else if tb == TAG_CODEPOINT {
         let cp: u32 = cell.codepoint()
         if cp == 0u32 { out.push_byte(32u8) }
-        else if html { sl_push_html_scalar(mut out, cp) }
+        else if html { fh_push_html_scalar(mut out, cp) }
         else { let _ = out.push_scalar(cp) }
     } else {
         out.push_byte(32u8)
-    }
-}
-
-priv fn sl_push_html_scalar(mut out: std.bytes.Bytes, cp: u32) {
-    if cp == 38u32 {
-        out.push_str("&amp;")
-    } else if cp == 60u32 {
-        out.push_str("&lt;")
-    } else if cp == 62u32 {
-        out.push_str("&gt;")
-    } else if cp == 34u32 {
-        out.push_str("&quot;")
-    } else if cp == 39u32 {
-        out.push_str("&#39;")
-    } else {
-        let _ = out.push_scalar(cp)
     }
 }
 
@@ -306,87 +327,6 @@ priv fn sl_resolve_color(c: Color, palette: Palette, fallback: Rgb) -> Rgb {
     }
 }
 
-priv fn sl_push_css_color(mut css: std.bytes.Bytes, prop: str, rgb: Rgb) {
-    css.push_str(prop)
-    css.push_str(":#")
-    sl_push_hex(mut css, rgb)
-}
-
-priv fn sl_build_style_css(st: Style, palette: Palette) -> str {
-    let css = std.bytes.Bytes.new()
-    let first = true
-    let reversed: bool = st.has_attr(ATTR_REVERSE)
-    let fg: Color = st.fg()
-    let bg: Color = st.bg()
-    let fg_rgb: Rgb = sl_resolve_color(fg, palette, palette.get(.Foreground))
-    let bg_rgb: Rgb = sl_resolve_color(bg, palette, palette.get(.Background))
-    if reversed {
-        let tmp: Rgb = fg_rgb
-        fg_rgb = bg_rgb
-        bg_rgb = tmp
-    }
-    if reversed || !(fg is .Default) {
-        if !first { css.push_byte(59u8) }
-        sl_push_css_color(mut css, "color", fg_rgb)
-        first = false
-    }
-    if reversed || !(bg is .Default) {
-        if !first { css.push_byte(59u8) }
-        sl_push_css_color(mut css, "background-color", bg_rgb)
-        first = false
-    }
-    if st.has_attr(ATTR_BOLD) {
-        if !first { css.push_byte(59u8) }
-        css.push_str("font-weight:bold")
-        first = false
-    }
-    if st.has_attr(ATTR_ITALIC) {
-        if !first { css.push_byte(59u8) }
-        css.push_str("font-style:italic")
-        first = false
-    }
-    if st.has_attr(ATTR_DIM) {
-        if !first { css.push_byte(59u8) }
-        css.push_str("opacity:0.7")
-        first = false
-    }
-    if st.has_attr(ATTR_HIDDEN) {
-        if !first { css.push_byte(59u8) }
-        css.push_str("visibility:hidden")
-        first = false
-    }
-    let has_underline: bool = !(st.underline() is .None)
-    let has_strike: bool = st.has_attr(ATTR_STRIKE)
-    let has_overline: bool = st.has_attr(ATTR_OVERLINE)
-    if has_underline || has_strike || has_overline {
-        if !first { css.push_byte(59u8) }
-        css.push_str("text-decoration:")
-        let dfirst = true
-        if has_underline {
-            css.push_str("underline")
-            dfirst = false
-        }
-        if has_strike {
-            if !dfirst { css.push_byte(32u8) }
-            css.push_str("line-through")
-            dfirst = false
-        }
-        if has_overline {
-            if !dfirst { css.push_byte(32u8) }
-            css.push_str("overline")
-        }
-        first = false
-    }
-    let uc: Color = st.underline_color()
-    if !(uc is .Default) {
-        if !first { css.push_byte(59u8) }
-        let rgb: Rgb = sl_resolve_color(uc, palette, palette.get(.Foreground))
-        sl_push_css_color(mut css, "text-decoration-color", rgb)
-        first = false
-    }
-    css.to_str() ?? ""
-}
-
 priv fn sl_extract(s: Screen, sel: Selection, palette: Palette, html: bool) -> str {
     let total: u64 = s.pages.total_rows
     if total == 0u64 || s.cols == 0u64 { return "" }
@@ -397,6 +337,8 @@ priv fn sl_extract(s: Screen, sel: Selection, palette: Palette, html: bool) -> s
     if html { out.push_str("<pre>") }
     let is_block: bool = kind is .Block
     let is_word: bool = kind is .Word
+    let base_fg = palette.get(.Foreground)
+    let base_bg = palette.get(.Background)
     let open_span: bool = false
     let run_style: Style = Style.default()
     let prev_wrapped: bool = false
@@ -437,15 +379,12 @@ priv fn sl_extract(s: Screen, sel: Selection, palette: Palette, html: bool) -> s
                             out.push_str("</span>")
                             open_span = false
                         }
-                        if !open_span && !st.is_default() {
-                            let css = sl_build_style_css(st, palette)
-                            if css.len() > 0 {
-                                out.push_str("<span style=\"")
-                                out.push_str(css)
-                                out.push_str("\">")
-                                open_span = true
-                                run_style = st
-                            }
+                        if !open_span && fh_style_emits_css(st) {
+                            out.push_str("<span style=\"")
+                            fh_push_style_css(st, palette, base_fg, base_bg, false, mut out)
+                            out.push_str("\">")
+                            open_span = true
+                            run_style = st
                         }
                     }
                     sl_append_cell(mut out, s, mut cache, row, c, html)
@@ -467,6 +406,8 @@ pub fn selection_extract_text(s: Screen, sel: Selection) -> str {
 }
 
 /// Extract styled HTML fragment covered by `sel`, resolving indexed/default colors via `palette`.
+/// Escapes `&`, `<`, `>`, `"`, `'` and encodes scalars `>= 0x80` as decimal numeric entities
+/// (`&#65533;` for invalid scalars), sharing inline CSS formatting with `format/html.blood`.
 pub fn selection_extract_html(s: Screen, sel: Selection, palette: Palette) -> str {
     sl_extract(s, sel, palette, true)
 }

@@ -44,6 +44,36 @@ typedef enum DWRITE_FONT_STYLE {
     DWRITE_FONT_STYLE_ITALIC = 2
 } DWRITE_FONT_STYLE;
 
+typedef enum DWRITE_FONT_SIMULATIONS {
+    DWRITE_FONT_SIMULATIONS_NONE = 0x0000,
+    DWRITE_FONT_SIMULATIONS_BOLD = 0x0001,
+    DWRITE_FONT_SIMULATIONS_OBLIQUE = 0x0002
+} DWRITE_FONT_SIMULATIONS;
+
+// Matches Windows SDK <dwrite_3.h> DWRITE_FONT_AXIS_TAG (little-endian OpenType tag).
+typedef UINT32 DWRITE_FONT_AXIS_TAG;
+#define DWRITE_FONT_AXIS_TAG_WEIGHT       0x74686777u // DWRITE_MAKE_OPENTYPE_TAG('w','g','h','t')
+#define DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE 0x7A73706Fu // DWRITE_MAKE_OPENTYPE_TAG('o','p','s','z')
+
+typedef enum DWRITE_FONT_AXIS_ATTRIBUTES {
+    DWRITE_FONT_AXIS_ATTRIBUTES_NONE = 0x0000,
+    DWRITE_FONT_AXIS_ATTRIBUTES_VARIABLE = 0x0001,
+    DWRITE_FONT_AXIS_ATTRIBUTES_HIDDEN = 0x0002
+} DWRITE_FONT_AXIS_ATTRIBUTES;
+
+typedef struct DWRITE_FONT_AXIS_VALUE {
+    DWRITE_FONT_AXIS_TAG axisTag;
+    FLOAT                value;
+} DWRITE_FONT_AXIS_VALUE;
+_Static_assert(sizeof(DWRITE_FONT_AXIS_VALUE) == 8, "DWRITE_FONT_AXIS_VALUE size");
+
+typedef struct DWRITE_FONT_AXIS_RANGE {
+    DWRITE_FONT_AXIS_TAG axisTag;
+    FLOAT                minValue;
+    FLOAT                maxValue;
+} DWRITE_FONT_AXIS_RANGE;
+_Static_assert(sizeof(DWRITE_FONT_AXIS_RANGE) == 12, "DWRITE_FONT_AXIS_RANGE size");
+
 // Matches Windows SDK <dwrite.h> DWRITE_INFORMATIONAL_STRING_ID.
 #define DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME 17u
 
@@ -151,6 +181,8 @@ _Static_assert(sizeof(DWRITE_GLYPH_METRICS) == 28, "DWRITE_GLYPH_METRICS size");
 typedef struct IDWriteLocalizedStrings  IDWriteLocalizedStrings;
 typedef struct IDWriteFontFile          IDWriteFontFile;
 typedef struct IDWriteFontFace          IDWriteFontFace;
+typedef struct IDWriteFontFace5         IDWriteFontFace5;
+typedef struct IDWriteFontResource      IDWriteFontResource;
 typedef struct IDWriteFont              IDWriteFont;
 typedef struct IDWriteFontFamily        IDWriteFontFamily;
 typedef struct IDWriteFontCollection    IDWriteFontCollection;
@@ -186,6 +218,9 @@ static const GUID UI_IID_IDWriteFactory3 = {
 static const GUID UI_IID_IDWriteFontSetBuilder1 = {
     0x3FF7715F, 0x3CDC, 0x4DC6, { 0x9B, 0x72, 0xEC, 0x56, 0x21, 0xDC, 0xCA, 0xFD }
 };
+static const GUID UI_IID_IDWriteFontFace5 = {
+    0x98EFF3A5, 0xB667, 0x479A, { 0xB1, 0x45, 0xE2, 0xFA, 0x5B, 0x9F, 0xDC, 0x29 }
+};
 static const GUID UI_IID_IDWriteTextAnalysisSource = {
     0x688E1A58, 0x5094, 0x47C8, { 0xAD, 0xC8, 0xFB, 0xCE, 0xA6, 0x0A, 0xE9, 0x2B }
 };
@@ -219,6 +254,54 @@ typedef struct IDWriteFontFaceVtbl {
     HRESULT (STDMETHODCALLTYPE *GetGlyphIndices)(IDWriteFontFace *This, const UINT32 *cps, UINT32 n, UINT16 *out); // 11
 } IDWriteFontFaceVtbl;
 struct IDWriteFontFace { const IDWriteFontFaceVtbl *lpVtbl; };
+
+// IDWriteFontResource (slots verified against SDK 10.0.26100.0 dwrite_3.h).
+typedef struct IDWriteFontResourceVtbl {
+    DW_IUNKNOWN_VTBL(IDWriteFontResource);
+    void   *GetFontFile_reserved;                                                                      // 3
+    void   *GetFontFaceIndex_reserved;                                                                 // 4
+    UINT32  (STDMETHODCALLTYPE *GetFontAxisCount)(IDWriteFontResource *This);                          // 5
+    HRESULT (STDMETHODCALLTYPE *GetDefaultFontAxisValues)(IDWriteFontResource *This, DWRITE_FONT_AXIS_VALUE *values, UINT32 count); // 6
+    HRESULT (STDMETHODCALLTYPE *GetFontAxisRanges)(IDWriteFontResource *This, DWRITE_FONT_AXIS_RANGE *ranges, UINT32 count); // 7
+    DWRITE_FONT_AXIS_ATTRIBUTES (STDMETHODCALLTYPE *GetFontAxisAttributes)(IDWriteFontResource *This, UINT32 axis_index); // 8
+    void   *GetAxisNames_reserved;                                                                     // 9
+    void   *GetAxisValueNameCount_reserved;                                                            // 10
+    void   *GetAxisValueNames_reserved;                                                                // 11
+    BOOL    (STDMETHODCALLTYPE *HasVariations)(IDWriteFontResource *This);                             // 12
+    HRESULT (STDMETHODCALLTYPE *CreateFontFace)(
+        IDWriteFontResource *This, DWRITE_FONT_SIMULATIONS simulations,
+        const DWRITE_FONT_AXIS_VALUE *axis_values, UINT32 axis_value_count,
+        IDWriteFontFace5 **out
+    );                                                                                                 // 13
+} IDWriteFontResourceVtbl;
+struct IDWriteFontResource { const IDWriteFontResourceVtbl *lpVtbl; };
+_Static_assert(offsetof(IDWriteFontResourceVtbl, GetFontAxisCount) == 5u * sizeof(void *), "IDWriteFontResource::GetFontAxisCount slot");
+_Static_assert(offsetof(IDWriteFontResourceVtbl, GetDefaultFontAxisValues) == 6u * sizeof(void *), "IDWriteFontResource::GetDefaultFontAxisValues slot");
+_Static_assert(offsetof(IDWriteFontResourceVtbl, GetFontAxisRanges) == 7u * sizeof(void *), "IDWriteFontResource::GetFontAxisRanges slot");
+_Static_assert(offsetof(IDWriteFontResourceVtbl, GetFontAxisAttributes) == 8u * sizeof(void *), "IDWriteFontResource::GetFontAxisAttributes slot");
+_Static_assert(offsetof(IDWriteFontResourceVtbl, HasVariations) == 12u * sizeof(void *), "IDWriteFontResource::HasVariations slot");
+_Static_assert(offsetof(IDWriteFontResourceVtbl, CreateFontFace) == 13u * sizeof(void *), "IDWriteFontResource::CreateFontFace slot");
+
+// IDWriteFontFace5 : IDWriteFontFace4 : ... : IDWriteFontFace (slots verified against SDK 10.0.26100.0).
+// IUnknown 0..2, FontFace 3..17, FontFace1 18..29, FontFace2 30..34, FontFace3 35..48, FontFace4 49..52, FontFace5 53..57.
+typedef struct IDWriteFontFace5Vtbl {
+    DW_IUNKNOWN_VTBL(IDWriteFontFace5);
+    void   *reserved_03_36[34];                                                                        // 3..36
+    DWRITE_FONT_WEIGHT (STDMETHODCALLTYPE *GetWeight)(IDWriteFontFace5 *This);                         // 37
+    void   *reserved_38_52[15];                                                                        // 38..52
+    UINT32  (STDMETHODCALLTYPE *GetFontAxisValueCount)(IDWriteFontFace5 *This);                        // 53
+    HRESULT (STDMETHODCALLTYPE *GetFontAxisValues)(IDWriteFontFace5 *This, DWRITE_FONT_AXIS_VALUE *values, UINT32 count); // 54
+    BOOL    (STDMETHODCALLTYPE *HasVariations)(IDWriteFontFace5 *This);                                // 55
+    HRESULT (STDMETHODCALLTYPE *GetFontResource)(IDWriteFontFace5 *This, IDWriteFontResource **out);   // 56
+    BOOL    (STDMETHODCALLTYPE *Equals)(IDWriteFontFace5 *This, IDWriteFontFace *other);               // 57
+} IDWriteFontFace5Vtbl;
+struct IDWriteFontFace5 { const IDWriteFontFace5Vtbl *lpVtbl; };
+_Static_assert(offsetof(IDWriteFontFace5Vtbl, GetWeight) == 37u * sizeof(void *), "IDWriteFontFace5::GetWeight slot");
+_Static_assert(offsetof(IDWriteFontFace5Vtbl, GetFontAxisValueCount) == 53u * sizeof(void *), "IDWriteFontFace5::GetFontAxisValueCount slot");
+_Static_assert(offsetof(IDWriteFontFace5Vtbl, GetFontAxisValues) == 54u * sizeof(void *), "IDWriteFontFace5::GetFontAxisValues slot");
+_Static_assert(offsetof(IDWriteFontFace5Vtbl, HasVariations) == 55u * sizeof(void *), "IDWriteFontFace5::HasVariations slot");
+_Static_assert(offsetof(IDWriteFontFace5Vtbl, GetFontResource) == 56u * sizeof(void *), "IDWriteFontFace5::GetFontResource slot");
+_Static_assert(offsetof(IDWriteFontFace5Vtbl, Equals) == 57u * sizeof(void *), "IDWriteFontFace5::Equals slot");
 
 // IDWriteFont (CreateFontFace = slot 13).
 typedef struct IDWriteFontVtbl {

@@ -58,6 +58,7 @@ pub fn TextField.handle(mut f: TextField, host: u64, ev: ui.engine.HostEvent) ->
 pub fn TextField.pointer_event(mut f: TextField, viewport: ui.Rect, ev: ui.engine.HostEvent) -> bool {
     let x = ev.a.to_f32() / 16.0
     if ev.kind == ui.engine.EV_DOWN {
+        if !(ui.engine.button_from_mods(ev.mods) is .Left) { return false }
         let local = x - viewport.x
         let at = f.hit(local)
         let extend = ui.engine.mac_mods(ev.mods).shift
@@ -72,7 +73,11 @@ pub fn TextField.pointer_event(mut f: TextField, viewport: ui.Rect, ev: ui.engin
         return true
     }
     if !f.pointer.down { return false }
-    if ev.kind == ui.engine.EV_UP { f.release(); return true }
+    if ev.kind == ui.engine.EV_UP {
+        if !(ui.engine.button_from_mods(ev.mods) is .Left) { return false }
+        f.release()
+        return true
+    }
     if ev.kind != ui.engine.EV_MOVE { return false }
     let at = f.hit(x - viewport.x)
     f.drag(at)

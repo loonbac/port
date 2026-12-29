@@ -517,8 +517,10 @@ pub fn LocalSession.spawn(
     LocalSession.spawn_with_env(program, args, cwd, size, [], raw_win_args)?
 }
 
-/// Like `LocalSession.spawn`, overlaying `extra_env` pairs on top of the inherited environment
-/// and the default `TERM`/`COLORTERM` entries (later duplicates win).
+/// Like `LocalSession.spawn`, removing any inherited keys in `unset_env` and then overlaying the
+/// default `TERM`/`COLORTERM` entries and `extra_env` pairs (later duplicates win, and set entries
+/// win over `unset_env` on overlap per `pty.EnvPolicy.Overlay`). Invalid keys (empty, containing
+/// NUL, or containing `=`) fail with `std.sys.IoError` without trapping.
 pub fn LocalSession.spawn_with_env(
     program: str,
     args: [str],
@@ -526,6 +528,7 @@ pub fn LocalSession.spawn_with_env(
     size: vt.GridSize,
     extra_env: [(str, str)],
     raw_win_args: Option<str> = .None,
+    move unset_env: Vec<str> = [],
 ) -> LocalSession needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let overlay: Vec<(str, str)> = [
         ("TERM", "xterm-256color"),
@@ -536,7 +539,7 @@ pub fn LocalSession.spawn_with_env(
     }
     let options: pty.SpawnOptions = pty.SpawnOptions {
         cwd: cwd.clone(),
-        env: .Overlay { set: move overlay },
+        env: .Overlay { set: move overlay, unset: move unset_env },
         size: tr_win_size(size, .None),
         raw_win_args: raw_win_args.clone(),
     }

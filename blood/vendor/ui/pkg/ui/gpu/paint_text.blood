@@ -113,7 +113,8 @@ fn emit_paint_texts_at(
     let bytes_len = decl.bytes.len()
     let scale = shown.scale_at(i)
     let scale_y = shown.scale_y_at(i)
-    let rest_box: Option<(f32, f32)> = if scale != 1.0 && scale == scale_y {
+    let rest_box: Option<(f32, f32)> = if shown.snap_scaled_text_origin
+        && scale != 1.0 && scale == scale_y {
         unscaled_origin(decl, shown, i)
     } else {
         .None
@@ -154,14 +155,26 @@ fn emit_paint_texts_at(
         let sx = it.shift_x * scale
         let sy = it.shift_y * scale_y
         if scale * it.scale != 1.0 || scale_y * it.scale != 1.0 {
+            let snapped = false
             if it.scale == 1.0 && rest_box is .Some((bx, by)) {
                 let rest_w = box.w / scale
                 let rest_h = box.h / scale
-                let rest_x = bx + it.x + px.offset(rest_w - it.w)
-                let rest_y = by + it.y + py.offset(rest_h - it.h)
-                run.rect = std.simd.f32x4.from_array([rest_x, rest_y, run_tr.w, run_tr.h])
-                run = run.shifted(run_tr.x - rest_x + sx, run_tr.y - rest_y + sy, 0.0)
-            } else {
+                if std.f32.is_finite(rest_w) && std.f32.is_finite(rest_h) {
+                    let rest_x = bx + it.x + px.offset(rest_w - it.w)
+                    let rest_y = by + it.y + py.offset(rest_h - it.h)
+                    let dx = run_tr.x - rest_x + sx
+                    let dy = run_tr.y - rest_y + sy
+                    if std.f32.is_finite(rest_x) && std.f32.is_finite(rest_y)
+                        && std.f32.is_finite(dx) && std.f32.is_finite(dy) {
+                        run.rect = std.simd.f32x4.from_array(
+                            [rest_x, rest_y, run_tr.w, run_tr.h],
+                        )
+                        run = run.shifted(dx, dy, 0.0)
+                        snapped = true
+                    }
+                }
+            }
+            if !snapped {
                 run = run.shifted(sx, sy, 1.0)
             }
         } else if it.shift_x != 0.0 || it.shift_y != 0.0 {

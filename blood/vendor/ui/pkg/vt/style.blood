@@ -393,8 +393,7 @@ priv fn hash_style(s: Style) -> u64 {
     let h1: u64 = s.underline_color.raw().to_u64()
         | (s.attrs.to_u64() << 32u64)
         | (s.underline.to_u64() << 48u64)
-    let x: u64 = (h0 ^ (h1 * 0x9E37_79B9_7F4A_7C15u64)) * 0xBF58_476D_1CE4_E5B9u64
-    x ^ (x >> 30u64)
+    std.hash.mix64(h0 ^ (h1 * std.rand.SPLITMIX_GAMMA))
 }
 
 /// Per-page deduplicated style table. Slot `0` is always `Style.default()` and is stored

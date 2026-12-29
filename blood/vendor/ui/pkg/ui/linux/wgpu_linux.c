@@ -49,7 +49,7 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #define MAX_GLYPHS      32768u
 #define MAX_CLIPS       16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
-#define MAX_IMAGE_INSTS 1024u
+#define INITIAL_IMAGE_INSTS 1024u
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES      256u
 
@@ -126,7 +126,7 @@ struct UiGpu {
     WGPUBuffer          readback_buf;
     uint64_t            readback_cap;
     // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
-    uint32_t            quad_cap, tri_cap, stroke_cap;
+    uint32_t            quad_cap, tri_cap, stroke_cap, image_cap;
     uint64_t            max_storage;
     // The largest buffer the device makes.
     uint64_t            max_buffer;
@@ -598,9 +598,11 @@ static void *reserve_instances(UiGpu *g, WGPUBuffer *buf, uint32_t *cap, uint64_
     return items;
 }
 
-// Makes room for the frame's quads, triangles and strokes. What still does not fit is not drawn, and
-// the first such frame says so.
-static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t strokes) {
+// Makes room for the frame's quads, triangles, strokes and images. What still does not fit is not
+// drawn, and the first such frame says so.
+static void reserve_frame(
+    UiGpu *g, uint64_t quads, uint64_t tris, uint64_t strokes, uint64_t images
+) {
     void *items = reserve_instances(g, &g->quad_buf, &g->quad_cap, quads, sizeof(QuadInst));
     if (items) { free(g->quads); g->quads = items; }
     if (is_device_lost(g)) return;
@@ -610,10 +612,20 @@ static void reserve_frame(UiGpu *g, uint64_t quads, uint64_t tris, uint64_t stro
     items = reserve_instances(g, &g->stroke_buf, &g->stroke_cap, strokes, sizeof(StrokeInst));
     if (items) { free(g->strokes); g->strokes = items; }
     if (is_device_lost(g)) return;
-    if (!g->short_reported && (quads > g->quad_cap || tris > g->tri_cap || strokes > g->stroke_cap)) {
+    items = reserve_instances(g, &g->image_buf, &g->image_cap, images, sizeof(ImageInst));
+    if (items) { free(g->imgs); g->imgs = items; }
+    if (is_device_lost(g)) return;
+    if (!g->short_reported && (quads > g->quad_cap || tris > g->tri_cap ||
+                               strokes > g->stroke_cap || images > g->image_cap)) {
         g->short_reported = true;
-        fprintf(stderr, "ui wgpu: a frame is too large to draw whole: room for %u of %llu quads, %u of %llu triangles, %u of %llu strokes\n",
-            g->quad_cap, (unsigned long long)quads, g->tri_cap, (unsigned long long)tris, g->stroke_cap, (unsigned long long)strokes);
+        fprintf(
+            stderr,
+            "ui wgpu: a frame is too large to draw whole: room for %u of %llu quads, "
+            "%u of %llu triangles, %u of %llu strokes, %u of %llu images\n",
+            g->quad_cap, (unsigned long long)quads, g->tri_cap, (unsigned long long)tris,
+            g->stroke_cap, (unsigned long long)strokes,
+            g->image_cap, (unsigned long long)images
+        );
     }
 }
 
@@ -676,13 +688,16 @@ static bool make_resources(UiGpu *g) {
     g->quad_cap = INITIAL_QUADS;
     g->tri_cap = INITIAL_TRIS;
     g->stroke_cap = INITIAL_STROKES;
+    g->image_cap = INITIAL_IMAGE_INSTS;
     g->uni_buf = make_buffer(g, WGPUBufferUsage_Uniform, sizeof(FrameUniforms));
     g->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_QUADS * sizeof(QuadInst));
     g->glyph_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_GLYPHS * sizeof(GlyphInst));
     g->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_CLIPS * sizeof(ClipRect));
     g->tri_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_TRIS * sizeof(TriInst));
     g->stroke_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_STROKES * sizeof(StrokeInst));
-    g->image_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_IMAGE_INSTS * sizeof(ImageInst));
+    g->image_buf = make_buffer(
+        g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_IMAGE_INSTS * sizeof(ImageInst)
+    );
     if (!g->tri_buf || !g->uni_buf || !g->quad_buf || !g->glyph_buf || !g->clip_buf || !g->stroke_buf || !g->image_buf) return false;
 
     WGPUTextureDescriptor ad = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -706,7 +721,7 @@ static bool make_resources(UiGpu *g) {
     g->quads = calloc(INITIAL_QUADS, sizeof(QuadInst));
     g->glyphs = calloc(MAX_GLYPHS, sizeof(GlyphInst));
     g->clips = calloc(MAX_CLIPS, sizeof(ClipRect));
-    g->imgs = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
+    g->imgs = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
 }
 
@@ -763,6 +778,19 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
             sd.nextInChain = &xcb.chain;
         } else {
             fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)surf->kind);
+            ui_gpu_destroy(g);
+            return NULL;
+        }
+        // wgpu-native v29 panics and aborts in wgpuInstanceCreateSurface instead of returning
+        // NULL when no backend can create a surface; check for a Vulkan adapter first (the only
+        // backend requested below). Passing NULL for adapters drops them after counting.
+        WGPUInstanceEnumerateAdapterOptions enumerate_options = {
+            .nextInChain = NULL,
+            .backends = WGPUInstanceBackend_Vulkan,
+        };
+        if (wgpuInstanceEnumerateAdapters(g->instance, &enumerate_options, NULL) == 0u) {
+            fprintf(stderr, "ui wgpu: no Vulkan graphics adapter; install a Vulkan driver and "
+                            "loader (libvulkan.so.1)\n");
             ui_gpu_destroy(g);
             return NULL;
         }
@@ -1251,7 +1279,11 @@ uint64_t ui_gpu_render_scene(
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!g->device || is_device_lost(g) || !configure_targets(g)) return 0;
     bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
-    reserve_frame(g, (quads ? (uint64_t)quad_count : 0u) + sidebar, tris ? tri_count : 0u, strokes ? stroke_count : 0u);
+    uint32_t img_need = images ? image_count : 0u;
+    reserve_frame(
+        g, (quads ? (uint64_t)quad_count : 0u) + sidebar,
+        tris ? tri_count : 0u, strokes ? stroke_count : 0u, img_need
+    );
     if (is_device_lost(g)) return 0;
     bool fresh = ui_text_begin_frame(g->text);
 
@@ -1288,7 +1320,7 @@ uint64_t ui_gpu_render_scene(
     if (ov_q_max > ov_max_band) ov_max_band = ov_q_max;
 
     uint32_t base_i = 0u, ov_i = 0u, base_i_max = 0u, ov_i_max = 0u;
-    ui_partition_images_banded(images, image_count, fb_cn, g->imgs, MAX_IMAGE_INSTS,
+    ui_partition_images_banded(images, img_need, fb_cn, g->imgs, g->image_cap,
         &base_i, &base_i_max, prim_base_mask, &ov_i, &ov_i_max, prim_ov_mask);
     uint32_t in_n = base_i + ov_i;
     ui_band_mask_or(base_mask, prim_base_mask);
@@ -1434,7 +1466,6 @@ uint64_t ui_gpu_render_scene(
     }
     FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
-    if (in_n) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
     if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     pop_scopes(g, &failed);
@@ -1457,6 +1488,9 @@ uint64_t ui_gpu_render_scene(
     if (qn && !upload_instances(g, enc, g->quad_buf, g->quads, (size_t)qn * sizeof(QuadInst), "quads")) base_q = ov_q = 0u;
     if (tn && !upload_instances(g, enc, g->tri_buf, g->tris, (size_t)tn * sizeof(TriInst), "triangles")) base_t = ov_t = 0u;
     if (sn && !upload_instances(g, enc, g->stroke_buf, s_src, (size_t)sn * sizeof(StrokeInst), "strokes")) base_s = ov_s = 0u;
+    if (in_n && !upload_instances(
+        g, enc, g->image_buf, g->imgs, (size_t)in_n * sizeof(ImageInst), "images"
+    )) base_i = ov_i = 0u;
     if (is_device_lost(g)) {
         wgpuCommandEncoderRelease(enc);
         pop_scopes(g, &failed);

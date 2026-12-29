@@ -62,7 +62,7 @@ priv fn SpringBook.find(b: ui.engine.SpringBook, id: ui.Id) -> Option<u64> {
 
 /// The spring `id` at `now_ns`, on its way to `target`. A new one starts there. The first ask of
 /// a draw sets the target; a second one with the same name only reads it.
-fn SpringBook.at(mut b: ui.engine.SpringBook, id: ui.Id, target: f32, token: ui.motion.Token, now_ns: u64) -> f32 {
+fn SpringBook.at(mut b: ui.engine.SpringBook, id: ui.Id, target: f32, token: motion.Token, now_ns: u64) -> f32 {
     let i = match b.find(id) {
         .Some(i) => i
         .None => {

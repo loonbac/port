@@ -28,6 +28,7 @@ priv fn fm_plain_row_page(p: Page, cell_off: u64, cols: u64, used_cols: u64, kee
             last -= 1u64
         }
     }
+    if last > 0u64 { out.reserve(last) }
     let col: u64 = 0u64
     while col < last {
         let raw: u64 = cells[cell_off + col]
@@ -455,6 +456,38 @@ priv fn fm_row_wide_head(p: Page, cell_off: u64, cols: u64) -> Option<WideHeadPr
     .Some(if c.is_protected() { .Protected } else { .Unprotected })
 }
 
+priv fn fm_page_is_narrow_lead_wide(p: Page, cell_off: u64, protected: bool) -> bool {
+    let c: Cell = fm_cell_at(p, cell_off, 0u64)
+    if c.tag_bits() != TAG_GRAPHEME || c.width_bits() != WIDE_PRIMARY || c.is_protected() != protected {
+        return false
+    }
+    let sc: [u32] = p.graphemes.get(c.grapheme_index())
+    sc.len() >= 2u64 && ui.tokens.scalar_width(sc[0u64]) == 1u64
+}
+
+/// Return the `WIDE_HEAD` spacer column on wrapped `row - 1` when live `row` starts with a
+/// narrow-leading wide grapheme of matching protection.
+priv fn fm_matching_narrow_wide_lead_col(s: Screen, row: u64) -> Option<u64> {
+    if row == 0u64 || s.cols < 2u64 { return .None }
+    let prev_abs: u64 = s.live_abs_row(row - 1u64)
+    let prev_meta: RowMeta = s.row_meta(prev_abs)
+    if !prev_meta.is_wrapped() { return .None }
+    let prev_cols: u64 = line_size_effective_cols(s.cols, prev_meta.line_size())
+    if prev_cols < 2u64 { return .None }
+    let wh_col: u64 = prev_cols - 1u64
+    let wh_cell: Cell = screen_cell(s, prev_abs, wh_col)
+    if wh_cell.width_bits() != WIDE_HEAD { return .None }
+    let loc: RowLoc = s.pages.locate(s.live_abs_row(row))
+    let pid: u64 = loc.page_id.to_u64()
+    let matched: bool = if s.pages.cold_count > 0u64 && s.pages.pages[pid].is_cold() {
+        let tmp: Page = cm_decode_page_or_blank(s.pages.pages[pid], s.pages.rows_cap, s.pages.cols)
+        fm_page_is_narrow_lead_wide(tmp, loc.cell_off, wh_cell.is_protected())
+    } else {
+        fm_page_is_narrow_lead_wide(s.pages.pages[pid], loc.cell_off, wh_cell.is_protected())
+    }
+    if matched { .Some(wh_col) } else { .None }
+}
+
 /// Emit a temporary wide space from the previous row's spacer column so wrapping creates a
 /// `WIDE_HEAD` with `wh`'s protection, then return to column 0 for the real leading wide cell.
 priv fn fm_emit_wide_head_seed(wh: WideHeadProtection, mut out: std.bytes.Bytes) {
@@ -623,6 +656,7 @@ priv enum PendingProbe {
     None,
     WideHead,
     WidePrimary,
+    WideLead,
 }
 
 @derive(Copy, Eq)
@@ -654,7 +688,8 @@ priv fn fm_clamped_saved_col(s: Screen, modes: Modes, sv: SavedCursor) -> u64 {
 /// Move cursor to `(row_in, col_in)` and arm `pending_wrap` when requested.
 /// Uses temporary `DECLRMM` when `pending_wrap` outlived its right margin (`col != eff_right`),
 /// and temporarily probes with a space when `allow_probe` is true and `(row, col)` holds a
-/// `WideHead` spacer or a `WidePrimary` cell straddling `col`.
+/// `WideHead` spacer, a `WidePrimary` cell straddling `col`, or a narrow-leading wide grapheme
+/// after a matching `WideHead`. Replays that grapheme from the spacer column when safe.
 priv fn fm_position_cursor(
     s: Screen,
     modes: Modes,
@@ -716,19 +751,45 @@ priv fn fm_position_cursor(
                 && (start_c == s.scroll_right || (start_c < s.scroll_left && col >= s.scroll_left))
             let need_drop_lr: bool = straddles_lr && !can_temp
             let can_drop_lr: bool = need_drop_lr && (allow_probe || !custom_lr)
+            // Re-emitting a narrow-leading wide grapheme at column 0 clears the previous row's
+            // WIDE_HEAD spacer; replay it from that spacer column instead so wrapping recreates it.
+            let wl_col: Option<u64> = if start_c == 0u64 && col == 1u64 && end_wb == WIDE_TAIL
+                && lead_wb == WIDE_PRIMARY
+            {
+                fm_matching_narrow_wide_lead_col(s, row)
+            } else {
+                .None
+            }
+            let needs_wl: bool = wl_col is .Some(_)
+            let can_wl: bool = needs_wl && allow_probe
             let can_direct: bool = !needs_wh && !needs_wp && lead_wb != WIDE_HEAD
                 && !(start_c == col && end_wb == WIDE_TAIL)
-                && (!need_drop_lr || can_drop_lr)
+                && (!need_drop_lr || can_drop_lr) && !can_wl
             let can_wh: bool = needs_wh && allow_probe
             let can_wp: bool = needs_wp && allow_probe
-            if can_direct || can_wh || can_wp {
-                let use_temp_lr: bool = can_temp || can_drop_lr
+            let custom_scroll: bool = s.scroll_top < s.scroll_bottom
+                && (s.scroll_top != 0u64 || s.scroll_bottom + 1u64 < s.rows)
+            let wrap_prev_safe: bool = needs_wl && row_last_c == 1u64
+                && !need_temp && !custom_lr && !need_drop_lr
+                && !(origin && margins_active
+                    && (row - 1u64 < s.scroll_top || row - 1u64 > s.scroll_bottom))
+                && !(margins_active && custom_scroll && row - 1u64 == s.scroll_bottom)
+            if can_direct || can_wh || can_wp || can_wl {
+                if wrap_prev_safe {
+                    if wl_col is .Some(wh_col) {
+                        fm_push_cup_for(s, modes, origin, margins_active, row - 1u64, wh_col, mut out)
+                        fm_emit_cell_at(s, abs_r, 0u64, col, mut gc_mode, mut out)
+                        return CursorArm { probe: .None, temp_lrmm: false }
+                    }
+                }
+                let drop_lr: bool = can_direct && can_drop_lr
+                let use_temp_lr: bool = can_temp || drop_lr
                 let arm_right: u64 = if use_temp_lr { col } else { eff_right }
-                if can_temp || (can_drop_lr && col + 1u64 < s.cols) {
+                if can_temp || (drop_lr && col + 1u64 < s.cols) {
                     out.push_str("\x1b[?69h\x1b[1;")
                     out.push_u64(col + 1u64)
                     out.push_byte('s')
-                } else if can_drop_lr {
+                } else if drop_lr {
                     out.push_str("\x1b[?69l")
                 }
                 let cup_r: u64 = if origin && margins_active && row >= s.scroll_top { row - s.scroll_top } else { row }
@@ -741,8 +802,8 @@ priv fn fm_position_cursor(
                     return CursorArm { probe: .None, temp_lrmm: use_temp_lr }
                 }
                 out.push_byte(32u8)
-                let p: PendingProbe = if can_wh { .WideHead } else { .WidePrimary }
-                return CursorArm { probe: p, temp_lrmm: can_temp }
+                let p: PendingProbe = if can_wl { .WideLead } else if can_wh { .WideHead } else { .WidePrimary }
+                return CursorArm { probe: p, temp_lrmm: use_temp_lr }
             }
         }
     }
@@ -794,21 +855,23 @@ priv fn fm_repair_probe(
                 }
             }
         },
-        .WideHead => {
-            if row + 1u64 < s.rows {
+        .WideHead | .WideLead => {
+            let has_pair: bool = if probe is .WideLead { row > 0u64 } else { row + 1u64 < s.rows }
+            if has_pair {
                 if (margins_active && custom_margins) || temp_lrmm {
                     out.push_str("\x1b[r\x1b[?69l")
                 }
-                let next_abs: u64 = s.live_abs_row(row + 1u64)
+                let wh_row: u64 = if probe is .WideLead { row - 1u64 } else { row }
+                let next_abs: u64 = s.live_abs_row(wh_row + 1u64)
                 let next_c0: Cell = screen_cell(s, next_abs, 0u64)
                 if next_c0.width_bits() == WIDE_PRIMARY {
                     let wh_col: u64 = if s.has_double_width {
-                        screen_clamp_col_dw(s, row, s.cols - 1u64)
+                        screen_clamp_col_dw(s, wh_row, s.cols - 1u64)
                     } else {
                         s.cols - 1u64
                     }
-                    let wh_cell: Cell = screen_cell(s, s.live_abs_row(row), wh_col)
-                    fm_push_cup(mut out, row, wh_col)
+                    let wh_cell: Cell = screen_cell(s, s.live_abs_row(wh_row), wh_col)
+                    fm_push_cup(mut out, wh_row, wh_col)
                     if wh_cell.is_protected() != next_c0.is_protected() {
                         let wh: WideHeadProtection = if wh_cell.is_protected() {
                             .Protected

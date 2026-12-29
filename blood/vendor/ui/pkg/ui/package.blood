@@ -7,6 +7,9 @@ Package {
     test_caps: [.Env, .Fs, .Process, .Stdio]
     deps: [
         Dep { name: "abi" },
+        Dep { name: "color" },
+        Dep { name: "gpu" },
+        Dep { name: "motion" },
         Dep { name: "ui.authority" },
         Dep { name: "ui.doc" },
         Dep { name: "ui.handoff" },
@@ -15,7 +18,7 @@ Package {
     ]
     test_deps: [Dep { name: "verify" }]
     ffi: .Some { value: Ffi {
-        symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"]
+        symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*", "blood_win_*"]
         // Common C sources would root desktop callbacks even in a zero-import WebAssembly build.
         common: Link { include_dirs: ["."] }
         macos: Link {
@@ -36,7 +39,6 @@ Package {
             include_dirs: ["linux", "linux/third_party", "linux/third_party/headers", "linux/third_party/headers/freetype2", "mac"]
             c_flags: ["-std=c23"]
             libs: [
-                "m",
                 "optional=wayland-client",
                 "optional=xkbcommon",
                 "optional=xcb",

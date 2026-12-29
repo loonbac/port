@@ -1,0 +1,341 @@
+/// Internal `Gpu` operation implementations for the `Gpu.Sim` multi-service layer.
+/// Every `move`-consuming transition or destructor traps outside the mutex via `sim_require_owner`
+/// when handed a handle issued by a different `Gpu` provider scope.
+namespace gpu
+
+priv fn sim_unwrap_owned<T>(owned: bool, move r: Result<T, Error>) -> T fails { Error } {
+    sim_require_owner(owned)
+    sim_unwrap<T>(move r)?
+}
+
+priv fn sim_create_buffer(store: std.sync.Shared<std.sync.Mutex<SimState>>, desc: BufferDesc) -> (u64, u64) fails { Error } {
+    desc.validate()?
+    sim_unwrap<(u64, u64)>(move std.sync.Shared.with_mutex<SimState, Result<(u64, u64), Error>>(store, { (mut st: SimState) -> Result<(u64, u64), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if sim_take_fault(mut st, .CreateBuffer) || desc.size > st.max_alloc_bytes { return .Err(.OutOfMemory) }
+        let .Some(id) = sim_alloc_id(mut st) else { return .Err(.OutOfMemory) }
+        sim_store_buf(mut st, SimBuf { id, device_gen: st.device_gen, desc, data: Vec.filled(desc.size, 0u8) })
+        st.ops.push(.CreateBuffer { id, size: desc.size })
+        .Ok((st.issuer, id))
+    }))?
+}
+
+priv fn sim_write_buffer(store: std.sync.Shared<std.sync.Mutex<SimState>>, issuer: u64, id: u64, offset: u64, bytes: [u8]) fails { Error } {
+    if !sim_copy_aligned(offset, bytes.len()) { fail .Unaligned }
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(issuer, id, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(i) = sim_find_buf(st, id) else { return .Err(.InvalidHandle) }
+        if !st.buffers[i].desc.usage.has(BUF_COPY_DST) { return .Err(.InvalidUsage) }
+        if !sim_range_ok(offset, bytes.len(), st.buffers[i].desc.size) { return .Err(.OutOfBounds) }
+        if bytes.len() > 0u64 {
+            let _ = std.slice.copy_bytes(mut st.buffers[i].data[offset..offset + bytes.len()], bytes)
+        }
+        st.ops.push(.WriteBuffer { id, offset, len: bytes.len() })
+        .Ok(())
+    }))?
+}
+
+priv fn sim_read_buffer(store: std.sync.Shared<std.sync.Mutex<SimState>>, issuer: u64, id: u64, offset: u64, mut dst: [u8]) -> u64 fails { Error } {
+    let want = dst.len()
+    if !sim_copy_aligned(offset, want) { fail .Unaligned }
+    let buf = sim_unwrap<Vec<u8>>(move std.sync.Shared.with_mutex<SimState, Result<Vec<u8>, Error>>(store, { (mut st: SimState) -> Result<Vec<u8>, Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(issuer, id, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(i) = sim_find_buf(st, id) else { return .Err(.InvalidHandle) }
+        let u = st.buffers[i].desc.usage
+        if !u.has(BUF_MAP_READ) && !u.has(BUF_COPY_SRC) { return .Err(.InvalidUsage) }
+        if !sim_range_ok(offset, want, st.buffers[i].desc.size) { return .Err(.OutOfBounds) }
+        let out: Vec<u8> = std.slice.to_vec(st.buffers[i].data.view_of()[offset..offset + want])
+        st.ops.push(.ReadBuffer { id, offset, len: want })
+        .Ok(out)
+    }))?
+    if want > 0u64 { let _ = std.slice.copy_bytes(mut dst, buf.view_of()) }
+    want
+}
+
+priv fn sim_create_texture(store: std.sync.Shared<std.sync.Mutex<SimState>>, desc: TextureDesc) -> (u64, u64) fails { Error } {
+    desc.validate()?
+    let .Some(total) = desc.total_bytes() else { fail .InvalidDesc }
+    let .Some(mip0) = RowLayout.tight(desc.width, desc.height, desc.format.bytes_per_pixel()) else { fail .InvalidDesc }
+    let store_bytes = if desc.samples == 1u32 { mip0.total_bytes() } else { 0u64 }
+    sim_unwrap<(u64, u64)>(move std.sync.Shared.with_mutex<SimState, Result<(u64, u64), Error>>(store, { (mut st: SimState) -> Result<(u64, u64), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if sim_take_fault(mut st, .CreateTexture) || total > st.max_alloc_bytes { return .Err(.OutOfMemory) }
+        let .Some(id) = sim_alloc_id(mut st) else { return .Err(.OutOfMemory) }
+        sim_store_tex(mut st, SimTex { id, device_gen: st.device_gen, desc, data: Vec.filled(store_bytes, 0u8) })
+        st.ops.push(.CreateTexture { id, width: desc.width, height: desc.height, format: desc.format })
+        .Ok((st.issuer, id))
+    }))?
+}
+
+priv fn sim_bind_buffer(store: std.sync.Shared<std.sync.Mutex<SimState>>, bg_i: u64, bg: u64, binding: u32, buf_i: u64, buf: u64, offset: u64, size: u64) fails { Error } {
+    if size == 0u64 { fail .InvalidDesc }
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(bg_i, bg, st.issuer) || !sim_owns(buf_i, buf, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(gi) = sim_find_bind_set(st, st.bind_builders, st.bind_builder_index, bg) else { return .Err(.InvalidHandle) }
+        let .Some(i) = sim_find_buf(st, buf) else { return .Err(.InvalidHandle) }
+        let u = st.buffers[i].desc.usage
+        let is_uni = u.has(BUF_UNIFORM)
+        if !is_uni && !u.has(BUF_STORAGE) { return .Err(.InvalidUsage) }
+        let align = if is_uni { WEBGPU_UNIFORM_OFFSET_ALIGN } else { WEBGPU_STORAGE_OFFSET_ALIGN }
+        if (offset % align) != 0u64 || (size % WEBGPU_COPY_ALIGN) != 0u64 { return .Err(.Unaligned) }
+        if !sim_range_ok(offset, size, st.buffers[i].desc.size) { return .Err(.OutOfBounds) }
+        for k in 0..st.bind_builders[gi].entries.len() {
+            if st.bind_builders[gi].entries[k].binding == binding { return .Err(.InvalidUsage) }
+        }
+        st.bind_builders[gi].entries.push(SimBindEntry { binding, kind: BIND_BUF, res_id: buf })
+        .Ok(())
+    }))?
+}
+
+priv fn sim_bind_texture(store: std.sync.Shared<std.sync.Mutex<SimState>>, bg_i: u64, bg: u64, binding: u32, tex_i: u64, tex: u64) fails { Error } {
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(bg_i, bg, st.issuer) || !sim_owns(tex_i, tex, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(gi) = sim_find_bind_set(st, st.bind_builders, st.bind_builder_index, bg) else { return .Err(.InvalidHandle) }
+        let .Some(i) = sim_find_tex(st, tex) else { return .Err(.InvalidHandle) }
+        let u = st.textures[i].desc.usage
+        if !u.has(TEX_SAMPLED) && !u.has(TEX_STORAGE) { return .Err(.InvalidUsage) }
+        for k in 0..st.bind_builders[gi].entries.len() {
+            if st.bind_builders[gi].entries[k].binding == binding { return .Err(.InvalidUsage) }
+        }
+        st.bind_builders[gi].entries.push(SimBindEntry { binding, kind: BIND_TEX, res_id: tex })
+        .Ok(())
+    }))?
+}
+
+priv fn sim_build_bind_group(store: std.sync.Shared<std.sync.Mutex<SimState>>, bg_i: u64, bg: u64) -> (u64, u64) fails { Error } {
+    let pair = std.sync.Shared.with_mutex<SimState, (bool, Result<(u64, u64), Error>)>(store, { (mut st: SimState) -> (bool, Result<(u64, u64), Error>) =>
+        if !sim_owns(bg_i, bg, st.issuer) { return (false, .Err(.InvalidHandle)) }
+        let found = sim_find_bind_set(st, st.bind_builders, st.bind_builder_index, bg)
+        if st.lost { sim_remove_bind_set(mut st.bind_builders, mut st.bind_builder_index, bg); return (true, .Err(.DeviceLost)) }
+        let .Some(gi) = found else { sim_remove_bind_set(mut st.bind_builders, mut st.bind_builder_index, bg); return (true, .Err(.InvalidHandle)) }
+        if !sim_entries_alive(st, st.bind_builders[gi].entries.view_of()) {
+            sim_remove_bind_set(mut st.bind_builders, mut st.bind_builder_index, bg)
+            return (true, .Err(.InvalidHandle))
+        }
+        let copied: Vec<SimBindEntry> = std.slice.to_vec(st.bind_builders[gi].entries.view_of())
+        sim_remove_bind_set(mut st.bind_builders, mut st.bind_builder_index, bg)
+        let .Some(id) = sim_alloc_id(mut st) else { return (true, .Err(.OutOfMemory)) }
+        let gidx = st.bind_groups.len()
+        st.bind_groups.push(SimBindSet { id, device_gen: st.device_gen, entries: move copied })
+        st.bind_group_index.insert(id, gidx)
+        (true, .Ok((st.issuer, id)))
+    })
+    sim_unwrap_owned<(u64, u64)>(pair.0, move pair.1)?
+}
+
+priv fn sim_copy_buffer(store: std.sync.Shared<std.sync.Mutex<SimState>>, ei_iss: u64, enc: u64, si_iss: u64, src: u64, src_off: u64, di_iss: u64, dst: u64, dst_off: u64, len: u64) fails { Error } {
+    if si_iss == di_iss && src == dst { fail .InvalidUsage }
+    if !sim_copy_aligned(src_off, len) || (dst_off % WEBGPU_COPY_ALIGN) != 0u64 { fail .Unaligned }
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(ei_iss, enc, st.issuer) || !sim_owns(si_iss, src, st.issuer) || !sim_owns(di_iss, dst, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(ei) = sim_find_enc(st, enc, ENC_OPEN) else { return .Err(.InvalidHandle) }
+        let .Some(si) = sim_find_buf(st, src) else { return .Err(.InvalidHandle) }
+        let .Some(di) = sim_find_buf(st, dst) else { return .Err(.InvalidHandle) }
+        if !st.buffers[si].desc.usage.has(BUF_COPY_SRC) || !st.buffers[di].desc.usage.has(BUF_COPY_DST) { return .Err(.InvalidUsage) }
+        if !sim_range_ok(src_off, len, st.buffers[si].desc.size) || !sim_range_ok(dst_off, len, st.buffers[di].desc.size) { return .Err(.OutOfBounds) }
+        sim_push_unique(mut st.encoders[ei].dep_bufs, src)
+        sim_push_unique(mut st.encoders[ei].dep_bufs, dst)
+        st.encoders[ei].cmds.push(.CopyBuffer { src, src_off, dst, dst_off, len })
+        .Ok(())
+    }))?
+}
+
+priv fn sim_copy_buf_to_tex(store: std.sync.Shared<std.sync.Mutex<SimState>>, ei_iss: u64, enc: u64, si_iss: u64, src: u64, src_off: u64, layout: RowLayout, ti_iss: u64, dst: u64) fails { Error } {
+    let off_align = std.num.max<u64>(WEBGPU_COPY_ALIGN, layout.bytes_per_pixel().to_u64())
+    if (src_off % off_align) != 0u64 { fail .Unaligned }
+    let bpr = layout.aligned_bpr()
+    if layout.height() > 1u32 && (bpr % WEBGPU_ROW_ALIGN.to_u64()) != 0u64 { fail .Unaligned }
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(ei_iss, enc, st.issuer) || !sim_owns(si_iss, src, st.issuer) || !sim_owns(ti_iss, dst, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(ei) = sim_find_enc(st, enc, ENC_OPEN) else { return .Err(.InvalidHandle) }
+        let .Some(si) = sim_find_buf(st, src) else { return .Err(.InvalidHandle) }
+        let .Some(ti) = sim_find_tex(st, dst) else { return .Err(.InvalidHandle) }
+        let td = st.textures[ti].desc
+        if !st.buffers[si].desc.usage.has(BUF_COPY_SRC) || !td.usage.has(TEX_COPY_DST) || td.samples != 1u32 { return .Err(.InvalidUsage) }
+        if layout.width() != td.width || layout.height() != td.height || layout.bytes_per_pixel() != td.format.bytes_per_pixel() { return .Err(.InvalidDesc) }
+        if src_off > st.buffers[si].desc.size || !plane_fits(st.buffers[si].desc.size - src_off, bpr, layout.tight_bpr(), td.height) { return .Err(.OutOfBounds) }
+        sim_push_unique(mut st.encoders[ei].dep_bufs, src)
+        sim_push_unique(mut st.encoders[ei].dep_texs, dst)
+        st.encoders[ei].cmds.push(.CopyBufToTex { src, src_off, dst, width: td.width, height: td.height, bpp: td.format.bytes_per_pixel(), src_bpr: bpr })
+        .Ok(())
+    }))?
+}
+
+priv fn sim_copy_tex_to_buf(store: std.sync.Shared<std.sync.Mutex<SimState>>, ei_iss: u64, enc: u64, ti_iss: u64, src: u64, di_iss: u64, dst: u64, dst_off: u64, layout: RowLayout) fails { Error } {
+    let off_align = std.num.max<u64>(WEBGPU_COPY_ALIGN, layout.bytes_per_pixel().to_u64())
+    if (dst_off % off_align) != 0u64 { fail .Unaligned }
+    let bpr = layout.aligned_bpr()
+    if layout.height() > 1u32 && (bpr % WEBGPU_ROW_ALIGN.to_u64()) != 0u64 { fail .Unaligned }
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(ei_iss, enc, st.issuer) || !sim_owns(ti_iss, src, st.issuer) || !sim_owns(di_iss, dst, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(ei) = sim_find_enc(st, enc, ENC_OPEN) else { return .Err(.InvalidHandle) }
+        let .Some(ti) = sim_find_tex(st, src) else { return .Err(.InvalidHandle) }
+        let .Some(di) = sim_find_buf(st, dst) else { return .Err(.InvalidHandle) }
+        let td = st.textures[ti].desc
+        if !td.usage.has(TEX_COPY_SRC) || !st.buffers[di].desc.usage.has(BUF_COPY_DST) || td.samples != 1u32 { return .Err(.InvalidUsage) }
+        if layout.width() != td.width || layout.height() != td.height || layout.bytes_per_pixel() != td.format.bytes_per_pixel() { return .Err(.InvalidDesc) }
+        if dst_off > st.buffers[di].desc.size || !plane_fits(st.buffers[di].desc.size - dst_off, bpr, layout.tight_bpr(), td.height) { return .Err(.OutOfBounds) }
+        sim_push_unique(mut st.encoders[ei].dep_texs, src)
+        sim_push_unique(mut st.encoders[ei].dep_bufs, dst)
+        st.encoders[ei].cmds.push(.CopyTexToBuf { src, dst, dst_off, width: td.width, height: td.height, bpp: td.format.bytes_per_pixel(), dst_bpr: bpr })
+        .Ok(())
+    }))?
+}
+
+priv fn sim_begin_render(store: std.sync.Shared<std.sync.Mutex<SimState>>, ei_iss: u64, enc: u64, ti_iss: u64, target: u64, load: LoadOp, clear: ClearColor) fails { Error } {
+    let bad_clear = load is .Clear && (!std.f32.is_finite(clear.r) || !std.f32.is_finite(clear.g) || !std.f32.is_finite(clear.b) || !std.f32.is_finite(clear.a))
+    let pair = std.sync.Shared.with_mutex<SimState, (bool, Result<(), Error>)>(store, { (mut st: SimState) -> (bool, Result<(), Error>) =>
+        if !sim_owns(ei_iss, enc, st.issuer) { return (false, .Err(.InvalidHandle)) }
+        if st.lost { sim_remove_enc(mut st, enc); return (true, .Err(.DeviceLost)) }
+        let .Some(ei) = sim_find_enc(st, enc, ENC_OPEN) else { sim_remove_enc(mut st, enc); return (true, .Err(.InvalidHandle)) }
+        if !sim_owns(ti_iss, target, st.issuer) { sim_remove_enc(mut st, enc); return (true, .Err(.InvalidHandle)) }
+        let .Some(ti) = sim_find_tex(st, target) else { sim_remove_enc(mut st, enc); return (true, .Err(.InvalidHandle)) }
+        let td = st.textures[ti].desc
+        if !td.usage.has(TEX_RENDER_ATTACHMENT) || td.format.is_depth() {
+            sim_remove_enc(mut st, enc)
+            return (true, .Err(.InvalidUsage))
+        }
+        if bad_clear { sim_remove_enc(mut st, enc); return (true, .Err(.InvalidDesc)) }
+        if sim_take_fault(mut st, .BeginRender) { sim_remove_enc(mut st, enc); return (true, .Err(.EncoderFailed)) }
+        st.encoders[ei].state = ENC_RENDER
+        st.encoders[ei].has_pipe = false
+        st.encoders[ei].render_stride = 0u32
+        st.encoders[ei].has_index = false
+        st.encoders[ei].index_elem_bytes = 0u64
+        st.encoders[ei].index_size = 0u64
+        st.encoders[ei].vbs.truncate(0u64)
+        st.encoders[ei].render_target_id = target
+        st.encoders[ei].render_target_w = td.width
+        st.encoders[ei].render_target_h = td.height
+        st.encoders[ei].render_target_fmt = td.format
+        st.encoders[ei].render_target_samples = td.samples
+        sim_push_unique(mut st.encoders[ei].dep_texs, target)
+        (true, .Ok(()))
+    })
+    sim_unwrap_owned<()>(pair.0, move pair.1)?
+}
+
+priv fn sim_set_render_bind_group(store: std.sync.Shared<std.sync.Mutex<SimState>>, ei_iss: u64, enc: u64, gi_iss: u64, group: u64) fails { Error } {
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(ei_iss, enc, st.issuer) || !sim_owns(gi_iss, group, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(ei) = sim_find_enc(st, enc, ENC_RENDER) else { return .Err(.InvalidHandle) }
+        let .Some(gi) = sim_find_bind_set(st, st.bind_groups, st.bind_group_index, group) else { return .Err(.InvalidHandle) }
+        let entries = st.bind_groups[gi].entries.view_of()
+        if !sim_entries_alive(st, entries) { return .Err(.InvalidHandle) }
+        let rt_id = st.encoders[ei].render_target_id
+        for k in 0..entries.len() {
+            if entries[k].kind == BIND_TEX && entries[k].res_id == rt_id { return .Err(.InvalidUsage) }
+        }
+        if sim_try_push_unique(mut st.encoders[ei].dep_groups, group) {
+            sim_record_group_deps(st, gi, mut st.encoders[ei])
+        }
+        .Ok(())
+    }))?
+}
+
+priv fn sim_set_vertex_buffer(store: std.sync.Shared<std.sync.Mutex<SimState>>, ei_iss: u64, enc: u64, slot: u32, bi_iss: u64, buf: u64, offset: u64, size: u64) fails { Error } {
+    if (offset % WEBGPU_COPY_ALIGN) != 0u64 { fail .Unaligned }
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(ei_iss, enc, st.issuer) || !sim_owns(bi_iss, buf, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(ei) = sim_find_enc(st, enc, ENC_RENDER) else { return .Err(.InvalidHandle) }
+        let .Some(bi) = sim_find_buf(st, buf) else { return .Err(.InvalidHandle) }
+        if !st.buffers[bi].desc.usage.has(BUF_VERTEX) { return .Err(.InvalidUsage) }
+        if !sim_range_ok(offset, size, st.buffers[bi].desc.size) { return .Err(.OutOfBounds) }
+        let replaced = for k in 0..st.encoders[ei].vbs.len() {
+            if st.encoders[ei].vbs[k].slot == slot {
+                st.encoders[ei].vbs[k] = SimVbSlot { slot, size }
+                break true
+            }
+        } else { false }
+        if !replaced { st.encoders[ei].vbs.push(SimVbSlot { slot, size }) }
+        sim_push_unique(mut st.encoders[ei].dep_bufs, buf)
+        .Ok(())
+    }))?
+}
+
+priv fn sim_set_index_buffer(store: std.sync.Shared<std.sync.Mutex<SimState>>, ei_iss: u64, enc: u64, bi_iss: u64, buf: u64, format: IndexFormat, offset: u64, size: u64) fails { Error } {
+    let elem = format.byte_size()
+    if (offset % elem) != 0u64 { fail .Unaligned }
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(ei_iss, enc, st.issuer) || !sim_owns(bi_iss, buf, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(ei) = sim_find_enc(st, enc, ENC_RENDER) else { return .Err(.InvalidHandle) }
+        let .Some(bi) = sim_find_buf(st, buf) else { return .Err(.InvalidHandle) }
+        if !st.buffers[bi].desc.usage.has(BUF_INDEX) { return .Err(.InvalidUsage) }
+        if !sim_range_ok(offset, size, st.buffers[bi].desc.size) { return .Err(.OutOfBounds) }
+        st.encoders[ei].has_index = true
+        st.encoders[ei].index_elem_bytes = elem
+        st.encoders[ei].index_size = size
+        sim_push_unique(mut st.encoders[ei].dep_bufs, buf)
+        .Ok(())
+    }))?
+}
+
+priv fn sim_draw(store: std.sync.Shared<std.sync.Mutex<SimState>>, ei_iss: u64, enc: u64, vertices: u32, instances: u32, first_vertex: u32) fails { Error } {
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(ei_iss, enc, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(ei) = sim_find_enc(st, enc, ENC_RENDER) else { return .Err(.InvalidHandle) }
+        if !st.encoders[ei].has_pipe { return .Err(.InvalidPipeline) }
+        let stride = st.encoders[ei].render_stride.to_u64()
+        if stride > 0u64 {
+            let .Some(vb0) = sim_vb_size(st.encoders[ei].vbs.view_of(), 0u32) else { return .Err(.InvalidUsage) }
+            let end_v = first_vertex.to_u64() + vertices.to_u64()
+            if end_v > std.u64.MAX / stride || end_v * stride > vb0 { return .Err(.OutOfBounds) }
+        }
+        st.encoders[ei].cmds.push(.Draw { vertices, instances })
+        .Ok(())
+    }))?
+}
+
+priv fn sim_draw_indexed(store: std.sync.Shared<std.sync.Mutex<SimState>>, ei_iss: u64, enc: u64, indices: u32, instances: u32, first_index: u32) fails { Error } {
+    sim_unwrap<()>(move std.sync.Shared.with_mutex<SimState, Result<(), Error>>(store, { (mut st: SimState) -> Result<(), Error> =>
+        if st.lost { return .Err(.DeviceLost) }
+        if !sim_owns(ei_iss, enc, st.issuer) { return .Err(.InvalidHandle) }
+        let .Some(ei) = sim_find_enc(st, enc, ENC_RENDER) else { return .Err(.InvalidHandle) }
+        if !st.encoders[ei].has_pipe || !st.encoders[ei].has_index { return .Err(.InvalidPipeline) }
+        let stride = st.encoders[ei].render_stride.to_u64()
+        if stride > 0u64 && sim_vb_size(st.encoders[ei].vbs.view_of(), 0u32) is .None { return .Err(.InvalidUsage) }
+        let elem = st.encoders[ei].index_elem_bytes
+        let end_i = first_index.to_u64() + indices.to_u64()
+        if end_i > std.u64.MAX / elem || end_i * elem > st.encoders[ei].index_size { return .Err(.OutOfBounds) }
+        st.encoders[ei].cmds.push(.DrawIndexed { indices, instances })
+        .Ok(())
+    }))?
+}
+
+priv fn sim_submit(store: std.sync.Shared<std.sync.Mutex<SimState>>, ci_iss: u64, cmd: u64) -> Fence fails { Error } {
+    let pair = std.sync.Shared.with_mutex<SimState, (bool, Result<Fence, Error>)>(store, { (mut st: SimState) -> (bool, Result<Fence, Error>) =>
+        if !sim_owns(ci_iss, cmd, st.issuer) { return (false, .Err(.InvalidHandle)) }
+        if st.lost { sim_remove_enc(mut st, cmd); return (true, .Err(.DeviceLost)) }
+        let .Some(ei) = sim_find_enc(st, cmd, ENC_FINISHED) else { sim_remove_enc(mut st, cmd); return (true, .Err(.InvalidHandle)) }
+        if st.next_serial == std.u64.MAX || sim_take_fault(mut st, .Submit) { sim_remove_enc(mut st, cmd); return (true, .Err(.SubmitFailed)) }
+        if !sim_validate_encoder_deps(st, ei) { sim_remove_enc(mut st, cmd); return (true, .Err(.InvalidHandle)) }
+        let pending: Vec<SimCmd> = std.slice.to_vec(st.encoders[ei].cmds.view_of())
+        sim_remove_enc(mut st, cmd)
+        for k in 0..pending.len() { sim_apply_cmd(mut st, pending[k]) }
+        let serial = st.next_serial
+        st.next_serial = serial + 1u64
+        let fence = Fence { epoch: st.issuer, device_gen: st.device_gen, serial }
+        st.ops.push(.Submit { fence })
+        if st.auto_complete {
+            st.fences.push(SimFence { fence, status: .Completed })
+            st.ops.push(.CompleteFence { fence })
+        } else {
+            st.pending_fences.push(st.fences.len())
+            st.pending_fence_count += 1u64
+            st.fences.push(SimFence { fence, status: .Pending })
+        }
+        (true, .Ok(fence))
+    })
+    sim_unwrap_owned<Fence>(pair.0, move pair.1)?
+}

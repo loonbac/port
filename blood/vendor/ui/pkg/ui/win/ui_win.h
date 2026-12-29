@@ -61,6 +61,31 @@ static inline uint16_t ui_f32_to_f16_bits(float f) {
     return (uint16_t)h;
 }
 
+// Portable IEEE-754 binary16 unpacker avoiding compiler-rt __extendhfsf2 libcalls on Windows MSVC.
+static inline float ui_f16_bits_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t exp  = ((uint32_t)h >> 10) & 0x1Fu;
+    uint32_t mant = (uint32_t)h & 0x03FFu;
+    uint32_t u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            uint32_t e = 0u;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; e++; }
+            mant &= 0x03FFu;
+            u = sign | ((127u - 14u - e) << 23) | (mant << 13);
+        }
+    } else if (exp == 0x1Fu) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &u, 4u);
+    return f;
+}
+
 static inline blood_f16x2 ui_f16x2(float a, float b) {
     uint16_t bits[2] = { ui_f32_to_f16_bits(a), ui_f32_to_f16_bits(b) };
     blood_f16x2 out;
@@ -94,6 +119,7 @@ void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool           ui_text_has_icon_face(const UiText *t);
+bool           ui_text_has_icon_glyph(const UiText *t, uint32_t codepoint);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
 uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
 uint32_t       ui_text_shape(
@@ -118,11 +144,31 @@ const uint8_t *ui_text_atlas(const UiText *t);
 void           ui_text_mark_all_dirty(UiText *t);
 // Restores a dirty row span [y0, y1) when an atlas upload command list aborts before submission.
 void           ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1);
+// Enables or disables the lazily allocated 2048x2048 RGBA8 ClearType 3x1 companion atlas.
+// Toggling invalidates cached glyphs so no entry is left with an empty companion slot.
+void           ui_text_set_cleartype(UiText *t, bool enabled);
+// Returns the RGBA8 companion atlas, or NULL (0 bytes allocated) until ClearType is enabled and
+// at least one non-icon ClearType glyph has been rasterized.
+const uint8_t *ui_text_atlas_rgba(const UiText *t);
+bool           ui_text_take_dirty_rgba(UiText *t, uint32_t *y0, uint32_t *y1);
+void           ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1);
+// Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to
+// flag glyphs eligible for ClearType (non-icon, non-PUA/symbol/emoji, unzoomed, has 3x1 bitmap).
+void           ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
 float          ui_text_measure(
     UiText *t, float scale,
     const uint8_t *text, uint64_t text_len,
     float size_pt, uint32_t weight,
     const uint8_t *family, uint64_t family_len
+);
+// Fills `out[0..count)` with logical-point caret x offsets for non-decreasing UTF-8 byte stops.
+// Returns `count` on success, or 0 on invalid input, short `out_cap`, RTL/bidi, or over-cap lines.
+uint64_t       ui_text_field_offsets(
+    UiText *t, float scale,
+    const uint8_t *text, uint64_t text_len,
+    float size_pt, uint32_t face,
+    const uint64_t *bytes, uint64_t count,
+    float *out, uint64_t out_cap
 );
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
@@ -142,10 +188,14 @@ typedef struct UiWinSurface {
     UiWinSurfaceKind kind;
     void            *hwnd;        // HWND when kind == UI_WIN_SURFACE_HWND
     bool             prefer_warp; // Force WARP software rasterizer (deterministic headless CI)
+    bool             is_overlay;  // Overlay HUD surface (disables ClearType; 0 B companion atlas)
 } UiWinSurface;
 
 typedef struct UiGpu UiGpu;
 
+// Re-reads OS ClearType settings (SPI_GETFONTSMOOTHING{,TYPE,CONTRAST,ORIENTATION}) and the
+// BLOOD_UI_CLEARTYPE environment override. Safe to call on WM_SETTINGCHANGE from any thread.
+void     ui_gpu_refresh_cleartype(void);
 UiGpu   *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 void     ui_gpu_destroy(UiGpu *g);
 bool     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
@@ -177,11 +227,20 @@ bool     ui_gpu_upload_external_pixels(
 );
 bool     ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot);
 UiText  *ui_gpu_text(UiGpu *g);
-// Pixel size query & offscreen readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
-// (even on a live windowed surface before offscreen render); otherwise copies tight BGRA8 rows
-// (px_w * 4 bytes/row) and returns bytes written.
+// Pixel size query & readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
+// (even on a live windowed surface before the first render); otherwise copies tight BGRA8 rows
+// (px_w * 4 bytes/row, sRGB-encoded linear-premultiplied) from the latest rendered frame (replaying
+// the last frame into a transient offscreen target for live HWND surfaces) and returns bytes written.
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
+// Saves the latest rendered frame as a straight-alpha RGBA8 sRGB PNG (unpremultiplied in linear space).
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
+// Async per-window HLSL shader reload (lazily loads inbox d3dcompiler_47.dll on first call,
+// compiling paired vs_5_1/ps_5_1 DXBC PSO overrides with latest-request coalescing).
+// Status packs: gen_u32 | (state << 32) | (elapsed_ms_u16 << 36) | (msg_len_u12 << 52),
+// where state is 0=IDLE, 1=BUSY, 2=OK, 3=ERROR.
+void     ui_gpu_set_shader_ready_cb(UiGpu *g, void (*cb)(void *), void *ctx);
+bool     ui_gpu_reload_shaders_async(UiGpu *g, const uint8_t *hlsl_src, uint64_t len);
+uint64_t ui_gpu_shader_reload_status(UiGpu *g, uint8_t *msg_out, uint64_t msg_cap);
 // DirectComposition hook: returns IDXGISwapChain3* (opaque void*) and monotonic generation.
 void    *ui_gpu_swapchain(UiGpu *g);
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g);
@@ -208,6 +267,7 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
     UI_CAP_TRIS               | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \
+    UI_CAP_SHADER_RELOAD      | \
     UI_CAP_UI_SCALE           | \
     UI_CAP_PANEL_ORIGIN       | \
     UI_CAP_LAYER_OVERLAY      | \
@@ -227,6 +287,55 @@ typedef enum UiWinCursor {
     UI_WIN_CURSOR_NOT_ALLOWED = 7
 } UiWinCursor;
 
+// Wakes a UI thread blocked in blood_ui_poll, blood_ui_poll_live, or blood_ui_wait
+// (windowed or headless) without a host handle. Race-free and safe from any thread.
+void     blood_win_wake_ui(void);
+// Sets whole-window opacity in [0.0f, 1.0f] for the live Blood UI window owning hwnd (opaque HWND)
+// via DirectComposition (IDCompositionEffectGroup) or layered-window alpha on the HWND fallback.
+// Must be called on the window's owner thread. Clamps finite/infinite alpha; rejects NULL or NaN.
+// Returns 1 on success, 0 on failure.
+uint32_t blood_win_set_window_opacity(void *hwnd, float alpha);
+// Default unified titlebar drag-region height in logical points and flags for blood_win_set_titlebar.
+#define BLOOD_WIN_TITLEBAR_DEFAULT_HEIGHT_PT 36.0f
+#define BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS    0x1u // Skip host-drawn Fluent caption buttons (keep HTMIN/MAX/CLOSE).
+#define BLOOD_WIN_TITLEBAR_SYSMENU           0x2u // Expose a 36x36 pt top-left HTSYSMENU icon hit region.
+#define BLOOD_WIN_TITLEBAR_NO_F11            0x4u // Deliver bare VK_F11 as UI_KEY_F11 instead of toggling fullscreen.
+#define BLOOD_WIN_TITLEBAR_MAX_RECTS         256u
+// Configures the unified titlebar (UI_WINDOW_UNIFIED_TOOLBAR) for the live Blood UI window owning
+// hwnd (opaque HWND): drag-region height in logical points (0 disables HTCAPTION, max 16384),
+// BLOOD_WIN_TITLEBAR_* flags, and optional caller-owned HTCLIENT exclusion rects packed as
+// rect_count * [x, y, w, h] in logical points (up to BLOOD_WIN_TITLEBAR_MAX_RECTS).
+// Must be called on the window's owner thread. Returns 1 on success, 0 on failure.
+uint32_t blood_win_set_titlebar(
+    void *hwnd, float height_pt, uint32_t flags,
+    const float *client_rects_xywh, uint32_t rect_count
+);
+// Sets the per-window ICON_SMALL and ICON_BIG icons (DPI-scaled via CreateIconIndirect) from
+// straight-alpha RGBA8 pixels (1..1024 px per side) for the live Blood UI window owning hwnd
+// (opaque HWND). Pass (hwnd, NULL, 0, 0) to restore the EXE's icon resource 1 at the window's DPI.
+// Must be called on the window's owner thread. Returns 1 on success, 0 on failure.
+uint32_t blood_win_set_window_icon(void *hwnd, const uint8_t *rgba, uint32_t w, uint32_t h);
+// Flag bits written to out_words[0] by blood_win_system_appearance, and total word count.
+#define BLOOD_WIN_APPEARANCE_APPS_LIGHT    0x01u // Personalize\AppsUseLightTheme != 0 (default 1 when absent).
+#define BLOOD_WIN_APPEARANCE_SYSTEM_LIGHT  0x02u // Personalize\SystemUsesLightTheme != 0 (default 0 when absent).
+#define BLOOD_WIN_APPEARANCE_TRANSPARENCY  0x04u // Personalize\EnableTransparency != 0 (default 1 when absent).
+#define BLOOD_WIN_APPEARANCE_HIGH_CONTRAST 0x08u // SPI_GETHIGHCONTRAST reports HCF_HIGHCONTRASTON.
+#define BLOOD_WIN_APPEARANCE_REDUCE_MOTION 0x10u // SPI_GETCLIENTAREAANIMATION reports FALSE.
+#define BLOOD_WIN_APPEARANCE_HAS_ACCENT    0x20u // DWM\AccentColor was read into out_words[1].
+#define BLOOD_WIN_APPEARANCE_HAS_PALETTE   0x40u // Explorer\Accent\AccentPalette (8 entries) read into out_words[2..9].
+#define BLOOD_WIN_APPEARANCE_WORDS         10u
+// Reads current Windows OS appearance preferences into out_words[0..min(cap, BLOOD_WIN_APPEARANCE_WORDS)):
+//   [0]    BLOOD_WIN_APPEARANCE_* flags
+//   [1]    HKCU\Software\Microsoft\Windows\DWM\AccentColor (0xAABBGGRR, 0 when absent)
+//   [2..9] HKCU\...\Explorer\Accent\AccentPalette[0..7] (0xAABBGGRR, high byte 0x00, 0 when absent)
+// Safe to call from any thread and before blood_ui_open (lazily resolves RegGetValueW from advapi32.dll).
+// Does not alter any window's explicit theme. Returns words written (0 when out_words is NULL or cap == 0).
+uint32_t blood_win_system_appearance(uint32_t *out_words, uint32_t cap);
+// Converts a raw Win32 wheel delta (120 == WHEEL_DELTA per notch) to logical points using
+// SPI_GETWHEELSCROLLLINES / SPI_GETWHEELSCROLLCHARS (0 disables scrolling, UINT32_MAX /
+// WHEEL_PAGESCROLL scrolls page_pt clamped to [24, 16384] per notch, other values clamp to 1..100
+// at 8 pt/unit so the Windows default of 3 equals 24 pt/notch). Preserves sub-notch deltas and sign.
+double   ui_win_wheel_delta_pt(int32_t delta, uint32_t scroll_units, uint32_t page_pt);
 // Posts a zero-polling wake signal (PostMessageW(hwnd, WM_APP + 1, 0, 0) + wake event)
 // to wake a UI thread blocked in blood_ui_poll / MsgWaitForMultipleObjectsEx.
 uint64_t ui_win_post_wake(uint64_t host);
@@ -237,6 +346,23 @@ uint64_t ui_win_set_cursor(uint64_t host, uint32_t cursor);
 bool     ui_win_clamp_rect_to_work(
     int32_t *x, int32_t *y, int32_t *w, int32_t *h,
     int32_t work_l, int32_t work_t, int32_t work_r, int32_t work_b
+);
+// Physical monitor bounds (rcMonitor) and DPI scale (dpi / 96.0f) for mixed-DPI origin mapping.
+typedef struct UiWinMonitor {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+    float   scale;
+} UiWinMonitor;
+// Resolves a logical panel origin (x, y) and logical outer size (w_pt, h_pt) in the disjoint
+// per-monitor space reported by blood_ui_display_at_pointer / blood_ui_window_display (each
+// monitor anchored at its physical rcMonitor.left/top with extents scaled by 1/scale) to a
+// physical virtual-screen origin and target monitor scale. Returns false if off-screen or invalid.
+bool     ui_win_resolve_panel_origin(
+    const UiWinMonitor *mons, size_t mon_count,
+    float x, float y, float w_pt, float h_pt,
+    int32_t *px_out, int32_t *py_out, float *scale_out
 );
 // Maps a Win32 VK_* virtual-key code to a UI_KEY_* wire code (else 0).
 int32_t  ui_win_vk_to_key(uint32_t vk);
@@ -279,6 +405,7 @@ typedef void (*UiWinA11yActionFn)(void *ctx, uint32_t action, uint64_t node_id);
 UiWinA11y *ui_win_a11y_create(const char *title_utf8, UiWinA11yActionFn on_action, void *action_ctx);
 void       ui_win_a11y_set_hwnd(UiWinA11y *a, void *hwnd);
 void       ui_win_a11y_set_scale(UiWinA11y *a, float dpi_scale, float ui_scale);
+void       ui_win_a11y_set_title(UiWinA11y *a, const char *title_utf8);
 // When focus_changed is true, updates focus to focus_id (or clears on 0 / unknown ID).
 // When focus_changed is false, preserves existing focus unless the focused node was removed.
 bool       ui_win_a11y_update(

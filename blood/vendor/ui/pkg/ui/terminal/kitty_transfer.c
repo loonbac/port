@@ -257,6 +257,22 @@ static bool kt_has_dot_segment(const uint8_t *path, uint64_t path_len) {
     return false;
 }
 
+static bool kt_is_root_only(const uint8_t *path, uint64_t path_len) {
+    for (uint64_t i = 0u; i < path_len; i++) {
+        if (path[i] != (uint8_t)'/') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool kt_valid_abs_path(const uint8_t *path, uint64_t path_len) {
+    return path != NULL && path_len > 0u && path_len <= BLOOD_KT_MAX_PATH
+        && path[0] == (uint8_t)'/'
+        && memchr(path, '\0', (size_t)path_len) == NULL
+        && !kt_has_dot_segment(path, path_len);
+}
+
 static bool kt_is_blocked_file_path(const uint8_t *path, uint64_t path_len) {
     uint64_t start = 0u;
     while (start < path_len && path[start] == (uint8_t)'/') {
@@ -356,11 +372,7 @@ int32_t blood_ui_terminal_kt_file_take(
     *out_token = 0u;
     *out_len = 0u;
 
-    if (path_ptr == NULL || path_len == 0u || path_len > BLOOD_KT_MAX_PATH
-        || path_ptr[0] != (uint8_t)'/'
-        || memchr(path_ptr, '\0', (size_t)path_len) != NULL
-        || kt_has_dot_segment(path_ptr, path_len))
-    {
+    if (!kt_valid_abs_path(path_ptr, path_len)) {
         return BLOOD_KT_INVALID_PATH;
     }
     if (kt_is_blocked_file_path(path_ptr, path_len)) {
@@ -420,10 +432,7 @@ int32_t blood_ui_terminal_kt_temp_take(
     *out_token = 0u;
     *out_len = 0u;
 
-    if (dir_ptr == NULL || dir_len == 0u || dir_len > BLOOD_KT_MAX_PATH
-        || dir_ptr[0] != (uint8_t)'/'
-        || memchr(dir_ptr, '\0', (size_t)dir_len) != NULL)
-    {
+    if (!kt_valid_abs_path(dir_ptr, dir_len) || kt_is_root_only(dir_ptr, dir_len)) {
         return BLOOD_KT_INVALID_PATH;
     }
     if (!kt_valid_rel_path(rel_ptr, rel_len)) {

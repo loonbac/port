@@ -6,12 +6,12 @@ namespace ui.engine
 const FLIGHTS: u64 = 8
 
 @derive(Copy)
-struct NativeFlight { fence: ui.render_plan.Fence, token: u64 }
+struct NativeFlight { fence: gpu.Fence, token: u64 }
 
 pub struct RenderQueue {
     plan: ui.render_plan.RenderPlan
     priv leases: ui.render_plan.LeaseTracker
-    priv slots: Vec<Option<ui.render_plan.Texture>>
+    priv slots: Vec<Option<gpu.ResourceId>>
     priv native: Vec<NativeFlight>
     error: Option<ui.render_plan.PlanError> = .None
     /// The host resolves image IDs at draw time. Binding a slot skipped by this plan
@@ -31,14 +31,17 @@ pub fn RenderQueue.new(device_gen: u64) -> RenderQueue {
         // two glass passes, two glyph batches and present.
         plan: ui.render_plan.RenderPlan { device_gen, passes: Vec.with_capacity(2 * slots + 9) }
         leases: ui.render_plan.LeaseTracker.new(slots * (FLIGHTS + 1), FLIGHTS, slots * FLIGHTS)
-        slots: Vec.filled(slots + 1, Option<ui.render_plan.Texture>.None)
+        slots: Vec.filled(slots + 1, Option<gpu.ResourceId>.None)
         native: Vec.with_capacity(FLIGHTS)
     }
 }
 
 priv fn slot_mask(slot: ui.ExternalSlot) -> u64 { 1u64 << (slot.raw.to_u64() - 1) }
 
-pub fn RenderQueue.bind_external(mut q: RenderQueue, slot: ui.ExternalSlot) -> Option<ui.render_plan.Texture> {
+pub fn RenderQueue.bind_external(
+    mut q: RenderQueue,
+    slot: ui.ExternalSlot,
+) -> Option<gpu.ResourceId> {
     if ui.ExternalSlot.new(slot.raw) is .None { return .None }
     let texture = q.leases.bind(slot.raw, q.plan.device_gen)?
     q.slots[slot.raw.to_u64()] = .Some(texture)
@@ -46,13 +49,13 @@ pub fn RenderQueue.bind_external(mut q: RenderQueue, slot: ui.ExternalSlot) -> O
     .Some(texture)
 }
 
-pub fn RenderQueue.retire_external(mut q: RenderQueue, texture: ui.render_plan.Texture) -> bool {
+pub fn RenderQueue.retire_external(mut q: RenderQueue, texture: gpu.ResourceId) -> bool {
     if !q.leases.retire(texture) { return false }
-    q.slots[texture.slot.to_u64()] = .None
+    q.slots[texture.slot().to_u64()] = .None
     true
 }
 
-pub fn RenderQueue.reclaim_external(mut q: RenderQueue) -> Option<ui.render_plan.Texture> {
+pub fn RenderQueue.reclaim_external(mut q: RenderQueue) -> Option<gpu.ResourceId> {
     q.leases.reclaim()
 }
 
@@ -121,7 +124,7 @@ pub fn ShellCore.plan_frame(mut c: ShellCore) {
     c.gpu.plan_from(c.fb)
 }
 
-pub fn RenderQueue.submit(mut q: RenderQueue) -> ui.render_plan.Fence fails { ui.render_plan.PlanError } {
+pub fn RenderQueue.submit(mut q: RenderQueue) -> gpu.Fence fails { ui.render_plan.PlanError } {
     if q.build_error is .Some(err) {
         q.error = .Some(err)
         fail err
@@ -138,7 +141,7 @@ pub fn RenderQueue.submit(mut q: RenderQueue) -> ui.render_plan.Fence fails { ui
     }
 }
 
-pub fn RenderQueue.complete(mut q: RenderQueue, fence: ui.render_plan.Fence) -> bool {
+pub fn RenderQueue.complete(mut q: RenderQueue, fence: gpu.Fence) -> bool {
     ui.render_plan.complete(mut q.leases, fence)
 }
 
@@ -197,7 +200,7 @@ namespace ui.engine
 
 /// Submit the encoded plan, or plan FrameBuffers a renderer wrote directly. A failed
 /// auto-plan is dropped at once so it never wedges the next flush.
-pub fn ShellCore.begin_frame(mut c: ShellCore) -> Option<ui.render_plan.Fence> {
+pub fn ShellCore.begin_frame(mut c: ShellCore) -> Option<gpu.Fence> {
     let own = c.gpu.plan.passes.len() == 0
     if own { c.plan_frame() }
     c.gpu.set_auto(own)
@@ -221,7 +224,7 @@ fn RenderQueue.end_auto(mut q: RenderQueue) {
 
 namespace ui
 
-fn Window.begin_gpu(mut sh: Window) -> Option<ui.render_plan.Fence> needs { WindowHost } {
+fn Window.begin_gpu(mut sh: Window) -> Option<gpu.Fence> needs { WindowHost } {
     let handle = sh.core.host_handle()
     sh.core.gpu.drain(handle)
     sh.core.begin_frame()
@@ -232,13 +235,18 @@ namespace ui.engine
 /// Settle a submission once the host presented it. `prev` is the host's latest token
 /// before `present_frame`: a dropped frame leaves it unchanged and owns no GPU work, so
 /// its fence completes now instead of aliasing (and outliving) an earlier submission.
-pub fn RenderQueue.settle(mut q: RenderQueue, fence: ui.render_plan.Fence, prev: u64, token: u64) {
+pub fn RenderQueue.settle(mut q: RenderQueue, fence: gpu.Fence, prev: u64, token: u64) {
     if token == 0 || token == prev { let _ = q.complete(fence) }
     else { q.native.push(NativeFlight { fence, token }) }
     q.end_auto()
 }
 
-fn RenderQueue.finish(mut q: RenderQueue, handle: u64, fence: ui.render_plan.Fence, prev: u64) needs { ui.WindowHost } {
+fn RenderQueue.finish(
+    mut q: RenderQueue,
+    handle: u64,
+    fence: gpu.Fence,
+    prev: u64,
+) needs { ui.WindowHost } {
     let token = ui.WindowHost.gpu_fence(handle, 0)
     q.settle(fence, prev, token)
 }

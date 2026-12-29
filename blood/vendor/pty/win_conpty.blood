@@ -283,8 +283,9 @@ priv fn win_has_leaf_extension(path: str) -> bool {
     win_has_extension(path[start..path.len()])
 }
 
-/// Looks up `key_upper` (ASCII case-insensitive, later entries win) across `base` and `entries`,
-/// skipping hidden Windows per-drive cwd entries starting with `'='`.
+/// Looks up `key_upper` (ASCII case-insensitive) across inherited `base` (first-wins, matching
+/// `std.sys.Env` and `win_merge_env_lines`) and `entries` overrides (later-wins), skipping hidden
+/// Windows per-drive cwd entries starting with `'='`.
 priv fn win_lookup_env_value(base: Vec<str>, entries: [(str, str)], key_upper: str) -> str {
     let found: str = ""
     for i: u64 in 0..base.len() {
@@ -295,6 +296,7 @@ priv fn win_lookup_env_value(base: Vec<str>, entries: [(str, str)], key_upper: s
         let eq: u64 = std.text.find_byte_in(e, 0u64, e.len(), 61u8)
         if eq < e.len() && std.text.eq_ignore_ascii_case(e[0u64..eq], key_upper) {
             found = e[(eq + 1u64)..e.len()].clone()
+            break
         }
     }
     for i: u64 in 0..entries.len() {
@@ -306,8 +308,10 @@ priv fn win_lookup_env_value(base: Vec<str>, entries: [(str, str)], key_upper: s
 }
 
 /// Merges `base` (`"KEY=VALUE"` lines) with `(key, value)` overrides: hidden Windows per-drive
-/// cwd entries starting with `'='` (e.g. `=C:=C:\foo`) are preserved verbatim without deduplicating
-/// them together, while normal entries are deduplicated (later wins) and sorted case-insensitively.
+/// cwd entries starting with `'='` (e.g. `=C:=C:\foo`) are preserved verbatim in order without
+/// deduplicating them together, normal inherited `base` entries are deduplicated first-wins
+/// (matching `std.sys.Env`), `entries` overrides are applied later-wins on top, and normal entries
+/// are sorted ASCII case-insensitively.
 priv fn win_merge_env_lines(base: Vec<str>, entries: [(str, str)]) -> Vec<str> {
     let hidden: Vec<str> = Vec.new<str>()
     let normal: Vec<str> = Vec.with_capacity<str>(base.len() + entries.len())
@@ -315,7 +319,16 @@ priv fn win_merge_env_lines(base: Vec<str>, entries: [(str, str)]) -> Vec<str> {
         let e: str = base[i]
         if e.len() > 0u64 && e.byte(0u64) == 61u8 {
             hidden.push(e.clone())
-        } else {
+        }
+    }
+    // Push normal `base` entries in reverse so `std.sys.win_sort_env`'s later-wins dedup retains
+    // the first inherited entry using its exact key-matching rule, while `entries` appended below
+    // in forward order still override `base` later-wins.
+    let ri: u64 = base.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let e: str = base[ri]
+        if !(e.len() > 0u64 && e.byte(0u64) == 61u8) {
             normal.push(e.clone())
         }
     }

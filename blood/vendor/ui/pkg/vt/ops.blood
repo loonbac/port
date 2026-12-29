@@ -5,6 +5,9 @@ namespace vt
 
 priv const MAX_REP_COUNT: u64 = 65536u64
 priv const MAX_REP_SCROLL_CELLS: u64 = 262144u64
+/// Maximum `?` queries answered in one OSC 4 sequence (twice the 256-entry palette, matching
+/// OSC 21's `2 * max` convention and keeping a full coalesced reply under 15 KiB).
+priv const MAX_OSC4_QUERIES: u64 = 512u64
 
 @inline(always)
 priv fn clamp_u8(v: u64) -> u8 {
@@ -2403,7 +2406,6 @@ priv fn screen_execute_c0(mut s: Screen, modes: Modes, mut sink: TermSink, b: u8
             }
         },
         0x09u8 => {
-            s.cursor.pending_wrap = false
             let right: u64 = s.effective_right(modes)
             let limit: u64 = if s.cursor.col <= right { right } else { s.cols - 1u64 }
             if s.has_double_width { limit = screen_clamp_col_dw(s, s.cursor.row, limit) }
@@ -3089,7 +3091,6 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
         },
         'I' => {
             let n: u64 = csi.primary_nz(0u64, 1u64)
-            s.cursor.pending_wrap = false
             let right: u64 = s.effective_right(modes)
             let limit: u64 = if s.cursor.col <= right { right } else { s.cols - 1u64 }
             if s.has_double_width { limit = screen_clamp_col_dw(s, s.cursor.row, limit) }
@@ -3126,7 +3127,15 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
             s.cursor.pending_wrap = false
         },
         'J' => {
-            op_erase_display(mut s, csi.primary_val(0u64, 0u64), .All)
+            let mode = csi.primary_val(0, 0)
+            op_erase_display(mut s, mode, .All)
+            if mode == 2 && sink.kitty.placement_count() > 0 && s.rows > 0 {
+                let (alt_screen, live_top_abs, _, grid) =
+                    feed_graphics_anchor(s, modes, mut sink, 0)
+                if kg_clear_visible(mut sink.kitty, live_top_abs, alt_screen, grid) {
+                    s.generation = wrap_add_u64(s.generation, 1)
+                }
+            }
         },
         'K' => {
             op_erase_line(mut s, csi.primary_val(0u64, 0u64), .All)
@@ -3416,15 +3425,21 @@ priv fn op_push_osc_term(mut b: std.bytes.Bytes, term: OscTerminator) {
     }
 }
 
-priv fn op_reply_osc4(mut sink: TermSink, idx: u8, rgb: Rgb, term: OscTerminator) {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
-    b.push_byte(0x1Bu8)
-    b.push_str("]4;")
-    b.push_u64(idx.to_u64())
-    b.push_byte(';')
-    op_push_rgb_spec(mut b, rgb)
-    op_push_osc_term(mut b, term)
-    sink.push_event(.Reply(move b))
+priv fn op_osc4_reply_len(index: u8, term: OscTerminator) -> u64 {
+    let digits: u64 = if index >= 100u8 { 3 } else if index >= 10u8 { 2 } else { 1 }
+    let term_len: u64 = match term { .Bel => 1, .St => 2 }
+    // "\x1b]4;" (4) + index + ";rgb:rrrr/gggg/bbbb" (19) + terminator.
+    23 + digits + term_len
+}
+
+priv fn op_push_osc4_reply(mut out: std.bytes.Bytes, index: u8, rgb: Rgb, term: OscTerminator) {
+    out.reserve(op_osc4_reply_len(index, term))
+    out.push_byte(0x1Bu8)
+    out.push_str("]4;")
+    out.push_u64(index.to_u64())
+    out.push_byte(';')
+    op_push_rgb_spec(mut out, rgb)
+    op_push_osc_term(mut out, term)
 }
 
 priv fn op_reply_osc_dynamic(mut sink: TermSink, cmd: u64, rgb: Rgb, term: OscTerminator) {
@@ -3439,6 +3454,16 @@ priv fn op_reply_osc_dynamic(mut sink: TermSink, cmd: u64, rgb: Rgb, term: OscTe
 }
 
 priv fn op_dispatch_osc4(mut sink: TermSink, mut palette: Palette, term: OscTerminator, rest: [u8]) {
+    // Coalesce query replies from one OSC 4 into one Event.Reply (up to MAX_OSC4_QUERIES and the
+    // remaining sink byte budget) so a full-palette query fits in one slot without oversized buffers.
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    let byte_budget: u64 = if sink.reply_count < MAX_QUEUED_REPLIES {
+        MAX_QUEUED_REPLY_BYTES.saturating_sub(sink.reply_bytes)
+    } else {
+        0u64
+    }
+    let can_reply: bool = byte_budget > 0u64
+    let query_count: u64 = 0u64
     let pos: u64 = 0u64
     while pos < rest.len() {
         let p1: u64 = find_byte(rest, pos, ';')
@@ -3448,7 +3473,16 @@ priv fn op_dispatch_osc4(mut sink: TermSink, mut palette: Palette, term: OscTerm
             let spec: [u8] = rest[p1 + 1u64..p2]
             let target: ColorTarget = .Palette(idx)
             if spec.len() == 1u64 && spec[0u64] == '?' {
-                op_reply_osc4(mut sink, idx, palette.get(target), term)
+                if can_reply {
+                    let needed = op_osc4_reply_len(idx, term)
+                    if query_count < MAX_OSC4_QUERIES && needed <= byte_budget - reply.len() {
+                        op_push_osc4_reply(mut reply, idx, palette.get(target), term)
+                        query_count += 1u64
+                    } else {
+                        // Stop on the first query that does not fit so replies stay a strict prefix.
+                        can_reply = false
+                    }
+                }
             } else if op_parse_osc_color(spec) is .Some(rgb) {
                 palette.set(target, rgb)
                 sink.push_event(.PaletteChanged { target, color: .Some(rgb) })
@@ -3456,6 +3490,9 @@ priv fn op_dispatch_osc4(mut sink: TermSink, mut palette: Palette, term: OscTerm
         }
         if p2 >= rest.len() { break }
         pos = p2 + 1u64
+    }
+    if reply.len() > 0u64 {
+        sink.push_event(.Reply(move reply))
     }
 }
 

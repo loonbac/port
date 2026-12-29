@@ -11,7 +11,8 @@
 // - Instanced 64-byte ImageInst: an uploaded RGBA8 texture or an external texture slot stretched over
 //   a rect, clipped and tinted.
 // - Frosted backdrop: a 9-tap separable Gaussian ping-pong at half-point resolution, laid inside the
-//   rounded rect of each QUAD_FROST overlay quad, bent toward its centre at the rim and lit along it.
+//   rounded rect of each QUAD_FROST overlay quad, bent toward its centre at the rim, adding no
+//   light of its own.
 // QuadInst, GlyphInst, StrokeInst, ImageInst, FrameUniforms and FrostUniforms, with their layout asserts,
 // are ui_types.metal.inc, derived from libs/ui/gpu_abi.blood with the same layouts as ui_types.h.
 #ifndef UI_TYPES_METAL
@@ -332,10 +333,11 @@ fragment QuadFOut quad_fs(
             hi_tint = unpre / mx;
         }
 
-        float ny = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f);
         float4 out_col = float4(q.fill) * fill_cov;
         if (wash > 0.0005f) {
-            float sheen = exp(-ny * 5.2f) * wash * fill_cov;
+            // Cap the e-fold in points so a tall sheet is lit no deeper than a button.
+            float wash_span = min(max(q.rect.w, 1.0f) / 5.2f, 6.0f);
+            float sheen = exp(-max(pt.y - q.rect.y, 0.0f) / wash_span) * wash * fill_cov;
             out_col.rgb += hi_tint * sheen;
             out_col.a = clamp(out_col.a + sheen * 0.4f, 0.0f, 1.0f);
         }
@@ -1035,8 +1037,8 @@ vertex FrostedVOut vs_frosted(
 }
 
 // The blur under the panel, bent toward its centre within a few points of the rim the way a thick
-// pane refracts, its chroma scattered a little, with a soft frost lift toward the top and a thin
-// specular rim lit from above.
+// pane refracts. It adds no light or desaturation of its own: the quad's fill and rim own
+// brightness while the blurred backdrop keeps its chroma.
 fragment FrostedFOut fs_frosted(
     FrostedVOut in               [[stage_in]],
     constant FrostUniforms &f    [[buffer(0)]],
@@ -1074,15 +1076,8 @@ fragment FrostedFOut fs_frosted(
     float2 bent = pt - across * (edge * 3.0f);
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 b = blurred.sample(s, bent / max(f.viewport_pt, float2(1.0f)));
-    // Linear sRGB / ITU-R BT.709 luminance weights (matches kCGColorSpaceSRGB render target).
-    float lum = dot(b.rgb, float3(0.2126390f, 0.7151687f, 0.0721923f));
-    float3 scattered = mix(b.rgb, float3(lum), 0.28f);
-    float top_t = clamp(1.0f - (pt.y - f.rect.y) / max(f.rect.w, 1.0f), 0.0f, 1.0f);
-    float frost_lift = (0.008f + 0.012f * top_t * top_t) * b.a;
-    float spec = edge * edge * (0.25f + 0.75f * clamp(-across.y, 0.0f, 1.0f)) * 0.06f;
-    float3 frosted = scattered + float3(frost_lift + spec);
     FrostedFOut out;
-    out.color = float4(frosted * k, k);
+    out.color = float4(b.rgb * k, k);
     out.source = float4(0.0f, 0.0f, 0.0f, b.a);
     return out;
 }

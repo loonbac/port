@@ -9,8 +9,8 @@ struct Brake { from: f32, speed: f32, elapsed: f32, span: f32 }
 
 @derive(Copy)
 pub struct Wheel {
-    phase: ui.motion.Value
-    reveal: ui.motion.Value
+    phase: motion.Value
+    reveal: motion.Value
     delay: f32 = 0.0
     brake: Option<Brake> = .None
 }
@@ -23,7 +23,7 @@ pub struct Odometer {
     label: str
     /// Stagger base in seconds used for newly revealed digit delays in `Odometer.set`.
     duration: f32
-    spring: ui.motion.Spring
+    spring: motion.Spring
 }
 
 @budget(max_heap_allocs: 0)
@@ -41,7 +41,7 @@ pub fn Odometer.new(value: u64, columns: u64, duration: f32) -> Odometer
     let q = value
     for i in 0..columns {
         let shown: f32 = if i == 0 || q > 0 { 1.0 } else { 0.0 }
-        wheels.push(Wheel { phase: ui.motion.rest((q % 10).to_f32()), reveal: ui.motion.rest(shown) })
+        wheels.push(Wheel { phase: motion.rest((q % 10).to_f32()), reveal: motion.rest(shown) })
         q /= 10
     }
     // A u64 formats to at most 20 ASCII digits, which fits inline in the 23-byte SSO string.
@@ -49,12 +49,12 @@ pub fn Odometer.new(value: u64, columns: u64, duration: f32) -> Odometer
     label.push_u64(value)
     Odometer {
         wheels: move wheels, target: value, label: move label, duration
-        spring: ui.motion.Spring { duration: duration * 0.62831853, bounce: 0.0 }
+        spring: motion.Spring { duration: duration * 0.62831853, bounce: 0.0 }
     }
 }
 
 /// Same wheels as `Odometer.new`, but advancing uses `spring` exactly.
-pub fn Odometer.with_spring(value: u64, columns: u64, spring: ui.motion.Spring) -> Odometer
+pub fn Odometer.with_spring(value: u64, columns: u64, spring: motion.Spring) -> Odometer
     requires columns > 0 && columns <= 20 && spring.duration >= 0.01 && spring.duration <= 10.0 {
     let o = Odometer.new(value, columns, spring.duration)
     Odometer { spring, ..o }
@@ -70,7 +70,7 @@ fn direct(from: i32, face: i32, trend: i32) -> i32 {
 }
 
 @budget(max_heap_allocs: 0)
-fn brake(m: ui.motion.Value, span: f32) -> Brake {
+fn brake(m: motion.Value, span: f32) -> Brake {
     let d = m.to - m.x
     // A Hermite stop is monotone if v₀·duration ≤ 3·distance. Never
     // invent a velocity or change the painted pose on a retarget.
@@ -97,7 +97,7 @@ fn Wheel.roll(mut w: Wheel, digit: i32, direction: i32, omega: f32) {
     } else if ahead.abs() > 14 {
         target = here + sign * (5 + (ahead.abs() - 5) % 10)
     }
-    ui.motion.retarget(mut w.phase, target.to_f32())
+    motion.retarget(mut w.phase, target.to_f32())
     let d = w.phase.to - w.phase.x
     let cruise = std.num.max<f32>(36.0, 1.8 * omega)
     w.brake = if v * d > 0.0 && moved * d > 0.0 && lag * d > 0.0 && lag.abs() >= 1.5 && d.abs() * omega > 2.0 * cruise {
@@ -119,19 +119,19 @@ pub fn Odometer.set(mut o: Odometer, value: u64, reduced: bool) -> bool {
         let digit = (q % 10).to_i32()
         let show: f32 = if i == 0 || q > 0 { 1.0 } else { 0.0 }
         if reduced {
-            w = Wheel { phase: ui.motion.rest(digit.to_f32()), reveal: ui.motion.rest(show) }
+            w = Wheel { phase: motion.rest(digit.to_f32()), reveal: motion.rest(show) }
         } else if show == 0.0 {
             w.delay = 0.0
-            ui.motion.retarget(mut w.reveal, 0.0)
+            motion.retarget(mut w.reveal, 0.0)
         } else if w.reveal.to == 0.0 && w.reveal.x == 0.0 {
             let newly = if i > old_count { (i - old_count).to_f32() } else { 0.0 }
-            w.phase = ui.motion.rest(digit.to_f32())
+            w.phase = motion.rest(digit.to_f32())
             w.brake = .None
             w.delay = o.duration * std.num.min<f32>(0.30, 0.14 + 0.045 * newly)
-            ui.motion.retarget(mut w.reveal, 1.0)
+            motion.retarget(mut w.reveal, 1.0)
         } else {
-            ui.motion.retarget(mut w.reveal, 1.0)
-            w.roll(digit, direction, ui.motion.omega(o.spring))
+            motion.retarget(mut w.reveal, 1.0)
+            w.roll(digit, direction, motion.omega(o.spring))
         }
         o.wheels[i] = w
         q /= 10
@@ -155,22 +155,22 @@ pub fn Odometer.finish(mut o: Odometer, span: f32) {
             let laps = (d.abs() / 10.0).floor() * 10.0
             w.phase.to += if d > 0.0 { -laps } else { laps }
         }
-        if ui.motion.moving(w.phase) { w.brake = .Some(brake(w.phase, span)) }
+        if motion.moving(w.phase) { w.brake = .Some(brake(w.phase, span)) }
         w.delay = 0.0
         o.wheels[i] = w
     }
 }
 
 @budget(max_heap_allocs: 0)
-fn Wheel.tick(mut w: Wheel, spring: ui.motion.Spring, dt: f32) -> bool {
+fn Wheel.tick(mut w: Wheel, spring: motion.Spring, dt: f32) -> bool {
     let left = std.num.max<f32>(0.0, dt - w.delay)
     w.delay = std.num.max<f32>(0.0, w.delay - dt)
-    if left == 0.0 { return ui.motion.moving(w.phase) || ui.motion.moving(w.reveal) }
-    let pop = ui.motion.advance(mut w.reveal, spring, left, 0.0005)
+    if left == 0.0 { return motion.moving(w.phase) || motion.moving(w.reveal) }
+    let pop = motion.advance(mut w.reveal, spring, left, 0.0005)
     if w.brake is .Some(b) {
         let elapsed = b.elapsed + left
         if elapsed >= b.span {
-            w.phase = ui.motion.rest(w.phase.to)
+            w.phase = motion.rest(w.phase.to)
             w.brake = .None
         } else {
             let u = elapsed / b.span
@@ -180,8 +180,8 @@ fn Wheel.tick(mut w: Wheel, spring: ui.motion.Spring, dt: f32) -> bool {
             w.phase.v = 6.0 * u * inv * dist / b.span + inv * (1.0 - 3.0 * u) * b.speed
             w.brake = .Some(Brake { elapsed, ..b })
         }
-    } else if ui.motion.moving(w.phase) {
-        let _ = ui.motion.advance(mut w.phase, spring, left, 0.0005)
+    } else if motion.moving(w.phase) {
+        let _ = motion.advance(mut w.phase, spring, left, 0.0005)
     }
     // Keep fractional precision for long-running counters.
     if w.phase.x.abs() > 512.0 {
@@ -190,7 +190,7 @@ fn Wheel.tick(mut w: Wheel, spring: ui.motion.Spring, dt: f32) -> bool {
         w.phase.to -= turns
         if w.brake is .Some(b) { w.brake = .Some(Brake { from: b.from - turns, ..b }) }
     }
-    pop || ui.motion.moving(w.phase)
+    pop || motion.moving(w.phase)
 }
 
 @budget(max_heap_allocs: 0)

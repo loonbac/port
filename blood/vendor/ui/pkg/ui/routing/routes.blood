@@ -291,7 +291,8 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
         ui.authority.Region { x: rect.x, y: rect.y, w: rect.w, h: rect.h, target: .None }
     }
     let root = shown.rotation_from
-    if h.node.to_u64() >= root && h.node.to_u64() < shown.rotation_end {
+    if shown.stretch_x == 0.0 && shown.stretch_y == 0.0 && shown.stretch_fade_top == 0.0
+        && h.node.to_u64() >= root && h.node.to_u64() < shown.rotation_end {
         let box = shown.presented[root]
         area.degrees = shown.style[root].rotation
         area.pivot_x = box.x + box.w * shown.style[root].anchor_x

@@ -1420,7 +1420,7 @@ pub fn Window.panel_origin(sh: ui.Window) -> Option<(f32, f32)> needs { ui.Windo
 
 /// Moves the window's screen origin to `(x, y)` when intersecting a display (`CAP_PANEL_ORIGIN`).
 /// Returns `false` and leaves the window's origin unchanged when rejected (non-finite coordinates,
-/// or off-screen on macOS and Linux X11; Windows currently stores off-screen coordinates and returns `true`).
+/// or off-screen on macOS, Linux X11, and Windows).
 @budget(max_heap_allocs: 0)
 pub fn Window.set_panel_origin(mut sh: ui.Window, x: f32, y: f32) -> bool needs { ui.WindowHost } {
     sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_PANEL_ORIGIN) && ui.WindowHost.set_panel_origin(sh.core.host_handle(), x, y) == 1u64

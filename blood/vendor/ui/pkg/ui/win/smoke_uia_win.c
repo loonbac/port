@@ -18,6 +18,8 @@ static uint32_t   g_seen_toggle_on[256];
 static LONG       g_node1_toggle_val = -1;
 static bool       g_saw_name_b = false;
 static bool       g_saw_val_empty = false;
+static uint32_t   g_root_name_calls = 0u;
+static bool       g_saw_root_updated = false;
 static PROPERTYID g_last_prop_id = 0;
 static UiWinA11y *g_detach_target = NULL;
 static uint32_t   g_detach_after = 0u;
@@ -38,7 +40,14 @@ static HRESULT WINAPI mock_raise_prop(
     (void)old_v;
     g_prop_calls++;
     g_last_prop_id = prop_id;
-    UiWinUiaNode *node = (UiWinUiaNode *)prov;
+    if (prov && prov->lpVtbl == &g_root_simple_vtbl) {
+        if (prop_id == UI_UIA_NamePropertyId && new_v.vt == VT_BSTR && new_v.bstrVal) {
+            g_root_name_calls++;
+            if (wcscmp(new_v.bstrVal, L"Updated Title") == 0) g_saw_root_updated = true;
+        }
+        return S_OK;
+    }
+    UiWinUiaNode *node = (prov && prov->lpVtbl == &g_node_simple_vtbl) ? (UiWinUiaNode *)prov : NULL;
     if (node && node->node_id >= 1uLL && node->node_id <= 255uLL) {
         if (prop_id == UI_UIA_ToggleStatePropertyId && new_v.vt == VT_I4) {
             g_toggle_calls++;
@@ -72,6 +81,7 @@ static void reset_counts(void) {
     g_struct_calls = 0u; g_prop_calls = 0u; g_name_calls = 0u; g_val_calls = 0u;
     g_toggle_calls = 0u; g_focus_calls = 0u; g_node1_toggle_val = -1;
     g_saw_name_b = false; g_saw_val_empty = false; g_last_prop_id = 0;
+    g_root_name_calls = 0u; g_saw_root_updated = false;
     g_detach_target = NULL; g_detach_after = 0u;
     memset(g_seen_toggle, 0, sizeof(g_seen_toggle));
     memset(g_seen_toggle_on, 0, sizeof(g_seen_toggle_on));
@@ -361,7 +371,116 @@ static bool test_value_and_toggle_patterns(bool *out_val_ok, bool *out_tog_ok) {
     return vok && tok;
 }
 
+static bool test_title_and_new_roles(bool *out_title_ok, bool *out_roles_ok) {
+    *out_title_ok = false;
+    *out_roles_ok = false;
+
+    UiWinA11y *ta = ui_win_a11y_create("Initial Title", mock_action, NULL);
+    if (!ta) return false;
+    ui_win_a11y_set_hwnd(ta, (void *)(uintptr_t)1u);
+
+    IRawElementProviderSimple *root = (IRawElementProviderSimple *)ui_win_a11y_create_root_provider(ta);
+    bool tok = (root != NULL);
+    if (root) {
+        VARIANT v;
+        VariantInit(&v);
+        tok = tok && SUCCEEDED(root->lpVtbl->GetPropertyValue(root, UI_UIA_NamePropertyId, &v))
+                  && v.vt == VT_BSTR && v.bstrVal && wcscmp(v.bstrVal, L"Initial Title") == 0;
+        (void)VariantClear(&v);
+
+        reset_counts();
+        ui_win_a11y_set_title(ta, "Initial Title"); // unchanged: no event
+        tok = tok && g_root_name_calls == 0u;
+
+        ui_win_a11y_set_title(ta, "Updated Title");
+        tok = tok && g_root_name_calls == 1u && g_saw_root_updated;
+        tok = tok && SUCCEEDED(root->lpVtbl->GetPropertyValue(root, UI_UIA_NamePropertyId, &v))
+                  && v.vt == VT_BSTR && v.bstrVal && wcscmp(v.bstrVal, L"Updated Title") == 0;
+        (void)VariantClear(&v);
+
+        ui_win_a11y_set_title(ta, ""); // empty matches ui_win_a11y_create default
+        tok = tok && g_root_name_calls == 2u;
+        tok = tok && SUCCEEDED(root->lpVtbl->GetPropertyValue(root, UI_UIA_NamePropertyId, &v))
+                  && v.vt == VT_BSTR && v.bstrVal && wcscmp(v.bstrVal, L"Blood UI") == 0;
+        (void)VariantClear(&v);
+        root->lpVtbl->Release(root);
+    }
+
+    static const uint8_t pool[] = "OptionLogo";
+    UiA11yNode nodes[2];
+    memset(nodes, 0, sizeof(nodes));
+    nodes[0].id = 10uLL;
+    nodes[0].role = UI_A11Y_ROLE_RADIO_BUTTON;
+    nodes[0].flags = UI_A11Y_FLAG_CHECKED;
+    nodes[0].label_at = 0u;
+    nodes[0].label_len = 6u;
+    nodes[1].id = 11uLL;
+    nodes[1].role = UI_A11Y_ROLE_IMAGE;
+    nodes[1].label_at = 6u;
+    nodes[1].label_len = 4u;
+
+    bool rok = ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+    UiWinUiaNode *rb = uia_node_create(ta, 10uLL);
+    UiWinUiaNode *im = uia_node_create(ta, 11uLL);
+    rok = rok && rb && im;
+    if (rb && im) {
+        VARIANT v;
+        VariantInit(&v);
+        rok = rok && SUCCEEDED(rb->simple.lpVtbl->GetPropertyValue(&rb->simple, UI_UIA_ControlTypePropertyId, &v))
+                  && v.vt == VT_I4 && v.lVal == UI_UIA_RadioButtonControlTypeId;
+        (void)VariantClear(&v);
+        rok = rok && SUCCEEDED(rb->simple.lpVtbl->GetPropertyValue(&rb->simple, UI_UIA_IsKeyboardFocusablePropertyId, &v))
+                  && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE;
+        (void)VariantClear(&v);
+
+        IInvokeProvider *ip = NULL;
+        IToggleProvider *tp = NULL;
+        g_act_calls = 0u; g_act_last = 0u; g_act_node = 0uLL;
+        rok = rok && SUCCEEDED(rb->simple.lpVtbl->QueryInterface(&rb->simple, &UIA_IID_Invoke, (void **)&ip)) && ip != NULL;
+        if (ip) {
+            rok = rok && SUCCEEDED(ip->lpVtbl->Invoke(ip))
+                      && g_act_calls == 1u && g_act_last == UI_A11Y_ACT_PRESS && g_act_node == 10uLL;
+            ip->lpVtbl->Release(ip);
+        }
+        rok = rok && rb->simple.lpVtbl->QueryInterface(&rb->simple, &UIA_IID_Toggle, (void **)&tp) == E_NOINTERFACE && tp == NULL;
+
+        rok = rok && SUCCEEDED(im->simple.lpVtbl->GetPropertyValue(&im->simple, UI_UIA_ControlTypePropertyId, &v))
+                  && v.vt == VT_I4 && v.lVal == UI_UIA_ImageControlTypeId;
+        (void)VariantClear(&v);
+        rok = rok && SUCCEEDED(im->simple.lpVtbl->GetPropertyValue(&im->simple, UI_UIA_NamePropertyId, &v))
+                  && v.vt == VT_BSTR && v.bstrVal && wcscmp(v.bstrVal, L"Logo") == 0;
+        (void)VariantClear(&v);
+        rok = rok && SUCCEEDED(im->simple.lpVtbl->GetPropertyValue(&im->simple, UI_UIA_IsKeyboardFocusablePropertyId, &v))
+                  && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE;
+        (void)VariantClear(&v);
+        ip = NULL;
+        rok = rok && im->simple.lpVtbl->QueryInterface(&im->simple, &UIA_IID_Invoke, (void **)&ip) == E_NOINTERFACE && ip == NULL;
+    }
+    if (rb) (void)node_release_impl(rb);
+    if (im) (void)node_release_impl(im);
+
+    ui_win_a11y_set_hwnd(ta, NULL);
+    ui_win_a11y_destroy(ta);
+    *out_title_ok = tok;
+    *out_roles_ok = rok;
+    return tok && rok;
+}
+
 int main(void) {
+    // 0. Destroying an a11y tree (and updating its title) before UIA is ever queried
+    //    must not load uiautomationcore.dll or call UiaReturnRawElementProvider.
+    bool ok_lazy = (GetModuleHandleW(L"uiautomationcore.dll") == NULL) && (uia_api_if_loaded() == NULL);
+    UiWinA11y *lazy = ui_win_a11y_create("Lazy", NULL, NULL);
+    if (lazy) {
+        ui_win_a11y_set_hwnd(lazy, (void *)(uintptr_t)1u);
+        ui_win_a11y_set_title(lazy, "Lazy Renamed");
+        ui_win_a11y_destroy(lazy);
+    } else {
+        ok_lazy = false;
+    }
+    ok_lazy = ok_lazy && (uia_api_if_loaded() == NULL) && (g_uia_api.mod == NULL)
+           && (GetModuleHandleW(L"uiautomationcore.dll") == NULL);
+
     const UiUiaApi *real_api = uia_api();
     bool loaded_ok = real_api && real_api->raise_structure_changed != NULL
                   && real_api->raise_property_changed != NULL
@@ -463,8 +582,14 @@ int main(void) {
     bool ok_val = false, ok_tog = false;
     (void)test_value_and_toggle_patterns(&ok_val, &ok_tog);
 
-    bool ok = loaded_ok && ok1 && ok65 && ok130 && ok_det && ok_oom && ok_val && ok_tog;
+    bool ok_title = false, ok_roles = false;
+    (void)test_title_and_new_roles(&ok_title, &ok_roles);
+
+    bool ok_polish = ok_lazy && ok_title && ok_roles;
+    bool ok = loaded_ok && ok1 && ok65 && ok130 && ok_det && ok_oom && ok_val && ok_tog && ok_polish;
     printf("smoke_uia_win: loaded=%d insert=%d spill65=%d spill130=%d detach=%d oom=%d value=%d toggle=%d -> %s\n",
            loaded_ok, ok1, ok65, ok130, ok_det, ok_oom, ok_val, ok_tog, ok ? "ok" : "FAILED");
+    printf("smoke_uia_win[polish]: lazy=%d title=%d roles=%d -> %s\n",
+           ok_lazy, ok_title, ok_roles, ok_polish ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }

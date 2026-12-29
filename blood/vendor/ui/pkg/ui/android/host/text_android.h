@@ -107,6 +107,25 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_rasterize(
     uint32_t ink,
     BloodAndroidTextBitmap *out);
 
+// Like `blood_android_text_rasterize`, shaping with the BCP-47 `locale` tag
+// (e.g. "ja", "zh-Hans") via `Paint.setTextLocales` when `locale_len > 0`.
+// When `locale_len == 0`, uses the default `LocaleList` with zero extra JNI
+// calls while `Paint` is already at default. Returns `false` if `locale_len > 0`
+// and `locale == NULL`.
+BLOOD_ANDROID_EXPORT bool blood_android_text_rasterize_locale(
+    BloodAndroidText *t,
+    const uint8_t *text,
+    uint64_t text_len,
+    float size_pt,
+    uint32_t face,
+    const uint8_t *family,
+    uint64_t family_len,
+    const uint8_t *locale,
+    uint64_t locale_len,
+    float scale,
+    uint32_t ink,
+    BloodAndroidTextBitmap *out);
+
 // Free the pixels and zero `*bmp`. Safe to call with `NULL` or an empty bitmap.
 BLOOD_ANDROID_EXPORT void blood_android_text_free_bitmap(BloodAndroidTextBitmap *bmp);
 
