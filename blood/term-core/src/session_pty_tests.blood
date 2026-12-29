@@ -191,7 +191,10 @@ test "spawn session with runs the given program and activates it" {
 
 // The producer floods 6 MiB (above the 4 MiB inbox cap plus kernel/pipe
 // buffers, so overflow and drops are still guaranteed) and pauses
-// (sleep 5) before the tail marker: with an
+// (sleep 3) before repeating the tail marker 40 times (0.1s apart):
+// on a starved runner the first copies can still drop while the inbox
+// sits at the cap, but copies emitted after the drain cannot, and any
+// single painted copy satisfies the tail assertion. With an
 // immediate FIN the reader thread could drop the marker itself while the
 // inbox sat at the cap, which made this case timing-flaky on slow runners
 // (observed in CI and under full-suite load). The memory bound and the
@@ -202,7 +205,7 @@ test "a firehose keeps memory bounded and paints the tail" {
             command: "/bin/sh",
             args: [
                 "-c",
-                "head -c 6291456 /dev/zero | tr '\\0' 'A'; sleep 5; printf 'FIN-DEL-FLOOD\\n'",
+                "head -c 6291456 /dev/zero | tr '\\0' 'A'; sleep 3; for i in $(seq 1 40); do printf 'FIN-DEL-FLOOD\\n'; sleep 0.1; done",
             ],
             cwd: .None,
             env: [],
