@@ -314,7 +314,7 @@ Reglas de aplicación:
 
 Una línea por regla: `- <regla> — <incidente que la originó>`.
 
-<!-- vacío hasta que una corrección no pueda resolverse con los pasos 1–3 -->
+- PORT no le da soporte a los plugins: los plugins le agregan funcionalidad adaptándose al host; un defecto del host se arregla en PORT y una incompatibilidad de plugin/SDK se resuelve migrándolo en `port-plugins`, avisando con evidencia — transparency con superficie opaca y handshake Rust pre-rewrite (2026-12-29).
 
 <!-- agents-template:begin id="ci-local" -->
 ## 9. CI local con atestación firmada
