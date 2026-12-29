@@ -1,4 +1,4 @@
-# PORT — Terminal Rust orientada a plugins
+# PORT — Terminal orientada a plugins (runtime)
 
 [English](README.md)
 
