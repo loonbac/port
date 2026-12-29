@@ -9,7 +9,8 @@
 #  - nunca `pull_request_target`
 #
 # Instala clang/lld y el release oficial de Blood 0.0.26 (verificado por
-# sha256), valida el workspace `blood/` y compila el binario de humo.
+# sha256), valida el workspace `blood/`, compila el binario de humo y
+# empaqueta el tarball portable Linux (con prueba de extracción en limpio).
 # ─────────────────────────────────────────────────────────────────────────────
 
 name: CI (Blood)
@@ -61,7 +62,7 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-20 lld-20 ca-certificates curl \
+            clang-20 lld-20 ca-certificates curl patchelf \
             libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 \
             libxcb1 libxcb-xkb1 libxcb-randr0 \
             libharfbuzz0b libfreetype6 libfontconfig1 libvulkan1
@@ -118,3 +119,22 @@ jobs:
           sudo ln -sf "$(command -v ld.lld-20)" /usr/local/bin/ld.lld
           bash scripts/build-blood.sh /tmp/port-blood-smoke
           LD_LIBRARY_PATH="$GITHUB_WORKSPACE/blood/vendor/ui/pkg/ui/linux/third_party/libs" /tmp/port-blood-smoke --version
+
+      - name: Empaquetar tarball portable
+        run: |
+          set -euo pipefail
+          bash scripts/package-portable.sh
+          rm -rf /tmp/portable-test && mkdir -p /tmp/portable-test
+          tar -xzf dist/port-*-linux-x86_64.tar.gz -C /tmp/portable-test
+          env -u LD_LIBRARY_PATH /tmp/portable-test/port-*/bin/port --version
+          if env -u LD_LIBRARY_PATH ldd /tmp/portable-test/port-*/bin/port | grep -q "not found"; then
+            echo "::error::quedan librerías sin resolver en el tarball portable"
+            exit 1
+          fi
+
+      - name: Subir tarball portable
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: port-portable-linux-x86_64
+          path: dist/port-*-linux-x86_64.tar.gz
+          if-no-files-found: error
