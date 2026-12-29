@@ -6,23 +6,27 @@ A terminal emulator written in Rust on [GPUI](https://github.com/zed-industries/
 
 ## Blood rewrite
 
-PORT is being rewritten in Blood (0.0.19). The implementation lives in the
+PORT is being rewritten in Blood (0.0.26). The implementation lives in the
 `blood/` workspace: `term-core`, `plugin-api`, `plugin-sdk`, `app`, `ui` and
 `hot-plugins` (dylib code-patch plugins), plus vendored `pkg/ui` and `pty`.
 
-Build it either way:
+Build it any way:
 
 ```bash
-scripts/build-blood.sh                 # -> dist/port-blood (needs clang + lld)
-nix build .#port-blood                 # -> result/bin/port
+scripts/package-portable.sh            # -> dist/port-<version>-linux-x86_64.tar.gz (self-contained)
+scripts/build-blood.sh                 # -> dist/port-blood (needs clang + lld from your distro)
+nix build .#port-blood                 # -> result/bin/port (NixOS only)
 ```
 
-Runtime needs a Wayland or X11 session and a Vulkan ICD (lavapipe works for
-testing: `VK_ICD_FILENAMES=/run/current-system/sw/share/vulkan/icd.d/lvp_icd.x86_64.json`).
-A script-built binary also needs `LD_LIBRARY_PATH` pointing at the vendored
-libraries under `blood/vendor/ui/pkg/ui/linux/third_party/libs` plus the Nix
-system libraries listed in the header of `scripts/build-blood.sh`. The Nix
-package pins its RPATH and needs no `LD_LIBRARY_PATH`.
+Runtime needs a Wayland or X11 session and a system Vulkan ICD (lavapipe
+works for testing: `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`
+on Debian/Ubuntu with `mesa-vulkan-drivers`). The portable tarball bundles
+its libraries and needs no `LD_LIBRARY_PATH` and no distro packages. A
+script-built binary instead needs the system libraries listed in the header
+of `scripts/build-blood.sh` plus `LD_LIBRARY_PATH` pointing at the vendored
+libraries under `blood/vendor/ui/pkg/ui/linux/third_party/libs` (only for
+`libwgpu_native.so`). The Nix package pins its RPATH and needs no
+`LD_LIBRARY_PATH`.
 
 The Rust sections below document the previous 0.1.x implementation and remain
 until the rewrite is released.
