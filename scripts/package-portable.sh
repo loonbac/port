@@ -54,8 +54,12 @@ if [ -z "$BIN_SRC" ]; then
   BIN_SRC="$STAGE/port-build"
   "$ROOT/scripts/build-blood.sh" "$BIN_SRC"
 fi
-cp -a "$BIN_SRC" "$PKG/bin/port"
+cp -aL "$BIN_SRC" "$PKG/bin/port"
 chmod +x "$PKG/bin/port"
+# Un binario construido por Nix trae el intérprete parcheado al store: el
+# tarball no arrancaría fuera de Nix. Se rechaza salvo ALLOW explícito.
+INTERP="$(readelf -l "$PKG/bin/port" 2>/dev/null | grep Requesting | sed -n 's/.*\[\(.*\)\].*/\1/p' | head -1)"
+case "$INTERP" in /nix/store/*) [ "${PORTABLE_ALLOW_NIXSTORE:-0}" = "1" ] || { echo "el binario trae intérprete del store de nix ($INTERP): reconstruilo con scripts/build-blood.sh o exportá PORTABLE_ALLOW_NIXSTORE=1" >&2; exit 1; } ;; esac
 
 # --- Librerías bundleadas -----------------------------------------------------
 # Sonames no-glibc que necesita el binario (directas + transitivas): las
@@ -203,6 +207,7 @@ done
 
 # --- Autochequeo: sin LD_LIBRARY_PATH no debe faltar ninguna librería ----------
 LDD_OUT="$(env -u LD_LIBRARY_PATH ldd "$PKG/bin/port" "$PKG/lib/libwgpu_native.so" 2>/dev/null || true)"
+if [ -z "$LDD_OUT" ]; then echo "error: ldd no pudo analizar el binario empaquetado" >&2; exit 1; fi
 if printf '%s\n' "$LDD_OUT" | grep -q "not found"; then
   echo "error: quedan librerías sin resolver tras empaquetar:" >&2
   printf '%s\n' "$LDD_OUT" | grep "not found" >&2 || true
