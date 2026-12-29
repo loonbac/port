@@ -79,6 +79,18 @@ jobs:
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
           "$HOME/.local/blood/blood" --version || true
 
+      # Caché XDG de Blood (ws compilado + pkgs): la key incluye la versión
+      # de la toolchain (formato de caché atado a ella) y el hash del lock y
+      # de todos los manifests; restore-keys reusa entradas parciales de la
+      # misma versión cuando cambia código propio.
+      - name: Caché del workspace de Blood
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/blood
+          key: ${{ runner.os }}-blood-0.0.26-${{ hashFiles('blood/package.lock', 'blood/workspace.blood', 'blood/**/package.blood') }}
+          restore-keys: |
+            ${{ runner.os }}-blood-0.0.26-
+
       - name: Validar workspace Blood
         run: |
           set -euo pipefail
