@@ -238,6 +238,41 @@ test "a firehose keeps memory bounded and paints the tail" {
     }
 }
 
+test "hyperlink_at_resolves_osc8_uri_after_output" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
+        let s = port.term_core.session.Session.spawn(
+            port.term_core.session_test_helpers.plain_shell(),
+            port.term_core.session.GridSize.new(80, 12),
+        )?
+        let _ = try { s.write("printf '\\033]8;;https://example.com\\007LINK\\033]8;;\\007'\n")? } catch { _ => {} }
+        let found = ""
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now() - start < 5_000_000_000u64 {
+            let _ = s.pump()
+            let r: u64 = 0
+            while r < 8u64 {
+                let c: u64 = 0
+                while c < 40u64 {
+                    if s.hyperlink_at(port.term_core.session_selection.CellPos { column: (c + 1u64).to_u16(), row: (r + 1u64).to_u16() }) is .Some(uri) {
+                        found = uri
+                        c = 40u64
+                        r = 8u64
+                    }
+                    c += 1u64
+                }
+                r += 1u64
+            }
+            if found.len() > 0u64 {
+                break
+            }
+            std.time.sleep(std.time.millis(20))
+        }
+        assert found == "https://example.com"
+        assert s.hyperlink_at(port.term_core.session_selection.CellPos { column: 40u16, row: 8u16 }) is .None
+        let _ = s.kill_and_close()
+    }
+}
+
 test "one pump never parses more than its budget" {
     provide { pty.PtySys, std.os.Libc, std.sys.Host, port.term_core.sysinfo.PosixSysinfo } {
         let cfg = port.term_core.pty.PtyConfig {

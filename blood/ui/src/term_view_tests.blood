@@ -2,6 +2,20 @@
 
 namespace port.ui.term_view_tests
 
+test "openable_link_allows_only_web_file_and_mail_schemes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    assert port.ui.term_view.openable_link("https://example.com/x?y=1") == .Some("https://example.com/x?y=1")
+    assert port.ui.term_view.openable_link("http://example.com") == .Some("http://example.com")
+    assert port.ui.term_view.openable_link("file:///tmp/a.txt") == .Some("file:///tmp/a.txt")
+    assert port.ui.term_view.openable_link("mailto:a@b.com") == .Some("mailto:a@b.com")
+    assert port.ui.term_view.openable_link("javascript:alert(1)") == .None
+    assert port.ui.term_view.openable_link("data:text/html;base64,PGI+") == .None
+    assert port.ui.term_view.openable_link("vscode://file/x") == .None
+    assert port.ui.term_view.openable_link("example.com") == .None
+    assert port.ui.term_view.openable_link("") == .None
+}
+
 test "rgb_to_ui_maps_frame_rgb_to_linear_srgb" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let _ = t

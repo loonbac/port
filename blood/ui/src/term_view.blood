@@ -631,6 +631,29 @@ pub fn mouse_button_from_host(mods: u32) -> Option<port.term_core.session_mouse.
 
 /// Decode the SGR modifiers from `HostEvent.mods` low bits (Linux wire:
 /// bit 0 = Ctrl/MOD_PRIMARY, bit 1 = Shift, bit 2 = Alt).
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// URI from an OSC 8 hyperlink that PORT will open (Ctrl+click): only
+/// web/file/mail schemes. Anything else (javascript:, data:, custom app
+/// schemes) is refused so hostile terminal output cannot trigger
+/// arbitrary scheme handlers.
+pub fn openable_link(uri: str) -> Option<str> {
+    if str_starts_with(uri, "https://") || str_starts_with(uri, "http://") || str_starts_with(uri, "file://") || str_starts_with(uri, "mailto:") {
+        return .Some(uri.clone())
+    }
+    .None
+}
+
 pub fn mouse_modifiers_from_host(mods: u32) -> port.term_core.session_mouse.MouseModifiers {
     port.term_core.session_mouse.MouseModifiers {
         shift: (mods & 2u32) != 0u32,

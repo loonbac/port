@@ -967,6 +967,20 @@ pub fn Session.selected_text(s: Session) -> str {
     s.term.selected_text()
 }
 
+/// OSC 8 hyperlink URI at viewport cell `pos`, when the cell is linked.
+pub fn Session.hyperlink_at(s: Session, pos: port.term_core.session_selection.CellPos) -> Option<str> {
+    let cols = s.size.columns
+    let rows = s.size.rows
+    let col = if pos.column.to_u64() > 0u64 { pos.column.to_u64() - 1u64 } else { 0u64 }
+    let row = if pos.row.to_u64() > 0u64 { pos.row.to_u64() - 1u64 } else { 0u64 }
+    let clamped_col = if cols == 0u64 { 0u64 } else if col > cols - 1u64 { cols - 1u64 } else { col }
+    let clamped_row = if rows == 0u64 { 0u64 } else if row > rows - 1u64 { rows - 1u64 } else { row }
+    if s.term.hyperlink_at(clamped_row, clamped_col) is .Some(hl) {
+        return .Some(hl.uri)
+    }
+    .None
+}
+
 /// Arrow key mode expected by the remote program (DECCKM).
 pub fn Session.cursor_key_mode(s: Session) -> port.term_core.input.KeyMode {
     if s.term.modes().app_cursor {
@@ -1563,4 +1577,14 @@ pub fn SessionManager.selected_text(m: SessionManager) -> str {
         }
     }
     ""
+}
+
+/// OSC 8 hyperlink URI at viewport cell `pos` in the active session.
+pub fn SessionManager.hyperlink_at(m: SessionManager, pos: port.term_core.session_selection.CellPos) -> Option<str> {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == m.active_id {
+            return m.entries[i].session.hyperlink_at(pos)
+        }
+    }
+    .None
 }

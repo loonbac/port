@@ -1096,6 +1096,23 @@ priv fn copy_selection_text(mut s: AppState, mut sh: ui.Window) needs { ui.Windo
     }
 }
 
+/// Opens the OSC 8 hyperlink at `cell` via xdg-open (Ctrl+click on
+/// selection release in the direct loop). Only web/file/mail URIs pass
+/// the term_view.openable_link gate. Returns true when spawned.
+priv fn open_link_at(mut s: AppState, cell: port.term_core.session_selection.CellPos) -> bool needs { std.sys.Process } {
+    let mgr = std.hot.box_take<port.term_core.session.SessionManager>(s.session)
+    let uri = mgr.hyperlink_at(cell)
+    std.hot.box_put<port.term_core.session.SessionManager>(s.session, move mgr)
+    if uri is .Some(u) {
+        if port.ui.term_view.openable_link(u) is .Some(open_uri) {
+            let cmd = std.sys.command("xdg-open")
+            std.sys.arg(mut cmd, open_uri)
+            return try { std.sys.Process.run(cmd)?; true } catch { _ => false }
+        }
+    }
+    false
+}
+
 /// Pastes the system clipboard into the active session (`Ctrl+Shift+V` and
 /// middle click). GAP (documented): the bracketed-paste path —
 /// `Session.paste`, which reads the VT's `bracketed_paste` mode — is not
@@ -1441,7 +1458,8 @@ priv fn handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut scene: u
             if button is .Left && s.dragging {
                 s.dragging = false
                 let text = select_end(s.session)
-                if port.app.mouse.should_copy_on_select(s.mouse_policy, text.len() > 0u64) {
+                let opened = if mods.ctrl { open_link_at(mut s, cell) } else { false }
+                if !opened && port.app.mouse.should_copy_on_select(s.mouse_policy, text.len() > 0u64) {
                     let _ = ui.Window.clipboard_write(sh, text)
                 }
                 s.frame = refresh_frame(s.session)
