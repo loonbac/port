@@ -79,7 +79,8 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
     (auto-contenido, rpath `$ORIGIN`); o `nix build .#port-blood` (binario en
     `result/bin/port`, solo NixOS)
 - **Checks:** `blood pkg lock`, `blood pkg fetch`, `blood check` y `blood test` sobre el
-  workspace `blood/`; puerta actual: el workflow remoto
+  workspace `blood/`; builds pesados por `dev-pool build` en esta maquina;
+  puerta actual: el workflow remoto
   `.github/workflows/ci-blood.yml` (ubuntu-24.04, instala Blood 0.0.26 verificado por
   sha256, corre esos checks y compila el binario de humo con `--version`).
 - **CI local:** sin `ci/ci-local` todavía en la era Blood (ver sección 9 para adoptarlo);
