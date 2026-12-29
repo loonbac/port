@@ -125,6 +125,9 @@ impl std.Show for Event {
 pub const MAX_QUEUED_EVENTS: u64 = 1024u64
 pub const MAX_QUEUED_REPLIES: u64 = 256u64
 pub const MAX_QUEUED_TMUX: u64 = 65_536u64
+/// Aggregate payload-byte budget for undrained `Event.Reply` entries (1 MiB), keeping coalesced
+/// variable-length replies bounded well below a 4 MiB host outbound queue before `drain_events`.
+priv const MAX_QUEUED_REPLY_BYTES: u64 = 1_048_576u64
 priv const MAX_QUEUED_OTHER: u64 = MAX_QUEUED_EVENTS - MAX_QUEUED_REPLIES
 
 /// Control transfer requested by an active-screen sequence (screen swap or hard reset).
@@ -153,6 +156,7 @@ pub struct TermSink {
     pub pending_dec: [u16; 32],
     pub pending_dec_len: u8,
     pub pending_dec_on: bool,
+    priv reply_bytes: u64,
     priv has_progress: bool,
     priv has_pointer_shape: bool,
     priv kitty_allow_external_pause: bool,
@@ -176,6 +180,7 @@ pub fn TermSink.new() -> TermSink {
         pending_dec: [0u16; 32],
         pending_dec_len: 0u8,
         pending_dec_on: false,
+        reply_bytes: 0u64,
         has_progress: false,
         has_pointer_shape: false,
         kitty_allow_external_pause: false,
@@ -194,6 +199,7 @@ priv fn term_clear_kitty_pending(mut sink: TermSink) {
 /// Queue an event with reserved capacity for `Reply` and `TmuxControl` so bursts of bells
 /// or titles cannot crowd out protocol responses (`CPR`, `DA`, `DECRQM`, `XTVERSION`) or
 /// `tmux -CC` control-mode frames (`Enter`/`Exit` lifecycle events are never dropped).
+/// Queued `Reply` events are capped at `MAX_QUEUED_REPLIES` and 1 MiB of payload bytes.
 pub fn TermSink.push_event(mut sink: TermSink, move ev: Event) {
     if ev is .TmuxControl(_) {
         let is_lifecycle: bool = (ev is .TmuxControl(.Enter)) || (ev is .TmuxControl(.Exit(_)))
@@ -201,9 +207,11 @@ pub fn TermSink.push_event(mut sink: TermSink, move ev: Event) {
             sink.tmux_count += 1u64
             sink.events.push(move ev)
         }
-    } else if ev is .Reply(_) {
-        if sink.reply_count < MAX_QUEUED_REPLIES {
+    } else if ev is .Reply(bytes) {
+        let len = bytes.len()
+        if sink.reply_count < MAX_QUEUED_REPLIES && len <= MAX_QUEUED_REPLY_BYTES.saturating_sub(sink.reply_bytes) {
             sink.reply_count += 1u64
+            sink.reply_bytes += len
             sink.events.push(move ev)
         }
     } else if sink.other_count < MAX_QUEUED_OTHER {
@@ -488,6 +496,7 @@ pub fn Terminal.drain_events(mut t: Terminal, mut out: Vec<Event>) {
     out.clear()
     let old: Vec<Event> = std.mem.replace(mut t.sink.events, Vec.new<Event>())
     t.sink.reply_count = 0u64
+    t.sink.reply_bytes = 0u64
     t.sink.other_count = 0u64
     t.sink.tmux_count = 0u64
     for ev in move old {
@@ -634,45 +643,8 @@ priv fn screen_grapheme_str(s: Screen, abs_row: u64, col: u64) -> str {
 }
 
 priv fn screen_row_text_page(p: Page, cell_off: u64, cols: u64) -> str {
-    let last: u64 = cols
-    while last > 0u64 {
-        let raw: u64 = std.buf.get<u64>(p.cells, cell_off + last - 1u64)
-        let c: Cell = Cell.from_raw(raw)
-        if !c.is_empty() && !(c.tag_bits() == TAG_CODEPOINT && c.codepoint() == 32u32 && c.width_bits() == WIDE_NARROW) {
-            break
-        }
-        last -= 1u64
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(last)
-    let col: u64 = 0u64
-    while col < last {
-        let raw: u64 = std.buf.get<u64>(p.cells, cell_off + col)
-        let c: Cell = Cell.from_raw(raw)
-        let wb: u64 = c.width_bits()
-        if wb == WIDE_TAIL || wb == WIDE_HEAD {
-            col += 1u64
-            continue
-        }
-        let tb: u64 = c.tag_bits()
-        if tb == TAG_GRAPHEME {
-            let sc: [u32] = p.graphemes.get(c.grapheme_index())
-            let j: u64 = 0u64
-            while j < sc.len() {
-                let _ = out.push_scalar(sc[j])
-                j += 1u64
-            }
-        } else if tb == TAG_CODEPOINT {
-            let cp: u32 = c.codepoint()
-            if cp == 0u32 {
-                out.push_byte(32u8)
-            } else {
-                let _ = out.push_scalar(cp)
-            }
-        } else {
-            out.push_byte(32u8)
-        }
-        col += 1u64
-    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    fm_plain_row_page(p, cell_off, cols, cols, false, mut out)
     out.to_str() ?? ""
 }
 

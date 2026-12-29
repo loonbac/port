@@ -5,8 +5,9 @@ Pure, zero-FFI ordered, device-independent render pass graph and external textur
 ## Key files
 
 - `package.blood` — package manifest
-- `contract.blood` — public `RenderPlan`, `Pass`, `PassId`, `Texture`, `Fence`, `PlanError`, and `LeaseTracker` API
-- `plan.blood` — slot binding, generation retirement, and lease-tracking internals
+- `contract.blood` - public `RenderPlan`, `Pass`, `PassId`, `PlanError`, and `LeaseTracker` API
+  (backed by `gpu.LeaseTracker`, using `gpu.ResourceId` and `gpu.Fence` directly)
+- `plan.blood` - pass-graph validation and zero-allocation submission scratch internals
 - `plan_tests.blood` — unit tests
 
 ## Check & test

@@ -29,9 +29,9 @@ pub const REQ_HANDLED: u32 = 8u32
 pub const REQ_DRAGGING: u32 = ui.ios.REQ_DRAGGING
 /// Maximum UTF-8 byte budget packed into the upper 24 bits of `Surface.requests`.
 pub const MAX_EDITOR_BYTES: u32 = 0xFF_FFFFu32
-/// Maximum physical-pixel width of one emitted `TextRun` (a quarter of
+/// Maximum physical-pixel width of one emitted `TextRun` (half of
 /// `BLOOD_ANDROID_ATLAS_DEFAULT_DIM = 4096` px, leaving margin for glyph overhang).
-pub const MAX_TEXT_RUN_PX: f32 = 1024.0
+pub const MAX_TEXT_RUN_PX: f32 = 2048.0
 /// Maximum expanded `TextRun`s emitted per frame (matches `BLOOD_ANDROID_ATLAS_MAX_RUNS`).
 pub const MAX_TEXT_RUNS: u64 = 262_144u64
 /// Minimum display density scale accepted when converting `MAX_TEXT_RUN_PX` to logical dp
@@ -86,11 +86,78 @@ priv fn sanitize_insets(insets: Insets) -> Insets {
     }
 }
 
+/// Material 3 focus state-layer fade durations (linear easing, matching `Ripple.kt` `StateLayer`).
+priv const FOCUS_FADE_IN_MS: f32 = 45.0
+priv const FOCUS_FADE_OUT_MS: f32 = 150.0
+
+@derive(Copy)
+priv struct FocusFade {
+    priv active_id: ui.Id = ui.Id.none()
+    priv active_alpha: f32 = 0.0
+    priv leaving_id: ui.Id = ui.Id.none()
+    priv leaving_alpha: f32 = 0.0
+    priv last_ns: u64 = 0u64
+    priv has_time: bool = false
+}
+
+priv fn FocusFade.busy(f: FocusFade) -> bool {
+    (!f.active_id.is_none() && f.active_alpha < 1.0)
+        || (!f.leaving_id.is_none() && f.leaving_alpha > 0.0)
+}
+
+priv fn FocusFade.advance(mut f: FocusFade, cur_id: ui.Id, now_ns: u64, scale: f32) {
+    if !std.f32.is_finite(scale) || scale <= 0.0 {
+        f.active_id = cur_id
+        f.active_alpha = if cur_id.is_none() { 0.0 } else { 1.0 }
+        f.leaving_id = ui.Id.none()
+        f.leaving_alpha = 0.0
+        f.last_ns = now_ns
+        f.has_time = true
+        return
+    }
+    let dt_ms: f32 = if f.has_time && now_ns > f.last_ns {
+        ((now_ns - f.last_ns).to_f64() / 1_000_000.0).to_f32()
+    } else {
+        0.0
+    }
+    f.last_ns = now_ns
+    f.has_time = true
+    if !f.leaving_id.is_none() {
+        let next = f.leaving_alpha - dt_ms / (FOCUS_FADE_OUT_MS * scale)
+        if next <= 0.0 {
+            f.leaving_id = ui.Id.none()
+            f.leaving_alpha = 0.0
+        } else {
+            f.leaving_alpha = next
+        }
+    }
+    if cur_id == f.active_id {
+        if !f.active_id.is_none() && f.active_alpha < 1.0 {
+            f.active_alpha = std.num.min<f32>(1.0, f.active_alpha + dt_ms / (FOCUS_FADE_IN_MS * scale))
+        }
+        return
+    }
+    let old_id = f.active_id
+    let old_alpha = f.active_alpha
+    let start_alpha: f32 = if !cur_id.is_none() && cur_id == f.leaving_id { f.leaving_alpha } else { 0.0 }
+    if !old_id.is_none() && old_alpha > 0.0 {
+        f.leaving_id = old_id
+        f.leaving_alpha = old_alpha
+    } else if cur_id == f.leaving_id {
+        f.leaving_id = ui.Id.none()
+        f.leaving_alpha = 0.0
+    }
+    f.active_id = cur_id
+    f.active_alpha = start_alpha
+}
+
 /// One retained Android surface bridging a `ui.Scene<Msg>` and headless `ui.Window`
 /// to an `ANativeActivity` host implementing `ui.WindowHost`.
 pub struct Surface<Msg> {
     pub inner: ui.ios.Surface<Msg>
     pub insets: Insets = Insets.zero()
+    priv focus_fade: FocusFade = FocusFade {}
+    priv overlaid: bool = false
 }
 
 /// Create a surface pre-sized for `capacity` live nodes with the given theme.
@@ -100,6 +167,10 @@ pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
     inner.window.escape_keeps_pointer_focus = true
     inner.window.slab.shown.rotation_supported = true
     inner.window.slab.prev.rotation_supported = true
+    inner.window.slab.shown.snap_scaled_text_origin = true
+    inner.window.slab.prev.snap_scaled_text_origin = true
+    inner.window.slab.shown.focus_state_layer = true
+    inner.window.slab.prev.focus_state_layer = true
     Surface<Msg> { inner: move inner }
 }
 
@@ -121,6 +192,17 @@ pub fn cancel<Msg>(mut w: ui.Scene<Msg>) {
 /// Route one host wire event into the scene, cancelling active presses/drags on
 /// resize or scroll and ignoring out-of-order `EV_TICK` timestamps.
 pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
+    if ev.kind == EV_EDITOR_READY {
+        note_editor_ready(mut w, ev)
+        return
+    }
+    if ev.kind == EV_EDITOR_DISMISS {
+        let id = ui.engine.a11y_event_id(ev)
+        if !id.is_none() && w.focused() == id {
+            w.input(mut app, ui.Input.Focus { id: ui.Id.none() })
+        }
+        return
+    }
     ui.ios.route(mut w, mut app, ev)
 }
 
@@ -132,6 +214,17 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) {
+    if ev.kind == EV_EDITOR_READY {
+        note_editor_ready(mut w, ev)
+        return
+    }
+    if ev.kind == EV_EDITOR_DISMISS {
+        let id = ui.engine.a11y_event_id(ev)
+        if !id.is_none() && w.focused() == id {
+            w.input_with(mut app, ui.Input.Focus { id: ui.Id.none() }, draw, on)
+        }
+        return
+    }
     ui.ios.route_with(mut w, mut app, ev, draw, on)
 }
 
@@ -141,21 +234,74 @@ pub fn visible<Msg>(w: ui.Scene<Msg>, mut nodes: Vec<ui.engine.A11yNode>) {
     ui.ios.visible(w, mut nodes)
 }
 
+/// Advance the 45 ms in / 150 ms out linear keyboard-focus state-layer fade for the committed
+/// frame, snapping when `MotionPref` is not `.Full` or `Decl.focus_fade_scale <= 0`.
+pub fn Surface.sync_focus_fade<Msg>(mut s: Surface<Msg>) {
+    if !s.inner.window.slab.shown.focus_state_layer { return }
+    let anchor = s.inner.window.slab.shown.focus_anchor
+    let cur_id = if anchor != ui.NO_NODE && anchor.to_u64() < s.inner.window.slab.shown.id.len() {
+        s.inner.window.slab.shown.id[anchor.to_u64()]
+    } else {
+        ui.Id.none()
+    }
+    let scale: f32 = if !(s.inner.window.motion.pref is .Full) {
+        0.0
+    } else {
+        s.inner.window.slab.v.decl.focus_fade_scale
+    }
+    s.focus_fade.advance(cur_id, s.inner.window.now_ns, scale)
+    let fade_anchor = ui.NO_NODE
+    let fade_alpha: f32 = 0.0
+    if !s.focus_fade.leaving_id.is_none() && s.focus_fade.leaving_alpha > 0.0 {
+        if s.inner.window.slab.v.decl.find(s.focus_fade.leaving_id) is .Some(node) {
+            let ix = node.to_u64()
+            if ix < s.inner.window.slab.shown.exiting_from.to_u64()
+                && ix < s.inner.window.slab.shown.id.len()
+                && s.inner.window.slab.shown.id[ix] == s.focus_fade.leaving_id
+                && node != anchor {
+                fade_anchor = node
+                fade_alpha = s.focus_fade.leaving_alpha
+            }
+        }
+        if fade_anchor == ui.NO_NODE {
+            s.focus_fade.leaving_id = ui.Id.none()
+            s.focus_fade.leaving_alpha = 0.0
+        }
+    }
+    let want_alpha: f32 = if cur_id.is_none() { 1.0 } else { s.focus_fade.active_alpha }
+    if s.inner.window.slab.shown.focus_layer_alpha != want_alpha
+        || s.inner.window.slab.shown.focus_fade_anchor != fade_anchor
+        || s.inner.window.slab.shown.focus_fade_alpha != fade_alpha {
+        s.inner.window.slab.shown.focus_layer_alpha = want_alpha
+        s.inner.window.slab.shown.focus_fade_anchor = fade_anchor
+        s.inner.window.slab.shown.focus_fade_alpha = fade_alpha
+        s.inner.shell.core.encode(s.inner.window.slab.v.decl, s.inner.window.slab.shown, .Paint)
+    }
+}
+
 /// Step the scene, sync visible accessibility nodes, expand wrapped and overwide text runs
 /// into single-line runs sized for the active display density, and present the frame buffers
 /// to the host borrowing `handle` strictly for the duration of this call.
 pub fn Surface.frame<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
-    let max_dp = display_max_text_run_dp(handle)
-    s.inner.frame_single_line(app, handle, max_dp, MAX_TEXT_RUNS)
+    s.step(app, handle)
+    s.show(handle)
 }
 
 /// `Surface.frame` without presenting; call `show` once the page is right.
 pub fn Surface.step<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
+    if s.focus_fade.busy() && s.inner.window.now_ns != s.focus_fade.last_ns {
+        s.inner.window.pending = s.inner.window.pending.join(.Paint)
+    }
     s.inner.step_hidden(app, handle)
+    s.sync_focus_fade()
 }
 
 /// Presents what `step` drew, if anything.
 pub fn Surface.show<Msg>(mut s: Surface<Msg>, handle: u64) needs { ui.WindowHost } {
+    if !s.overlaid || s.inner.window.platform_editor_drawn != s.inner.window.focused() {
+        s.inner.window.platform_editor_drawn = ui.Id.none()
+    }
+    s.overlaid = false
     let max_dp = display_max_text_run_dp(handle)
     s.inner.show_single_line(handle, max_dp, MAX_TEXT_RUNS)
 }
@@ -178,5 +324,6 @@ pub fn Surface.frame_with<A, Msg: std.Storable>(
 /// the scene has quit, so a Back that quits also finishes the activity.
 pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) -> u32 requires editor_bytes <= MAX_EDITOR_BYTES {
     let flags = s.inner.requests(editor_bytes, dirty)
+    if s.focus_fade.busy() { flags = flags | REQ_WANTS_FRAME }
     if s.inner.window.key_handled && !s.inner.window.quit { flags | REQ_HANDLED } else { flags }
 }

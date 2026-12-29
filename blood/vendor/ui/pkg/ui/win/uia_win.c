@@ -48,8 +48,10 @@
 #define UI_UIA_EditControlTypeId                50004
 #define UI_UIA_ButtonControlTypeId              50000
 #define UI_UIA_CheckBoxControlTypeId            50002
+#define UI_UIA_ImageControlTypeId               50006
 #define UI_UIA_ListItemControlTypeId            50007
 #define UI_UIA_ListControlTypeId                50008
+#define UI_UIA_RadioButtonControlTypeId         50013
 #define UI_UIA_TextControlTypeId                50020
 #define UI_UIA_GroupControlTypeId               50026
 #define UI_UIA_DataGridControlTypeId            50028
@@ -123,7 +125,7 @@ static UiUiaApi  g_uia_api  = { 0 };
 
 static BOOL CALLBACK uia_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
-    HMODULE m = LoadLibraryW(L"uiautomationcore.dll");
+    HMODULE m = LoadLibraryExW(L"uiautomationcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (m) {
         g_uia_api.mod = m;
         g_uia_api.return_provider    = (PFN_UiaReturnRawElementProvider)(void *)GetProcAddress(m, "UiaReturnRawElementProvider");
@@ -140,6 +142,14 @@ static BOOL CALLBACK uia_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
 static const UiUiaApi *uia_api(void) {
     InitOnceExecuteOnce(&g_uia_once, uia_init_cb, NULL, NULL);
     return &g_uia_api;
+}
+
+static const UiUiaApi *uia_api_if_loaded(void) {
+    BOOL pending = FALSE;
+    if (InitOnceBeginInitialize(&g_uia_once, INIT_ONCE_CHECK_ONLY, &pending, NULL) && !pending) {
+        return &g_uia_api;
+    }
+    return NULL;
 }
 
 // -----------------------------------------------------------------------------
@@ -371,8 +381,10 @@ static LONG role_to_uia_control_type(uint8_t role) {
         case UI_A11Y_ROLE_TEXT_FIELD:  return UI_UIA_EditControlTypeId;
         case UI_A11Y_ROLE_SWITCH:      return UI_UIA_CheckBoxControlTypeId;
         case UI_A11Y_ROLE_DIALOG:      return UI_UIA_WindowControlTypeId;
-        case UI_A11Y_ROLE_EMBED:       return UI_UIA_PaneControlTypeId;
-        default:                       return UI_UIA_PaneControlTypeId;
+        case UI_A11Y_ROLE_EMBED:        return UI_UIA_PaneControlTypeId;
+        case UI_A11Y_ROLE_RADIO_BUTTON: return UI_UIA_RadioButtonControlTypeId;
+        case UI_A11Y_ROLE_IMAGE:        return UI_UIA_ImageControlTypeId;
+        default:                        return UI_UIA_PaneControlTypeId;
     }
 }
 
@@ -381,7 +393,8 @@ static LONG role_to_uia_control_type(uint8_t role) {
 static bool role_is_invokable(uint8_t role) {
     return role == UI_A11Y_ROLE_BUTTON
         || role == UI_A11Y_ROLE_LIST_ITEM
-        || role == UI_A11Y_ROLE_SWITCH;
+        || role == UI_A11Y_ROLE_SWITCH
+        || role == UI_A11Y_ROLE_RADIO_BUTTON;
 }
 
 static bool role_is_focusable(uint8_t role) {
@@ -389,7 +402,8 @@ static bool role_is_focusable(uint8_t role) {
         || role == UI_A11Y_ROLE_TEXT_FIELD
         || role == UI_A11Y_ROLE_SWITCH
         || role == UI_A11Y_ROLE_LIST_ITEM
-        || role == UI_A11Y_ROLE_EMBED;
+        || role == UI_A11Y_ROLE_EMBED
+        || role == UI_A11Y_ROLE_RADIO_BUTTON;
 }
 
 static bool role_is_value_role(uint8_t role) {
@@ -1349,6 +1363,17 @@ static UiWinUiaNode *uia_node_create(UiWinA11y *tree, uint64_t node_id) {
 // -----------------------------------------------------------------------------
 // Public internal API (declared in ui_win.h)
 // -----------------------------------------------------------------------------
+static void a11y_copy_title(wchar_t dst[256], const char *title_utf8) {
+    if (title_utf8 && title_utf8[0] != '\0') {
+        int n = MultiByteToWideChar(CP_UTF8, 0u, title_utf8, -1, dst, 256);
+        if (n > 0) {
+            dst[255] = L'\0';
+            return;
+        }
+    }
+    wcscpy_s(dst, 256u, L"Blood UI");
+}
+
 UiWinA11y *ui_win_a11y_create(const char *title_utf8, UiWinA11yActionFn on_action, void *action_ctx) {
     UiWinA11y *a = calloc(1u, sizeof(UiWinA11y));
     if (!a) return NULL;
@@ -1360,12 +1385,7 @@ UiWinA11y *ui_win_a11y_create(const char *title_utf8, UiWinA11yActionFn on_actio
     a->ui_scale = 1.0f;
     a->root_first_child = -1;
     a->root_last_child = -1;
-    if (title_utf8 && title_utf8[0] != '\0') {
-        int n = MultiByteToWideChar(CP_UTF8, 0u, title_utf8, -1, a->title, 255);
-        if (n <= 0) wcscpy_s(a->title, 256u, L"Blood UI");
-    } else {
-        wcscpy_s(a->title, 256u, L"Blood UI");
-    }
+    a11y_copy_title(a->title, title_utf8);
     return a;
 }
 
@@ -1445,6 +1465,36 @@ static void uia_raise_prop(PFN_UiaRaiseAutomationPropertyChangedEvent fn, IRawEl
     VariantInit(&empty_v);
     (void)fn(prov, id, empty_v, new_v);
     (void)VariantClear(&new_v);
+}
+
+void ui_win_a11y_set_title(UiWinA11y *a, const char *title_utf8) {
+    if (!a) return;
+    wchar_t next[256];
+    a11y_copy_title(next, title_utf8);
+
+    AcquireSRWLockExclusive(&a->mu);
+    bool changed = (wcscmp(a->title, next) != 0);
+    if (changed) wcscpy_s(a->title, 256u, next);
+    bool notify = changed && !a->detached && a->hwnd != NULL;
+    ReleaseSRWLockExclusive(&a->mu);
+
+    if (!notify) return;
+    // Never load uiautomationcore.dll solely to report a title change.
+    const UiUiaApi *api = uia_api_if_loaded();
+    if (api && api->clients_listening && api->raise_property_changed && api->clients_listening()) {
+        UiWinUiaRoot *rt = uia_root_create(a);
+        if (rt) {
+            BSTR nb = SysAllocString(next);
+            if (nb) {
+                VARIANT v;
+                VariantInit(&v);
+                v.vt = VT_BSTR;
+                v.bstrVal = nb;
+                uia_raise_prop(api->raise_property_changed, &rt->simple, UI_UIA_NamePropertyId, v);
+            }
+            (void)root_release_impl(rt);
+        }
+    }
 }
 
 bool ui_win_a11y_update(
@@ -1735,8 +1785,9 @@ void ui_win_a11y_destroy(UiWinA11y *a) {
     a->action_ctx = NULL;
     ReleaseSRWLockExclusive(&a->mu);
     if (old_hwnd) {
-        const UiUiaApi *api = uia_api();
-        if (api->return_provider) {
+        // Skip loading uiautomationcore.dll on teardown if UIA was never initialized.
+        const UiUiaApi *api = uia_api_if_loaded();
+        if (api && api->return_provider) {
             (void)api->return_provider(old_hwnd, 0u, 0, NULL);
         }
     }

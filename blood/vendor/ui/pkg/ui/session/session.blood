@@ -95,8 +95,9 @@ pub fn Session.queue_cmds<Msg>(mut s: ui.Session<Msg>, move sink: ui.Cmds<Msg>) 
 
 /// Executes non-`Send` effects above `floor` (`After`, `Focus`, `Animate`, `Quit`, `Fullscreen`,
 /// `Authority`) and returns the next `Send` message, or `None` when drained to `floor`.
+/// Because no draw runs between queued commands, an unresolved `Focus` key waits for the next draw.
 pub fn Session.next_send<Msg>(mut s: ui.Session<Msg>, floor: u64) -> Option<Msg> {
-    ui.pop_next_send(mut s.scene, floor)
+    pop_next_send_at(mut s.scene, floor, .BeforeDraw)
 }
 
 /// Truncates queued effects back to `floor` and discards any staged draft when a fallible

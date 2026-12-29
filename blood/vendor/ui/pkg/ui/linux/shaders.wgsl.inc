@@ -312,8 +312,9 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         }
         var col = fill * fill_cov;
         if (lit.z > 0.0005) {
-            let ny = clamp((in.pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
-            let sheen = exp(-ny * 5.2) * lit.z * fill_cov;
+            // Cap the e-fold in points so a tall sheet is lit no deeper than a button.
+            let wash_span = min(max(q.rect.w, 1.0) / 5.2, 6.0);
+            let sheen = exp(-max(in.pt.y - q.rect.y, 0.0) / wash_span) * lit.z * fill_cov;
             col = vec4<f32>(col.rgb + hi * sheen, clamp(col.a + sheen * 0.4, 0.0, 1.0));
         }
         if (rim.z > 0.0005) {

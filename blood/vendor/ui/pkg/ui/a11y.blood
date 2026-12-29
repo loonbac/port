@@ -26,6 +26,9 @@ pub enum Role {
     Switch
     Dialog
     Embed
+    @std.Name(text: "radio button")
+    RadioButton
+    Image
 }
 
 /// Wire discriminant of `Role` matching `UI_A11Y_ROLE_*` in `ui_host_abi.h`.
@@ -44,6 +47,8 @@ pub fn Role.raw(r: ui.engine.Role) -> u8 {
         ui.engine.Role.Switch => 9u8
         ui.engine.Role.Dialog => 10u8
         ui.engine.Role.Embed => 11u8
+        ui.engine.Role.RadioButton => 12u8
+        ui.engine.Role.Image => 13u8
     }
 }
 
@@ -884,11 +889,14 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
     for i in 0..decl.len() {
         let k = decl.kind[i]
         let is_switch = false
+        let is_radio = false
+        let is_image = false
         let is_heading = false
         let is_dialog = false
         let is_draggable = false
         let is_input_handler = false
         let field_label = Option<(u32, u32)>.None
+        let alt_label = Option<(u32, u32)>.None
         let flags: u8 = 0u8
         let vat: u32 = 0u32
         let vlen: u32 = 0u32
@@ -904,9 +912,14 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 is_dialog = is_dialog || mk.is_dialog
                 is_draggable = is_draggable || mk.draggable
                 is_input_handler = is_input_handler || mk.input_handler
+                if mk.extra == MARK_RADIO { is_radio = true }
+                if mk.extra == MARK_IMAGE {
+                    is_image = true
+                    if mk.value_len > 0u32 { alt_label = .Some((mk.value_at, mk.value_len)) }
+                }
                 if mk.field_label is .Some(_) { field_label = mk.field_label }
                 flags = flags | mk.flags
-                if mk.value_len > 0u32 {
+                if mk.extra == 0u8 && mk.value_len > 0u32 {
                     vat = mk.value_at
                     vlen = mk.value_len
                 }
@@ -975,6 +988,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             || k is ui.engine.Kind.Button
             || field_label is .Some(_)
             || is_switch
+            || is_radio
             || is_dialog
             || (!(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler)
         if decl.has_routes && (k is ui.engine.Kind.Text) && decl.text_len[i] > 0u32 && !is_interactive && a.vis_text.len() < ui.NO_NODE.to_u64() {
@@ -1009,7 +1023,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         if origins.sp > 0u64 { origins.pop_to(i) }
         let role: Option<ui.engine.Role> = match role_of(k, seat, clickable) {
             .Some(v) => .Some(v),
-            .None => if !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
+            .None => if is_image { .Some(ui.engine.Role.Image) } else if !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
         }
         let pending_ix: u32 = ui.NO_NODE
         if role is .Some(value) {
@@ -1028,9 +1042,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 a11y_emitted_ancestor_overflow(decl, shown, a.curr.ids, p, origins)
             }
             let raw_llen = if k is ui.engine.Kind.Text || k is ui.engine.Kind.Button { decl.text_len[i] } else { 0u32 }
-            let (label_at, label_len) = field_label ?? (decl.text_at[i], raw_llen)
+            let (label_at, label_len) = field_label ?? (alt_label ?? (decl.text_at[i], raw_llen))
             let (lat, llen) = if label_len != 0u32 { put_text(mut a.curr, decl.bytes, label_at, label_len) } else { (0u32, 0u32) }
-            let final_role = if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
+            let final_role = if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_radio { ui.engine.Role.RadioButton } else if is_image { ui.engine.Role.Image } else if is_dialog { ui.engine.Role.Dialog } else { value }
             let (vstart, vcopied) = if vlen == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, vat, vlen) }
             let pos: u64 = if seat is ui.engine.Seat.Row { pos, of: _ } { pos } else { 0 }
             let of: u64 = if seat is ui.engine.Seat.Row { pos: _, of } { of } else { 0 }
@@ -1059,7 +1073,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 && vlen == 0u32
                 && field_label is .None
                 && !is_dialog
-                && final_role is ui.engine.Role.Button
+                && (final_role is ui.engine.Role.Button || final_role is ui.engine.Role.RadioButton)
                 && !(k is ui.engine.Kind.List { at: _ } | ui.engine.Kind.Grid { at: _, cols: _ })
                 && !ui.engine.is_modal_backdrop(decl, i)
                 && sem_ix < ui.NO_NODE.to_u64()
@@ -1205,7 +1219,12 @@ fn mark_signature(decl: Decl) -> u64 {
             | (if mark.input_handler { 64u64 } else { 0u64 })
             | (if mark.is_heading { 128u64 } else { 0u64 })
         h = (h ^ mark.node.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
-        h = (h ^ ((mark.flags.to_u64() << 8u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
+        h = (h ^ ((mark.extra.to_u64() << 16u64) | (mark.flags.to_u64() << 8u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
+        if mark.extra != 0u8 {
+            h = (h ^ mark.aux0.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+            h = (h ^ mark.aux1.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+            h = (h ^ mark.aux2.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+        }
         if mark.field_label is .Some((lat, llen)) {
             h = (h ^ llen.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
             if llen != 0u32 {

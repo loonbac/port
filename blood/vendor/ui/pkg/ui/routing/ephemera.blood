@@ -37,6 +37,8 @@ pub struct ScrollAt {
     y: ui.engine.Sprung
     touched: u64 = 0u64
     pub stretch: ui.engine.StretchPair = ui.engine.StretchPair {}
+    /// Horizontal edge stretch (`top` = left edge, `bottom` = right edge).
+    pub stretch_x: ui.engine.StretchPair = ui.engine.StretchPair {}
 }
 
 /// Active pointer-drag gesture latched on `Input.Down`, capturing the owner and start geometry.
@@ -130,6 +132,37 @@ pub fn InputClickTracker.reset(mut t: InputClickTracker) {
     t.count = 0u32
 }
 
+pub const SCALE_XY_CAP: u64 = 16u64
+
+/// Per-node non-uniform presentation scale applied after layout, optionally
+/// with a separate scale applied to the node's direct children around the
+/// node's presented bounds (for example, counter-scaling sheet content while
+/// the sheet surface shrinks non-uniformly).
+@derive(Copy, Eq, Show)
+pub struct ScaleXy {
+    pub id: ui.Id = ui.Id { bits: 0u64 }
+    pub sx: f32 = 1.0
+    pub sy: f32 = 1.0
+    pub anchor_x: f32 = 0.5
+    pub anchor_y: f32 = 0.5
+    pub child_sx: f32 = 1.0
+    pub child_sy: f32 = 1.0
+    pub child_anchor_x: f32 = 0.5
+    pub child_anchor_y: f32 = 0.0
+}
+
+pub const STRETCH_OUTSET_CAP: u64 = 4u64
+
+/// Extra vertical span (in logical points/dp) above and below a scroll node's own viewport used
+/// solely as the `Overscroll.Stretch` anchor and `EdgeEffect` height. Layout, clip, and hit-testing
+/// remain on the node's own bounds (for example, a list framed between a header and floating bar).
+@derive(Copy, Eq, Show)
+pub struct StretchOutset {
+    pub id: ui.Id = ui.Id { bits: 0u64 }
+    pub top: f32 = 0.0
+    pub bottom: f32 = 0.0
+}
+
 pub struct Ephemera {
     hover: ui.Id
     /// The button a press landed on, until it is released.
@@ -169,6 +202,12 @@ pub struct Ephemera {
     scroll_clock: u64
     /// Backing display pixel scale (px per logical point/dp) used by `Overscroll.Stretch` thresholds.
     pub pixel_scale: f32 = 1.0
+    /// Active per-node non-uniform presentation scales (fixed-capacity, zero heap allocs).
+    priv scale_xy: [ui.engine.ScaleXy; 16] = [ui.engine.ScaleXy {}; 16]
+    priv scale_xy_len: u64 = 0u64
+    /// Active per-node vertical `Overscroll.Stretch` anchor outsets (fixed-capacity, zero heap allocs).
+    priv stretch_outset: [ui.engine.StretchOutset; 4] = [ui.engine.StretchOutset {}; 4]
+    priv stretch_outset_len: u64 = 0u64
 }
 
 pub fn Ephemera.with_capacity(cap: u64) -> ui.engine.Ephemera {
@@ -455,7 +494,7 @@ priv fn scroll_victim(scroll: Vec<ui.engine.ScrollAt>, t_ns: u64) -> u64 {
     for i in 0..scroll.len() {
         let s = scroll[i]
         if s.touched < any_ts { any_ts = s.touched; any_ix = i }
-        if !s.y.busy(t_ns) && !s.stretch.is_active() && (!has_idle || s.touched < idle_ts) {
+        if !s.y.busy(t_ns) && !s.stretch.is_active() && !s.stretch_x.is_active() && (!has_idle || s.touched < idle_ts) {
             has_idle = true
             idle_ts = s.touched
             idle_ix = i
@@ -473,9 +512,9 @@ pub fn Ephemera.scroll_of(e: ui.engine.Ephemera, id: ui.Id) -> f32 {
 
 /// `id`'s scroll as shown at `t_ns`.
 @budget(max_heap_allocs: 0)
-pub fn Ephemera.scroll_at(e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> ui.motion.Pose {
+pub fn Ephemera.scroll_at(e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> motion.Pose {
     let i = scroll_slot(e, id)
-    if i < e.scroll.len() { e.scroll[i].y.at(t_ns) } else { ui.motion.Pose { x: 0.0, v: 0.0 } }
+    if i < e.scroll.len() { e.scroll[i].y.at(t_ns) } else { motion.Pose { x: 0.0, v: 0.0 } }
 }
 
 /// Whether a scroll is still settling at `t_ns`.
@@ -483,7 +522,7 @@ pub fn Ephemera.scroll_at(e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> ui.mot
 pub fn Ephemera.scroll_busy(e: ui.engine.Ephemera, t_ns: u64) -> bool {
     let busy = false
     for s in e.scroll {
-        if s.y.busy(t_ns) || s.stretch.is_busy() { busy = true; break }
+        if s.y.busy(t_ns) || s.stretch.is_busy() || s.stretch_x.is_busy() { busy = true; break }
     }
     busy
 }
@@ -497,10 +536,11 @@ priv fn scroll_set(mut e: ui.engine.Ephemera, id: ui.Id, y: ui.engine.Sprung, t_
     let was = if i < n { e.scroll[i].y.at(t_ns).x } else { 0.0 }
     let was_busy = i < n && e.scroll[i].y.busy(t_ns)
     let keep_stretch = if i < n { e.scroll[i].stretch } else { ui.engine.StretchPair {} }
+    let keep_stretch_x = if i < n { e.scroll[i].stretch_x } else { ui.engine.StretchPair {} }
     let now_x = y.at(t_ns).x
     let busy = y.busy(t_ns)
     let changed = now_x != was || busy || was_busy
-    let zero_rest = !busy && y.seg.target == 0.0 && !keep_stretch.is_active()
+    let zero_rest = !busy && y.seg.target == 0.0 && !keep_stretch.is_active() && !keep_stretch_x.is_active()
     if zero_rest {
         if i < n {
             if i + 1u64 < n { e.scroll[i] = e.scroll[n - 1u64] }
@@ -510,7 +550,7 @@ priv fn scroll_set(mut e: ui.engine.Ephemera, id: ui.Id, y: ui.engine.Sprung, t_
         return was != 0.0
     }
     if changed { e.scroll_clock = e.scroll_clock.wrapping_add(1u64) }
-    let entry = ui.engine.ScrollAt { id, y, touched: e.scroll_clock, stretch: keep_stretch }
+    let entry = ui.engine.ScrollAt { id, y, touched: e.scroll_clock, stretch: keep_stretch, stretch_x: keep_stretch_x }
     if i < n {
         if changed { e.scroll[i] = entry }
     } else if n < e.scroll_cap {
@@ -537,12 +577,12 @@ pub fn Ephemera.scroll_by(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f
 /// follows the hand less and less (the 0.55 rubber band) and springs back to the end on
 /// `spring`; with no spring it stops at the end. Momentum is the OS's: it sends more pans.
 @budget(max_heap_allocs: 0)
-pub fn Ephemera.pan(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f32, view: f32, t_ns: u64, spring: Option<ui.motion.Spring>) -> bool {
+pub fn Ephemera.pan(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f32, view: f32, t_ns: u64, spring: Option<motion.Spring>) -> bool {
     if !std.f32.is_finite(dy) { return false }
     let top = ui.nonneg_f32(most)
     let y = ui.engine.band(ui.engine.unband(e.scroll_at(id, t_ns).x, top, view) + dy, top, view)
     let moving = if spring is .Some(_) { y } else { ui.engine.clamp(y, top) }
-    scroll_set(mut e, id, ui.engine.Sprung.from(spring, ui.motion.Pose { x: moving, v: 0.0 }, ui.engine.clamp(y, top), t_ns, 0.01), t_ns)
+    scroll_set(mut e, id, ui.engine.Sprung.from(spring, motion.Pose { x: moving, v: 0.0 }, ui.engine.clamp(y, top), t_ns, 0.01), t_ns)
 }
 
 /// After a layout, moves every scroll that comes to rest past the end of its content back to that
@@ -552,6 +592,27 @@ pub fn Ephemera.pan(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f32, vi
 pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, laid: ui.engine.Laid, t_ns: u64) -> bool {
     if e.scroll.len() == 0u64 { return false }
     let changed = false
+    // Walk active stretch_x slots instead of probing e.scroll for every non-Scroll node, keeping
+    // a single active horizontal stretch O(e.scroll.len() + decl.len()) instead of quadratic.
+    let s = 0u64
+    while s < e.scroll.len() {
+        let id = e.scroll[s].id
+        if e.scroll[s].stretch_x.is_active() && !id.is_none() {
+            if decl.find(id) is .Some(ix) {
+                let i = ix.to_u64()
+                let can_x = decl.kind[i] is ui.engine.Kind.Scroll
+                    || (decl.overscroll(i) is .Stretch
+                        && (decl.clips_children(i) || decl.kind[i] is .List))
+                if !can_x {
+                    let before = e.scroll.len()
+                    if e.stretch_x_finish(id, t_ns) { changed = true }
+                    if e.scroll.len() < before { continue }
+                }
+            }
+        }
+        s += 1u64
+    }
+    if e.scroll.len() == 0u64 { return changed }
     for i in 0..decl.len() {
         if !(decl.kind[i] is ui.engine.Kind.Scroll) { continue }
         let id = decl.id[i]
@@ -562,6 +623,9 @@ pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, lai
             // A spring can be passing `most` right now, so its old target decides, not what it shows.
             let _ = scroll_set(mut e, id, ui.engine.Sprung.rest(range.most), t_ns)
             changed = true
+        }
+        if range.overscroll is ui.Overscroll.None {
+            if e.stretch_x_finish(id, t_ns) { changed = true }
         }
         if range.overscroll is ui.Overscroll.None || (range.height > 0.0 && !(range.most > 0.0)) {
             if e.stretch_finish(id, t_ns) { changed = true }
@@ -583,4 +647,177 @@ pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, lai
         }
     }
     changed
+}
+
+priv fn sanitize_scale_factor(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return 1.0 }
+    if v < 0.0 { return 0.0 }
+    v
+}
+
+priv fn sanitize_scale_anchor(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+/// Returns the active non-uniform presentation scale for `id`, if any.
+pub fn Ephemera.scale_xy_at(e: ui.engine.Ephemera, id: ui.Id) -> Option<ui.engine.ScaleXy> {
+    if e.scale_xy_len == 0u64 || id.is_none() { return .None }
+    let n = if e.scale_xy_len < SCALE_XY_CAP { e.scale_xy_len } else { SCALE_XY_CAP }
+    for i in 0..n {
+        if e.scale_xy[i].id == id { return .Some(e.scale_xy[i]) }
+    }
+    .None
+}
+
+/// Removes any non-uniform presentation scale for `id`. Returns `true` when changed.
+pub fn Ephemera.clear_scale_xy(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
+    if e.scale_xy_len == 0u64 || id.is_none() { return false }
+    let n = if e.scale_xy_len < SCALE_XY_CAP { e.scale_xy_len } else { SCALE_XY_CAP }
+    for i in 0..n {
+        if e.scale_xy[i].id == id {
+            let last = n - 1u64
+            if i != last { e.scale_xy[i] = e.scale_xy[last] }
+            e.scale_xy[last] = ui.engine.ScaleXy {}
+            e.scale_xy_len = last
+            e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+            return true
+        }
+    }
+    false
+}
+
+/// Removes every active non-uniform presentation scale. Returns `true` when changed.
+pub fn Ephemera.clear_all_scale_xy(mut e: ui.engine.Ephemera) -> bool {
+    if e.scale_xy_len == 0u64 { return false }
+    e.scale_xy_len = 0u64
+    e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+    true
+}
+
+/// Sets a non-uniform presentation scale for `id` (and optionally its direct children).
+/// Anchors are intentionally unclamped finite fractions so pivots outside `[0, 1]` work.
+/// Passing all `1.0` factors clears the entry. Returns `true` when the stored state changed.
+pub fn Ephemera.set_scale_xy(
+    mut e: ui.engine.Ephemera,
+    id: ui.Id,
+    sx: f32,
+    sy: f32,
+    anchor_x: f32 = 0.5,
+    anchor_y: f32 = 0.5,
+    child_sx: f32 = 1.0,
+    child_sy: f32 = 1.0,
+    child_anchor_x: f32 = 0.5,
+    child_anchor_y: f32 = 0.0,
+) -> bool {
+    if id.is_none() { return false }
+    let fx = sanitize_scale_factor(sx)
+    let fy = sanitize_scale_factor(sy)
+    let cx = sanitize_scale_factor(child_sx)
+    let cy = sanitize_scale_factor(child_sy)
+    if fx == 1.0 && fy == 1.0 && cx == 1.0 && cy == 1.0 {
+        return e.clear_scale_xy(id)
+    }
+    let next = ui.engine.ScaleXy {
+        id
+        sx: fx
+        sy: fy
+        anchor_x: sanitize_scale_anchor(anchor_x, 0.5)
+        anchor_y: sanitize_scale_anchor(anchor_y, 0.5)
+        child_sx: cx
+        child_sy: cy
+        child_anchor_x: sanitize_scale_anchor(child_anchor_x, 0.5)
+        child_anchor_y: sanitize_scale_anchor(child_anchor_y, 0.0)
+    }
+    let n = if e.scale_xy_len < SCALE_XY_CAP { e.scale_xy_len } else { SCALE_XY_CAP }
+    for i in 0..n {
+        if e.scale_xy[i].id == id {
+            if e.scale_xy[i] == next { return false }
+            e.scale_xy[i] = next
+            e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+            return true
+        }
+    }
+    if n >= SCALE_XY_CAP { return false }
+    e.scale_xy[n] = next
+    e.scale_xy_len = n + 1u64
+    e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+    true
+}
+
+priv fn sanitize_stretch_outset(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0 { 0.0 } else { v }
+}
+
+/// Returns `(top, bottom)` vertical `Overscroll.Stretch` anchor outset for `id`, or `(0.0, 0.0)`.
+pub fn Ephemera.stretch_outset_at(e: ui.engine.Ephemera, id: ui.Id) -> (f32, f32) {
+    if e.stretch_outset_len == 0u64 || id.is_none() { return (0.0, 0.0) }
+    let n = if e.stretch_outset_len < STRETCH_OUTSET_CAP { e.stretch_outset_len } else { STRETCH_OUTSET_CAP }
+    for i in 0..n {
+        if e.stretch_outset[i].id == id {
+            return (e.stretch_outset[i].top, e.stretch_outset[i].bottom)
+        }
+    }
+    (0.0, 0.0)
+}
+
+/// Removes any vertical `Overscroll.Stretch` anchor outset for `id`. Returns `true` when changed.
+pub fn Ephemera.clear_stretch_outset(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
+    if e.stretch_outset_len == 0u64 || id.is_none() { return false }
+    let n = if e.stretch_outset_len < STRETCH_OUTSET_CAP { e.stretch_outset_len } else { STRETCH_OUTSET_CAP }
+    for i in 0..n {
+        if e.stretch_outset[i].id == id {
+            let last = n - 1u64
+            for k in i..last { e.stretch_outset[k] = e.stretch_outset[k + 1u64] }
+            e.stretch_outset[last] = ui.engine.StretchOutset {}
+            e.stretch_outset_len = last
+            e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+            return true
+        }
+    }
+    false
+}
+
+/// Removes every active vertical `Overscroll.Stretch` anchor outset. Returns `true` when changed.
+pub fn Ephemera.clear_all_stretch_outset(mut e: ui.engine.Ephemera) -> bool {
+    if e.stretch_outset_len == 0u64 { return false }
+    e.stretch_outset_len = 0u64
+    e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+    true
+}
+
+/// Sets the vertical `Overscroll.Stretch` anchor outset `(top, bottom)` in logical points/dp for
+/// `id`. Non-finite or non-positive values clamp to `0.0`; `(0.0, 0.0)` clears the entry. Keeps up
+/// to `STRETCH_OUTSET_CAP` (4) entries in recency order; inserting a new entry when full evicts the
+/// least-recently-set entry without an active vertical stretch (or the oldest entry overall if all
+/// are stretching). Returns `true` when the stored outset map changed.
+pub fn Ephemera.set_stretch_outset(mut e: ui.engine.Ephemera, id: ui.Id, top: f32, bottom: f32) -> bool {
+    if id.is_none() { return false }
+    let t = sanitize_stretch_outset(top)
+    let b = sanitize_stretch_outset(bottom)
+    if t == 0.0 && b == 0.0 { return e.clear_stretch_outset(id) }
+    let next = ui.engine.StretchOutset { id, top: t, bottom: b }
+    let n = if e.stretch_outset_len < STRETCH_OUTSET_CAP { e.stretch_outset_len } else { STRETCH_OUTSET_CAP }
+    for i in 0..n {
+        if e.stretch_outset[i].id == id {
+            let changed = e.stretch_outset[i] != next
+            let last = n - 1u64
+            for k in i..last { e.stretch_outset[k] = e.stretch_outset[k + 1u64] }
+            e.stretch_outset[last] = next
+            if changed { e.scroll_clock = e.scroll_clock.wrapping_add(1u64) }
+            return changed
+        }
+    }
+    if n >= STRETCH_OUTSET_CAP {
+        let victim: u64 = for i in 0..n {
+            if !e.stretch_active(e.stretch_outset[i].id) { break i }
+        } else { 0u64 }
+        let last = n - 1u64
+        for k in victim..last { e.stretch_outset[k] = e.stretch_outset[k + 1u64] }
+        e.stretch_outset[last] = next
+    } else {
+        e.stretch_outset[n] = next
+        e.stretch_outset_len = n + 1u64
+    }
+    e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+    true
 }

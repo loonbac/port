@@ -35,25 +35,35 @@ priv fn int_tag_capacity(k: std.meta.Scalar) -> Option<u64> {
     }
 }
 
-priv fn check_enum_tag_and_variants(name: str, int: std.meta.Scalar, variants: Vec<std.meta.Variant>, field: str) fails { std.meta.Refused } {
+priv fn check_enum_tag_and_variants(
+    name: str, int: std.meta.Scalar, variants: Vec<std.meta.Variant>, d: Dialect, field: str,
+) fails { std.meta.Refused } {
     let .Some(cap) = int_tag_capacity(int) else {
         fail refuse(field, "enum `${name}` tag `${lane(int).short}` must be an integer scalar")
     }
     if variants.len() > cap {
         fail refuse(field, "enum `${name}` has ${variants.len()} variants, exceeding `@repr(${lane(int).short})` capacity ${cap}")
     }
+    // WGSL/HLSL emit only joined constants (checked by their emitters) and keep C variant checks.
+    let variant_d = match d { .Metal => Dialect.Metal, .C | .Wgsl | .Hlsl => Dialect.C }
     let seen = std.Set.new<str>()
     for v in variants {
-        if !c_ident_ok(v.name) {
-            fail refuse(v.name, "variant name `${v.name}` is not a legal non-keyword C identifier")
-        }
+        shader_check_ident(variant_d, v.name, "variant name", v.name)?
         if !seen.insert(v.name.clone()) {
             fail refuse(v.name, "duplicate variant name `${v.name}` in enum `${name}`")
         }
     }
 }
 
-priv fn crossing(s: std.meta.Schema, def: std.meta.Def, field: str) -> Crossing fails { std.meta.Refused } {
+priv fn crossing(
+    s: std.meta.Schema, def: std.meta.Def, field: str,
+) -> Crossing fails { std.meta.Refused } {
+    crossing_in(s, def, .C, field)?
+}
+
+priv fn crossing_in(
+    s: std.meta.Schema, def: std.meta.Def, d: Dialect, field: str,
+) -> Crossing fails { std.meta.Refused } {
     let info = std.meta.def_info(s, def); let layout = std.meta.layout(s, def)
     match info.shape {
         std.meta.DefShape.Struct { linear, fields, .. } => if layout.repr is std.meta.Repr.C {
@@ -80,24 +90,27 @@ priv fn crossing(s: std.meta.Schema, def: std.meta.Def, field: str) -> Crossing 
                 if max_a > lane(std.meta.Scalar.U64).size { fail refuse(field, "handle enum `${info.name}` alignment ${max_a} exceeds 8 bytes") }
                 return Crossing.EnumHandle { linear }
             }
-            enum_crossing(info.name, linear, variants, layout.repr, layout.align, field)?
+            enum_crossing(info.name, linear, variants, layout.repr, layout.align, d, field)?
         }
         _ => fail no_layout(info.name, field)
     }
 }
 
-priv fn enum_crossing(name: str, linear: bool, variants: Vec<std.meta.Variant>, repr: std.meta.Repr, align: u32, field: str) -> Crossing fails { std.meta.Refused } {
+priv fn enum_crossing(
+    name: str, linear: bool, variants: Vec<std.meta.Variant>, repr: std.meta.Repr,
+    align: u32, d: Dialect, field: str,
+) -> Crossing fails { std.meta.Refused } {
     let fat: str = for v in variants { if v.fields.len() != 0 { break v.name.clone() } } else { "" }
     match repr {
         std.meta.Repr.Int { int } | std.meta.Repr.CInt { int } if fat == "" => {
             if variants.len() == 0 { fail refuse(field, "an empty enum has no C layout") }
-            check_enum_tag_and_variants(name, int, variants, field)?
+            check_enum_tag_and_variants(name, int, variants, d, field)?
             check_align(align, field)?
             if align.to_u64() > lane(int).size { fail refuse(field, "fieldless enum alignment exceeds its tag's alignment") }
             Crossing.Int { linear, int, variants: variants.clone() }
         }
         std.meta.Repr.CInt { int } => {
-            check_enum_tag_and_variants(name, int, variants, field)?
+            check_enum_tag_and_variants(name, int, variants, d, field)?
             check_align(align, field)?
             Crossing.Tagged { linear, int, variants: variants.clone(), align }
         }
@@ -165,12 +178,19 @@ priv struct AbiWalk {
     priv active: Vec<ActiveFrame>,
     priv active_head: std.Map<u64, u64>,
     priv memo: std.Map<u64, AbiMemo>,
+    priv cfn_memo: std.Map<u64, bool>,
     priv cb_depth: u32,
     priv ptr_gen: u32,
+    priv ptr_active: Set<u64>,
+    priv ptr_memo: Set<u64>,
 }
 
 priv fn abi_walk() -> AbiWalk {
-    AbiWalk { active: [], active_head: std.Map.new<u64, u64>(), memo: std.Map.new<u64, AbiMemo>(), cb_depth: 0, ptr_gen: 0 }
+    AbiWalk {
+        active: [], active_head: std.Map.new<u64, u64>(), memo: std.Map.new<u64, AbiMemo>(),
+        cfn_memo: std.Map.new<u64, bool>(), cb_depth: 0, ptr_gen: 0,
+        ptr_active: Set.new<u64>(), ptr_memo: Set.new<u64>(),
+    }
 }
 
 priv fn active_frame_key(def: u64, flow: Flow) -> u64 {
@@ -261,41 +281,28 @@ priv fn spell_c_pointee_at(s: std.meta.Schema, arg: std.meta.Ty, field: str, mut
     (base, suffix)
 }
 
-/// Spell `std.ffi.CFn<F>`, `std.ffi.Ptr<T>`, or `std.ffi.MutPtr<T>` once its pointee is validated.
-priv fn spell_generic_ptr_body(
-    s: std.meta.Schema, p: str, arg: std.meta.Ty, field: str, mut pre: Prelude, depth: u32,
-) -> Spelled fails { std.meta.Refused } {
-    if is_cfn_path(p) {
-        emit_cfn_prelude(mut pre)
-        return Spelled { base: "blood_cfn_t", suffix: "", size: C_POINTER_BYTES, align: C_POINTER_BYTES, target_size: C_POINTER_BYTES, target_align: C_POINTER_BYTES }
-    }
-    let (target, suffix) = spell_c_pointee_at(s, arg, field, mut pre, depth)?
-    if suffix != "" { fail refuse(field, "pointer element cannot be an inline C array; wrap it in a `@repr(C)` struct") }
-    Spelled { base: spell_ptr_to(target, is_ptr_path(p)), suffix: "", size: C_POINTER_BYTES, align: C_POINTER_BYTES, target_size: C_POINTER_BYTES, target_align: C_POINTER_BYTES }
-}
-
-/// Spell `std.ffi.CFn<F>`, `std.ffi.Ptr<T>`, or `std.ffi.MutPtr<T>` for struct fields, slices, or returns.
-priv fn spell_generic_ptr_seen(
-    s: std.meta.Schema, p: str, arg: std.meta.Ty, d: Dialect, field: str,
-    mut pre: Prelude, depth: u32, mut active: AbiWalk,
-) -> Spelled fails { std.meta.Refused } {
-    if !(d is Dialect.C) { fail refuse(field, "`${p}` is a host pointer type and has no ${dialect_name(d)} layout") }
-    if !is_cfn_path(p) { refuse_bare_fn_pointee(s, arg, field)? }
-    check_c_names_seen(s, arg, field, 0, mut active)?
-    spell_generic_ptr_body(s, p, arg, field, mut pre, depth)?
-}
-
+/// Spell `std.ffi.CFn<F>` as `blood_cfn_t` in C (all C `Ptr`/`MutPtr` sites route through
+/// `spell_c_decl`), and refuse host pointer types in non-C dialects.
 priv fn spell_generic_ptr_at(
     s: std.meta.Schema, p: str, arg: std.meta.Ty, d: Dialect, field: str,
-    mut pre: Prelude, depth: u32, check: PointeeCheck,
+    mut pre: Prelude, check: PointeeCheck,
 ) -> Spelled fails { std.meta.Refused } {
-    if !(d is Dialect.C) { fail refuse(field, "`${p}` is a host pointer type and has no ${dialect_name(d)} layout") }
-    if !is_cfn_path(p) { refuse_bare_fn_pointee(s, arg, field)? }
-    if check is PointeeCheck.Needed {
+    if !(d is .C) {
+        let why = "`${p}` is a host pointer type and has no ${dialect_name(d)} layout"
+        fail refuse(field, why)
+    }
+    if !is_cfn_path(p) {
+        fail refuse(field, "`${p}` must be spelled as a C pointer declarator")
+    }
+    if check is .Needed {
         errdefer { pre.ptr_walk = abi_walk() }
         check_c_names_seen(s, arg, field, 0, mut pre.ptr_walk)?
     }
-    spell_generic_ptr_body(s, p, arg, field, mut pre, depth)?
+    emit_cfn_prelude(mut pre)
+    Spelled {
+        base: "blood_cfn_t", suffix: "", size: C_POINTER_BYTES, align: C_POINTER_BYTES,
+        target_size: C_POINTER_BYTES, target_align: C_POINTER_BYTES,
+    }
 }
 
 priv fn spell_memo_put(mut pre: Prelude, id: u64, depth: u32, saved_max: u32, check: PointeeCheck, sp: Spelled) {
@@ -336,11 +343,11 @@ priv fn spell_named_at(s: std.meta.Schema, def: std.meta.Def, args: Vec<std.meta
         fail refuse(field, "target-sized C integer `${info.path}` cannot sit inside a `@repr(C)` struct, pointer, or slice")
     }
     if args.len() == 1 && (is_cfn_path(info.path) || is_ptr_path(info.path) || is_mut_ptr_path(info.path)) {
-        return spell_generic_ptr_at(s, info.path, args[0], d, field, mut pre, depth, check)?
+        return spell_generic_ptr_at(s, info.path, args[0], d, field, mut pre, check)?
     }
     if args.len() != 0 { fail refuse(field, "`${name}` is generic, and a C declaration needs a concrete type") }
     shader_check_ident(d, name, "type name", field)?
-    match crossing(s, def, field)? {
+    match crossing_in(s, def, d, field)? {
         Crossing.Struct { linear, fields, layout } => {
             if linear { fail refuse(field, "linear struct `${name}` is owned by Blood and has no C layout") }
             let seen_defs = Set.new<u64>(); let seen_tys = Set.new<u64>()
@@ -348,7 +355,7 @@ priv fn spell_named_at(s: std.meta.Schema, def: std.meta.Def, args: Vec<std.meta
             let saved_max = pre.max_depth
             pre.max_depth = depth
             errdefer { pre.max_depth = saved_max }
-            let p = place_at(s, fields, layout, d, mut pre, depth, check)?
+            let p = place_at(s, def, fields, layout, d, mut pre, depth, check)?
             let sp = match d {
                 Dialect.C | Dialect.Metal => Spelled { base: name, suffix: "", size: p.size, align: p.align, target_size: p.size, target_align: p.align }
                 Dialect.Wgsl => {
@@ -364,18 +371,21 @@ priv fn spell_named_at(s: std.meta.Schema, def: std.meta.Def, args: Vec<std.meta
             sp
         }
         Crossing.Wrapper { linear, field: f, layout } => {
-            if linear && (in_record || !is_handle_wrapper(s, f)) {
+            let hw = classify_handle_wrapper(s, def.id, f)
+            let is_hw = hw is .Handle
+            let eff_linear = linear || (hw is .Handle { linear: true, .. })
+            if eff_linear && (in_record || !is_hw) {
                 let why = if in_record { "linear wrapper `${name}` cannot sit inside a flat C record or array" } else { "linear wrapper `${name}` is not a `u64` handle and has no C layout" }
                 fail refuse(field, why)
             }
             if reaches_nominal(s, field_ty(f), def) { fail refuse(f.name, "wrapper `${name}` contains itself recursively, so it has no C layout") }
             let saved_max = pre.max_depth
-            if !linear { pre.max_depth = depth }
+            if !eff_linear { pre.max_depth = depth }
             errdefer { pre.max_depth = saved_max }
-            let e = spell_wrapper_at(s, f, layout, d, mut pre, depth, check)?
+            let e = spell_wrapper_at(s, def, f, layout, d, f.name, mut pre, depth, check)?.spelled
             if d is Dialect.Wgsl { wgsl_check_wrapper(name, e, field)? }
             let sp = Spelled { base: name, suffix: "", size: e.size, align: e.align, target_size: e.target_size, target_align: e.target_align }
-            if !linear { spell_memo_put(mut pre, def.id, depth, saved_max, check, sp) }
+            if !eff_linear { spell_memo_put(mut pre, def.id, depth, saved_max, check, sp) }
             sp
         }
         Crossing.EnumHandle { linear } => {
@@ -482,7 +492,14 @@ priv fn flat_nominal(s: std.meta.Schema, def: std.meta.Def, flow: Flow, field: s
     match c {
         Crossing.EnumHandle => { out = FlatKind.CPtrSafe }
         Crossing.Wrapper { field: wf, .. } => {
-            out = if is_handle_wrapper(s, wf) { FlatKind.CPtrSafe } else { flat_field(s, wf, flow, depth, mut active)? }
+            if is_direct_handle_wrapper(s, wf) {
+                out = FlatKind.CPtrSafe
+            } else if classify_handle_wrapper(s, def.id, wf) is .Refined {
+                let why = "refined `@repr(transparent)` handle `${info.name}` cannot cross C"
+                fail refuse(wf.name, why)
+            } else {
+                out = flat_field(s, wf, flow, depth, mut active)?
+            }
         }
         Crossing.Struct { fields, .. } => {
             if fields.len() == 0 { fail refuse(field, "an empty struct has no C layout") }
@@ -526,10 +543,95 @@ priv fn is_u64_handle_field(s: std.meta.Schema, f: std.meta.Field) -> bool {
     f.refined is .None && std.meta.ty_node(s, f.ty) is std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 }
 }
 
-/// Mirrors `foreign_transparent_handle` in `compiler/check/foreign/types.blood`:
-/// requires a private, unrefined `u64` field.
-priv fn is_handle_wrapper(s: std.meta.Schema, f: std.meta.Field) -> bool {
+@derive(Copy)
+priv struct HandlePointee { priv owner: u64, priv arg: std.meta.Ty, priv is_cfn: bool }
+
+@derive(Copy)
+priv enum HandleWrapper {
+    /// Direct or non-generic unrefined `@repr(transparent)` chain (up to `FOREIGN_DEPTH` layers)
+    /// ending in a private `u64` handle or `std.ffi.{Ptr, MutPtr, CFn}`. `linear` tracks inner
+    /// layers only; callers combine it with the outer wrapper's `linear` flag.
+    Handle { linear: bool, pointee: Option<HandlePointee> }
+    /// Chain crosses at least one refined field and erases to a private `u64` handle.
+    Refined
+    /// Not a transparent handle wrapper, cyclic, or deeper than `FOREIGN_DEPTH`.
+    NotHandle
+}
+
+/// Direct-only check: a single private, unrefined `u64` field.
+priv fn is_direct_handle_wrapper(s: std.meta.Schema, f: std.meta.Field) -> bool {
     f.private && is_u64_handle_field(s, f)
+}
+
+/// Mirrors `foreign_transparent_handle_flags` and `foreign_refined_transparent_handle` in
+/// `compiler/check/foreign/types.blood`. `std.meta.DefShape.Struct` does not carry `interior_mut`
+/// (which is restricted to `std`/compiler).
+priv fn classify_handle_wrapper(
+    s: std.meta.Schema, start_owner: u64, start: std.meta.Field,
+) -> HandleWrapper {
+    let cur = start.clone()
+    let owner = start_owner
+    let linear = false
+    let saw_refined = false
+    let seen = [0u64; 17] // FOREIGN_DEPTH + 1
+    let seen_len: u64 = 0
+    for step in 0..(FOREIGN_DEPTH + 1) {
+        if cur.refined is .Some { saw_refined = true }
+        match std.meta.ty_node(s, field_ty(cur)) {
+            .Scalar { kind: .U64 } => {
+                if !cur.private { return .NotHandle }
+                return if saw_refined { .Refined } else { .Handle { linear, pointee: .None } }
+            }
+            .Named { def, args } => {
+                if step == FOREIGN_DEPTH { return .NotHandle }
+                let info = std.meta.def_info(s, def)
+                let is_cfn = is_cfn_path(info.path)
+                let is_ptr = is_cfn || is_ptr_path(info.path) || is_mut_ptr_path(info.path)
+                if args.len() == 1 && is_ptr {
+                    if saw_refined { return .Refined }
+                    let p = HandlePointee { owner, arg: args[0], is_cfn }
+                    return .Handle { linear, pointee: .Some(p) }
+                }
+                if args.len() != 0 || target_int_c_type(info.path) is .Some { return .NotHandle }
+                for j in 0..seen_len { if seen[j] == def.id { return .NotHandle } }
+                seen[seen_len] = def.id
+                seen_len += 1
+                if !(std.meta.layout(s, def).repr is .Transparent) { return .NotHandle }
+                let .Struct { linear: inner_lin, fields } = info.shape else { return .NotHandle }
+                let .Some(wf) = transparent_field(s, fields) else { return .NotHandle }
+                if inner_lin { linear = true }
+                owner = def.id
+                cur = wf
+            }
+            _ => return .NotHandle
+        }
+    }
+    .NotHandle
+}
+
+/// Validate a wrapped `Ptr`/`MutPtr`/`CFn` pointee using `active`'s cycle and memo sets, keeping
+/// linear wrappers out of `active.active`/`active.memo` and resetting `cb_depth` per nominal.
+priv fn check_handle_pointee(
+    s: std.meta.Schema, pointee: Option<HandlePointee>, field: str, mut active: AbiWalk,
+) fails { std.meta.Refused } {
+    let .Some(p) = pointee else { return }
+    if !p.is_cfn { refuse_bare_fn_pointee(s, p.arg, field)? }
+    if active.ptr_active.contains(p.owner) || active.ptr_memo.contains(p.owner) { return }
+    let _ = active.ptr_active.insert(p.owner)
+    let prev_cb = active.cb_depth
+    active.cb_depth = 0
+    defer {
+        active.cb_depth = prev_cb
+        let _ = active.ptr_active.remove(p.owner)
+    }
+    check_c_names_seen(s, p.arg, field, 0, mut active)?
+    let _ = active.ptr_memo.insert(p.owner)
+}
+
+/// Mirrors `foreign_transparent_handle` in `compiler/check/foreign/types.blood`:
+/// direct or non-generic unrefined `@repr(transparent)` wrapper chain (up to `FOREIGN_DEPTH`).
+priv fn is_handle_wrapper(s: std.meta.Schema, f: std.meta.Field) -> bool {
+    classify_handle_wrapper(s, std.u64.MAX, f) is .Handle
 }
 
 priv fn is_ctx_handle(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
@@ -541,7 +643,7 @@ priv fn is_ctx_handle(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
     if !(layout.repr is std.meta.Repr.Transparent) { return false }
     let std.meta.DefShape.Struct { linear: false, fields, .. } = info.shape else { return false }
     match transparent_field(s, fields) {
-        .Some(wf) => wf.name == "ffi_ctx" && is_handle_wrapper(s, wf)
+        .Some(wf) => wf.name == "ffi_ctx" && is_direct_handle_wrapper(s, wf)
         .None => false
     }
 }

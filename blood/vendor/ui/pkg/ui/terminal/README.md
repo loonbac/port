@@ -1,6 +1,6 @@
 # ui.terminal
 
-Embeddable terminal pane widget library built on `pkg/vt`, `pkg/ui`, `pkg/ui/tokens`,
+Embeddable terminal pane widget library built on `pkg/vt`, `pkg/ui`, `pkg/ui/tokens`, `pkg/color`,
 `pkg/image`, `pkg/pty`, and `pkg/http` (`namespace ui.terminal`). For the standalone terminal application, see
 [`apps/bterm`](../../../apps/bterm/).
 

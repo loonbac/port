@@ -16,7 +16,7 @@ pub enum Effect<Msg> {
     After { delay_ns: u64, msg: Msg },
     /// Move keyboard focus to `key` (`NO_KEY` clears focus).
     Focus { key: ui.Id },
-    Animate { key: ui.Id, prop: ui.Prop, to: f32, token: ui.motion.Token },
+    Animate { key: ui.Id, prop: ui.Prop, to: f32, token: motion.Token },
     /// Exit the runner loop cleanly.
     Quit,
     /// Take the window into full screen, or back out of it.
@@ -105,7 +105,7 @@ pub fn Cmds.focus<Msg>(mut c: ui.Cmds<Msg>, key: ui.Id) {
 }
 
 /// Send the animated property `prop` of `key` to `to` using `token`.
-pub fn Cmds.animate<Msg>(mut c: ui.Cmds<Msg>, key: ui.Id, prop: ui.Prop, to: f32, token: ui.motion.Token) {
+pub fn Cmds.animate<Msg>(mut c: ui.Cmds<Msg>, key: ui.Id, prop: ui.Prop, to: f32, token: motion.Token) {
     c.items.push(ui.Effect<Msg>.Animate { key, prop, to, token })
 }
 

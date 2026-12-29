@@ -1,4 +1,4 @@
-/// Pure, allocation-free 4-axis motion algebra over `ui.motion.{Spring, Token, Pose, Segment}`:
+/// Pure, allocation-free 4-axis motion algebra over `motion.{Spring, Token, Pose, Segment}`:
 /// curves (`Curve`, `Channel`, `Phase`, `Pair`), deterministic time (`Clock`), domain-separated
 /// handoff identity (`Scope`), space/stacking axes (`Space`, `Stacking`, `Motion`), scroll-driven
 /// sticky clamping (`StickyOptions`, `StickyPose`, `sticky_clamp`), monotonic stepping
@@ -33,7 +33,7 @@ priv fn clamp_range(v: f32, min: f32, max: f32) -> f32 {
     } else if min_ok && v < min { min } else if max_ok && v > max { max } else { v }
 }
 
-priv fn fallback_curve(fallback: Option<Spring>) -> Curve {
+priv fn fallback_curve(fallback: Option<motion.Spring>) -> Curve {
     match fallback { .Some(s) => .Spring(s), .None => .Snap }
 }
 
@@ -68,8 +68,8 @@ pub enum Curve {
     Inherit
     /// Land on the target immediately without falling back to an ambient spring.
     Snap
-    /// Closed-form perceptual spring (`ui.motion.Spring`).
-    Spring(Spring)
+    /// Closed-form perceptual spring (`motion.Spring`).
+    Spring(motion.Spring)
     /// Monotonic, velocity-less rate limit in units/second; non-finite or `<= 0.0` snaps.
     Rate(f32)
     /// Instant clamp to `[min, max]`.
@@ -80,7 +80,9 @@ pub enum Curve {
 /// snaps all animating curves while preserving `.Clamp` bounds. `Reduced` keeps `.Spring`,
 /// `.Rate`, `.Clamp`, and `fallback` for `Fade`, `Scroll`, and `Reveal` channels, snapping
 /// `Geometry` except `.Clamp`. `Full` resolves `.Inherit` to `fallback` (or `.Snap`).
-pub fn Curve.resolve(c: Curve, pref: ui.MotionPref, channel: Channel, fallback: Option<Spring>) -> Curve {
+pub fn Curve.resolve(
+    c: Curve, pref: ui.MotionPref, channel: Channel, fallback: Option<motion.Spring>,
+) -> Curve {
     match pref {
         ui.MotionPref.Instant => match c { .Clamp { min, max } => .Clamp { min, max }, _ => .Snap }
         ui.MotionPref.Reduced => {
@@ -101,7 +103,9 @@ pub struct Pair { enter: Curve = .Inherit, exit: Curve = .Inherit }
 pub fn Pair.both(c: Curve) -> Pair { Pair { enter: c, exit: c } }
 
 /// Builds an enter/exit pair from a motion `Token`.
-pub fn Pair.from_token(t: Token) -> Pair { Pair { enter: .Spring(t.enter), exit: .Spring(t.exit) } }
+pub fn Pair.from_token(t: motion.Token) -> Pair {
+    Pair { enter: .Spring(t.enter), exit: .Spring(t.exit) }
+}
 
 /// Selects the enter or exit curve for `phase`.
 pub fn Pair.curve(p: Pair, phase: Phase) -> Curve {
@@ -244,7 +248,10 @@ pub struct Motion {
 /// Resolves the effective curve for `m`, picking `m.presence` when non-`.Inherit` (else `m.curve`),
 /// snapping geometry transitions (other than `.Clamp`, which is already instant and bounds-preserving)
 /// whose `|delta|` exceeds a positive finite `m.snap_over`. `MotionPref.Instant` also preserves `.Clamp`.
-pub fn Motion.resolve(m: Motion, pref: ui.MotionPref, channel: Channel, phase: Phase, delta: f32, fallback: Option<Spring>) -> Curve {
+pub fn Motion.resolve(
+    m: Motion, pref: ui.MotionPref, channel: Channel, phase: Phase, delta: f32,
+    fallback: Option<motion.Spring>,
+) -> Curve {
     let pc = m.presence.curve(phase)
     let resolved = Curve.resolve(if pc is .Inherit { m.curve } else { pc }, pref, channel, fallback)
     if resolved is .Clamp { min: _, max: _ } { return resolved }
@@ -303,7 +310,7 @@ pub enum TrackState {
     /// Settled at the stored finite value with zero velocity.
     Rest(f32)
     /// Closed-form spring segment active on `[start_ns, end_ns)`.
-    Sprung { seg: Segment, start_ns: u64, end_ns: u64 }
+    Sprung { seg: motion.Segment, start_ns: u64, end_ns: u64 }
     /// Constant-rate linear ramp active on `[start_ns, end_ns)` at `rate` units/second.
     Linear { from: f32, to: f32, rate: f32, start_ns: u64, end_ns: u64 }
 }
@@ -315,18 +322,22 @@ pub struct Track { priv state: TrackState = .Rest(0.0) }
 /// Builds a closed-form spring segment and settle time (seconds) bounded below `MAX_SETTLE`.
 /// Falls back to progressively shorter critically damped segments when the initial envelope does
 /// not settle before `MAX_SETTLE`; non-positive or non-finite `tolerance` uses `DEFAULT_TOLERANCE`.
-pub fn bounded_spring(s: Spring, from: f32, velocity: f32, target: f32, tolerance: f32) -> (Segment, f32) {
+pub fn bounded_spring(
+    s: motion.Spring, from: f32, velocity: f32, target: f32, tolerance: f32,
+) -> (motion.Segment, f32) {
     let safe_tol: f32 = if std.f32.is_finite(tolerance) && tolerance > 0.0 { tolerance } else { DEFAULT_TOLERANCE }
-    let seg = segment(s, from, velocity, target)
-    let settle = settle_after(seg, safe_tol)
-    if settle < MAX_SETTLE { return (seg, settle) }
+    let seg = motion.segment(s, from, velocity, target)
+    let settle = motion.settle_after(seg, safe_tol)
+    if settle < motion.MAX_SETTLE { return (seg, settle) }
     let base: f32 = if std.f32.is_finite(s.duration) && s.duration > 0.01 {
         if s.duration < 0.25 { s.duration } else { 0.25 }
     } else { 0.25 }
     loop (dur: f32 = base, tries: u64 = 0) {
-        let bseg = segment(Spring { duration: dur, bounce: 0.0 }, from, velocity, target)
-        let bsettle = settle_after(bseg, safe_tol)
-        if bsettle < MAX_SETTLE || tries >= 6 || dur <= 0.002 { break (bseg, bsettle) }
+        let bseg = motion.segment(
+            motion.Spring { duration: dur, bounce: 0.0 }, from, velocity, target,
+        )
+        let bsettle = motion.settle_after(bseg, safe_tol)
+        if bsettle < motion.MAX_SETTLE || tries >= 6 || dur <= 0.002 { break (bseg, bsettle) }
         else { continue(dur * 0.5, tries + 1) }
     }
 }
@@ -353,12 +364,15 @@ pub fn Track.shift(mut t: Track, delta: f32, curve: Curve, now_ns: u64, toleranc
     let cur = t.sample(now_ns)
     let shifted = cur.x + delta
     if !std.f32.is_finite(shifted) { return }
-    t.start_from(Pose { x: shifted, v: cur.v }, t.target(), curve, now_ns, tolerance)
+    t.start_from(motion.Pose { x: shifted, v: cur.v }, t.target(), curve, now_ns, tolerance)
 }
 
 /// Starts `t` from `from` (`Pose { x, v }`) toward `target` using `curve` at `now_ns` (for flings/handoffs).
 /// Callers should resolve `.Inherit` via `Curve.resolve` first; unresolved `.Inherit` behaves as `.Snap`.
-pub fn Track.start_from(mut t: Track, from: Pose, target: f32, curve: Curve, now_ns: u64, tolerance: f32 = DEFAULT_TOLERANCE) {
+pub fn Track.start_from(
+    mut t: Track, from: motion.Pose, target: f32, curve: Curve, now_ns: u64,
+    tolerance: f32 = DEFAULT_TOLERANCE,
+) {
     if !std.f32.is_finite(target) { return }
     let fx = finite_or(from.x, t.target())
     let fv = finite_or(from.v, 0.0)
@@ -388,7 +402,7 @@ pub fn Track.start_from(mut t: Track, from: Pose, target: f32, curve: Curve, now
 /// Points `t` at `target` as a number that belongs to no node: `token.enter` on the way up,
 /// `token.exit` on the way down, and straight there when `pref` snaps geometry. Asking for the
 /// target it already has, or for one that is not finite, changes nothing, unless `pref` now snaps it.
-fn Track.aim(mut t: Track, target: f32, token: Token, pref: ui.MotionPref, now_ns: u64) {
+fn Track.aim(mut t: Track, target: f32, token: motion.Token, pref: ui.MotionPref, now_ns: u64) {
     let goal = finite_or(target, t.target())
     let rising = goal > t.target()
     let curve = Curve.resolve(.Spring(if rising { token.enter } else { token.exit }), pref, .Geometry, .None)
@@ -412,25 +426,25 @@ fn Track.rebase(mut t: Track, now_ns: u64) {
 }
 
 /// Samples the exact closed-form `Pose` of `t` at `now_ns`.
-pub fn Track.sample(t: Track, now_ns: u64) -> Pose {
+pub fn Track.sample(t: Track, now_ns: u64) -> motion.Pose {
     match t.state {
-        .Rest(x) => Pose { x, v: 0.0 }
+        .Rest(x) => motion.Pose { x, v: 0.0 }
         .Sprung { seg, start_ns, end_ns } => {
-            if now_ns >= end_ns { Pose { x: seg.target, v: 0.0 } }
-            else if now_ns <= start_ns { Pose { x: seg.x0, v: seg.v0 } }
-            else { pose(seg, (now_ns - start_ns).to_f32() / NS_PER_S_F32) }
+            if now_ns >= end_ns { motion.Pose { x: seg.target, v: 0.0 } }
+            else if now_ns <= start_ns { motion.Pose { x: seg.x0, v: seg.v0 } }
+            else { motion.pose(seg, (now_ns - start_ns).to_f32() / NS_PER_S_F32) }
         }
         .Linear { from, to, rate, start_ns, end_ns } => {
-            if !std.f32.is_finite(rate) || !(rate > 0.0) { Pose { x: to, v: 0.0 } }
-            else if now_ns <= start_ns { Pose { x: from, v: 0.0 } }
-            else if end_ns < std.u64.MAX && now_ns >= end_ns { Pose { x: to, v: 0.0 } }
+            if !std.f32.is_finite(rate) || !(rate > 0.0) { motion.Pose { x: to, v: 0.0 } }
+            else if now_ns <= start_ns { motion.Pose { x: from, v: 0.0 } }
+            else if end_ns < std.u64.MAX && now_ns >= end_ns { motion.Pose { x: to, v: 0.0 } }
             else {
                 let elapsed_s: f64 = (now_ns - start_ns).to_f64() / NS_PER_S_F64
                 let diff: f64 = to.to_f64() - from.to_f64()
                 let step: f64 = rate.to_f64() * elapsed_s
                 let x: f32 = if !std.f64.is_finite(step) || step >= diff.abs() { to }
                     else { finite_or((if diff > 0.0 { from.to_f64() + step } else { from.to_f64() - step }).to_f32(), to) }
-                Pose { x, v: 0.0 }
+                motion.Pose { x, v: 0.0 }
             }
         }
     }

@@ -1221,7 +1221,7 @@ priv fn rn_collect_pinned_cell_art<Msg>(
 
 @inline(always)
 priv fn rn_is_custom_glyph_base(cp: u32, cp_len: u64, single_cp: bool) -> bool {
-    cp_len > 0u64 && vt.glyph_is_pua(cp) && (single_cp || cp != KITTY_PLACEHOLDER_CP)
+    cp_len > 0u64 && vt.glyph_is_pua(cp) && (single_cp || cp != ui.tokens.KITTY_PLACEHOLDER)
 }
 
 priv fn rn_emit_alpha_spans<Msg>(mut v: ui.View<Msg>, x: f32, ink: Srgb, spans: [GlyphAlphaSpan]) {
@@ -1322,7 +1322,7 @@ priv fn rn_emit_pinned_run<Msg>(
         let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
         let (cp, cp_len) = se_decode_scalar(run.text, at, next)
         let single_cp: bool = cp_len > 0u64 && at + cp_len == next
-        if has_virtual && cp == KITTY_PLACEHOLDER_CP && state.media.has_virtual_placeholder(row_idx, cur_col) {
+        if has_virtual && cp == ui.tokens.KITTY_PLACEHOLDER && state.media.has_virtual_placeholder(row_idx, cur_col) {
             cur_col += 1u64
         } else if has_glyphs && rn_is_custom_glyph_base(cp, cp_len, single_cp) && (state.media.find_glyph(cp) is .Some(ei)) {
             let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
@@ -1956,7 +1956,7 @@ fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
                 let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
                 let (cp, cp_len) = se_decode_scalar(run.text, at, next)
                 let single_cp: bool = cp_len > 0u64 && at + cp_len == next
-                if has_virtual && cp == KITTY_PLACEHOLDER_CP && state.media.has_virtual_placeholder(row_idx, cur_col) {
+                if has_virtual && cp == ui.tokens.KITTY_PLACEHOLDER && state.media.has_virtual_placeholder(row_idx, cur_col) {
                     cur_col += 1u64
                 } else {
                     let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
@@ -2427,19 +2427,19 @@ priv fn emit_scrollbar<Msg>(mut v: ui.View<Msg>, state: PaneState, padding_y: f3
     }
 }
 
+/// Fill opacity for overlays the Mac host blurs behind, dense enough to keep bright terminal text
+/// from lifting the panel.
+priv const OVERLAY_FROSTED_ALPHA: f32 = 0.94
 /// Fill opacity for overlays with no blur behind them, dense enough to keep terminal text from
 /// reading through.
 priv const OVERLAY_SOLID_ALPHA: f32 = 0.94
-/// Hairline strength around light overlays. Black blends weakly in linear light, so a lower alpha
-/// disappears into the overlay's own shadow.
-priv const OVERLAY_LIGHT_BORDER_ALPHA: f32 = 0.26
 priv const OVERLAY_BORDER_PT: f32 = 0.5
 priv const FIND_PILL_HEIGHT_PT: f32 = 36.0
 priv const FIND_PILL_MARGIN_PT: f32 = 8.0
 priv const FIND_PILL_MIN_WIDTH_PT: f32 = 240.0
 priv const FIND_PILL_MAX_WIDTH_PT: f32 = 440.0
 priv const PASTE_CARD_MAX_WIDTH_PT: f32 = 380.0
-/// Shorter panes never use `PASTE_CARD_REGULAR`, which needs about 186 pt with its margins once the
+/// Shorter panes never use `PASTE_CARD_REGULAR`, which needs about 185 pt with its margins once the
 /// warning takes three lines. Narrow panes can need more, so `paste_card_spec` checks the fit too.
 priv const PASTE_CARD_REGULAR_MIN_HEIGHT_PT: f32 = 188.0
 /// Glyph width the SafePaste fit check assumes, in ems. Common monospaced faces advance about 0.6,
@@ -2475,11 +2475,11 @@ priv const PASTE_CARD_REGULAR: PasteCardSpec = PasteCardSpec {
     padding_x: 20.0,
     padding_y: 20.0,
     gap: 12.0,
-    radius: 24.0,
+    radius: 26.0,
     well_padding_x: 12.0,
     well_padding_y: 9.0,
     well_radius: 10.0,
-    title_size: 16.0,
+    title_size: 15.0,
     body_size: 12.0,
 }
 
@@ -2588,8 +2588,8 @@ priv fn perceptual_dim_alpha(alpha: f32, appearance: ThemeKind) -> f32 {
 priv fn overlay_panel_fill(ground: Srgb, appearance: ThemeKind, alpha: f32) -> ui.Color {
     let tint = srgb_to_ui(ground, 1.0)
     let panel = match appearance {
-        .Dark => ui.Color.over_srgb(ui.Color.from_rgb(0x1A1B20, 1.0), tint, 0.25),
-        .Light => ui.Color.over_srgb(ui.Color.from_rgb(0xFAFAFC, 1.0), tint, 0.15),
+        .Dark => ui.Color.over_srgb(ui.Color.from_rgb(0x202125, 1.0), tint, 0.18),
+        .Light => ui.Color.over_srgb(ui.Color.from_rgb(0xFFFFFF, 1.0), tint, 0.30),
     }
     panel.with_alpha(alpha)
 }
@@ -2600,45 +2600,41 @@ priv fn overlay_ink(theme: Theme, strength: f32) -> ui.Color {
     ui.Color.over_srgb(srgb_to_ui(theme.bg, 1.0), srgb_to_ui(theme.fg, 1.0), strength)
 }
 
-/// Capsule surface for in-pane pills: lit glass on dark themes, a hairline and soft shadow on light
-/// ones. `overlay_fill_alpha` decides when `frosted_alpha` applies.
+/// Flat panel shared by every in-pane overlay: theme-tinted fill, hairline edge, and backdrop frost.
+/// Black blends weakly in linear light, so the light edge needs a far higher alpha than the dark one
+/// to stay visible against the overlay's own shadow.
+priv fn overlay_surface(theme: Theme, frost: FrostMode) -> ui.Style {
+    let appearance = srgb_appearance(theme.bg)
+    ui.Style {
+        bg: .Some(overlay_panel_fill(theme.bg, appearance, overlay_fill_alpha(frost, OVERLAY_FROSTED_ALPHA))),
+        border: .Some(match appearance {
+            .Dark => ui.Color.from_rgb(0xFFFFFF, 0.05),
+            .Light => ui.Color.from_rgb(0x000000, 0.22),
+        }),
+        border_w: OVERLAY_BORDER_PT,
+        clip_children: true,
+        overlay: true,
+        frost: if frost is .Frosted { 1.0 } else { 0.0 },
+    }
+}
+
+/// Capsule for the Find and link-preview pills: the shared overlay panel over a soft shadow.
+/// Pointer input passes through it to the terminal.
 priv fn overlay_pill_style<Msg>(
     mut v: ui.View<Msg>,
     theme: Theme,
     padding: ui.Insets,
-    frosted_alpha: f32,
     frost: FrostMode,
 ) -> ui.StyleId {
-    let appearance = srgb_appearance(theme.bg)
-    let base = ui.Style {
+    v.style(ui.Style {
         pad: padding,
-        bg: .Some(overlay_panel_fill(theme.bg, appearance, overlay_fill_alpha(frost, frosted_alpha))),
         corners: .Capsule,
-        clip_children: true,
-        overlay: true,
         blocks_input: false,
-        frost: if frost is .Frosted { 1.0 } else { 0.0 },
-    }
-    let pill = if appearance is .Dark {
-        ui.Style {
-            border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14)),
-            glass: .Pill,
-            glass_rim: .Some(ui.GlassRim {
-                width: 0.7, glow_spread: 8.0, glow: 0.024, sheen: 0.0, corner: 0.0, wash: 0.012,
-            }),
-            ..base
-        }
-    } else {
-        ui.Style {
-            border: .Some(ui.Color.srgb(0u8, 0u8, 0u8, OVERLAY_LIGHT_BORDER_ALPHA)),
-            border_w: OVERLAY_BORDER_PT,
-            shadow_blur: 14.0,
-            shadow_dy: 4.0,
-            shadow_alpha: 0.18,
-            ..base
-        }
-    }
-    v.style(pill)
+        shadow_blur: 20.0,
+        shadow_dy: 6.0,
+        shadow_alpha: if srgb_appearance(theme.bg) is .Dark { 0.36 } else { 0.14 },
+        ..overlay_surface(theme, frost)
+    })
 }
 
 /// Computes the cell budget for the 11 pt mono link-preview pill from the pane's rendered grid
@@ -2687,7 +2683,6 @@ priv fn emit_link_preview<Msg>(
                 mut v,
                 state.snap_theme,
                 ui.Insets.xy(LINK_PREVIEW_PADDING_X_PT, 0.0),
-                0.86,
                 pane_frost(state),
             ),
             w: .Hug,
@@ -2720,8 +2715,20 @@ priv fn emit_find_icon<Msg>(mut v: ui.View<Msg>, ink: ui.Color) {
     v.decorative()
 }
 
-/// Draws the top-right Find pill: magnifier, query (or placeholder), and a right-aligned counter.
-/// Long queries truncate at the pill's width cap, and the minimum width yields to narrow panes.
+/// Decorative insertion caret in the Find pill, colored like the theme's terminal cursor.
+priv fn emit_find_caret<Msg>(mut v: ui.View<Msg>, theme: Theme) {
+    v.rect("caret", ui.Box {
+        style: v.style(ui.Style { bg: .Some(srgb_to_ui(theme.cursor, 1.0)), corners: .Capsule }),
+        w: .Fixed { pt: 2.0 },
+        h: .Fixed { pt: 16.0 },
+    })
+    v.decorative()
+}
+
+/// Draws the top-right Find pill: magnifier, query (or placeholder), caret, and a right-aligned
+/// counter. The caret leads the placeholder, follows a typed query, and hides while the pane is
+/// unfocused or the query is selected. Long queries truncate at the pill's width cap, and the minimum width yields to narrow
+/// panes.
 priv fn emit_find_pill<Msg>(mut v: ui.View<Msg>, state: PaneState, find_bar: FindBar, pane_width: f32) {
     v.col("term_find_wrap", ui.Box {
         style: v.style(ui.Style {
@@ -2733,19 +2740,23 @@ priv fn emit_find_pill<Msg>(mut v: ui.View<Msg>, state: PaneState, find_bar: Fin
     }) { mut v =>
         let available_width = std.f32.max(0.0, pane_width - FIND_PILL_MARGIN_PT * 2.0)
         v.row("term_find_pill", ui.Box {
-            style: overlay_pill_style(mut v, state.snap_theme, ui.Insets.xy(14.0, 0.0), 0.84, pane_frost(state)),
+            style: overlay_pill_style(mut v, state.snap_theme, ui.Insets.xy(14.0, 0.0), pane_frost(state)),
             w: .Hug,
             h: .Fixed { pt: FIND_PILL_HEIGHT_PT },
             min_w: std.f32.min(FIND_PILL_MIN_WIDTH_PT, available_width),
             max_w: FIND_PILL_MAX_WIDTH_PT,
-            gap: 8.0,
             align: .Center,
         }) { mut v =>
             v.describe(0u8, a11y_find_desc(find_bar))
             let quiet_ink = overlay_ink(state.snap_theme, 0.72)
             emit_find_icon(mut v, quiet_ink)
+            v.spacer("icon_gap", .Fixed { pt: 8.0 }, .Hug)
             let query_font = ui.Font.sized(13.0, ui.FACE_REGULAR)
             if find_bar.query.is_empty() {
+                if state.focused {
+                    emit_find_caret(mut v, state.snap_theme)
+                    v.spacer("caret_gap", .Fixed { pt: 2.0 }, .Hug)
+                }
                 v.text("q", "Find...", v.style(ui.Style {
                     color: .Some(overlay_ink(state.snap_theme, 0.58)),
                     font: query_font,
@@ -2779,11 +2790,16 @@ priv fn emit_find_pill<Msg>(mut v: ui.View<Msg>, state: PaneState, find_bar: Fin
                     font: query_font,
                     text_trim: .Cap,
                 }))
+                if state.focused {
+                    v.spacer("caret_gap", .Fixed { pt: 1.0 }, .Hug)
+                    emit_find_caret(mut v, state.snap_theme)
+                }
             }
             v.spacer("push", .Fill, .Hug)
+            v.spacer("counter_gap", .Fixed { pt: 8.0 }, .Hug)
             v.text("cnt", rn_format_find_counter(find_bar), v.style(ui.Style {
                 color: .Some(quiet_ink),
-                font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO),
+                font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
                 text_trim: .Cap,
             }))
         }
@@ -2804,10 +2820,9 @@ priv fn emit_safe_paste<Msg>(
     let detail = rn_format_paste_detail(prompt)
     let spec = paste_card_spec(detail, pane_width, pane_height)
     let appearance = srgb_appearance(state.snap_theme.bg)
-    let frost = pane_frost(state)
     v.col("term_paste_backdrop", ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if appearance is .Dark { 0.24 } else { 0.14 })),
+            bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if appearance is .Dark { 0.28 } else { 0.14 })),
             pad: ui.Insets.all(spec.margin),
             overlay: true,
         }),
@@ -2816,37 +2831,16 @@ priv fn emit_safe_paste<Msg>(
         align: .Center,
         justify: .Center,
     }) { mut v =>
-        let fill_alpha = overlay_fill_alpha(frost, if appearance is .Dark { 0.80 } else { 0.82 })
-        let base = ui.Style {
-            pad: ui.Insets.xy(spec.padding_x, spec.padding_y),
-            bg: .Some(overlay_panel_fill(state.snap_theme.bg, appearance, fill_alpha)),
-            corners: .Squircle,
-            radius: spec.radius,
-            clip_children: true,
-            overlay: true,
-            frost: if frost is .Frosted { 1.0 } else { 0.0 },
-        }
-        let card = if appearance is .Dark {
-            ui.Style {
-                border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.13)),
-                glass: .Surface,
-                glass_rim: .Some(ui.GlassRim {
-                    width: 0.75, glow_spread: 14.0, glow: 0.026, sheen: 0.50, corner: 0.35, wash: 0.010,
-                }),
-                ..base
-            }
-        } else {
-            ui.Style {
-                border: .Some(ui.Color.srgb(0u8, 0u8, 0u8, OVERLAY_LIGHT_BORDER_ALPHA)),
-                border_w: OVERLAY_BORDER_PT,
-                shadow_blur: 32.0,
-                shadow_dy: 12.0,
-                shadow_alpha: 0.20,
-                ..base
-            }
-        }
         v.col("term_paste_card", ui.Box {
-            style: v.style(card),
+            style: v.style(ui.Style {
+                pad: ui.Insets.xy(spec.padding_x, spec.padding_y),
+                corners: .Squircle,
+                radius: spec.radius,
+                shadow_blur: 48.0,
+                shadow_dy: 16.0,
+                shadow_alpha: if appearance is .Dark { 0.42 } else { 0.18 },
+                ..overlay_surface(state.snap_theme, pane_frost(state))
+            }),
             w: .Fill,
             max_w: PASTE_CARD_MAX_WIDTH_PT,
             h: .Hug,
@@ -2860,21 +2854,14 @@ priv fn emit_safe_paste<Msg>(
                 color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
                 font: ui.Font.sized(spec.title_size, ui.FACE_SEMIBOLD),
             }))
-            let recess = ui.Color.over_srgb(
-                srgb_to_ui(state.snap_theme.bg, 1.0),
-                ui.Color.srgb(0u8, 0u8, 0u8, 1.0),
-                if appearance is .Dark { 0.28 } else { 0.06 },
-            )
+            let panel = overlay_panel_fill(state.snap_theme.bg, appearance, 1.0)
             v.col("well", ui.Box {
                 style: v.style(ui.Style {
                     pad: ui.Insets.xy(spec.well_padding_x, spec.well_padding_y),
-                    bg: .Some(recess.with_alpha(0.70)),
-                    border: .Some(if appearance is .Dark {
-                        ui.Color.srgb(255u8, 255u8, 255u8, 0.018)
-                    } else {
-                        ui.Color.srgb(0u8, 0u8, 0u8, 0.09)
+                    bg: .Some(match appearance {
+                        .Dark => ui.Color.over_srgb(panel, ui.Color.from_rgb(0xFFFFFF, 1.0), 0.035),
+                        .Light => ui.Color.over_srgb(panel, ui.Color.from_rgb(0x000000, 1.0), 0.03),
                     }),
-                    border_w: OVERLAY_BORDER_PT,
                     corners: .Squircle,
                     radius: spec.well_radius,
                 }),

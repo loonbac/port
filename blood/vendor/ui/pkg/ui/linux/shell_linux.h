@@ -149,7 +149,7 @@ typedef struct LinuxShell {
     uint32_t              cur_kind;
     uint32_t              ptr_serial;
     bool                  ptr_inside;
-    bool                  ptr_down;
+    uint8_t               ptr_buttons; // bit 0 left, bit 1 right, bit 2 middle
     struct wl_output     *wl_out[MAX_OUTPUTS];
     int32_t               out_x[MAX_OUTPUTS];
     int32_t               out_y[MAX_OUTPUTS];

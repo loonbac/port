@@ -10,11 +10,15 @@ blood test pkg/ui/slab_tests.blood pkg/ui/slab_layout_tests.blood pkg/ui/slab_mo
 - **Ratchet:** Edit files on disk and run `blood check pkg/ui/` (zero new refusals). An edit that leaves a new rejected definition is not finished.
 - **Check callers:** after a signature or trait change, inspect `blood show --callers SYM` and run targeted tests.
 - **Stage headless first:** prove a frame by stepping it into `ui.FakeShell` and replaying a `ui.Tape` (`pkg/ui/slab_tests.blood`), with no terminal or window; `warm_frames` enforces `@budget(max_heap_allocs: 0)` at runtime.
-- **Motion, theme, text:** retarget mid-flight springs from current `(x, v)` (`ui.motion`), read colors from `ui.Theme`. Text on a spring is a run at its rest, `TextRun.shifted` by what is left: a run rect moved every frame steps a whole pixel at a time.
+- **Motion, theme, text:** retarget mid-flight springs from current `(x, v)` (`motion` /
+  `ui.motion`), read colors from `ui.Theme`. Text on a spring is a run at its rest,
+  `TextRun.shifted` by what is left: a run rect moved every frame steps a whole pixel at a time.
 
 ## Pointers
 - `pkg/ui/slab/slab.blood`, `slab/layout.blood`, `slab/motion.blood`, `step.blood`, `a11y.blood`, `slab/fenwick.blood` — the 4-phase engine, its layout kernel, motion tracks, window step, accessibility tree, and the virtual list index.
-- `pkg/ui/motion/motion.blood` + `pkg/ui/motion/spring.blood` — the canonical `Spring`/`Pose`/`Segment` model every other widget samples.
+- `pkg/motion/{motion,spring,motion_tokens}.blood` - the canonical `motion` namespace
+  (`Spring`/`Token`/`Value`/`Pose`/`Form`/`Segment`) every widget samples; `ui.motion` owns
+  `Track`/`Curve`/`Pair`/`Clock`/`bounded_spring` (`pkg/ui/motion/track.blood`).
 - `pkg/ui/gpu/abi.blood` + `pkg/ui/host/abi.blood` + `pkg/ui/window/shell.blood` + `pkg/ui/window/display.blood` — the `@repr(C, nopad)` GPU ABI structs, single `encode_gpu` encoder (`IconRun` via `View.icon`/`View.system_symbol`, custom `GlassRim`/`CornerShape`/`Gradient`/`QUAD_FROST` optics, full `FACE_*` typography including `FACE_LIGHT` & `FACE_TABULAR_MONO`), and in-process `Window.open` (`SurfaceMode.{Standard,FloatingPanel,OverlayHud,Headless}`, `screenshot`, external textures via `ImageId.external`).
 - `pkg/ui/inspect/audit.blood` — pure-Blood post-encode layout auditor (`audit_frame_panes`).
 - `pkg/ui/canvas.blood` — strokes and their `Drift`, which phase 3 (`paint_live`) moves to each frame's time.
@@ -22,15 +26,21 @@ blood test pkg/ui/slab_tests.blood pkg/ui/slab_layout_tests.blood pkg/ui/slab_mo
 
 ## Reference notes
 
-Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, and `ui.tokens` (`caps: []`). Namespaces: `ui`, `ui.engine`, `ui.kit`, `ui.motion`, `ui.canvas`, and `ui.ios` (runnable examples live in the nested `ui.examples` package). Native builds link the target OS host from `mac/`, `linux/`, or `win/`.
+Retained UI toolkit layered over `abi`, `color`, `gpu`, `motion`, `ui.authority`, `ui.doc`,
+`ui.handoff`, `ui.render_plan`, and `ui.tokens` (`caps: []`). Namespaces: `ui`, `ui.engine`,
+`ui.kit`, `ui.motion`, `ui.canvas`, and `ui.ios` (runnable examples live in the nested
+`ui.examples` package). Native builds link the target OS host from `mac/`, `linux/`, or `win/`.
 
 ### Key files
 
 - `ui.blood`, `app.blood`, `step.blood`, `view.blood`, `slab/slab.blood`, `slab/layout.blood` — core geometry and identity, `Effect`/`Cmds`, frame phases, and retained slab layout
 - `gpu/abi.blood`, `gpu/encode.blood`, `gpu/render_queue.blood`, `canvas.blood` — GPU ABI structs, frame encoder, resource ledger, and 2D vector canvas
-- `motion/motion.blood`, `motion/spring.blood`, `motion/tokens.blood`, `slab/motion.blood`, `motion/style.blood`, `motion/size.blood` — closed-form springs, motion tokens, and commit-phase transitions
+- `motion/track.blood`, `motion/book.blood`, `motion/morph.blood`, `slab/motion.blood`,
+  `motion/style.blood`, `motion/size.blood` - motion tracks, spring books, and commit-phase
+  transitions (closed-form springs and tokens live in `pkg/motion`)
 - `text/edit_core.blood`, `field/field.blood`, `text/metrics.blood`, `host/text.blood` — shared editing core, single-line `TextField`, and font/text metrics
-- `a11y.blood`, `interaction.blood`, `layers.blood`, `theme_scope.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` — accessibility diffing, key routing, layering, theming, and layout auditing
+- `a11y.blood`, `interaction.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` -
+  accessibility diffing, key chords, and layout auditing
 - `host/abi.blood`, `window/core.blood`, `window/shell.blood`, `window/run.blood`, `ios/surface.blood` — `WindowHost` ABI, in-process `Window` shell, event-loop helpers, and UIKit host bridge
 - `inspect/tape.blood`, `inspect/test.blood` — headless host (`FakeShell`, `OutlineText`, `Tape`) and deterministic text metrics
 - `kit/` — reusable `ui.kit` widgets and widget tests
@@ -68,9 +78,9 @@ Retained UI toolkit layered over `abi`, `ui.authority`, `ui.doc`, `ui.handoff`, 
   `v.node_count()` checks or un-invalidated `scope -> col` transitions. `Spacer`/`Icon` `on_input`
   nodes expose `Role.Group`, `Effect.Focus` / `pending_focus` work on non-`Button` `on_input` nodes,
   focused offscreen `on_input` nodes retain keyboard/IME routing, and the native desktop shells
-  deliver only left-button `EV_DOWN`/`EV_UP` (macOS forwards right clicks to AppKit and ignores
-  other buttons; X11, Wayland and Win32 drop every button but left), so right and middle presses
-  never reach `on_input`.
+  (macOS, X11, Wayland, and Win32) pack left, right, and middle buttons into `EV_DOWN`/`EV_UP`
+  `HostEvent.mods` bits 16-17 (`UI_BUTTON_SHIFT`/`UI_BUTTON_MASK`), so right and middle presses
+  reach `on_input` (extra mouse buttons above middle are not delivered as `EV_DOWN`/`EV_UP`).
 - **Padding & bounds** — `Insets.specified` defaults `true`, so `Insets.zero()` clears default padding while `Insets.unset()` leaves it to `Style.pad` or the control default; `Box.min_w`/`min_h` win over `max_w`/`max_h`, `Style.clip_children` clips both drawing and hits inset by `border_w`, and window minimums come from `SurfaceMode` or `Window.set_min_size`.
 - **Styles & state colors** — `ui.Style` is reusable across frames, whereas a 4-byte `ui.StyleId` is frame-scoped and must not be cached across rebuilds; `Style.with_*` helpers are not `@inline` and return whole-`Style` copies, and fields without `with_*` helpers (such as `overlay`, `blocks_input`, `clip_children`, `frost`, `glass`, `glass_rim`, `gradient`, `radii`, `squircle`, and `shadow_*`) use literals or `ui.Style { ..., ..base }`, so hoist reused values and `StyleId`s out of loops. Explicit `bg` paints exact with no auto-tint, `bg: .None` leaves containers transparent and steps buttons through `ui.Theme` `bg`/`surface`/`border`, and pressed or visibly focused (pointer-suppressed focus is stripped first) `bg`/`border`/`color` overrides fall back to `hover_*` when `pressed_*` is `.None`.
 - **Shortcuts** - `v.key(key, mods, msg)` matches `mods` exactly. Key precedence is matching

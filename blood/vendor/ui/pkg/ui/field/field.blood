@@ -206,7 +206,12 @@ fn field_edit(mut f: TextField, lo: u64, hi: u64, text: str, kind: FieldEdit, ns
     f.redo_stack = FieldStack {}
     f.group = kind
     f.last_edit_ns = ns
-    f.value = field_splice(f.value, lo, hi, text)
+    let len = f.value.len()
+    if lo == len && hi == len {
+        f.value.push(text)
+    } else {
+        f.value = field_splice(f.value, lo, hi, text)
+    }
     f.rev += 1
     // A joiner or regional indicator can merge both sides of the edit.
     let caret = field_boundary(f.value, lo + text.len, true)

@@ -14,9 +14,6 @@ priv const META_DUTY: u64 = 1u64
 priv const META_CAPS: u64 = 2u64
 priv const META_KIND: u64 = 3u64
 priv const TAU_F64: f64 = 6.283185307179586
-priv const NS_PER_SEC_F64: f64 = 1_000_000_000.0
-/// Largest `f32` strictly below `1.0` (`1 - 2^-24`), keeping `Time.cycle` inside `[0.0, 1.0)`.
-priv const CYCLE_MAX_F32: f32 = 0.99999994
 
 /// A point in the canvas box's own coordinates, in points.
 @derive(Eq, Show, Copy)
@@ -51,123 +48,6 @@ pub fn Pt.rotate(p: ui.canvas.Pt, center: ui.canvas.Pt, rad: f32) -> ui.canvas.P
 /// Scales `p` about `center` by `(sx, sy)`.
 pub fn Pt.scale(p: ui.canvas.Pt, center: ui.canvas.Pt, sx: f32, sy: f32) -> ui.canvas.Pt {
     ui.canvas.Pt { x: center.x + (p.x - center.x) * sx, y: center.y + (p.y - center.y) * sy }
-}
-
-/// Monotonic animation time for a canvas painter: current timestamp `now_ns`, optional local
-/// `origin_ns` (defaults to `0`), frame delta `dt_ns`, and whether reduced motion is active.
-///
-/// `elapsed_ns`, `seconds`, and `dt` report honest elapsed/delta time even when `reduced` is
-/// true. Normalized phase helpers (`cycle`, `progress`, `ping_pong`, `done`) honor `reduced` so
-/// loops rest at `0.0` and one-shot transitions snap to `1.0` / `true`.
-///
-/// Periods and durations use `u64` nanoseconds to match `Drift`, `Effect.After`, and `Ctx.t_ns`
-/// until a `std.time.Duration` sweep migrates `pkg/ui` together.
-@derive(Eq, Copy)
-pub struct Time {
-    now_ns: u64
-    origin_ns: u64 = 0u64
-    dt_ns: u64 = 0u64
-    reduced: bool = false
-}
-
-/// Elapsed nanoseconds since `t.origin_ns`, saturating at `0` when `now_ns < origin_ns`.
-/// Reports honest elapsed time regardless of `t.reduced`.
-pub fn Time.elapsed_ns(t: ui.canvas.Time) -> u64 {
-    t.now_ns.saturating_sub(t.origin_ns)
-}
-
-/// Elapsed seconds since `t.origin_ns`. Reports honest elapsed time regardless of `t.reduced`;
-/// inspect `t.reduced` or use `cycle` / `progress` / `ping_pong` when reduced motion should hold
-/// or snap the animation.
-pub fn Time.seconds(t: ui.canvas.Time) -> f32 {
-    (ui.canvas.Time.elapsed_ns(t).to_f64() / NS_PER_SEC_F64).to_f32()
-}
-
-/// Frame delta `t.dt_ns` in seconds. Reports honest delta time regardless of `t.reduced`.
-pub fn Time.dt(t: ui.canvas.Time) -> f32 {
-    (t.dt_ns.to_f64() / NS_PER_SEC_F64).to_f32()
-}
-
-/// Repeating phase in `[0.0, 1.0)` over `period_ns`. Returns `0.0` when `period_ns == 0` or
-/// `t.reduced` is true.
-pub fn Time.cycle(t: ui.canvas.Time, period_ns: u64) -> f32 {
-    if t.reduced || period_ns == 0 { return 0.0 }
-    let rem: u64 = ui.canvas.Time.elapsed_ns(t) % period_ns
-    let v: f32 = (rem.to_f64() / period_ns.to_f64()).to_f32()
-    if v >= 1.0 { CYCLE_MAX_F32 } else { v }
-}
-
-/// One-shot progress clamped to `[0.0, 1.0]` over `duration_ns`. Returns `1.0` when
-/// `duration_ns == 0` or `t.reduced` is true.
-pub fn Time.progress(t: ui.canvas.Time, duration_ns: u64) -> f32 {
-    if t.reduced || duration_ns == 0 { return 1.0 }
-    let elapsed: u64 = ui.canvas.Time.elapsed_ns(t)
-    if elapsed >= duration_ns { return 1.0 }
-    (elapsed.to_f64() / duration_ns.to_f64()).to_f32()
-}
-
-/// Triangle wave moving `0.0 -> 1.0 -> 0.0` over `period_ns`. Returns `0.0` when
-/// `period_ns == 0` or `t.reduced` is true.
-pub fn Time.ping_pong(t: ui.canvas.Time, period_ns: u64) -> f32 {
-    if t.reduced || period_ns == 0 { return 0.0 }
-    let u: f32 = ui.canvas.Time.cycle(t, period_ns)
-    if u <= 0.5 { u * 2.0 } else { (1.0 - u) * 2.0 }
-}
-
-/// True when `t.reduced` is set or `elapsed_ns >= duration_ns`.
-pub fn Time.done(t: ui.canvas.Time, duration_ns: u64) -> bool {
-    t.reduced || ui.canvas.Time.elapsed_ns(t) >= duration_ns
-}
-
-priv fn lerp_f32(a: f32, b: f32, f: f32) -> f32 {
-    if a == b || !(f > 0.0) { a }
-    else if f >= 1.0 { b }
-    else { a * (1.0 - f) + b * f }
-}
-
-/// A scalar keyframe stop at normalized position `at` in `[0.0, 1.0]` with scalar `value`.
-@derive(Eq, Copy)
-pub struct Stop { at: f32, value: f32 }
-
-/// Piecewise-linear lookup across evenly spaced `samples` spanning `[0.0, 1.0]`.
-/// Clamps `t` to `[0.0, 1.0]` (`NaN` maps to `0.0`); returns `0.0` for an empty slice.
-pub fn sample_uniform(samples: [f32], t: f32) -> f32 {
-    let n: u64 = samples.len()
-    if n == 0 { return 0.0 }
-    if n == 1 { return samples[0] }
-    let u: f32 = ui.clamp01(t)
-    let last: u64 = n - 1
-    if u <= 0.0 { return samples[0] }
-    if u >= 1.0 { return samples[last] }
-    let scaled: f64 = u.to_f64() * last.to_f64()
-    let i: u64 = std.f64.floor(scaled).to_u64()
-    if i >= last { return samples[last] }
-    lerp_f32(samples[i], samples[i + 1], (scaled - i.to_f64()).to_f32())
-}
-
-/// Piecewise-linear lookup across `stops` sorted by ascending `at` in `[0.0, 1.0]`.
-/// Clamps `t` to `[0.0, 1.0]` (`NaN` maps to `0.0`) and holds the nearest endpoint outside
-/// `[stops[0].at, stops[last].at]`. Duplicate `at` entries are right-continuous (at the step,
-/// the last matching stop wins). Returns `0.0` for an empty slice.
-pub fn sample_stops(stops: [ui.canvas.Stop], t: f32) -> f32 {
-    let n: u64 = stops.len()
-    if n == 0 { return 0.0 }
-    if n == 1 { return stops[0].value }
-    let u: f32 = ui.clamp01(t)
-    let last: u64 = n - 1
-    if u < stops[0].at { return stops[0].value }
-    if u >= stops[last].at { return stops[last].value }
-    let lo: u64 = 0
-    let hi: u64 = last
-    while lo + 1 < hi {
-        let mid: u64 = lo + (hi - lo) / 2
-        if stops[mid].at <= u { lo = mid } else { hi = mid }
-    }
-    let a = stops[lo]
-    let b = stops[hi]
-    let span: f32 = b.at - a.at
-    if !(span > 0.0) || !std.f32.is_finite(span) { return b.value }
-    lerp_f32(a.value, b.value, ui.clamp01((u - a.at) / span))
 }
 
 /// How a stroke moves with the frame's present time once it is drawn, read again on every frame
@@ -794,7 +674,7 @@ pub fn drifted(st: ui.engine.StrokeInst, d: ui.canvas.Drift, t_ns: u64) -> ui.en
         }
         ui.canvas.Drift.Breathe { period_ns, low } => {
             let lo: f32 = ui.clamp01(low)
-            let wave: f32 = 0.5 + 0.5 * std.f32.cos(cycle(t_ns, period_ns) * ui.motion.TAU)
+            let wave: f32 = 0.5 + 0.5 * std.f32.cos(cycle(t_ns, period_ns) * motion.TAU)
             scale_alpha(st, lo + (1.0 - lo) * wave)
         }
     }

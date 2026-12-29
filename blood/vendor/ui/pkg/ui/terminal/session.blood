@@ -834,31 +834,6 @@ priv fn se_rebuild_snap_unmerged_ri(
     }
 }
 
-priv fn se_screen_row_wrapped(term: vt.Terminal, abs_row: u64) -> bool {
-    let total: u64 = term.total_rows()
-    if abs_row >= total { return false }
-    match term.modes.screen {
-        .Primary => term.primary.row_meta(abs_row).is_wrapped(),
-        .Alternate => term.alt.row_meta(abs_row).is_wrapped(),
-    }
-}
-
-priv fn se_compute_line_range_term(term: vt.Terminal, sel: vt.Selection) -> (u64, u64) {
-    let (sa, ea) = sel.ordered()
-    let total: u64 = term.total_rows()
-    if total == 0u64 { return (sa.abs_row, ea.abs_row) }
-    let max_r: u64 = total - 1u64
-    let sr: u64 = if sa.abs_row > max_r { max_r } else { sa.abs_row }
-    let er: u64 = if ea.abs_row > max_r { max_r } else { ea.abs_row }
-    while sr > 0u64 && se_screen_row_wrapped(term, sr - 1u64) {
-        sr -= 1u64
-    }
-    while er + 1u64 < total && se_screen_row_wrapped(term, er) {
-        er += 1u64
-    }
-    (sr, er)
-}
-
 priv fn se_sync_sel_line_range(mut state: PaneState, from_snap: bool) {
     if state.media.glyph_entries.len() > 0u64 && (state.selection_fg_override is .Some(_)) {
         state.media.needs_sync = true
@@ -870,7 +845,10 @@ priv fn se_sync_sel_line_range(mut state: PaneState, from_snap: bool) {
                     let (sa, ea) = sel.ordered()
                     .Some(rn_line_sel_bounds(state.snap, state.snap_top_continued, sa.abs_row, ea.abs_row))
                 } else {
-                    .Some(se_compute_line_range_term(state.term, sel))
+                    match state.term.modes.screen {
+                        .Primary => state.term.primary.selection_line_range(sel),
+                        .Alternate => state.term.alt.selection_line_range(sel),
+                    }
                 }
             } else {
                 .None
@@ -1945,6 +1923,32 @@ pub fn snap_row_text_and_cols(
     }
 }
 
+/// Clips `[start_col, end_col)` to the contiguous non-hidden sub-span containing `col`, or
+/// returns `.None` when `col` falls inside an `ATTR_HIDDEN` run.
+priv fn visible_link_span(
+    row: vt.RowSnapshot,
+    start_col: u64,
+    end_col: u64,
+    col: u64,
+) -> Option<(u64, u64)> {
+    let lo = start_col
+    let hi = end_col
+    for run in row.runs {
+        if run.end_col <= run.start_col || !run.style.has_attr(vt.ATTR_HIDDEN) {
+            continue
+        }
+        if col >= run.start_col && col < run.end_col {
+            return .None
+        }
+        if run.end_col <= col && run.end_col > lo {
+            lo = run.end_col
+        } else if run.start_col > col && run.start_col < hi {
+            hi = run.start_col
+        }
+    }
+    if lo >= hi { .None } else { .Some((lo, hi)) }
+}
+
 priv fn se_detect_link_at_cell(state: PaneState, row: u64, col: u64) -> Option<HoverLink> {
     if row >= state.snap.rows.len() {
         return .None
@@ -1955,41 +1959,68 @@ priv fn se_detect_link_at_cell(state: PaneState, row: u64, col: u64) -> Option<H
     while li < rs.links.len() {
         let link_span: vt.LinkSpan = rs.links[li]
         if col >= link_span.start_col && col < link_span.end_col {
-            if is_safe_uri_scheme(link_span.uri) {
-                return .Some(HoverLink {
-                    row,
-                    start_col: link_span.start_col,
-                    end_col: link_span.end_col,
-                    target: LinkTarget.Url(link_span.uri.clone()),
-                })
+            if !is_safe_uri_scheme(link_span.uri) {
+                return .None
             }
-            return .None
+            let .Some((start_col, end_col)) = visible_link_span(
+                rs,
+                link_span.start_col,
+                link_span.end_col,
+                col,
+            ) else {
+                return .None
+            }
+            return .Some(HoverLink {
+                row,
+                start_col,
+                end_col,
+                target: .Url(link_span.uri.clone()),
+            })
         }
         li += 1u64
     }
 
-    // 2. Scan the soft-wrap-joined visible logical line strictly from `state.snap` (never live
-    //    `state.term`), so DEC 2026 sync-output holds stay consistent.
+    // 2. Scan the contiguous non-hidden segment of the soft-wrap-joined logical line containing
+    //    `(row, col)`, strictly from `state.snap` (never live `state.term`), so DEC 2026
+    //    sync-output holds stay consistent and concealed runs neither join nor shadow links.
     let row_count: u64 = state.snap.rows.len()
     let cols: u64 = state.snap.size.cols
-    let first_row: u64 = row
-    while first_row > 0u64 && state.snap.rows[first_row - 1u64].wrapped {
-        first_row -= 1u64
+    if col >= cols {
+        return .None
     }
-    let last_row: u64 = row
-    while last_row + 1u64 < row_count && state.snap.rows[last_row].wrapped {
-        last_row += 1u64
+    let .Some((init_lo, init_hi)) = visible_link_span(rs, 0, cols, col) else {
+        return .None
+    }
+    let lo_row = row
+    let lo_col = init_lo
+    while lo_col == 0 && lo_row > 0 && state.snap.rows[lo_row - 1].wrapped {
+        let prev = state.snap.rows[lo_row - 1]
+        let .Some((prev_lo, _)) = visible_link_span(prev, 0, cols, cols - 1) else {
+            break
+        }
+        lo_row -= 1
+        lo_col = prev_lo
+    }
+    let hi_row = row
+    let hi_col = init_hi
+    while hi_col == cols && hi_row + 1 < row_count && state.snap.rows[hi_row].wrapped {
+        let next = state.snap.rows[hi_row + 1]
+        let .Some((_, next_hi)) = visible_link_span(next, 0, cols, 0) else {
+            break
+        }
+        hi_row += 1
+        hi_col = next_hi
     }
 
-    let line: str = std.text.with_capacity(cols * (last_row - first_row + 1u64))
+    let line: str = std.text.with_capacity(cols * (hi_row - lo_row + 1))
     let byte_row: Vec<u64> = Vec.new<u64>()
     let byte_col_start: Vec<u64> = Vec.new<u64>()
     let byte_col_end: Vec<u64> = Vec.new<u64>()
     let method: ui.tokens.WidthMethod = state.snap_width_method
     let unmerged: [u64] = state.snap_unmerged_ri.view_of()
 
-    let r: u64 = first_row
-    while r <= last_row {
+    let r = lo_row
+    while r <= hi_row {
         snap_row_text_and_cols(
             state.snap.rows[r],
             r,
@@ -2002,39 +2033,61 @@ priv fn se_detect_link_at_cell(state: PaneState, row: u64, col: u64) -> Option<H
             mut byte_col_start,
             mut byte_col_end,
         )
-        r += 1u64
+        r += 1
     }
 
+    // Every byte of a cluster shares one `(row, col_start, col_end)`, so slicing at the cell
+    // bounds of `(lo_row, lo_col)..(hi_row, hi_col)` always lands on UTF-8 cluster boundaries.
+    let bn = byte_row.len()
+    let seg_start = bn
+    let seg_end = bn
     let target_byte: Option<u64> = .None
-    let bi0: u64 = 0u64
-    let bn: u64 = byte_row.len()
-    while bi0 < bn {
-        if byte_row[bi0] == row && col >= byte_col_start[bi0] && col < byte_col_end[bi0] {
-            target_byte = .Some(bi0)
+    for bi0 in 0..bn {
+        let br = byte_row[bi0]
+        let cs = byte_col_start[bi0]
+        let ce = byte_col_end[bi0]
+        if br == lo_row && cs < lo_col {
+            continue
+        }
+        if br == hi_row && ce > hi_col {
+            seg_end = bi0
             break
         }
-        bi0 += 1u64
+        if seg_start == bn {
+            seg_start = bi0
+        }
+        if (target_byte is .None) && br == row && col >= cs && col < ce {
+            target_byte = .Some(bi0)
+        }
     }
 
     let .Some(hit_byte) = target_byte else { return .None }
-    let .Some(found) = detect_link_at(line, state.snap_cwd, hit_byte) else { return .None }
+    let .Some(found) = detect_link_at(
+        line[seg_start..seg_end],
+        state.snap_cwd,
+        hit_byte - seg_start,
+    ) else {
+        return .None
+    }
     if !se_link_target_safe(found.target) {
         return .None
     }
 
+    let match_start = seg_start + found.start_byte
+    let match_end = seg_start + found.end_byte
     let min_col: u64 = cols
     let max_col: u64 = 0u64
     let found_on_row: bool = false
-    let bi: u64 = found.start_byte
-    while bi < found.end_byte && bi < bn {
+    let bi = match_start
+    while bi < match_end && bi < seg_end {
         if byte_row[bi] == row {
-            let cs: u64 = byte_col_start[bi]
-            let ce: u64 = byte_col_end[bi]
+            let cs = byte_col_start[bi]
+            let ce = byte_col_end[bi]
             if !found_on_row || cs < min_col { min_col = cs }
             if !found_on_row || ce > max_col { max_col = ce }
             found_on_row = true
         }
-        bi += 1u64
+        bi += 1
     }
     if !found_on_row {
         return .None

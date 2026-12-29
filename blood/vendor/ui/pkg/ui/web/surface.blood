@@ -5,7 +5,7 @@
 /// `copy_*`. Neither the wire boundary nor `ui.Scene` imposes a fixed item cap (both grow on
 /// demand while keeping warm frames zero-allocation; callers may still pre-size with
 /// `open_with_capacity` or `reserve`). `QUAD_CLIP_INDEX` and `RUN_CLIP_INDEX` stay intact for rounded
-/// clipping, spliced `fb.text` (IME preedit) is preferred when non-empty, and `Wakeup`
+/// clipping, spliced `fb.text` (IME preedit) is preferred when non-empty, and `ui.Wakeup`
 /// (`Idle | At | Now`) tells the host whether to sleep, wait for a timer, or draw next vsync.
 namespace ui.web
 
@@ -69,25 +69,11 @@ pub struct SurfaceWire {
     pad1: u32
 }
 
-/// When the host should next step a surface.
-///
-/// Replaces separate busy/animating/deadline flags inside Blood so an idle frame cannot carry
-/// a stray deadline. `write_header` packs this into the ABI v2 header bits at the wire boundary.
-@derive(Copy, Eq)
-pub enum Wakeup {
-    /// Nothing is pending or animating; wait for external input.
-    Idle
-    /// Visually at rest; wake at `deadline_ns` for the earliest queued `Cmds.after` timer.
-    At { deadline_ns: u64 }
-    /// Actively animating or has a pending frame; request the next display refresh.
-    Now
-}
-
 /// Exact counts and scheduling metadata for the most recently stepped frame.
 @derive(Eq)
 pub struct FrameHeader {
     focus_ring: bool
-    wakeup: Wakeup
+    wakeup: ui.Wakeup
     quads: u32
     tris: u32
     icons: u32
@@ -196,15 +182,15 @@ pub fn Surface.focus_value<Msg>(s: Surface<Msg>) -> Option<str> {
 }
 
 /// Returns the next wakeup schedule derived from `s`'s window state.
-pub fn Surface.wakeup<Msg>(s: Surface<Msg>) -> Wakeup {
+pub fn Surface.wakeup<Msg>(s: Surface<Msg>) -> ui.Wakeup {
     if s.win.quit {
-        Wakeup.Idle
+        .Idle
     } else if s.win.wants_frame_now() {
-        Wakeup.Now
+        .Now
     } else if s.win.next_deadline_ns() is .Some(deadline_ns) {
-        Wakeup.At { deadline_ns }
+        .At { deadline_ns }
     } else {
-        Wakeup.Idle
+        .Idle
     }
 }
 
@@ -244,7 +230,7 @@ priv fn has_active_modal_dialog<Msg>(win: ui.Scene<Msg>) -> bool {
 priv fn quit_header() -> FrameHeader {
     FrameHeader {
         focus_ring: false
-        wakeup: Wakeup.Idle
+        wakeup: .Idle
         quads: 0u32, tris: 0u32, icons: 0u32, runs: 0u32, glyphs: 0u32,
         strokes: 0u32, images: 0u32, clips: 0u32, text_bytes: 0u32,
         controls: 0u32, name_bytes: 0u32, surfaces: 0u32,
@@ -446,6 +432,96 @@ priv fn finish_step<Msg>(mut s: Surface<Msg>, key_sel_changed: bool) -> FrameHea
     }
 }
 
+/// True for key, text, and hotkey wire kinds that count as keyboard modality input.
+priv fn is_keyboard_event(kind: u32) -> bool {
+    kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT || kind == ui.engine.EV_HOTKEY
+}
+
+/// Pre-event state captured by `begin_step` for `settle_step_event`.
+priv struct StepSnapshot {
+    priv ev: ui.engine.HostEvent
+    priv dispatch: bool
+    priv focus: ui.Id
+    priv focus_owner: Option<ui.authority.Owner>
+    priv caret: Option<ui.engine.Caret>
+    priv selection: Option<ui.engine.Selection>
+}
+
+/// Outcome of routing and optional dispatch during one surface step.
+@derive(Copy)
+priv enum StepOutcome { Dispatched, Idle, Stopped }
+
+/// Updates input modality, clamps the event timestamp, and snapshots pre-event focus state.
+priv fn begin_step<Msg>(
+    mut s: Surface<Msg>, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32,
+) -> StepSnapshot {
+    if kind == ui.engine.EV_DOWN {
+        s.last_was_pointer = true
+    } else if is_keyboard_event(kind) {
+        s.last_was_pointer = false
+    }
+    let prev_now_ns = s.win.now_ns
+    let t_ns = if now_ns < prev_now_ns { prev_now_ns } else { now_ns }
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns }
+    StepSnapshot {
+        ev
+        dispatch: !(kind == ui.engine.EV_TICK && now_ns < prev_now_ns)
+        focus: s.win.eph.focus
+        focus_owner: s.win.eph.focus_owner
+        caret: s.win.eph.caret
+        selection: s.win.eph.selection
+    }
+}
+
+/// Restores caret/selection on same-field pointer-down, handles quit cleanup, updates modality.
+priv fn settle_step_event<Msg>(
+    mut s: Surface<Msg>, snap: StepSnapshot, outcome: StepOutcome,
+) -> Option<bool> {
+    let kind = snap.ev.kind
+    let key_sel_changed = false
+    if outcome is .Dispatched {
+        let same_focus = !snap.focus.is_none() && s.win.eph.focus == snap.focus
+            && s.win.eph.focus_owner == snap.focus_owner
+        if same_focus && kind == ui.engine.EV_DOWN {
+            let is_single = if s.win.staged {
+                is_editable_single_field(s.win.draft.fields.view_of(), snap.focus)
+            } else {
+                is_editable_single_field(s.win.slab.v.fields.view_of(), snap.focus)
+            }
+            if is_single {
+                s.win.eph.caret = snap.caret
+                s.win.eph.selection = snap.selection
+            }
+        } else if same_focus && is_keyboard_event(kind)
+            && (s.win.eph.caret != snap.caret || s.win.eph.selection != snap.selection) {
+            key_sel_changed = true
+        }
+    } else if outcome is .Stopped && kind == ui.engine.EV_QUIT {
+        s.win.quit = true
+    }
+    if outcome is .Stopped || s.win.quit {
+        s.has_focus_value = false
+        s.focus_value_at = 0
+        s.focus_value_len = 0
+        return .None
+    }
+
+    // Clear pointer_focus on the zero-key modality sentinel (`EV_KEY` with `a == 0, b == 0`),
+    // which `HostEvent.input` returns `.None` for so native browser Tab/nav switches Blood back
+    // to keyboard modality without routing a key, clearing focus, or waking animations.
+    if kind == ui.engine.EV_KEY && snap.ev.a == 0 && snap.ev.b == 0 && s.win.eph.pointer_focus {
+        s.win.eph.pointer_focus = false
+        s.win.pending = s.win.pending.join(ui.engine.FrameKind.Paint)
+    }
+
+    // Keep pointer-focus active when a mouse click triggers an HTML focus event
+    // (`EV_A11Y_ACTION`) before any keyboard event, because `Ephemera.focus_to` clears it.
+    if kind == ui.engine.EV_A11Y_ACTION && s.last_was_pointer && !s.win.eph.focus.is_none() {
+        s.win.eph.pointer_focus = true
+    }
+    .Some(key_sel_changed)
+}
+
 @inline
 pub fn Surface.step_with<A, Msg: std.Clone + std.Storable>(
     mut s: Surface<Msg>,
@@ -458,69 +534,19 @@ pub fn Surface.step_with<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { s, on },
 ) -> FrameHeader {
-    if kind == ui.engine.EV_DOWN {
-        s.last_was_pointer = true
-    } else if kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT || kind == ui.engine.EV_HOTKEY {
-        s.last_was_pointer = false
+    let snap = begin_step(mut s, now_ns, kind, mods, a, b)
+    let alive = ui.engine.route_event_tick_with(snap.ev, mut s.win, mut app, draw, on)
+    let outcome: StepOutcome = if !alive {
+        .Stopped
+    } else if snap.dispatch
+        && ui.engine.dispatch_host_event_with(snap.ev, mut s.win, mut app, draw, on) {
+        .Dispatched
+    } else {
+        .Idle
     }
-    let prev_now_ns = s.win.now_ns
-    let t_ns = if now_ns < prev_now_ns { prev_now_ns } else { now_ns }
-    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns }
-    let prev_focus = s.win.eph.focus
-    let prev_owner = s.win.eph.focus_owner
-    let prev_caret = s.win.eph.caret
-    let prev_selection = s.win.eph.selection
-    let key_sel_changed = false
-    let alive = ui.engine.route_event_tick_with(ev, mut s.win, mut app, draw, on)
-    if alive {
-        if !(kind == ui.engine.EV_TICK && now_ns < prev_now_ns) {
-            if ui.engine.dispatch_host_event_with(ev, mut s.win, mut app, draw, on) {
-                let same_focus = !prev_focus.is_none()
-                    && s.win.eph.focus == prev_focus
-                    && s.win.eph.focus_owner == prev_owner
-                if same_focus && kind == ui.engine.EV_DOWN {
-                    let is_single = if s.win.staged {
-                        is_editable_single_field(s.win.draft.fields.view_of(), prev_focus)
-                    } else {
-                        is_editable_single_field(s.win.slab.v.fields.view_of(), prev_focus)
-                    }
-                    if is_single {
-                        s.win.eph.caret = prev_caret
-                        s.win.eph.selection = prev_selection
-                    }
-                } else if same_focus
-                    && (kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT || kind == ui.engine.EV_HOTKEY)
-                    && (s.win.eph.caret != prev_caret || s.win.eph.selection != prev_selection) {
-                    key_sel_changed = true
-                }
-            }
-        }
-    } else if kind == ui.engine.EV_QUIT {
-        s.win.quit = true
-    }
-    if !alive || s.win.quit {
-        s.has_focus_value = false
-        s.focus_value_at = 0u32
-        s.focus_value_len = 0u32
-        return quit_header()
-    }
-
-    // Clear pointer_focus on the zero-key modality sentinel (`EV_KEY` with `a == 0, b == 0`),
-    // which `HostEvent.input` returns `.None` for so native browser Tab/nav switches Blood back
-    // to keyboard modality without routing a key, clearing focus, or waking animations.
-    if kind == ui.engine.EV_KEY && a == 0 && b == 0 && s.win.eph.pointer_focus {
-        s.win.eph.pointer_focus = false
-        s.win.pending = s.win.pending.join(ui.engine.FrameKind.Paint)
-    }
-
-    // Keep pointer-focus active when a mouse click triggers an HTML focus event
-    // (`EV_A11Y_ACTION`) before any keyboard event, because `Ephemera.focus_to` clears it.
-    if kind == ui.engine.EV_A11Y_ACTION && s.last_was_pointer && !s.win.eph.focus.is_none() {
-        s.win.eph.pointer_focus = true
-    }
-
+    let .Some(changed) = settle_step_event(mut s, snap, outcome) else { return quit_header() }
     let _ = s.win.step_with(app, mut s.shell, ui.OutlineText {}, draw)
-    finish_step(mut s, key_sel_changed)
+    finish_step(mut s, changed)
 }
 
 /// Advances the clock monotonically, dispatches one optional host wire event via
@@ -535,69 +561,18 @@ pub fn Surface.step<A: ui.App<Msg>, Msg: std.Clone>(
     a: i32,
     b: i32,
 ) -> FrameHeader {
-    if kind == ui.engine.EV_DOWN {
-        s.last_was_pointer = true
-    } else if kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT || kind == ui.engine.EV_HOTKEY {
-        s.last_was_pointer = false
+    let snap = begin_step(mut s, now_ns, kind, mods, a, b)
+    let alive = ui.engine.route_event_tick(snap.ev, mut s.win, mut app)
+    let outcome: StepOutcome = if !alive {
+        .Stopped
+    } else if snap.dispatch && ui.engine.dispatch_host_event(snap.ev, mut s.win, mut app) {
+        .Dispatched
+    } else {
+        .Idle
     }
-    let prev_now_ns = s.win.now_ns
-    let t_ns = if now_ns < prev_now_ns { prev_now_ns } else { now_ns }
-    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns }
-    let prev_focus = s.win.eph.focus
-    let prev_owner = s.win.eph.focus_owner
-    let prev_caret = s.win.eph.caret
-    let prev_selection = s.win.eph.selection
-    let key_sel_changed = false
-    let alive = ui.engine.route_event_tick(ev, mut s.win, mut app)
-    if alive {
-        if !(kind == ui.engine.EV_TICK && now_ns < prev_now_ns) {
-            if ui.engine.dispatch_host_event(ev, mut s.win, mut app) {
-                let same_focus = !prev_focus.is_none()
-                    && s.win.eph.focus == prev_focus
-                    && s.win.eph.focus_owner == prev_owner
-                if same_focus && kind == ui.engine.EV_DOWN {
-                    let is_single = if s.win.staged {
-                        is_editable_single_field(s.win.draft.fields.view_of(), prev_focus)
-                    } else {
-                        is_editable_single_field(s.win.slab.v.fields.view_of(), prev_focus)
-                    }
-                    if is_single {
-                        s.win.eph.caret = prev_caret
-                        s.win.eph.selection = prev_selection
-                    }
-                } else if same_focus
-                    && (kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT || kind == ui.engine.EV_HOTKEY)
-                    && (s.win.eph.caret != prev_caret || s.win.eph.selection != prev_selection) {
-                    key_sel_changed = true
-                }
-            }
-        }
-    } else if kind == ui.engine.EV_QUIT {
-        s.win.quit = true
-    }
-    if !alive || s.win.quit {
-        s.has_focus_value = false
-        s.focus_value_at = 0u32
-        s.focus_value_len = 0u32
-        return quit_header()
-    }
-
-    // Clear pointer_focus on the zero-key modality sentinel (`EV_KEY` with `a == 0, b == 0`),
-    // which `HostEvent.input` returns `.None` for so native browser Tab/nav switches Blood back
-    // to keyboard modality without routing a key, clearing focus, or waking animations.
-    if kind == ui.engine.EV_KEY && a == 0 && b == 0 && s.win.eph.pointer_focus {
-        s.win.eph.pointer_focus = false
-        s.win.pending = s.win.pending.join(ui.engine.FrameKind.Paint)
-    }
-
-    // Keep pointer-focus active when a mouse click triggers an HTML focus event
-    // (`EV_A11Y_ACTION`) before any keyboard event, because `Ephemera.focus_to` clears it.
-    if kind == ui.engine.EV_A11Y_ACTION && s.last_was_pointer && !s.win.eph.focus.is_none() {
-        s.win.eph.pointer_focus = true
-    }
-
+    let .Some(changed) = settle_step_event(mut s, snap, outcome) else { return quit_header() }
     let _ = s.win.step(app, mut s.shell, ui.OutlineText {})
-    finish_step(mut s, key_sel_changed)
+    finish_step(mut s, changed)
 }
 
 /// Serializes `h` into the first `HEADER_WORDS` (32) entries of `out`. Returns `1` on success.
@@ -612,12 +587,12 @@ pub fn write_header(h: FrameHeader, mut out: [u32]) -> u32 {
     let deadline_ns = 0u64
     if !h.quit {
         match h.wakeup {
-            Wakeup.Idle => ()
-            Wakeup.At { deadline_ns: due } => {
+            .Idle => ()
+            .At { deadline_ns: due } => {
                 flags = flags | FLAG_BUSY | FLAG_HAS_DEADLINE
                 deadline_ns = due
             }
-            Wakeup.Now => {
+            .Now => {
                 flags = flags | FLAG_BUSY | FLAG_ANIMATING
             }
         }
@@ -866,20 +841,7 @@ priv fn is_multiline_field_id(fields: [ui.engine.FieldBinding], id: ui.Id) -> bo
 
 /// True when `target` appears in `nodes`, which must be sorted in ascending order.
 priv fn has_sorted_node(nodes: [u32], target: u32) -> bool {
-    let lo: u64 = 0
-    let hi = nodes.len()
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1)
-        let node = nodes[mid]
-        if node < target {
-            lo = mid + 1
-        } else if node > target {
-            hi = mid
-        } else {
-            return true
-        }
-    }
-    false
+    (try std.slice.binary_search_by(nodes, { node => node.cmp(target) })).is_ok()
 }
 
 /// Exclusive end byte offset of `field`'s declared text span in `decl.bytes`.
@@ -902,17 +864,10 @@ priv fn upper_bound_field_end(
     end: u64,
     target: u64,
 ) -> u64 {
-    let lo = start
-    let hi = end
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1u64)
-        if field_span_end(fields[mid], text_at, text_len) <= target {
-            lo = mid + 1u64
-        } else {
-            hi = mid
-        }
-    }
-    lo
+    if start >= end { return start }
+    start + std.slice.partition_point(fields[start..end], { f =>
+        field_span_end(f, text_at, text_len) <= target
+    })
 }
 
 priv fn run_in_single_field(

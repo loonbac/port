@@ -50,13 +50,19 @@ fn FieldLine.shape(mut line: FieldLine, text: str, host: u64, font: FieldFont) n
     }
     let count = line.bytes.len()
     if host != 0 && text.len > 0 && clean.size > 0.0 {
-        let xs: Vec<f32> = []
-        if ui.host_field_offsets(host, std.bytes.of_str(text), clean.size, clean.text_font().measure_key().to_u64(), line.bytes, mut xs) == count {
+        let face = clean.text_font().measure_key().to_u64()
+        let got = ui.host_field_offsets(
+            host, std.bytes.of_str(text), clean.size, face, line.bytes, mut line.x,
+        )
+        if got == count {
             for i in 0..count {
-                if xs[i] < line.width { line.ordered = false }
-                if xs[i] > line.width { line.width = xs[i] }
-                line.x.push(xs[i])
+                let x = line.x[i]
+                if x < line.width { line.ordered = false }
+                if x > line.width { line.width = x }
             }
+        } else {
+            // bidi_offsets writes placeholder zeros before returning 0 on a failed measurement.
+            line.x.clear()
         }
     }
     if line.x.len() > 0 { return }

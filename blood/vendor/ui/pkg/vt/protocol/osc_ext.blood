@@ -662,7 +662,7 @@ priv fn ox_kv_remove(mut fields: Vec<KittyKv>, key: str) {
             while k < n {
                 if k != i {
                     let cur: KittyKv = fields[k]
-                    kept.push(KittyKv { key: cur.key, value: cur.value })
+                    kept.push(KittyKv { key: cur.key.clone(), value: cur.value.clone() })
                 }
                 k += 1u64
             }

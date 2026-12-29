@@ -109,14 +109,14 @@ static StrokeInst arc(float a0) {
     return s;
 }
 
-// A lit glass surface (QUAD_GLASS): a faint fill, a white rim, glow and sheen.
+// A lit glass surface (QUAD_GLASS) mirroring default GlassRim: flat interior, crisp rim.
 static QuadInst glass(float x, float y, float w, float h) {
     QuadInst q = quad(x, y, w, h, 0.03f, 0.03f, 0.04f);
     q.kind = 2u;
     q.fill = (blood_f16x4){ 0.02f, 0.02f, 0.03f, 0.6f };
-    q.border = (blood_f16x4){ 1, 14, 0.08f, 0 };
+    q.border = (blood_f16x4){ 1, 4, 0, 0 };
     q.second_ink = (blood_f16x4){ 0.3f, 0.3f, 0.3f, 0.3f };
-    q.shadow = (blood_f16x4){ 0.6f, 0.5f, 0.03f, 0 };
+    q.shadow = (blood_f16x4){ 0.6f, 0.5f, 0, 0 };
     return q;
 }
 
@@ -295,6 +295,18 @@ static size_t lit(const Png *p, float x, float y, float w, float h) {
 extern uint64_t ui_metal_test_device_id(UiMetal *);
 extern uint64_t ui_metal_test_glyph_uploads(UiMetal *);
 extern uint32_t ui_metal_test_large_glyph_count(UiMetal *);
+extern uint32_t ui_metal_test_cached_fallback_count(UiMetal *);
+extern bool ui_metal_test_atlas_overflowed(UiMetal *);
+extern void ui_metal_test_set_fail_large_glyph_alloc(UiMetal *, bool);
+extern uint32_t ui_metal_test_large_glyph_alloc_attempts(UiMetal *);
+extern void ui_metal_test_set_fail_glyph_stage(UiMetal *, bool);
+extern uint32_t ui_metal_test_glyph_stage_attempts(UiMetal *);
+extern void ui_metal_test_set_fail_color_atlas(UiMetal *, bool);
+extern uint32_t ui_metal_test_color_atlas_attempts(UiMetal *);
+extern void ui_metal_test_set_fail_raster_scratch(UiMetal *, bool);
+extern uint32_t ui_metal_test_raster_scratch_attempts(UiMetal *);
+extern void ui_metal_test_set_fail_color_raster_scratch(UiMetal *, bool);
+extern uint32_t ui_metal_test_color_raster_scratch_attempts(UiMetal *);
 extern uint64_t ui_metal_test_instance_grows(UiMetal *);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
@@ -918,6 +930,72 @@ static bool verify_system_mono(void) {
               isfinite(wi) && wi > 0.0f && fabsf(wi - ww) <= 0.01f &&
               isfinite(wm) && wm > 0.0f && fabsf(wm * 2.0f - wi) <= 0.01f;
     if (!ok) fprintf(stderr, "system_mono failed: name=%s iiii=%f WWWW=%f modifiers=%f\n", name, wi, ww, wm);
+    ui_metal_destroy(m);
+    return ok;
+}
+
+static bool verify_measure_key_face_mask(void) {
+    UiMetal *m = ui_metal_create(NULL, 64, 32, 1, true);
+    if (!m) return false;
+    static const uint8_t narrow[] = "iiiiiiii";
+    static const uint8_t sample[] = "Blood UI measure";
+    static const uint8_t fam[] = "Helvetica";
+    static const uint8_t missing[] = "/nonexistent/blood-ui-missing.ttf";
+    const uint64_t n_len = sizeof(narrow) - 1u;
+    const uint64_t s_len = sizeof(sample) - 1u;
+    const uint32_t tnum = 512u << 8;
+    const uint32_t all_bits = 0x7ff00u;
+
+    // Cold-cache measurement with feature bits must select slot 4 (mono), not slot 0 (sans).
+    float w_mono_all = ui_metal_measure_text(m, narrow, n_len, 14.0f, 4u | all_bits, NULL, 0);
+    float w_mono_cached = 0.0f;
+    bool hit_mono = ui_metal_measure_text_cached(m, narrow, n_len, 14.0f, 4u | tnum,
+                                                 &w_mono_cached);
+    float w_prop_miss = 0.0f;
+    bool miss_prop = !ui_metal_measure_text_cached(m, narrow, n_len, 14.0f, 0u | tnum,
+                                                   &w_prop_miss);
+    float w_mono = ui_metal_measure_text(m, narrow, n_len, 14.0f, 4u, NULL, 0);
+    float w_prop = ui_metal_measure_text(m, narrow, n_len, 14.0f, 0u, NULL, 0);
+    float w_prop_cached = 0.0f;
+    bool hit_prop = ui_metal_measure_text_cached(m, narrow, n_len, 14.0f, 0u | 0x100u,
+                                                 &w_prop_cached);
+
+    // Custom family weight clamping and missing-file fallback must also use the masked slot.
+    float w_fam_reg = ui_metal_measure_text(m, sample, s_len, 14.0f, 0u, fam, sizeof(fam) - 1u);
+    float w_fam_feat = ui_metal_measure_text(m, sample, s_len, 14.0f, 0u | tnum,
+                                             fam, sizeof(fam) - 1u);
+    float w_fam_bold = ui_metal_measure_text(m, sample, s_len, 14.0f, 3u, fam, sizeof(fam) - 1u);
+    float w_miss_mono = ui_metal_measure_text(m, narrow, n_len, 14.0f, 4u | tnum,
+                                              missing, sizeof(missing) - 1u);
+
+    // Field offsets must mask u32 feature bits and reject values above UINT32_MAX.
+    static const uint64_t stops[4] = { 0u, 2u, 4u, 8u };
+    float xs_mono[4] = { 0 }, xs_mono_feat[4] = { 0 };
+    float xs_prop[4] = { 0 }, xs_prop_feat[4] = { 0 }, xs_bad[4] = { 0 };
+    bool fo_ok = ui_metal_field_offsets(m, narrow, n_len, 14.0f, 4u, stops, 4u, xs_mono, 4u) == 4u
+        && ui_metal_field_offsets(m, narrow, n_len, 14.0f, 4u | all_bits, stops, 4u,
+                                  xs_mono_feat, 4u) == 4u
+        && ui_metal_field_offsets(m, narrow, n_len, 14.0f, 0u, stops, 4u, xs_prop, 4u) == 4u
+        && ui_metal_field_offsets(m, narrow, n_len, 14.0f, 0u | 0x100u, stops, 4u,
+                                  xs_prop_feat, 4u) == 4u
+        && ui_metal_field_offsets(m, narrow, n_len, 14.0f, (uint64_t)UINT32_MAX + 1uLL,
+                                  stops, 4u, xs_bad, 4u) == 0u
+        && fabsf(xs_mono[3] - xs_prop[3]) > 1.0f;
+    for (size_t i = 0; i < 4u && fo_ok; i++) {
+        fo_ok = xs_mono_feat[i] == xs_mono[i] && xs_prop_feat[i] == xs_prop[i];
+    }
+
+    bool ok = isfinite(w_mono) && w_mono > 0.0f && fabsf(w_mono - w_prop) > 1.0f
+        && w_mono_all == w_mono && hit_mono && w_mono_cached == w_mono
+        && miss_prop && hit_prop && w_prop_cached == w_prop
+        && isfinite(w_fam_reg) && fabsf(w_fam_bold - w_fam_reg) > 0.5f
+        && w_fam_feat == w_fam_reg && w_miss_mono == w_mono && fo_ok;
+    if (!ok) {
+        fprintf(stderr, "measure_key_face_mask failed: mono=%f all=%f cached=%f(%d) prop=%f "
+                "miss=%d hitp=%d(%f) fam=%f/%f/%f miss_mono=%f fo=%d\n",
+                w_mono, w_mono_all, w_mono_cached, hit_mono, w_prop, miss_prop, hit_prop,
+                w_prop_cached, w_fam_reg, w_fam_feat, w_fam_bold, w_miss_mono, fo_ok);
+    }
     ui_metal_destroy(m);
     return ok;
 }
@@ -2721,7 +2799,9 @@ static bool verify_large_glyphs(const char *png) {
     bool stable = glyph_frame(m, pressure, 140, q, 1, png, &first);
 #ifdef UI_METAL_TEST
     uint64_t uploads = ui_metal_test_glyph_uploads(m);
-    stable = stable && ui_metal_test_large_glyph_count(m) == 128;
+    stable = stable && ui_metal_test_large_glyph_count(m) == 128 &&
+             ui_metal_test_cached_fallback_count(m) == 0u &&
+             !ui_metal_test_atlas_overflowed(m);
 #endif
     for (uint32_t frame = 0; frame < 5; frame++) {
         free(again.px); again = (Png){0};
@@ -2729,18 +2809,217 @@ static bool verify_large_glyphs(const char *png) {
         stable = stable && rendered && first.w == again.w && first.h == again.h &&
                  memcmp(first.px, again.px, first.w * first.h * 4) == 0;
 #ifdef UI_METAL_TEST
-        stable = stable && uploads == ui_metal_test_glyph_uploads(m);
+        stable = stable && uploads == ui_metal_test_glyph_uploads(m) &&
+                 ui_metal_test_cached_fallback_count(m) == 0u &&
+                 !ui_metal_test_atlas_overflowed(m);
 #endif
     }
     bool fallback = glyph_frame(m, &pressure[139], 1, q, 1, png, &box);
     size_t pixels = fallback ? lit(&box, 0, 0, 400, 500) : 0;
     fallback = fallback && pixels > 40 && pixels < 384;
-    printf("large_glyphs: pressure=%s fallback=%s ink=%zu\n", stable ? "ok" : "FAILED", fallback ? "ok" : "FAILED", pixels);
-    ok = ok && stable && fallback;
-    free(first.px); free(again.px); free(box.px);
+#ifdef UI_METAL_TEST
+    // Drawing only the previously missing 140th glyph finds all 128 earlier slots stale and
+    // schedules a reset without caching GLYPH_FALLBACK under its key.
+    fallback = fallback && ui_metal_test_cached_fallback_count(m) == 0u &&
+               ui_metal_test_atlas_overflowed(m);
+#endif
+    Png recovered = {0};
+    bool did_recover = glyph_frame(m, &pressure[139], 1, q, 1, png, &recovered);
+    size_t rec_pixels = did_recover ? lit(&recovered, 0, 0, 400, 500) : 0;
+    did_recover = did_recover && rec_pixels >= 339u * 4u;
+#ifdef UI_METAL_TEST
+    did_recover = did_recover && ui_metal_test_large_glyph_count(m) == 1u &&
+                  ui_metal_test_cached_fallback_count(m) == 0u &&
+                  !ui_metal_test_atlas_overflowed(m);
+#endif
+    printf("large_glyphs: pressure=%s fallback=%s ink=%zu recover=%s rec_ink=%zu\n",
+           stable ? "ok" : "FAILED", fallback ? "ok" : "FAILED", pixels,
+           did_recover ? "ok" : "FAILED", rec_pixels);
+    ok = ok && stable && fallback && did_recover;
+    free(first.px); free(again.px); free(box.px); free(recovered.px);
     ui_metal_destroy(m);
 
-    // A raster taller than the supported path still produces a box, never an empty cache entry.
+    // Sweeping 6 large glyphs across 22 sizes (120..141 pt, 132 > 128) fills the dedicated pool on
+    // the final frame, leaves zero cached GLYPH_FALLBACK entries, and recovers on the next redraw.
+    m = ui_metal_create(NULL, 6 * 200, 260, 2, true);
+    if (!m) return false;
+    const uint8_t abc[] = "ABCDEF";
+    TextRun sweep_runs[6];
+    Png sweep_img = {0};
+    bool sweep_ok = true;
+    for (uint16_t pt = 120; pt <= 141; pt++) {
+        for (uint32_t i = 0; i < 6; i++) {
+            sweep_runs[i] = run((float)(i * 200 + 8), 0, 184, 260, i, 1, pt, 0);
+        }
+        free(sweep_img.px); sweep_img = (Png){0};
+        sweep_ok = glyph_frame(m, sweep_runs, 6, abc, 6, png, &sweep_img) && sweep_ok;
+    }
+#ifdef UI_METAL_TEST
+    sweep_ok = sweep_ok && ui_metal_test_large_glyph_count(m) == 128u &&
+               ui_metal_test_cached_fallback_count(m) == 0u &&
+               ui_metal_test_atlas_overflowed(m);
+#endif
+    free(sweep_img.px); sweep_img = (Png){0};
+    sweep_ok = glyph_frame(m, sweep_runs, 6, abc, 6, png, &sweep_img) && sweep_ok;
+    if (sweep_ok) {
+        for (uint32_t i = 0; i < 6; i++) {
+            size_t cell_ink = lit(&sweep_img, i * 200, 0, 200, 260);
+            if (cell_ink < 141u * 4u) {
+                fprintf(stderr, "large_glyphs sweep: %c at 141 pt only %zu ink px\n",
+                        abc[i], cell_ink);
+                sweep_ok = false;
+            }
+        }
+    }
+#ifdef UI_METAL_TEST
+    sweep_ok = sweep_ok && ui_metal_test_large_glyph_count(m) == 6u &&
+               ui_metal_test_cached_fallback_count(m) == 0u &&
+               !ui_metal_test_atlas_overflowed(m);
+#endif
+    printf("large_glyphs: sweep_recover=%s\n", sweep_ok ? "ok" : "FAILED");
+    ok = ok && sweep_ok;
+    free(sweep_img.px);
+    ui_metal_destroy(m);
+
+#ifdef UI_METAL_TEST
+    // Persistent dedicated texture allocation failure retries at most once per frame, does not
+    // consume the raster budget to starve later small glyphs or trigger glyph_budget_short, and
+    // recovers on the next frame once allocation succeeds again.
+    m = ui_metal_create(NULL, 400, 420, 2, true);
+    if (!m) return false;
+    const uint8_t oom_text[] = "Qa";
+    TextRun oom_runs[41];
+    for (uint32_t i = 0; i < 40; i++) {
+        oom_runs[i] = run(8, 40, 380, 360, 0, 1, 200, 0);
+    }
+    oom_runs[40] = run(8, 0, 200, 36, 1, 1, 16, 0);
+    ui_metal_test_set_glyph_budget(m, 1u, 1uLL, true);
+    ui_metal_test_set_fail_large_glyph_alloc(m, true);
+    Png oom_img = {0}, oom_rec = {0};
+    bool oom_ok = glyph_frame(m, oom_runs, 41, oom_text, 2, png, &oom_img);
+    size_t oom_small_ink = oom_ok ? lit(&oom_img, 0, 0, 200, 36) : 0;
+    size_t oom_box_ink = oom_ok ? lit(&oom_img, 0, 40, 400, 380) : 0;
+    oom_ok = oom_ok && oom_small_ink > 0 && oom_box_ink > 40 && oom_box_ink < 384 &&
+             ui_metal_test_large_glyph_alloc_attempts(m) == 1u &&
+             ui_metal_test_glyph_uploads(m) == 1u &&
+             ui_metal_test_large_glyph_count(m) == 0u &&
+             ui_metal_test_cached_fallback_count(m) == 0u &&
+             !ui_metal_test_glyph_budget_short(m);
+    ui_metal_test_set_fail_large_glyph_alloc(m, false);
+    ui_metal_test_set_glyph_budget(m, 0u, 0uLL, false);
+    bool oom_recovered = glyph_frame(m, &oom_runs[0], 1, oom_text, 2, png, &oom_rec);
+    size_t oom_rec_ink = oom_recovered ? lit(&oom_rec, 0, 40, 400, 380) : 0;
+    oom_ok = oom_ok && oom_recovered && oom_rec_ink >= 200u * 4u &&
+             ui_metal_test_glyph_uploads(m) == 2u &&
+             ui_metal_test_large_glyph_count(m) == 1u &&
+             ui_metal_test_cached_fallback_count(m) == 0u;
+    printf("large_glyphs: alloc_fail=%s small_ink=%zu box_ink=%zu rec_ink=%zu\n",
+           oom_ok ? "ok" : "FAILED", oom_small_ink, oom_box_ink, oom_rec_ink);
+    ok = ok && oom_ok;
+    free(oom_img.px); free(oom_rec.px);
+    ui_metal_destroy(m);
+    // Failed atlas staging still charges the per-frame raster budget so repeated staging OOM stops
+    // rasterizing after the budget instead of rasterizing every uncached shelf glyph in the frame.
+    m = ui_metal_create(NULL, 400, 80, 2, true);
+    if (!m) return false;
+    const uint8_t stage_text[] = "abcdefghij";
+    TextRun stage_runs[10];
+    for (uint32_t i = 0; i < 10; i++) {
+        stage_runs[i] = run((float)(8u + i * 32u), 8, 28, 40, i, 1, 16, 0);
+    }
+    ui_metal_test_set_glyph_budget(m, 2u, 1uLL, true);
+    ui_metal_test_set_fail_glyph_stage(m, true);
+    Png stage_img = {0}, stage_rec = {0};
+    bool stage_ok = glyph_frame(m, stage_runs, 10, stage_text, 10, png, &stage_img);
+    uint32_t stage_attempts = ui_metal_test_glyph_stage_attempts(m);
+    stage_ok = stage_ok && stage_attempts == 2u &&
+               ui_metal_test_glyph_uploads(m) == 0u &&
+               ui_metal_test_glyph_budget_short(m) &&
+               ui_metal_test_cached_fallback_count(m) == 0u;
+    ui_metal_test_set_fail_glyph_stage(m, false);
+    ui_metal_test_set_glyph_budget(m, 0u, 0uLL, false);
+    bool stage_recovered = glyph_frame(m, stage_runs, 10, stage_text, 10, png, &stage_rec);
+    size_t stage_rec_ink = stage_recovered ? lit(&stage_rec, 0, 0, 400, 80) : 0;
+    stage_ok = stage_ok && stage_recovered && stage_rec_ink > 200u &&
+               ui_metal_test_glyph_uploads(m) == 10u &&
+               ui_metal_test_cached_fallback_count(m) == 0u;
+    printf("large_glyphs: stage_fail=%s attempts=%u rec_ink=%zu\n",
+           stage_ok ? "ok" : "FAILED", stage_attempts, stage_rec_ink);
+    ok = ok && stage_ok;
+    free(stage_img.px); free(stage_rec.px);
+    ui_metal_destroy(m);
+    // Color-atlas and mono/color raster-scratch allocation failures retry at most once per frame,
+    // still reuse an already-allocated smaller scratch buffer, and recover on the next frame.
+    m = ui_metal_create(NULL, 400, 320, 2, true);
+    if (!m) return false;
+    const uint8_t emoji_text[] = "\xF0\x9F\x98\x80\xF0\x9F\x98\x81";
+    TextRun emoji_runs[11];
+    for (uint32_t i = 0; i < 10; i++) {
+        emoji_runs[i] = run((float)(8u + i * 32u), 8, 30, 36, 0, 4, 24, 0);
+    }
+    ui_metal_test_set_fail_color_atlas(m, true);
+    bool ca_r0 = ui_metal_render(
+        m, NULL, 0, emoji_runs, 10, emoji_text, 8, NULL, 0, NULL, 0, false, 0);
+    bool ca_ok = ca_r0 && ui_metal_test_color_atlas_attempts(m) == 1u &&
+                 ui_metal_test_glyph_uploads(m) == 0u &&
+                 ui_metal_test_cached_fallback_count(m) == 0u;
+    ui_metal_test_set_fail_color_atlas(m, false);
+    bool ca_r1 = ui_metal_render(
+        m, NULL, 0, &emoji_runs[0], 1, emoji_text, 8, NULL, 0, NULL, 0, false, 0);
+    ca_ok = ca_ok && ca_r1 && ui_metal_test_glyph_uploads(m) == 1u &&
+            ui_metal_test_cached_fallback_count(m) == 0u;
+
+    // Color raster scratch is now sized for 24 pt U+1F600: failing growth for 10x 120 pt U+1F600
+    // attempts once while 12 pt U+1F601 still reuses the existing scratch and uploads.
+    uint32_t cs_before = ui_metal_test_color_raster_scratch_attempts(m);
+    for (uint32_t i = 0; i < 10; i++) {
+        emoji_runs[i] = run(8, 48, 240, 240, 0, 4, 120, 0);
+    }
+    emoji_runs[10] = run(8, 8, 30, 36, 4, 4, 12, 0);
+    ui_metal_test_set_fail_color_raster_scratch(m, true);
+    bool cs_r0 = ui_metal_render(
+        m, NULL, 0, emoji_runs, 11, emoji_text, 8, NULL, 0, NULL, 0, false, 0);
+    bool cs_ok = cs_r0 && (ui_metal_test_color_raster_scratch_attempts(m) - cs_before) == 1u &&
+                 ui_metal_test_glyph_uploads(m) == 2u &&
+                 ui_metal_test_cached_fallback_count(m) == 0u;
+    ui_metal_test_set_fail_color_raster_scratch(m, false);
+    bool cs_r1 = ui_metal_render(
+        m, NULL, 0, &emoji_runs[0], 1, emoji_text, 8, NULL, 0, NULL, 0, false, 0);
+    cs_ok = cs_ok && cs_r1 && ui_metal_test_glyph_uploads(m) == 3u &&
+            ui_metal_test_cached_fallback_count(m) == 0u;
+
+    // Mono raster scratch: warm with 24 pt 'M', fail growth for 10x 200 pt 'Q' (1 attempt), keep
+    // reusing the existing scratch for 12 pt 'i', then recover on the next frame.
+    const uint8_t mono_text[] = "MQi";
+    TextRun mono_warm = run(8, 8, 40, 40, 0, 1, 24, 0);
+    bool ms_rw = ui_metal_render(
+        m, NULL, 0, &mono_warm, 1, mono_text, 3, NULL, 0, NULL, 0, false, 0);
+    uint64_t mu_before = ui_metal_test_glyph_uploads(m);
+    uint32_t ms_before = ui_metal_test_raster_scratch_attempts(m);
+    TextRun mono_runs[11];
+    for (uint32_t i = 0; i < 10; i++) {
+        mono_runs[i] = run(8, 48, 300, 260, 1, 1, 200, 0);
+    }
+    mono_runs[10] = run(8, 8, 40, 40, 2, 1, 12, 0);
+    ui_metal_test_set_fail_raster_scratch(m, true);
+    bool ms_r0 = ui_metal_render(
+        m, NULL, 0, mono_runs, 11, mono_text, 3, NULL, 0, NULL, 0, false, 0);
+    bool ms_ok = ms_rw && ms_r0 && mu_before == 4u &&
+                 (ui_metal_test_raster_scratch_attempts(m) - ms_before) == 1u &&
+                 ui_metal_test_glyph_uploads(m) == 5u &&
+                 ui_metal_test_cached_fallback_count(m) == 0u;
+    ui_metal_test_set_fail_raster_scratch(m, false);
+    bool ms_r1 = ui_metal_render(
+        m, NULL, 0, &mono_runs[0], 1, mono_text, 3, NULL, 0, NULL, 0, false, 0);
+    ms_ok = ms_ok && ms_r1 && ui_metal_test_glyph_uploads(m) == 6u &&
+            ui_metal_test_cached_fallback_count(m) == 0u;
+    printf("large_glyphs: color_atlas_fail=%s color_scratch_fail=%s mono_scratch_fail=%s\n",
+           ca_ok ? "ok" : "FAILED", cs_ok ? "ok" : "FAILED", ms_ok ? "ok" : "FAILED");
+    ok = ok && ca_ok && cs_ok && ms_ok;
+    ui_metal_destroy(m);
+#endif
+
+    // A raster taller than the supported path still produces a box, never an empty or cached entry.
     // A narrow clip avoids allocating a giant target; width <= 20 disables line truncation.
     m = ui_metal_create(NULL, 80, 2400, 2, true);
     if (!m) return false;
@@ -2749,6 +3028,10 @@ static bool verify_large_glyphs(const char *png) {
     bool visible = glyph_frame(m, &huge, 1, (const uint8_t *)"|", 1, png, &oversized);
     pixels = visible ? lit(&oversized, 0, 0, 80, 2400) : 0;
     visible = visible && pixels > 40 && pixels < 384;
+#ifdef UI_METAL_TEST
+    visible = visible && ui_metal_test_cached_fallback_count(m) == 0u &&
+              !ui_metal_test_atlas_overflowed(m);
+#endif
     printf("large_glyphs: oversized=%s ink=%zu\n", visible ? "ok" : "FAILED", pixels);
     free(oversized.px);
     ui_metal_destroy(m);
@@ -4647,6 +4930,65 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
 }
 #endif
 
+#ifdef UI_METAL_TEST
+extern uint32_t ui_shell_test_hotkey_sig(uint64_t host);
+#endif
+
+// Exercises hotkey table growth past 32 slots, replacement, slot reuse, sibling isolation,
+// adopt cleanup/signature rotation, re-growth from an empty table, and close with live entries.
+static bool verify_growable_hotkeys(void) {
+    static const char title_a[] = "hk-grow-a";
+    static const char title_b[] = "hk-grow-b";
+    const uint64_t hk_flags = UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X;
+    uint64_t a = blood_ui_open(64u, 64u, (const uint8_t *)title_a, sizeof(title_a) - 1u, hk_flags);
+    if (a == 0uLL) return false;
+    uint64_t b = blood_ui_open(64u, 64u, (const uint8_t *)title_b, sizeof(title_b) - 1u, hk_flags);
+    if (b == 0uLL) {
+        (void)blood_ui_close(a);
+        return false;
+    }
+
+    bool ok = true;
+    // 150 distinct hotkeys cross 0 -> 32 -> 64 -> 128 -> 256.
+    for (uint64_t hk_id = 100uLL; hk_id <= 249uLL && ok; hk_id++) {
+        ok = blood_ui_register_hotkey(a, hk_id, 49uLL, UI_MOD_CTRL | UI_MOD_OPT) == 1uLL;
+    }
+    ok = ok && blood_ui_register_hotkey(a, 150uLL, 40uLL, UI_MOD_CMD) == 1uLL;
+    ok = ok && blood_ui_unregister_hotkey(a, 120uLL) == 1uLL;
+    ok = ok && blood_ui_unregister_hotkey(a, 120uLL) == 0uLL;
+    ok = ok && blood_ui_register_hotkey(a, 999uLL, 49uLL, UI_MOD_CMD | UI_MOD_SHIFT) == 1uLL;
+    ok = ok && blood_ui_register_hotkey(b, 100uLL, 49uLL, UI_MOD_CMD) == 1uLL;
+
+#ifdef UI_METAL_TEST
+    uint32_t sig_a0 = ui_shell_test_hotkey_sig(a);
+    uint32_t sig_b = ui_shell_test_hotkey_sig(b);
+    ok = ok && sig_a0 != 0u && sig_b != 0u && sig_a0 != sig_b;
+#endif
+
+    ok = ok && blood_ui_adopt(a) == a;
+
+#ifdef UI_METAL_TEST
+    uint32_t sig_a1 = ui_shell_test_hotkey_sig(a);
+    ok = ok && sig_a1 != 0u && sig_a1 != sig_a0 && sig_a1 != sig_b;
+#endif
+
+    for (uint64_t hk_id = 100uLL; hk_id <= 249uLL && ok; hk_id++) {
+        ok = blood_ui_unregister_hotkey(a, hk_id) == 0uLL;
+    }
+    ok = ok && blood_ui_unregister_hotkey(a, 999uLL) == 0uLL;
+    ok = ok && blood_ui_unregister_hotkey(b, 100uLL) == 1uLL;
+
+    // Re-grow from the freed NULL/0 table after adopt and leave 64 live entries for close.
+    for (uint64_t hk_id = 500uLL; hk_id <= 564uLL && ok; hk_id++) {
+        ok = blood_ui_register_hotkey(a, hk_id, 49uLL, UI_MOD_OPT) == 1uLL;
+    }
+    ok = ok && blood_ui_unregister_hotkey(a, 532uLL) == 1uLL;
+
+    uint64_t close_a = blood_ui_close(a);
+    uint64_t close_b = blood_ui_close(b);
+    return ok && close_a == 0uLL && close_b == 0uLL;
+}
+
 int main(int argc, char **argv) {
 #ifdef UI_METAL_TEST
     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
@@ -4729,7 +5071,15 @@ int main(int argc, char **argv) {
     uint64_t hk_two = blood_ui_register_hotkey(host, 9, 49, UI_MOD_CMD);
     uint64_t hk_drop = blood_ui_unregister_hotkey(host, 9);
     uint64_t hk_gone = blood_ui_unregister_hotkey(host, 9);
-    bool hk_ok = shown == 1 && hk_add == 1 && hk_swap == 1 && hk_two == 1 && hk_drop == 1 && hk_gone == 0;
+    bool hk_extra = true;
+    for (uint64_t hk_id = 1000uLL; hk_id < 1040uLL; hk_id++) {
+        if (blood_ui_register_hotkey(host, hk_id, 49, UI_MOD_CTRL | UI_MOD_OPT) != 1) hk_extra = false;
+    }
+    for (uint64_t hk_id = 1000uLL; hk_id < 1040uLL; hk_id++) {
+        if (blood_ui_unregister_hotkey(host, hk_id) != 1) hk_extra = false;
+    }
+    bool hk_ok = shown == 1 && hk_add == 1 && hk_swap == 1 && hk_two == 1 && hk_drop == 1 && hk_gone == 0
+        && hk_extra && verify_growable_hotkeys();
     GlassKnobs knobs = { .glass_opacity = 1.0f, .frost_opacity = 0.4f, .tint_alpha = 0.2f, .corner_radius = 16.0f,
                          .tint_rgb = 0x203040u, .style = GlassStyle_Clear, .appearance = GlassAppearance_Dark };
     bool glass_ok = blood_ui_set_glass(host, &knobs, 1) == 1 && blood_ui_set_glass(host, NULL, 1) == 0 && blood_ui_set_glass(host, &knobs, 0) == 0;
@@ -4769,13 +5119,15 @@ int main(int argc, char **argv) {
         fabsf(fm26[3] / fm13[3] - 2.0f) <= 0.2f;
 #ifdef UI_METAL_TEST
     bool exact_size_ok = verify_exact_size();
+    bool measure_key_ok = verify_measure_key_face_mask();
     bool colon_ok = verify_tabular_colon();
     bool text_cache_ok = verify_text_caches();
     bool label_cache_ok = verify_label_cache() && verify_long_paragraph() && verify_fast_text_and_clip_dedup();
 #else
-    bool exact_size_ok = true, colon_ok = true, text_cache_ok = true, label_cache_ok = true;
+    bool exact_size_ok = true, measure_key_ok = true, colon_ok = true;
+    bool text_cache_ok = true, label_cache_ok = true;
 #endif
-    bool chrome_ok = measure_ok
+    bool chrome_ok = measure_ok && measure_key_ok
         && blood_ui_haptic(host, UI_HAPTIC_ALIGNMENT) == 1
         && blood_ui_haptic(host, UI_HAPTIC_LEVEL_CHANGE) == 1
         && blood_ui_haptic(host, UI_HAPTIC_GENERIC) == 1
@@ -4902,6 +5254,18 @@ int main(int argc, char **argv) {
     int soft = loaded ? spread(&p, 40, 396, 452) : 255;
     bool frost_ok = sharp > 180 && soft < 100;
     size_t rim = loaded ? lit(&p, 60, 99.5f, 220, 2) : 0;
+    // Default glass (24,100,320,60) must keep a bright top rim and a flat interior (x=240 pt
+    // sits clear of the 9-char label at x=36 pt; sample at 2x: y=100, 103, and 130 pt).
+    int glass_rim_r = 0, glass_near_r = 0, glass_mid_r = 0;
+    bool glass_flat_ok = false;
+    if (loaded && p.w > 480u && p.h > 260u) {
+        glass_rim_r = p.px[(200u * p.w + 480u) * 4u];
+        glass_near_r = p.px[(206u * p.w + 480u) * 4u];
+        glass_mid_r = p.px[(260u * p.w + 480u) * 4u];
+        int drift = glass_near_r - glass_mid_r;
+        if (drift < 0) drift = -drift;
+        glass_flat_ok = (glass_rim_r > glass_near_r + 20) && (drift <= 2);
+    }
 
     // Verify BGRA8 icon atlas runs: cyan SF Symbol (180,64), colored folder icon (220,64), and warm
     // full-color AppleColorEmoji (260,64).
@@ -4931,14 +5295,25 @@ int main(int argc, char **argv) {
     bool ok = hooks_ok && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
         && short_ok == 0 && full == 0 && keys == 6 && hk_ok && hotkeys == 1 && ticks > 100 && frames > 100 && loaded
         && pic > 30000 && coloured > 30000 && words > 500 && chalk > 200 && lines > 500
-        && glass_ok && slots_ok && frost_ok && rim > 200 && chrome_ok && icons_ok &&
+        && glass_ok && slots_ok && frost_ok && rim > 200 && glass_flat_ok && chrome_ok &&
+        icons_ok &&
         metrics_ok && exact_size_ok && colon_ok && text_cache_ok && label_cache_ok;
     printf("text_phase1: font_metrics=%s exact_size=%s tabular_colon=%s frame_cache=%s raster_scratch=%s label_cache=%s\n",
            metrics_ok ? "ok" : "FAILED", exact_size_ok ? "ok" : "FAILED", colon_ok ? "ok" : "FAILED",
            text_cache_ok ? "ok" : "FAILED", text_cache_ok ? "ok" : "FAILED", label_cache_ok ? "ok" : "FAILED");
-    printf("smoke_mac: family=%llu file=%llu missing=%llu image=%llu replace=%llu spare=%llu freed=%llu short=%llu fullscreen=%llu hotkey_lifecycle=%s hotkeys=%u keys=%u ticks=%u frames=%u png=%zux%zu image_px=%zu coloured=%zu title_px=%zu chalk_px=%zu stroke_px=%zu glass_knobs=%s ext_slots=%s ext_px=%zu/%zu/%zu/%zu cleared_px=%zu frost=%s stripes=%d frosted=%d glass_rim_px=%zu chrome=%s icons=%s icon_px=%zu/%zu/%zu hooks=%s text_shift=%s evicted=%llu -> %s\n",
-           fam_ok, file_ok, miss_ok, image, again, spare, freed, short_ok, full, hk_ok ? "ok" : "FAILED", hotkeys, keys, ticks, frames, p.w, p.h, pic, coloured, words, chalk, lines,
-           glass_ok ? "ok" : "FAILED", slots_ok ? "ok" : "FAILED", ext_r, ext_g, ext_b, ext_y, ext_gone, frost_ok ? "ok" : "FAILED", sharp, soft, rim,
-           chrome_ok ? "ok" : "FAILED", icons_ok ? "ok" : "FAILED", sym_px, file_px, emoji_px, hooks_ok ? "ok" : "FAILED", shift_ok ? "ok" : "FAILED", evicted_prewarm, ok ? "ok" : "FAILED");
+    printf("smoke_mac: family=%llu file=%llu missing=%llu image=%llu replace=%llu spare=%llu "
+           "freed=%llu short=%llu fullscreen=%llu hotkey_lifecycle=%s hotkeys=%u keys=%u "
+           "ticks=%u frames=%u png=%zux%zu image_px=%zu coloured=%zu title_px=%zu chalk_px=%zu "
+           "stroke_px=%zu glass_knobs=%s ext_slots=%s ext_px=%zu/%zu/%zu/%zu cleared_px=%zu "
+           "frost=%s stripes=%d frosted=%d glass_rim_px=%zu glass_flat=%s glass_r=%d/%d/%d "
+           "chrome=%s icons=%s icon_px=%zu/%zu/%zu hooks=%s text_shift=%s evicted=%llu -> %s\n",
+           fam_ok, file_ok, miss_ok, image, again, spare, freed, short_ok, full,
+           hk_ok ? "ok" : "FAILED", hotkeys, keys, ticks, frames, p.w, p.h, pic, coloured, words,
+           chalk, lines, glass_ok ? "ok" : "FAILED", slots_ok ? "ok" : "FAILED",
+           ext_r, ext_g, ext_b, ext_y, ext_gone, frost_ok ? "ok" : "FAILED", sharp, soft, rim,
+           glass_flat_ok ? "ok" : "FAILED", glass_rim_r, glass_near_r, glass_mid_r,
+           chrome_ok ? "ok" : "FAILED", icons_ok ? "ok" : "FAILED", sym_px, file_px, emoji_px,
+           hooks_ok ? "ok" : "FAILED", shift_ok ? "ok" : "FAILED", evicted_prewarm,
+           ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }

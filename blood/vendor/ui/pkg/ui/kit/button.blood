@@ -148,21 +148,12 @@ priv fn finite_rgb(c: ui.Color) -> bool {
 @inline(always)
 @budget(max_heap_allocs: 0)
 priv fn color_contrast_f64(a: ui.Color, b: ui.Color) -> f64 {
-    let ra = ui.clamp01(a.r).to_f64()
-    let ga = ui.clamp01(a.g).to_f64()
-    let ba = ui.clamp01(a.b).to_f64()
-    let la = 0.2126 * ra + 0.7152 * ga + 0.0722 * ba
-    let rb = ui.clamp01(b.r).to_f64()
-    let gb = ui.clamp01(b.g).to_f64()
-    let bb = ui.clamp01(b.b).to_f64()
-    let lb = 0.2126 * rb + 0.7152 * gb + 0.0722 * bb
-    let hi = if la >= lb { la } else { lb }
-    let lo = if la >= lb { lb } else { la }
-    (hi + 0.05) / (lo + 0.05)
+    color.contrast_ratio(color.Rgb.new(a.r, a.g, a.b), color.Rgb.new(b.r, b.g, b.b))
 }
 
 /// Returns explicit `(hover_bg, pressed_bg)` contrast shifts for a non-clear button fill in sRGB
-/// (`(.None, .None)` when `bg.a <= 0.0`). Defaults to lightening dark fills (`lin_y < 0.25`) and
+/// (`(.None, .None)` when `bg.a <= 0.0`). Defaults to lightening finite dark fills
+/// (`relative_luminance < 0.25`) and
 /// darkening light fills, and flips to the opposite pole for opaque `(bg, fg)` pairs when the
 /// default tint falls below WCAG AA normal-text contrast (`4.5:1`) and the opposite pole gives
 /// higher minimum hover/pressed contrast.
@@ -171,7 +162,8 @@ fn kit_button_fill_states(bg: ui.Color, fg: ui.Color) -> (Option<ui.Color>, Opti
     if !(bg.a > 0.0) { return (.None, .None) }
     let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
     let black = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
-    let prefer_light = ui.engine.lin_y(bg) < 0.25
+    let prefer_light = finite_rgb(bg)
+        && color.Rgb.new(bg.r, bg.g, bg.b).relative_luminance() < 0.25
     let primary = if prefer_light { white } else { black }
     let hover = ui.Color.over_srgb(bg, primary, BUTTON_HOVER_ALPHA)
     let pressed = ui.Color.over_srgb(bg, primary, BUTTON_PRESSED_ALPHA)

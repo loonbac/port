@@ -34,8 +34,9 @@ priv fn lane(k: std.meta.Scalar) -> Lane {
 priv struct Spelled { priv base: str, priv suffix: str, priv size: u64, priv align: u64, priv target_size: u64, priv target_align: u64 }
 /// One field placed: its C/Metal declaration, its byte offset, and the spelled type and alignment metadata.
 priv struct Placed { priv name: str, priv decl: str, priv offset: u64, priv base: str, priv suffix: str, priv align: u64, priv size: u64, priv target_size: u64, priv target_align: u64 }
-/// A struct laid out by C's rules: its fields in order, its size and its alignment.
-priv struct Placement { priv fields: Vec<Placed>, priv size: u64, priv align: u64 }
+/// A struct laid out by C's rules: its fields in order, its size, its total alignment, and the
+/// widest alignment of its members alone (excluding any record-level `@align(N)`).
+priv struct Placement { priv fields: Vec<Placed>, priv size: u64, priv align: u64, priv member_align: u64 }
 /// One proven-valid nominal (`@repr(C)` struct, non-linear `@repr(transparent)` wrapper, or
 /// `@repr(C, uN)` tagged union) cached per declaration with its deepest `spell_ty_at` offset
 /// (`height`) relative to entry depth and whether pointer pointees were validated (`checked`).
@@ -45,6 +46,9 @@ priv struct SpellMemo { priv base: str, priv size: u64, priv align: u64, priv ta
 /// memoization state for nominal layout spelling, `f16` reachability, and pointer validation.
 priv struct Prelude {
     priv seen: std.Set<str>,
+    /// Emitted prelude typedef names that C prototype parameter names must not shadow (`#ifndef`
+    /// guard macro keys stay in `seen`).
+    priv reserved: std.Set<str>,
     priv text: str,
     priv memo: std.Map<u64, SpellMemo>,
     priv f16_memo: std.Map<u64, bool>,
@@ -55,12 +59,20 @@ priv struct Prelude {
 priv fn prelude_new() -> Prelude {
     Prelude {
         seen: std.Set.new<str>(),
+        reserved: std.Set.new<str>(),
         text: "",
         memo: std.Map.new<u64, SpellMemo>(),
         f16_memo: std.Map.new<u64, bool>(),
         ptr_walk: abi_walk(),
         max_depth: 0u32,
     }
+}
+
+/// Non-empty `#define` macros emitted by C preludes; reserved unconditionally because a later
+/// service op or sibling declaration in `abi.c_header` can place them above an earlier prototype.
+priv fn is_prelude_macro(name: str) -> bool {
+    name == "blood_f16_abi_checked" || name == "blood_abi_memcpy"
+        || name == "blood_abi_trap" || name == "BLOOD_ALIGN"
 }
 
 priv fn is_pow2(a: u64) -> bool { a != 0 && (a & (a - 1)) == 0 }
@@ -99,32 +111,52 @@ priv fn emit_prelude(mut pre: Prelude, key: str, body: str) {
     if pre.seen.insert(key.clone()) { pre.text.push("#ifndef ${key}\n#define ${key}\n${body}#endif\n") }
 }
 
-/// Portable scalar IEEE-754 binary16 typedef for Clang (`_Float16`), GCC 12+ (`__FLT16_MANT_DIG__`),
-/// and older GCC / generic ISO C11 (`uint16_t` storage with identical 2-byte size & alignment).
+/// Emit a `#ifndef ${name}_defined`-guarded prelude typedef and record `name` in `pre.reserved`.
+priv fn emit_typedef_prelude(mut pre: Prelude, name: str, body: str) {
+    let _ = pre.reserved.insert_str_view(name)
+    emit_prelude(mut pre, "${name}_defined", body)
+}
+
+/// Record-level alignment macro for over-aligned C `struct` definitions. Kept identical to
+/// `compiler/emit/cdylib_header`'s `hdr_align_define` (after its leading newline) so both headers
+/// compose cleanly.
+priv fn emit_align_prelude(mut pre: Prelude) {
+    emit_prelude(mut pre, "blood_align_defined",
+        "#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))\n#define BLOOD_ALIGN(blood_align_n) alignas(blood_align_n)\n#elif defined(_MSC_VER) && !defined(__clang__)\n#define BLOOD_ALIGN(blood_align_n) __declspec(align(blood_align_n))\n#elif defined(__clang__) || defined(__GNUC__)\n#define BLOOD_ALIGN(blood_align_n) __attribute__((__aligned__(blood_align_n)))\n#else\n#error \"BLOOD_ALIGN requires Clang, GCC, MSVC, or C++11+ for record-level alignment\"\n#endif\n")
+}
+
+/// Portable scalar IEEE-754 binary16 typedef: `_Float16` on targets defining `__FLT16_MANT_DIG__`,
+/// and `uint16_t` storage (identical 2-byte size and alignment) elsewhere (e.g. wasm32, MSVC).
 priv fn emit_f16_prelude(mut pre: Prelude) {
-    emit_prelude(mut pre, "blood_f16_defined",
-        "#if defined(__clang__) || defined(__FLT16_MANT_DIG__)\ntypedef _Float16 blood_f16;\n#else\ntypedef uint16_t blood_f16;\n#endif\n")
+    let body = "#if defined(__FLT16_MANT_DIG__)\ntypedef _Float16 blood_f16;\n"
+    body.push("#else\ntypedef uint16_t blood_f16;\n#endif\n")
+    emit_typedef_prelude(mut pre, "blood_f16", body)
 }
 
 priv fn emit_cfn_prelude(mut pre: Prelude) {
-    emit_prelude(mut pre, "blood_cfn_t_defined", "typedef void (*blood_cfn_t)(void);\n")
+    emit_typedef_prelude(mut pre, "blood_cfn_t", "typedef void (*blood_cfn_t)(void);\n")
 }
 
 priv fn emit_iovec_prelude(mut pre: Prelude) {
-    emit_prelude(mut pre, "blood_iovec_t_defined", "typedef struct { const void *iov_base; size_t iov_len; } blood_iovec_t;\n")
+    emit_typedef_prelude(mut pre, "blood_iovec_t", "typedef struct { const void *iov_base; size_t iov_len; } blood_iovec_t;\n")
 }
 
 priv fn emit_cnfds_prelude(mut pre: Prelude) {
     // Bionic defines both __linux__ and __ANDROID__ with a 32-bit nfds_t.
+    // Windows WSAPoll takes ULONG (unsigned long), distinct from uint32_t on LLP64.
     let body = "#if defined(__linux__) && !defined(__ANDROID__)\n"
     body.push("typedef uint64_t blood_cnfds_t;\n")
+    body.push("#elif defined(_WIN32)\n")
+    body.push("typedef unsigned long blood_cnfds_t;\n")
     body.push("#else\ntypedef uint32_t blood_cnfds_t;\n#endif\n")
-    emit_prelude(mut pre, "blood_cnfds_t_defined", body)
+    emit_typedef_prelude(mut pre, "blood_cnfds_t", body)
 }
 
 priv fn emit_coff_prelude(mut pre: Prelude) {
-    emit_prelude(mut pre, "blood_coff_t_defined",
-        "#ifdef _WIN32\ntypedef int32_t blood_coff_t;\n#else\ntypedef int64_t blood_coff_t;\n#endif\n")
+    // Windows UCRT off_t is long, distinct from int32_t on LLP64.
+    let body = "#ifdef _WIN32\ntypedef long blood_coff_t;\n"
+    body.push("#else\ntypedef int64_t blood_coff_t;\n#endif\n")
+    emit_typedef_prelude(mut pre, "blood_coff_t", body)
 }
 
 priv fn emit_target_int_prelude(mut pre: Prelude, cty: str) {
@@ -185,8 +217,8 @@ priv fn simd_refusal_text(k: std.meta.Scalar, width: u32, why: SimdRefusal) -> s
 /// up to 16 bytes, so a wider one is refused. Any other width is aligned to its lane in Blood
 /// (`compiler/codegen/layout.blood`'s `simd_align`) but padded to the next power of two
 /// in C and Metal, so it is refused
-/// too. C spells a portable prelude supporting Clang (`ext_vector_type`), GCC (`vector_size`, with
-/// `_Float16` guarded by `__FLT16_MANT_DIG__`), and MSVC ARM64 (`<arm_neon.h>` `__n64`/`__n128`),
+/// too. C spells a portable prelude supporting Clang (`ext_vector_type`) and GCC (`vector_size`),
+/// guarding `_Float16` on `__FLT16_MANT_DIG__`, plus MSVC ARM64 (`<arm_neon.h>` `__n64`/`__n128`),
 /// failing closed with `#error` on compilers without matching vector ABI support.
 priv fn spell_simd(k: std.meta.Scalar, width: u32, d: Dialect, field: str, mut pre: Prelude) -> Spelled fails { std.meta.Refused } {
     let l = lane(k); let size = l.size * width.to_u64()
@@ -202,11 +234,20 @@ priv fn spell_simd(k: std.meta.Scalar, width: u32, d: Dialect, field: str, mut p
                 "#else\n#error \"${name} requires Clang or GCC vector ABI support\"\n"
             }
             let body: str = if k is std.meta.Scalar.F16 {
-                "#if defined(__clang__)\ntypedef _Float16 ${name} __attribute__((ext_vector_type(${width})));\n#elif defined(__GNUC__) && defined(__FLT16_MANT_DIG__)\ntypedef _Float16 ${name} __attribute__((vector_size(${size})));\n#elif defined(__GNUC__)\ntypedef uint16_t ${name} __attribute__((vector_size(${size})));\n${msvc_arm64}#endif\n"
+                let ext = "__attribute__((ext_vector_type(${width})))"
+                let vec = "__attribute__((vector_size(${size})))"
+                let out = "#if defined(__clang__) && defined(__FLT16_MANT_DIG__)\n"
+                out.push("typedef _Float16 ${name} ${ext};\n")
+                out.push("#elif defined(__clang__)\ntypedef uint16_t ${name} ${ext};\n")
+                out.push("#elif defined(__GNUC__) && defined(__FLT16_MANT_DIG__)\n")
+                out.push("typedef _Float16 ${name} ${vec};\n")
+                out.push("#elif defined(__GNUC__)\ntypedef uint16_t ${name} ${vec};\n")
+                out.push("${msvc_arm64}#endif\n")
+                out
             } else {
                 "#if defined(__clang__)\ntypedef ${l.c} ${name} __attribute__((ext_vector_type(${width})));\n#elif defined(__GNUC__)\ntypedef ${l.c} ${name} __attribute__((vector_size(${size})));\n${msvc_arm64}#endif\n"
             }
-            emit_prelude(mut pre, "${name}_defined", body)
+            emit_typedef_prelude(mut pre, name, body)
             Spelled { base: name, suffix: "", size, align: size, target_size: size, target_align: size }
         }
         Dialect.Metal => {
@@ -294,19 +335,20 @@ priv fn emit_abi_intrinsics_prelude(mut pre: Prelude) {
 
 priv fn emit_bytes_prelude(mut pre: Prelude) {
     emit_abi_intrinsics_prelude(mut pre)
-    emit_prelude(mut pre, "blood_bytes_t_defined",
+    emit_typedef_prelude(mut pre, "blood_bytes_t",
         "typedef struct blood_bytes_s blood_bytes_t;\nextern uint8_t *blood_bytes_extend(blood_bytes_t *out, size_t n);\nextern const uint8_t *blood_bytes_base(const blood_bytes_t *out);\nstatic inline void blood_bytes_push(blood_bytes_t *out, const void *src, size_t n) {\n    if (n == 0) { return; }\n    uint8_t *dst = blood_bytes_extend(out, n);\n    blood_abi_memcpy(dst, src, n);\n}\n")
 }
 
 priv fn emit_strpool_prelude(mut pre: Prelude) {
     emit_bytes_prelude(mut pre)
-    emit_prelude(mut pre, "blood_strpool_t_defined",
+    let _ = pre.reserved.insert("blood_span_t")
+    emit_typedef_prelude(mut pre, "blood_strpool_t",
         "typedef struct blood_strpool_s blood_strpool_t;\ntypedef struct { uint32_t off; uint32_t len; } blood_span_t;\nstatic inline blood_span_t blood_strpool_push(blood_strpool_t *pool, const char *s, size_t n) {\n    if (n > UINT32_MAX) { blood_abi_trap(); }\n    uint8_t *dst = blood_bytes_extend((blood_bytes_t *)pool, n);\n    uintptr_t raw_off = (uintptr_t)dst - (uintptr_t)blood_bytes_base((const blood_bytes_t *)pool);\n    if (raw_off > (uintptr_t)(UINT32_MAX - (uint32_t)n)) { blood_abi_trap(); }\n    if (n != 0) { blood_abi_memcpy(dst, s, n); }\n    return (blood_span_t){ (uint32_t)raw_off, (uint32_t)n };\n}\n")
 }
 
 priv fn emit_vec_prelude(mut pre: Prelude, elem: str, tag: str) {
     emit_prelude(mut pre, "blood_vec_extend_defined", "extern void *blood_vec_extend(void *vec_slot, size_t count, size_t elem_size, size_t elem_align);\n")
-    emit_prelude(mut pre, "blood_vec_${tag}_defined",
+    emit_typedef_prelude(mut pre, "blood_vec_${tag}",
         "typedef struct blood_vec_${tag}_s blood_vec_${tag};\nstatic inline ${elem} *blood_vec_${tag}_extend(blood_vec_${tag} *out, size_t count) {\n    return (${elem} *)blood_vec_extend((void *)out, count, sizeof(${elem}), _Alignof(${elem}));\n}\nstatic inline void blood_vec_${tag}_push(blood_vec_${tag} *out, ${elem} value) {\n    ${elem} *slot = blood_vec_${tag}_extend(out, 1);\n    *slot = value;\n}\n")
 }
 

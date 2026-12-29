@@ -66,6 +66,19 @@ priv fn c_ident_ok(name: str) -> bool {
     is_ascii_ident(name) && !is_c_keyword(name) && !is_c_standard_name(name)
 }
 
+/// Return renamed copies (`"b_0"`, `"b_1"`, ..., matching `cdylib_c_ident` in
+/// `compiler/emit/cdylib_header/syntax.blood`) when `fields` is a contiguous positional tuple
+/// variant (`"0"`, `"1"`, ...), or `.None` so braced and malformed lists pass straight through
+/// without cloning. Field-level layout refusals from `place_at` report the emitted `b_N` name
+/// (avoiding rewriting a nested struct's own `b_N` field); recursive-enum refusals keep `N`.
+priv fn tagged_variant_fields(fields: Vec<std.meta.Field>) -> Option<Vec<std.meta.Field>> {
+    if !std.meta.is_positional(fields.view_of()) { return .None }
+    for i in 1..fields.len() {
+        if fields[i].name != "${i}" { return .None }
+    }
+    .Some([std.meta.Field { name: "b_${i}", ..fields[i].clone() } for i in 0..fields.len()])
+}
+
 /// Validate an exported C file-scope symbol name, rejecting invalid identifiers, C keywords and
 /// standard-header names, `main`, `environ`, and leading-underscore names reserved at file scope
 /// by ISO C §7.1.3 (including `__blood_*`).

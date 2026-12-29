@@ -127,7 +127,9 @@ priv fn resolved_base_at(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui
         }
         ui.engine.Kind.Grid { at: _, cols } => {
             let n = cols.to_u64()
-            let ch = clamp_h(decl, c0, if n > 0 && heights[c0] is ui.Sizing.Fill { grid_row(decl, c0, end, n, laid).h } else { laid.nat[c0].h })
+            let ch = clamp_h(decl, c0, if n > 0 && heights[c0] is .Fill {
+                grid_row_h(grid_row(decl, c0, end, n, laid), c0, c0, end, inner)
+            } else { laid.nat[c0].h })
             pt + resolved_base_at(decl, heights, laid, c0, ch, true)
         }
         ui.engine.Kind.List { at: _ } => {
@@ -247,50 +249,84 @@ priv fn clamp_h(decl: ui.engine.Decl, i: u64, val: f32) -> f32 { clamp_axis(decl
 /// and `Align.End` so overflowing children stay centered or end-anchored under clipping), while
 /// clamping distribution modes (`SpaceBetween`, `SpaceAround`, `SpaceEvenly`) to `(0.0, 0.0)`.
 @budget(max_heap_allocs: 0)
-priv fn justify_offsets(justify: ui.Justify, inner: f32, used: f32, count: u64) -> (f32, f32) {
-    if count == 0u64 || !std.f32.is_finite(inner) || !std.f32.is_finite(used) {
+priv fn justify_offsets(justify: ui.Justify, inner: f64, used: f64, count: u64) -> (f64, f64) {
+    if count == 0 || !std.f64.is_finite(inner) || !std.f64.is_finite(used) {
         return (0.0, 0.0)
     }
     let slack = inner - used
-    if !std.f32.is_finite(slack) || slack == 0.0 { return (0.0, 0.0) }
+    if !std.f64.is_finite(slack) || slack == 0.0 { return (0.0, 0.0) }
     match justify {
-        ui.Justify.Start => (0.0, 0.0)
-        ui.Justify.Center => (slack * 0.5, 0.0)
-        ui.Justify.End => (slack, 0.0)
-        ui.Justify.SpaceBetween => if slack > 0.0 && count > 1u64 { (0.0, slack / (count - 1u64).to_f32()) } else { (0.0, 0.0) }
-        ui.Justify.SpaceAround => if slack > 0.0 {
-            let step = slack / count.to_f32()
+        .Start => (0.0, 0.0)
+        .Center => (slack * 0.5, 0.0)
+        .End => (slack, 0.0)
+        .SpaceBetween => if slack > 0.0 && count > 1 {
+            (0.0, slack / (count - 1).to_f64())
+        } else { (0.0, 0.0) }
+        .SpaceAround => if slack > 0.0 {
+            let step = slack / count.to_f64()
             (step * 0.5, step)
-        } else {
-            (0.0, 0.0)
-        }
-        ui.Justify.SpaceEvenly => if slack > 0.0 {
-            let step = slack / (count + 1u64).to_f32()
+        } else { (0.0, 0.0) }
+        .SpaceEvenly => if slack > 0.0 {
+            let step = slack / (count + 1).to_f64()
             (step, step)
-        } else {
-            (0.0, 0.0)
-        }
+        } else { (0.0, 0.0) }
     }
 }
 
-/// Zero-allocation water-filling target `t` for `Fill` children with `[min, max]` bounds so
-/// `sum clamp(t, lo_j, hi_j)` matches `budget` when feasible, redistributing space freed by clamped
-/// siblings and leaving any excess above `sum hi_j` for `Justify`.
+@derive(Copy)
+priv enum WaterFill { RowFill, ColFill, RowHug }
+
+@derive(Copy)
+priv struct SpanRange { priv lo: f32, priv hi: Option<f32> }
+
+/// Returns `[lo, hi]` bounds for a child participating in `mode`, or `.None` if excluded.
+@inline(always)
+priv fn water_fill_bounds(
+    decl: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    size: ui.Sizing,
+    j: u64,
+    mode: WaterFill,
+) -> Option<SpanRange> {
+    match mode {
+        .RowFill | .ColFill => if size is .Fill {
+            let (lo, hi) = effective_bounds_axis(decl, j, mode is .RowFill)
+            .Some(SpanRange { lo, hi: if hi > 0.0 { .Some(hi) } else { .None } })
+        } else { .None }
+        .RowHug => if size is .Hug {
+            let (lo, _) = effective_bounds_axis(decl, j, true)
+            let want = laid.nat[j].w
+            .Some(SpanRange { lo, hi: .Some(if want < lo { lo } else { want }) })
+        } else { .None }
+    }
+}
+
+/// Zero-allocation water-filling target `t` for `Fill` or overflowing `Row` `Hug` children so
+/// `sum clamp(t, lo_j, hi_j)` matches `budget` when feasible, redistributing space freed by
+/// clamped siblings independent of child order and leaving excess above `sum hi_j` for `Justify`.
 @budget(max_heap_allocs: 0)
-priv fn bounded_fill_share(decl: ui.engine.Decl, sizes: Vec<ui.Sizing>, i: u64, end: u64, budget: f32, horizontal: bool, fills: u64) -> f32 {
-    if fills == 0u64 || !(budget > 0.0) { return 0.0 }
-    if fills == 1u64 { return budget }
+priv fn water_fill_share(
+    decl: ui.engine.Decl,
+    sizes: Vec<ui.Sizing>,
+    laid: ui.engine.Laid,
+    i: u64,
+    end: u64,
+    budget: f32,
+    mode: WaterFill,
+    count: u64,
+) -> f32 {
+    if count == 0 || !(budget > 0.0) { return 0.0 }
+    if count == 1 { return budget }
     let budget64 = budget.to_f64()
     let sum_lo: f64 = 0.0
     let sum_hi: f64 = 0.0
     let max_hi: f32 = 0.0
     let any_unbounded = false
     loop (j: u64 = i + 1) {
-        if j >= end { break () }
-        if sizes[j] is ui.Sizing.Fill {
-            let (lo, hi) = effective_bounds_axis(decl, j, horizontal)
-            sum_lo = sum_lo + lo.to_f64()
-            if hi > 0.0 {
+        if j >= end { break }
+        if water_fill_bounds(decl, laid, sizes[j], j, mode) is .Some(span) {
+            sum_lo = sum_lo + span.lo.to_f64()
+            if span.hi is .Some(hi) {
                 sum_hi = sum_hi + hi.to_f64()
                 if hi > max_hi { max_hi = hi }
             } else {
@@ -303,20 +339,19 @@ priv fn bounded_fill_share(decl: ui.engine.Decl, sizes: Vec<ui.Sizing>, i: u64, 
     if !any_unbounded && sum_hi <= budget64 { return max_hi }
     let t_lo: f64 = 0.0
     let t_hi: f64 = budget64
-    let t: f64 = budget64 / fills.to_f64()
-    for _ in 0..64u64 {
+    let prev_span: f64 = t_hi - t_lo
+    let t: f64 = budget64 / count.to_f64()
+    for iter in 0..128 {
         let fixed_sum: f64 = 0.0
         let free_count: f64 = 0.0
         loop (j: u64 = i + 1) {
-            if j >= end { break () }
-            if sizes[j] is ui.Sizing.Fill {
-                let (lo, hi) = effective_bounds_axis(decl, j, horizontal)
-                let lo64 = lo.to_f64()
-                let hi64 = hi.to_f64()
-                if lo > 0.0 && t < lo64 {
+            if j >= end { break }
+            if water_fill_bounds(decl, laid, sizes[j], j, mode) is .Some(span) {
+                let lo64 = span.lo.to_f64()
+                if span.lo > 0.0 && t < lo64 {
                     fixed_sum = fixed_sum + lo64
-                } else if hi > 0.0 && t > hi64 {
-                    fixed_sum = fixed_sum + hi64
+                } else if span.hi is .Some(hi) && t > hi.to_f64() {
+                    fixed_sum = fixed_sum + hi.to_f64()
                 } else {
                     free_count = free_count + 1.0
                 }
@@ -326,9 +361,16 @@ priv fn bounded_fill_share(decl: ui.engine.Decl, sizes: Vec<ui.Sizing>, i: u64, 
         let total = fixed_sum + free_count * t
         if total == budget64 { return t.to_f32() }
         if total < budget64 { t_lo = t } else { t_hi = t }
-        let next_t = if free_count > 0.0 { (budget64 - fixed_sum) / free_count } else { (t_lo + t_hi) * 0.5 }
-        if free_count > 0.0 && next_t == t { return t.to_f32() }
-        let cand = if next_t > t_lo && next_t < t_hi { next_t } else { (t_lo + t_hi) * 0.5 }
+        let span = t_hi - t_lo
+        let mid = (t_lo + t_hi) * 0.5
+        if mid == t_lo || mid == t_hi { return mid.to_f32() }
+        let use_newton = iter == 0 || span <= prev_span * 0.5
+        prev_span = span
+        let cand = if free_count > 0.0 {
+            let next_t = (budget64 - fixed_sum) / free_count
+            if next_t == t { return t.to_f32() }
+            if use_newton && next_t > t_lo && next_t < t_hi { next_t } else { mid }
+        } else { mid }
         if cand == t { return cand.to_f32() }
         t = cand
     }
@@ -433,11 +475,22 @@ pub fn content_h_laid(decl: ui.engine.Decl, i: u64, target: Vec<ui.Rect>) -> f32
     total + gaps(decl, i, count) + pad_y(pad_of(decl, i))
 }
 
-/// Grid `i`'s natural column widths: fixed tracks their width, the rest their widest cell.
+/// Grid `i`'s natural width. Leaves each `Fr` entry in `laid.track_w` at its raw widest-cell width
+/// (used by `grow_w` as the unnarrowed floor) while returning `fixed + auto + gaps` plus
+/// `max(track_w / weight) * sum(weight)` over positive `Fr` tracks (with `0fr` contributing `0.0`)
+/// whenever `grow_w` will redistribute them, or the raw track sum plus gaps otherwise.
 @budget(max_heap_allocs: 0)
-priv fn fit_tracks(decl: ui.engine.Decl, i: u64, at: u64, cols: u64, mut laid: ui.engine.Laid) -> f32 {
+priv fn fit_tracks(
+    decl: ui.engine.Decl,
+    i: u64,
+    at: u64,
+    cols: u64,
+    mut laid: ui.engine.Laid,
+) -> f32 {
     for c in 0..cols {
-        laid.track_w[at + c] = if decl.tracks[at + c] is ui.GridTrack.Fixed { pt } { ui.nonneg_f32(pt) } else { 0.0 }
+        laid.track_w[at + c] = if decl.tracks[at + c] is .Fixed { pt } {
+            ui.nonneg_f32(pt)
+        } else { 0.0 }
     }
     if cols > 0 {
         let end = decl.end[i].to_u64()
@@ -445,15 +498,43 @@ priv fn fit_tracks(decl: ui.engine.Decl, i: u64, at: u64, cols: u64, mut laid: u
         loop (j: u64 = i + 1) {
             if j >= end { break () } else {
                 let c = at + k % cols
-                if !(decl.tracks[c] is ui.GridTrack.Fixed { pt: _ }) { laid.track_w[c] = more(laid.track_w[c], laid.nat[j].w) }
+                if !(decl.tracks[c] is .Fixed) {
+                    laid.track_w[c] = more(laid.track_w[c], laid.nat[j].w)
+                }
                 k = k + 1
                 continue(decl.end[j].to_u64())
             }
         }
     }
-    let total: f32 = 0.0
-    for c in 0..cols { total = total + laid.track_w[at + c] }
-    total + gaps(decl, i, cols)
+    let raw_total: f32 = 0.0
+    let fixed_total: f64 = 0.0
+    let frs: f64 = 0.0
+    let frs32: f32 = 0.0
+    let max_unit: f64 = 0.0
+    for c in 0..cols {
+        let tw = laid.track_w[at + c]
+        raw_total = raw_total + tw
+        if decl.tracks[at + c] is .Fr { n: weight } {
+            let w = ui.nonneg_f32(weight)
+            frs32 = frs32 + w
+            if w > 0.0 {
+                let w64 = w.to_f64()
+                frs = frs + w64
+                let unit = tw.to_f64() / w64
+                if unit > max_unit { max_unit = unit }
+            }
+        } else {
+            fixed_total = fixed_total + tw.to_f64()
+        }
+    }
+    let gap_total = gaps(decl, i, cols)
+    if frs > 0.0 && std.f32.is_finite(frs32) {
+        let total64 = fixed_total + max_unit * frs + gap_total.to_f64()
+        if total64 >= ui.MAX_LAYOUT_F32.to_f64() { ui.MAX_LAYOUT_F32 }
+        else { ui.nonneg_f32(total64.to_f32()) }
+    } else {
+        raw_total + gap_total
+    }
 }
 
 /// Empty labels read the text system's empty-line metrics for their font without counting a
@@ -606,6 +687,7 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
         ui.engine.Kind.Row { align: _ } => {
             let fixed_total: f32 = 0.0
             let hug_wanted: f32 = 0.0
+            let hug_min_total: f64 = 0.0
             let fill_nat: f32 = 0.0
             let fills_equal = true
             let fill_bounded = false
@@ -626,6 +708,8 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
                         ui.Sizing.Fixed { pt } => fixed_total = fixed_total + clamp_w(decl, j, pt)
                         ui.Sizing.Hug => {
                             hug_wanted = hug_wanted + laid.nat[j].w
+                            let (lo, _) = effective_bounds_axis(decl, j, true)
+                            if lo > 0.0 { hug_min_total = hug_min_total + lo.to_f64() }
                             hugs = hugs + 1
                         }
                     }
@@ -638,21 +722,35 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             let available = ui.nonneg_f32(inner_w - fixed_total - gap_total)
             let hugs_fit = unnarrowed || hug_wanted <= available
             let hug_total = if hug_wanted < available { hug_wanted } else { available }
-            let hug_cap = if !hugs_fit && hugs > 1u64 {
-                row_hug_cap(decl, widths, laid, i, end, hug_total, hugs)
+            let hug_cap = if !hugs_fit && hugs > 1 {
+                water_fill_share(decl, widths, laid, i, end, hug_total, .RowHug, hugs)
             } else { hug_total }
             let left_for_fills = ui.nonneg_f32(available - hug_total)
             let share: f32 = if fills > 0 {
                 let raw = if fill_bounded {
-                    bounded_fill_share(decl, widths, i, end, left_for_fills, true, fills)
+                    water_fill_share(decl, widths, laid, i, end, left_for_fills, .RowFill, fills)
                 } else {
                     left_for_fills / fills.to_f32()
                 }
                 if unnarrowed && fills_equal { more(raw, fill_nat) } else { raw }
             } else { 0.0 }
-            let hug_left = hug_total
-            let x = x0
-            let used_children: f32 = 0.0
+            let base_slack = std.f64.max(hug_total.to_f64() - hug_min_total, 0.0)
+            let compact_extra: f64 = 0.0
+            if !hugs_fit && hugs > 1 && hug_cap > 0.0 {
+                loop (j: u64 = i + 1) {
+                    if j >= end { break }
+                    if widths[j] is .Hug && laid.nat[j].w < hug_cap {
+                        let (lo, _) = effective_bounds_axis(decl, j, true)
+                        let compact = clamp_w(decl, j, laid.nat[j].w)
+                        compact_extra = compact_extra + (compact.to_f64() - lo.to_f64())
+                    }
+                    continue(decl.end[j].to_u64())
+                }
+            }
+            let reserve_compact = compact_extra > 0.0 && compact_extra <= base_slack
+            let hug_slack = if reserve_compact { base_slack - compact_extra } else { base_slack }
+            let x = x0.to_f64()
+            let used_children: f64 = 0.0
             loop (j: u64 = i + 1) {
                 if j >= end { break () } else {
                     let w = match widths[j] {
@@ -661,31 +759,43 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
                         ui.Sizing.Hug => {
                             let want = laid.nat[j].w
                             if hugs_fit { want } else {
+                                let (lo, _) = effective_bounds_axis(decl, j, true)
+                                let base = if reserve_compact && want < hug_cap {
+                                    clamp_w(decl, j, want)
+                                } else { lo }
+                                let base64 = base.to_f64()
+                                let rem64 = base64 + hug_slack
+                                let room = ui.nonneg_f32(rem64.to_f32())
+                                let room64 = room.to_f64()
+                                if room > 0.0 && (room64 > rem64 || room64 - base64 > hug_slack) {
+                                    room = std.f32.from_bits(room.to_bits() - 1)
+                                }
                                 let capped = if want < hug_cap { want } else { hug_cap }
-                                let raw_got = if capped < hug_left { capped } else { hug_left }
+                                let raw_got = if capped < room { capped } else { room }
                                 let got = clamp_w(decl, j, raw_got)
-                                hug_left = ui.nonneg_f32(hug_left - got)
+                                hug_slack = std.f64.max(hug_slack - (got.to_f64() - base64), 0.0)
                                 got
                             }
                         }
                     }
-                    laid.target[j].x = x
+                    laid.target[j].x = x.to_f32()
                     laid.target[j].w = w
-                    used_children = used_children + w
-                    x = x + w + gap
+                    used_children = used_children + w.to_f64()
+                    x = x + w.to_f64() + gap.to_f64()
                     continue(decl.end[j].to_u64())
                 }
             }
             let justify = decl.justify[i]
             if !(justify is ui.Justify.Start) && count > 0u64 {
-                let (lead, extra_gap) = justify_offsets(justify, inner_w, used_children + gap_total, count)
+                let used = used_children + (count - 1).to_f64() * gap.to_f64()
+                let (lead, extra_gap) = justify_offsets(justify, inner_w.to_f64(), used, count)
                 if lead != 0.0 || extra_gap > 0.0 {
-                    let step_gap = gap + extra_gap
-                    let jx = x0 + lead
+                    let step_gap = gap.to_f64() + extra_gap
+                    let jx = x0.to_f64() + lead
                     loop (j: u64 = i + 1) {
                         if j >= end { break () }
-                        laid.target[j].x = jx
-                        jx = jx + laid.target[j].w + step_gap
+                        laid.target[j].x = jx.to_f32()
+                        jx = jx + laid.target[j].w.to_f64() + step_gap
                         continue(decl.end[j].to_u64())
                     }
                 }
@@ -705,9 +815,12 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             let left = ui.nonneg_f32(inner_w - fixed - gaps(decl, i, n))
             if frs > 0.0 && frs - frs == 0.0 {
                 for c in 0..n {
-                    if decl.tracks[a + c] is ui.GridTrack.Fr { n: weight } {
+                    if decl.tracks[a + c] is .Fr { n: weight } {
                         let w = ui.nonneg_f32(weight)
-                        laid.track_w[a + c] = if w - w == 0.0 { left * (w / frs) } else { 0.0 }
+                        let raw = left * (w / frs)
+                        laid.track_w[a + c] = if unnarrowed && w > 0.0 {
+                            more(raw, laid.track_w[a + c])
+                        } else { raw }
                     }
                 }
             }
@@ -760,38 +873,6 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
     }
 }
 
-/// Fair water-filling width cap across multiple `Len.Hug` children in an overflowing `Row`:
-/// compact `Hug` siblings (`nat.w <= remaining / remaining_hugs`) keep their full width, while
-/// wider `Hug` siblings share the rest instead of the first wide child starving later siblings to 0.
-@budget(max_heap_allocs: 0)
-priv fn row_hug_cap(decl: ui.engine.Decl, widths: Vec<ui.Sizing>, laid: ui.engine.Laid, i: u64, end: u64, available: f32, hugs: u64) -> f32 {
-    let rem_room = available
-    let rem_hugs = hugs
-    let floor: f32 = -1.0
-    loop {
-        if rem_hugs == 0u64 { break available }
-        let share = rem_room / rem_hugs.to_f32()
-        let small_sum: f32 = 0.0
-        let small_count: u64 = 0u64
-        loop (j: u64 = i + 1) {
-            if j >= end { break () } else {
-                if widths[j] is ui.Sizing.Hug {
-                    let w = laid.nat[j].w
-                    if w > floor && w <= share {
-                        small_sum = small_sum + w
-                        small_count = small_count + 1u64
-                    }
-                }
-                continue(decl.end[j].to_u64())
-            }
-        }
-        if small_count == 0u64 { break if share > floor { share } else { floor } }
-        rem_room = ui.nonneg_f32(rem_room - small_sum)
-        rem_hugs = rem_hugs - small_count
-        floor = share
-    }
-}
-
 /// Children across a column (or over a stack): each at its parent's inner x, as wide as `across_len` says.
 @budget(max_heap_allocs: 0)
 priv fn stretch_w(decl: ui.engine.Decl, widths: Vec<ui.Sizing>, i: u64, x0: f32, room: f32, align: ui.Align, mut laid: ui.engine.Laid) {
@@ -828,6 +909,15 @@ priv fn grid_row(decl: ui.engine.Decl, j: u64, end: u64, cols: u64, laid: ui.eng
         }
     }
     ui.engine.GridRow { h, next }
+}
+
+/// Resolved height of `row` (starting at `start` in grid children `first..end`): a single-row
+/// grid spans `inner_h` like `Kind.Row`; multi-row grids keep each row's natural height.
+@inline
+priv fn grid_row_h(
+    row: ui.engine.GridRow, first: u64, start: u64, end: u64, inner_h: f32
+) -> f32 {
+    if start == first && row.next >= end { inner_h } else { row.h }
 }
 
 /// Pass 2 up: node `i`'s natural height and first baseline from its children's, now that text
@@ -991,14 +1081,16 @@ priv fn grow_h(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, i: u64, mut laid: 
                     if j >= end { break () } else {
                         let row = grid_row(decl, j, end, n, laid)
                         let next = row.next
+                        let row_h = grid_row_h(row, i + 1, j, end, inner_h)
                         loop (c: u64 = j) {
                             if c >= next { break () } else {
                                 laid.target[c].y = y
-                                laid.target[c].h = clamp_h(decl, c, if heights[c] is ui.Sizing.Fill { row.h } else { laid.nat[c].h })
+                                let ch = if heights[c] is .Fill { row_h } else { laid.nat[c].h }
+                                laid.target[c].h = clamp_h(decl, c, ch)
                                 continue(decl.end[c].to_u64())
                             }
                         }
-                        y = y + row.h + gap_of(decl, i)
+                        y = y + row_h + gap_of(decl, i)
                         continue(next)
                     }
                 }
@@ -1027,7 +1119,9 @@ priv fn col_fill_share(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui.e
     }
     let left = room - used - gaps(decl, i, count)
     if fills > 0 && left > 0.0 {
-        if fill_bounded { bounded_fill_share(decl, heights, i, end, left, false, fills) }
+        if fill_bounded {
+            water_fill_share(decl, heights, laid, i, end, left, .ColFill, fills)
+        }
         else { left / fills.to_f32() }
     } else { 0.0 }
 }
@@ -1045,7 +1139,9 @@ priv fn col_justify(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui.engi
         count = count + 1u64
         continue(decl.end[j].to_u64())
     }
-    justify_offsets(justify, room, used_children + gaps(decl, i, count), count)
+    let used = (used_children + gaps(decl, i, count)).to_f64()
+    let (lead, extra_gap) = justify_offsets(justify, room.to_f64(), used, count)
+    (lead.to_f32(), extra_gap.to_f32())
 }
 
 @budget(max_heap_allocs: 0)
@@ -1068,7 +1164,10 @@ priv fn stack_h(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, i: u64, mut laid:
         }
     }
     if !(justify is ui.Justify.Start) && count > 0u64 {
-        let (lead, extra_gap) = justify_offsets(justify, room, used_children + gaps(decl, i, count), count)
+        let used = (used_children + gaps(decl, i, count)).to_f64()
+        let (lead64, extra64) = justify_offsets(justify, room.to_f64(), used, count)
+        let lead = lead64.to_f32()
+        let extra_gap = extra64.to_f32()
         if lead != 0.0 || extra_gap > 0.0 {
             let step_gap = gap + extra_gap
             let jy = top + lead

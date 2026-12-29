@@ -35,8 +35,8 @@ pub fn SwitchPose.rest(checked: bool) -> SwitchPose {
 pub fn SwitchPose.step(mut p: SwitchPose, checked: bool, dt: f32) -> bool {
     let goal: f32 = if checked { 1.0 } else { 0.0 }
     if p.x == goal && p.v == 0.0 { return false }
-    let curve = ui.motion.segment(ui.motion.SNAP.enter, p.x, p.v, goal)
-    let next = ui.motion.pose(curve, ui.nonneg_f32(dt))
+    let curve = motion.segment(motion.SNAP.enter, p.x, p.v, goal)
+    let next = motion.pose(curve, ui.nonneg_f32(dt))
     let moving = std.f32.abs(next.x - goal) >= 0.001 || std.f32.abs(next.v) >= 0.02
     p.x = if moving { next.x } else { goal }
     p.v = if moving { next.v } else { 0.0 }
@@ -111,7 +111,7 @@ priv fn switch_sized<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bo
             v.spacer("lead", ui.Sizing.Fill, ui.Sizing.Fill)
             // The accent and knob share one response curve. Relayout of the parent
             // still uses the regular reflow spring, independent of the switch.
-            let response = ui.motion.SNAP.enter
+            let response = motion.SNAP.enter
             let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(off_color), focus_for: owner })
             v.stack("track", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: track_st }, |mut v| {
                 let accent_st = v.style(ui.Style {

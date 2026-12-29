@@ -225,7 +225,14 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let i = f.node.to_u64()
         if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
         let at = shown.presented[i]
-        if !(f.kind is .SingleLine) { continue }
+        if !(f.kind is .SingleLine) {
+            if f.kind is .MultiLine && (f.scroll_y > 0.0 || f.top_inset > 0.0) {
+                shown.field_slides.push(ui.engine.TextSlide {
+                    node: f.node, dx: 0.0, dy: 0.0 - f.scroll_y, fade_y: 0.0, min_w: 0.0, top_inset: f.top_inset,
+                })
+            }
+            continue
+        }
         let st = shown.style[i]
         let caret_color = field_caret_color(decl, shown.style.view_of(), i)
         let tr = button_text_rect_in(at, st.pad, laid.is_cell_medium())
@@ -387,7 +394,7 @@ fn field_text_span(decl: ui.engine.Decl, field: ui.Id) -> Option<(u32, u32)> {
     for mk in decl.marks {
         if mk.node != node { continue }
         if mk.field_label is .Some(_) { has_field = true; mat = mk.value_at; mlen = mk.value_len }
-        else if mk.value_len > 0u32 { has_mark = true; mat = mk.value_at; mlen = mk.value_len }
+        else if mk.extra == 0u8 && mk.value_len > 0u32 { has_mark = true; mat = mk.value_at; mlen = mk.value_len }
     }
     if has_field || has_mark {
         .Some((mat, mlen))

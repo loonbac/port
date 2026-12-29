@@ -5,6 +5,12 @@ namespace ui.android
 pub const EV_EDIT: u32 = 260u32
 pub const EV_SUBMIT: u32 = 261u32
 pub const EV_EDITOR_HEIGHT: u32 = 262u32
+/// Native editor painted its first visible frame for the field id packed in
+/// `(a, b)` (low/high 32-bit halves), or `0` when hidden, held, or clipped out.
+pub const EV_EDITOR_READY: u32 = 269u32
+/// Native editor requested focus dismissal (for example, a downward swipe) for
+/// the field id packed in `(a, b)` (low/high 32-bit halves).
+pub const EV_EDITOR_DISMISS: u32 = 270u32
 
 @derive(Copy, Eq)
 pub enum Keyboard { Text, Message, Password, Link, Number, Plain }
@@ -45,6 +51,20 @@ pub struct Editor {
     /// Keep the native overlay focused and the IME open while hidden, passing
     /// touches through and suppressing live edit and submit events.
     pub hold_ime: bool = false
+    /// Omit sentence auto-capitalization on multiline message keyboards.
+    pub no_cap_sentences: bool = false
+    /// Ask Android to show the soft keyboard while `hold_ime` is set.
+    pub show_ime_while_held: bool = false
+    /// Forward unmodified DPAD_UP and DPAD_DOWN keys to the app while focused.
+    pub forward_arrows: bool = false
+    /// Scrollable top inset (dp) above a multiline field's resting text rect.
+    pub top_inset: f32 = 0.0
+    /// Dismiss the focused multiline editor on a downward swipe at scroll top.
+    pub swipe_dismiss: bool = false
+    /// Keep the caret visible (2 px margin) on user edits and stop on user vertical drag.
+    pub follow_caret: bool = false
+    /// Smooth unanimated docked IME height steps (0.5 < |step| <= 80 dp) while focused.
+    pub smooth_ime_step: bool = false
     pub revision: u64 = 0u64
 }
 
@@ -127,23 +147,41 @@ priv fn presented_field<Msg>(s: Surface<Msg>, id: ui.Id) -> Option<ui.engine.Fie
     .None
 }
 
-/// Call between Surface.step and Surface.show. Keep field chrome, remove
-/// the focused field's text run and the engine's caret/selection marks.
+priv fn note_editor_ready<Msg>(mut w: ui.Scene<Msg>, ev: ui.engine.HostEvent) {
+    let id = ui.engine.a11y_event_id(ev)
+    if id.is_none() {
+        if !w.platform_editor_drawn.is_none() {
+            w.platform_editor_drawn = ui.Id.none()
+            w.invalidate()
+        }
+        return
+    }
+    if w.focused() != id || w.platform_editor_drawn == id { return }
+    w.platform_editor_drawn = id
+    w.invalidate()
+}
+
+/// Call between Surface.step and Surface.show. Keep field chrome, remove the
+/// engine's caret/selection marks, and remove the focused field's text run once
+/// the native editor has painted its first frame (`EV_EDITOR_READY`).
 pub fn Surface.overlay<Msg>(mut s: Surface<Msg>, id: ui.Id) -> bool {
     if s.inner.window.focused() != id || id.is_none() { return false }
     let .Some(f) = presented_field(s, id) else { return false }
     if f.read_only { return false }
-    let at = s.inner.window.slab.v.decl.text_at[f.node.to_u64()]
-    let len = s.inner.window.slab.v.decl.text_len[f.node.to_u64()]
-    let keep = 0u64
-    for i in 0u64..s.inner.shell.core.fb.runs.len() {
-        let run = s.inner.shell.core.fb.runs[i]
-        if run.byte_off == at && run.byte_len == len { continue }
-        s.inner.shell.core.fb.runs[keep] = run
-        keep += 1u64
+    s.overlaid = true
+    if s.inner.window.platform_editor_drawn == id {
+        let at = s.inner.window.slab.v.decl.text_at[f.node.to_u64()]
+        let len = s.inner.window.slab.v.decl.text_len[f.node.to_u64()]
+        let keep = 0u64
+        for i in 0u64..s.inner.shell.core.fb.runs.len() {
+            let run = s.inner.shell.core.fb.runs[i]
+            if run.byte_off == at && run.byte_len == len { continue }
+            s.inner.shell.core.fb.runs[keep] = run
+            keep += 1u64
+        }
+        s.inner.shell.core.fb.runs.truncate(keep)
     }
-    s.inner.shell.core.fb.runs.truncate(keep)
-    keep = 0u64
+    let keep = 0u64
     for i in 0u64..s.inner.shell.core.fb.quads.len() {
         let quad = s.inner.shell.core.fb.quads[i]
         if (quad.flags & ui.engine.QUAD_FIELD_MARK) != 0u32 { continue }
@@ -160,6 +198,10 @@ pub fn Editor.write<Msg>(e: Editor, s: Surface<Msg>, id: ui.Id, mut out: [u8]) -
     if id.is_none() { return 0u64 }
     let r = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     let clip = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let top_inset = 0.0f32
+    let swipe_dismiss = e.swipe_dismiss
+    let follow_caret = e.follow_caret
+    let smooth_ime_step = e.smooth_ime_step
     if s.inner.window.focused() == id && presented_field(s, id) is .Some(f) {
         if f.read_only { return 0u64 }
         let n = f.node.to_u64()
@@ -169,14 +211,24 @@ pub fn Editor.write<Msg>(e: Editor, s: Surface<Msg>, id: ui.Id, mut out: [u8]) -
         } else {
             ui.engine.button_text_rect(shown.presented[n], shown.style[n].pad)
         }
+        if f.kind is .MultiLine {
+            let raw = if f.top_inset > 0.0 { f.top_inset } else { e.top_inset }
+            if raw > 0.0 && std.f32.is_finite(raw) { top_inset = raw }
+            if f.swipe_dismiss { swipe_dismiss = true }
+            if f.follow_caret { follow_caret = true }
+            if f.smooth_ime_step { smooth_ime_step = true }
+        }
         if !e.hold_ime {
-            clip = ui.engine.clip_to(shown.clip[n], r)
+            let outer = if top_inset > 0.0 { ui.Rect { y: r.y - top_inset, h: r.h + top_inset, ..r } } else { r }
+            clip = ui.engine.clip_to(shown.clip[n], outer)
         }
     } else if !e.hold_ime {
         return 0u64
     }
+    let has_top_inset = top_inset > 0.0
+    let tail = if has_top_inset { 4u64 } else { 0u64 }
     let span_count = e.spans.len()
-    let size = 96u64 + e.placeholder.len + e.value.len + span_count * 16u64
+    let size = 96u64 + e.placeholder.len + e.value.len + span_count * 16u64 + tail
     if out.len() < size { return size }
     std.bytes.store_u64_le_slice(mut out, 0u64, id.bits)
     std.bytes.store_u64_le_slice(mut out, 8u64, e.revision)
@@ -194,6 +246,13 @@ pub fn Editor.write<Msg>(e: Editor, s: Surface<Msg>, id: ui.Id, mut out: [u8]) -
     let action_word: u32 = action
     if e.dock_to_ime { action_word = action_word | 0x80000000u32 }
     if e.hold_ime { action_word = action_word | 0x40000000u32 }
+    if e.no_cap_sentences { action_word = action_word | 0x20000000u32 }
+    if e.show_ime_while_held { action_word = action_word | 0x10000000u32 }
+    if e.forward_arrows { action_word = action_word | 0x08000000u32 }
+    if has_top_inset { action_word = action_word | 0x04000000u32 }
+    if swipe_dismiss { action_word = action_word | 0x02000000u32 }
+    if follow_caret { action_word = action_word | 0x01000000u32 }
+    if smooth_ime_step { action_word = action_word | 0x00800000u32 }
     std.bytes.store_u32_le_slice(mut out, 76u64, action_word)
     std.bytes.store_u32_le_slice(mut out, 80u64, e.hint_rgb)
     std.bytes.store_u32_le_slice(mut out, 84u64, e.placeholder.len.to_u32())
@@ -211,6 +270,9 @@ pub fn Editor.write<Msg>(e: Editor, s: Surface<Msg>, id: ui.Id, mut out: [u8]) -
         std.bytes.store_u32_le_slice(mut out, at + 4u64, sp.end)
         std.bytes.store_u32_le_slice(mut out, at + 8u64, sp.rgb)
         std.bytes.store_u32_le_slice(mut out, at + 12u64, sp.flags)
+    }
+    if has_top_inset {
+        std.bytes.store_u32_le_slice(mut out, span_at + span_count * 16u64, std.f32.to_bits(top_inset))
     }
     size
 }

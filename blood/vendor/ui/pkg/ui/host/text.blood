@@ -796,17 +796,19 @@ priv struct EmitRunCtx {
     priv max_runs: u64
 }
 
-/// True when screen-space `width` and `height` both exceed `1.0`, matching the guard in all four
-/// native text backends.
+/// True when screen-space `width` and `height` are both finite and exceed `1.0`, matching the
+/// guard in all four native text backends.
 @inline(always)
 priv fn is_drawable_screen_size(width: f32, height: f32) -> bool {
-    width > 1.0 && height > 1.0
+    std.f32.is_finite(width) && std.f32.is_finite(height) && width > 1.0 && height > 1.0
 }
 
 @inline(always)
-priv fn has_drawable_screen_size(tr: ui.engine.TextRun) -> bool {
+priv fn has_drawable_screen_rect(tr: ui.engine.TextRun) -> bool {
     let rc = std.simd.f32x4.to_array(tr.rect)
-    is_drawable_screen_size(rc[2], rc[3])
+    std.f32.is_finite(rc[0])
+        && std.f32.is_finite(rc[1])
+        && is_drawable_screen_size(rc[2], rc[3])
 }
 
 /// True when screen-space `[start, start + len)` overlaps `[clip_lo, clip_hi)` using `f32`
@@ -817,6 +819,14 @@ priv fn has_drawable_screen_size(tr: ui.engine.TextRun) -> bool {
 @inline(always)
 priv fn span_hits_clip(start: f32, len: f32, clip_lo: f32, clip_hi: f32) -> bool {
     start < clip_hi && start + len > clip_lo
+}
+
+@inline(always)
+priv fn rect_hits_clip(clip: RunClipBounds, sr: [f32; 4]) -> bool {
+    clip.valid
+        && (!clip.has_clip
+            || (span_hits_clip(sr[0], sr[2], clip.x0, clip.x1)
+                && span_hits_clip(sr[1], sr[3], clip.y0, clip.y1)))
 }
 
 /// True when a chunk starting at rescaled screen-space `screen_x` (plus its natural advance and
@@ -890,7 +900,7 @@ priv fn emit_left_aligned_chunks(
         let screen_x = chunk_x * ec.zoom
         let screen_w = rem_w * ec.zoom
         if !(chunk_x < run_right)
-            || !is_drawable_screen_size(screen_w, screen_h)
+            || !(screen_w > 1.0)
             || (ec.clip.has_clip && !(screen_x < ec.clip.x1))
         {
             break
@@ -902,7 +912,11 @@ priv fn emit_left_aligned_chunks(
         let vis_x = !ec.clip.has_clip
             || (span_hits_clip(screen_x, screen_w, ec.clip.x0, ec.clip.x1)
                 && chunk_past_clip_left(screen_x, step_adv, ec.mc.size_pt, ec.zoom, ec.clip.x0))
-        if chunk_len <= MAX_RUN_KEY_BYTES && rem_w > 1.0 && vis_x {
+        if chunk_len <= MAX_RUN_KEY_BYTES
+            && rem_w > 1.0
+            && is_drawable_screen_size(screen_w, screen_h)
+            && vis_x
+        {
             out.push(ui.engine.TextRun {
                 rect: std.simd.f32x4.from_array([chunk_x, line_y, rem_w, line_h]),
                 byte_off: pos.to_u32(),
@@ -1039,6 +1053,33 @@ priv fn emit_wrapped_line(
     emit_line_chunks(ec, bytes, l_lo, trim_hi, line_y, line_h, mut cache, mut out)
 }
 
+/// True when `tr` carries the zero-size `RUN_LOCALE_MAGIC` header emitted by `locale_marker_run`
+/// in `pkg/ui/gpu/encode.blood` (host atlases enforce their own tag-length and table caps).
+priv fn is_locale_marker_run(tr: ui.engine.TextRun) -> bool {
+    if tr.size_milli != 0u16 || tr.rgba[3u64] != 0u8 || tr.align != 0u8
+        || tr.face != 0u8 || tr.byte_len == 0u32
+    {
+        return false
+    }
+    let meta = std.simd.f32x4.to_array(tr.clip)
+    meta[0u64].to_bits() == RUN_LOCALE_MAGIC
+        && meta[2u64].to_bits() > 0u32
+        && meta[3u64].to_bits() == 0u32
+}
+
+/// Decodes an in-bounds locale marker into `(text_off, text_len, loc_off, loc_len)`.
+priv fn locale_marker_span(tr: ui.engine.TextRun, n_bytes: u64) -> Option<(u64, u64, u32, u32)> {
+    if !is_locale_marker_run(tr) { return .None }
+    let loc_off = tr.byte_off.to_u64()
+    let loc_len = tr.byte_len.to_u64()
+    if loc_off > n_bytes || loc_len > n_bytes - loc_off { return .None }
+    let meta = std.simd.f32x4.to_array(tr.clip)
+    let text_off = meta[1u64].to_bits().to_u64()
+    let text_len = meta[2u64].to_bits().to_u64()
+    if text_off > n_bytes || text_len > n_bytes - text_off { return .None }
+    .Some((text_off, text_len, tr.byte_off, tr.byte_len))
+}
+
 priv fn ensure_expanded_prefix(
     runs: [ui.engine.TextRun],
     upto: u64,
@@ -1050,7 +1091,7 @@ priv fn ensure_expanded_prefix(
     expanded = true
     for j in 0..upto {
         if out.len() >= max_runs { break }
-        if has_drawable_screen_size(runs[j]) { out.push(runs[j]) }
+        if has_drawable_screen_rect(runs[j]) || is_locale_marker_run(runs[j]) { out.push(runs[j]) }
     }
 }
 
@@ -1101,7 +1142,10 @@ pub fn expand_frame_runs_with(
         let tr = runs[i]
         let r_lo = tr.byte_off.to_u64()
         let r_len = tr.byte_len.to_u64()
-        if !has_drawable_screen_size(tr) { continue }
+        if !has_drawable_screen_rect(tr) {
+            if expanded && is_locale_marker_run(tr) { out.push(tr) }
+            continue
+        }
         let rc = std.simd.f32x4.to_array(tr.rect)
         let (zoom, zoom_y) = presentation_scale_xy(tr)
         let rx0 = rc[0u64] / zoom
@@ -1197,11 +1241,18 @@ pub fn expand_frame_runs_with(
                 ry0 += dy
                 tr.rect = std.simd.f32x4.from_array([rc[0], ry0 * zoom_y, rc[2], rh0 * zoom_y])
             }
-            if !has_drawable_screen_size(tr) { continue }
+            if !has_drawable_screen_rect(tr) { continue }
         }
         let long = r_len > MAX_TEXT_PROBE_BYTES
         let width = if long { 0.0 } else { host_measure_cached(mc, bytes, r_lo, r_hi, mut cache) }
         if ellipsize && rw0 > 20.0 && (long || width > rw0 + 1.0) {
+            let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
+            let sr = std.simd.f32x4.to_array(tr.rect)
+            if !rect_hits_clip(clip, sr) {
+                ensure_expanded_prefix(runs, i, max_runs, mut expanded, mut out)
+                if out.len() >= max_runs { break }
+                continue
+            }
             let (end, measured) = if long {
                 fit_word_line_bounded(mc, bytes, r_lo, r_hi, rw0, mut cache)
             } else { (r_hi, width) }
@@ -1213,26 +1264,47 @@ pub fn expand_frame_runs_with(
                 let room = rw0 - dot_w
                 let (cut, adv) = fit_word_line_bounded(mc, bytes, r_lo, r_hi, room, mut cache)
                 // Wrapping forces one cluster even if it doesn't fit. Here only the dots fit.
-                let stop = if adv > room { r_lo } else { cut }
+                let (stop, kept_w) = if adv > room { (r_lo, 0.0f32) } else { (cut, adv) }
+                let ell_len = (stop - r_lo) + 3u64
+                let fits_one = ell_len <= MAX_TEXT_PROBE_BYTES && kept_w + dot_w <= max_run_dp
+                if !fits_one
+                    && clip.has_clip
+                    && !span_hits_clip(ry0 * zoom_y, rh0 * zoom_y, clip.y0, clip.y1)
+                {
+                    continue
+                }
                 if frame_bytes.len() == 0u64 {
                     for j in 0u64..n_bytes { frame_bytes.push(bytes[j]) }
                 }
                 let at = frame_bytes.len()
-                if at + (stop - r_lo) + 3u64 > std.u32.MAX.to_u64() { continue }
+                if at + ell_len > std.u32.MAX.to_u64() { continue }
                 for j in r_lo..stop { frame_bytes.push(bytes[j]) }
                 for j in 0u64..3u64 { frame_bytes.push(dots[j]) }
                 let hi = frame_bytes.len()
-                if hi - at <= MAX_TEXT_PROBE_BYTES && adv + dot_w <= max_run_dp {
-                    out.push(ui.engine.TextRun { byte_off: at.to_u32(), byte_len: (hi - at).to_u32(), ..tr })
+                let before = out.len()
+                if fits_one {
+                    out.push(ui.engine.TextRun {
+                        byte_off: at.to_u32(), byte_len: ell_len.to_u32(), ..tr
+                    })
                 } else {
-                    let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
-                    if !clip.valid { continue }
                     let start = out.len()
                     defer { scale_chunks(mut out, start, zoom, zoom_y, rx0, ry0) }
                     let ec = EmitRunCtx {
                         mc, tr, rx0, rw0, zoom, zoom_y, clip, max_run_dp, max_runs,
                     }
                     emit_line_chunks(ec, frame_bytes.view_of(), at, hi, ry0, rh0, mut cache, mut out)
+                }
+                // encode_gpu is the sole producer of locale_marker_run and emits each marker
+                // right before its target run; retarget in place so no extra slot is spent.
+                if out.len() > before && i > 0u64 && before > 0u64 {
+                    if locale_marker_span(runs[i - 1u64], n_bytes)
+                        is .Some((t_off, t_len, l_off, l_len))
+                    {
+                        if t_off == r_lo && t_len == r_len {
+                            let mk = locale_marker_run(at.to_u32(), ell_len.to_u32(), l_off, l_len)
+                            out[before - 1u64] = mk
+                        }
+                    }
                 }
                 continue
             }
@@ -1245,11 +1317,9 @@ pub fn expand_frame_runs_with(
         ensure_expanded_prefix(runs, i, max_runs, mut expanded, mut out)
         if out.len() >= max_runs { break }
         let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
-        if !clip.valid { continue }
         let sr = std.simd.f32x4.to_array(tr.rect)
-        if clip.has_clip
-            && (!span_hits_clip(sr[1], sr[3], clip.y0, clip.y1)
-                || !span_hits_clip(ry0 * zoom_y, rh0 * zoom_y, clip.y0, clip.y1))
+        if !rect_hits_clip(clip, sr)
+            || (clip.has_clip && !span_hits_clip(ry0 * zoom_y, rh0 * zoom_y, clip.y0, clip.y1))
         {
             continue
         }

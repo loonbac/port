@@ -1,5 +1,5 @@
-/// Portable caret map for hosts that measure text but have no caret map of their own (Linux and
-/// Windows): grapheme byte stops to x offsets in visual order. Spans are measured in bounded
+/// Portable caret map for hosts without a native caret map (Linux, and Windows fallback lines):
+/// grapheme byte stops to x offsets in visual order. Spans are measured in bounded
 /// 128-byte chunks so a large paste stays linear in its length, and right-to-left and mixed runs
 /// are laid out with UAX #9 (P2/P3, W1-W7, N1-N2, I1-I2, L1-L2), matching CoreText, DirectWrite
 /// and FriBidi.
@@ -189,8 +189,9 @@ priv fn bidi_layout(text: Vec<u8>, bytes: Vec<u64>, base: u8, mut out: Vec<f32>)
 }
 
 /// Caret offsets for `bytes` stops in `text` on `host`: the host's own caret map where it has one
-/// (Core Text on macOS), else `bidi_offsets` over `WindowHost.measure_text`. Returns `bytes.len()`
-/// with `out` filled, or zero.
+/// (Core Text on macOS; DirectWrite on Windows for LTR lines, returning zero on RTL/bidi, invalid,
+/// over-cap, or incompletely shaped lines), else `bidi_offsets` over `WindowHost.measure_text`.
+/// Returns `bytes.len()` with `out` filled, or zero.
 pub fn host_field_offsets(host: u64, text: Vec<u8>, size_pt: f32, face: u64, bytes: Vec<u64>, mut out: Vec<f32>) -> u64 needs { ui.WindowHost } {
     out.clear()
     let count = bytes.len()

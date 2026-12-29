@@ -138,3 +138,30 @@ priv fn treated(th: Theme, base: Ink, bold: bool, italic: bool) -> InkRow {
     let r = match th { Theme.Dark => DARK_INKS[row], Theme.Light => LIGHT_INKS[row] }
     InkRow { bold, italic, ..r }
 }
+
+/// Color token identifier used by `TextStyle.color`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TokColor {
+    pub ix: u16
+}
+
+/// Canonical ink color tokens.
+pub const TOK_INK_TEXT: TokColor = TokColor { ix: 5 }
+pub const TOK_INK_QUIET: TokColor = TokColor { ix: 6 }
+pub const TOK_INK_FAINT: TokColor = TokColor { ix: 7 }
+pub const TOK_INK_ACCENT: TokColor = TokColor { ix: 8 }
+pub const TOK_INK_LINK: TokColor = TokColor { ix: 9 }
+pub const TOK_INK_OK: TokColor = TokColor { ix: 10 }
+pub const TOK_INK_WARN: TokColor = TokColor { ix: 11 }
+pub const TOK_INK_DANGER: TokColor = TokColor { ix: 12 }
+
+/// Semantic font slot for styled text runs.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FontSlot {
+    Ui
+    Display
+    Mono
+    Numeric
+    Serif
+    App(u8)
+}

@@ -40,7 +40,9 @@ priv fn draw_page(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui.
 priv fn draw_carry(s: Lab, now: u64, pal: CodePal, sec_st: ui.StyleId, mut v: ui.View<Msg>) {
     let cp = s.carry.sample(now)
     let st_shell = stage_shell(mut v, 0.0)
-    let rim = ui.GlassRim { width: 0.75, glow_spread: 8.0, glow: 0.07, sheen: 0.85, corner: 0.3, wash: 0.04 }
+    let rim = ui.GlassRim {
+        width: 0.5, glow_spread: 4.0, glow: 0.0, sheen: 0.30, corner: 0.0, wash: 0.0,
+    }
     let bubble_max_w: f32 = 440.0
     let u_txt = txt_st(mut v, c_ink(), 12.5, ui.FACE_REGULAR)
     let a_txt = txt_st(mut v, c_sec(), 12.0, ui.FACE_REGULAR)

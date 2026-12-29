@@ -1,18 +1,18 @@
 /// Motion vocabulary: Blood spring tokens and the one spring every app shares (`spring.blood`, the
 /// closed form for every bounce). The token values live in motion_tokens.blood, exported from
 /// the shared motion-preset source.
-namespace ui.motion
+namespace motion
 
 /// A spring written as a designer writes one: it settles in about `duration` seconds; `bounce` 0 has no
 /// overshoot. Mapping (SwiftUI, knobs): `duration` is clamped to `[0.01, 1.0e6]` (non-finite -> `0.01`),
 /// `bounce` is clamped to `[-0.999, 0.999]` (NaN -> `0.0`), `omega = 2π / duration`, and
 /// `zeta = 1 - bounce` for `bounce >= 0` or `1 / (1 + bounce)` for `bounce < 0`.
 @derive(Eq, Show, Hash, Copy)
-pub struct Spring { duration: f32, bounce: f32 }
+pub struct Spring { pub duration: f32, pub bounce: f32 }
 
 /// A named token: the spring in and the shorter one out.
 @derive(Eq, Show, Copy)
-pub struct Token { enter: Spring, exit: Spring }
+pub struct Token { pub enter: Spring, pub exit: Spring }
 
 pub const TAU: f32 = 6.2831855
 
@@ -39,7 +39,7 @@ pub fn flat(s: Spring) -> Spring { Spring { duration: s.duration, bounce: 0.0 } 
 
 /// A sprung number: where it is drawn (`x`), how fast it moves (`v`) and where it is going.
 @derive(Eq, Show, Copy)
-pub struct Value { x: f32, v: f32, to: f32 }
+pub struct Value { pub x: f32, pub v: f32, pub to: f32 }
 
 /// At rest at `x`: first paint and the user's own hand start here, with no animation.
 pub fn rest(x: f32) -> Value {

@@ -91,7 +91,9 @@ v.col("card", ui.Box { w: .Fixed(288.0), h: .Fixed(224.0), style }) { mut v =>
 }
 ```
 
-For a moving card, use `cmds.animate(ui.key("card"), ui.Prop.Rotation, degrees, ui.motion.SWIFT)` with the card's full key. This updates the angle on paint frames. Animate back to `0.0` to return to direct drawing and release the texture.
+For a moving card, use `cmds.animate(ui.key("card"), ui.Prop.Rotation, degrees, motion.SWIFT)` with the card's full key. This updates the angle on paint frames. Animate back to `0.0` to return to direct drawing and release the texture.
+Add `Dep { name: "motion", source: .Blood }` to your `package.blood` to reference `motion.SWIFT`
+directly.
 
 The Android Vulkan host caches one rotating subtree per frame (the first nonzero angle in declaration order). Keep its contents in one layer and place it outside scrolling or clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts ignore rotation. If texture allocation fails Android draws the card unrotated.
 

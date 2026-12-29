@@ -33,6 +33,9 @@
 #define BLOOD_TEXT_MAX_PX_SIZE         4096.0
 #define BLOOD_TEXT_MAX_PIXELS          (4096uLL * 1024uLL)
 #define BLOOD_TEXT_PIXEL_CHUNK         4096
+#define BLOOD_TEXT_SCRATCH_MAX_W       2048
+#define BLOOD_TEXT_SCRATCH_MAX_H       256
+#define BLOOD_TEXT_SCRATCH_MAX_PIXELS  ((uint64_t)BLOOD_TEXT_SCRATCH_MAX_W * (uint64_t)BLOOD_TEXT_SCRATCH_MAX_H)
 #define BLOOD_PAINT_ANTI_ALIAS_FLAG    1
 #define BLOOD_PAINT_LINEAR_TEXT_FLAG   64
 #define BLOOD_PAINT_SUBPIXEL_TEXT_FLAG 128
@@ -60,6 +63,17 @@ typedef struct {
     float values[4];
 } TextMetrics;
 
+// Bounded per-handle cache of `android.os.LocaleList` global refs for text runs
+// tagged with a BCP-47 locale (e.g. CJK glyph shaping via `Paint.setTextLocales`).
+#define BLOOD_TEXT_LOCALE_SLOTS     16u
+#define BLOOD_TEXT_MAX_LOCALE_BYTES 64u
+
+typedef struct {
+    jobject list; // global ref, or NULL when empty
+    uint8_t len;
+    uint8_t tag[BLOOD_TEXT_MAX_LOCALE_BYTES];
+} TextLocale;
+
 struct BloodAndroidText {
     pthread_mutex_t mu;
     bool mu_init;
@@ -73,14 +87,26 @@ struct BloodAndroidText {
     jobject paint, fm, rect, argb_8888, default_tf;
     jstring tnum_str, cap_h_str;
     jfloatArray widths_buf;
+    // Per-handle grow-only rasterization scratch (guarded by mu; never shared across surfaces).
+    jobject clear_paint, scratch_bmp, scratch_canvas;
+    jintArray scratch_arr;
+    int32_t scratch_w, scratch_h;
+    size_t scratch_arr_cap;
     jobject typefaces[BLOOD_TEXT_FACE_SLOTS];
     BloodAndroidFonts *fonts;
+    // Lazily resolved `LocaleList` state and bounded global-ref cache (guarded by mu).
+    jclass cls_locale_list;
+    TextLocale locales[BLOOD_TEXT_LOCALE_SLOTS];
+    uint32_t locale_next, active_locale_slot;
+    bool locale_ids_tried, locale_ids_ok, paint_locale_set;
 
     // Cached method and field IDs (not object references; never freed).
     jmethodID paint_init, paint_set_color, paint_set_text_size, paint_set_spacing, paint_set_typeface;
     jmethodID paint_set_features, paint_get_text_widths, paint_get_fm, paint_get_text_bounds;
+    jmethodID paint_set_text_locales, ll_for_tags, ll_get_default, ll_size;
     jmethodID fm_init, tf_create_weight, tf_create_family, rect_init;
-    jmethodID bmp_create, bmp_get_pixels, bmp_recycle, canvas_init, canvas_draw_text;
+    jmethodID bmp_create, bmp_get_pixels, bmp_recycle;
+    jmethodID canvas_init, canvas_set_bitmap, canvas_draw_rect, canvas_draw_text;
     jfieldID fm_ascent, fm_descent, fm_leading, tf_default, tf_sans_serif, tf_monospace;
     jfieldID rect_left, rect_top, rect_right, rect_bottom, cfg_argb_8888;
 };
@@ -273,11 +299,30 @@ static float size_milli_quantize(float size_pt) {
 }
 
 static void text_release_refs(BloodAndroidText *t, JNIEnv *env) {
+    // `destroy` may run with a pending caller exception; only call recycle when none is pending.
+    if (t->scratch_bmp != NULL && t->bmp_recycle != NULL && !(*env)->ExceptionCheck(env)) {
+        (*env)->CallVoidMethod(env, t->scratch_bmp, t->bmp_recycle);
+        (void)jni_clear_exc(env);
+    }
+    t->scratch_w = 0;
+    t->scratch_h = 0;
+    t->scratch_arr_cap = 0u;
     jobject *slots[] = {
+        &t->scratch_arr, &t->scratch_canvas, &t->scratch_bmp, &t->clear_paint,
         &t->widths_buf, &t->cap_h_str, &t->tnum_str, &t->default_tf, &t->argb_8888, &t->rect, &t->fm, &t->paint,
-        &t->cls_canvas, &t->cls_config, &t->cls_bitmap, &t->cls_rect,
+        &t->cls_locale_list, &t->cls_canvas, &t->cls_config, &t->cls_bitmap, &t->cls_rect,
         &t->cls_typeface, &t->cls_fm, &t->cls_paint,
     };
+    for (uint32_t i = 0u; i < BLOOD_TEXT_LOCALE_SLOTS; ++i) {
+        jni_unref_global(env, t->locales[i].list);
+        t->locales[i].list = NULL;
+        t->locales[i].len = 0u;
+    }
+    t->locale_next = 0u;
+    t->active_locale_slot = BLOOD_TEXT_LOCALE_SLOTS;
+    t->locale_ids_tried = false;
+    t->locale_ids_ok = false;
+    t->paint_locale_set = false;
     for (uint32_t i = 0u; i < BLOOD_TEXT_FACE_SLOTS; ++i) {
         jni_unref_global(env, t->typefaces[i]);
         t->typefaces[i] = NULL;
@@ -338,8 +383,50 @@ static bool text_resolve_ids(BloodAndroidText *t, JNIEnv *env) {
         && jni_sfid(env, t->cls_config, "ARGB_8888",
             "Landroid/graphics/Bitmap$Config;", &t->cfg_argb_8888)
         && jni_mid(env, t->cls_canvas, "<init>", "(Landroid/graphics/Bitmap;)V", &t->canvas_init)
+        && jni_mid(env, t->cls_canvas, "setBitmap", "(Landroid/graphics/Bitmap;)V", &t->canvas_set_bitmap)
+        && jni_mid(env, t->cls_canvas, "drawRect",
+            "(FFFFLandroid/graphics/Paint;)V", &t->canvas_draw_rect)
         && jni_mid(env, t->cls_canvas, "drawText",
             "(Ljava/lang/String;FFLandroid/graphics/Paint;)V", &t->canvas_draw_text);
+}
+
+static bool text_init_clear_paint(BloodAndroidText *t, JNIEnv *env) {
+    jclass cls_mode = NULL, cls_xfer = NULL;
+    jobject mode_clear = NULL, xfer = NULL, paint = NULL, prev = NULL;
+    jfieldID fid_clear = NULL;
+    jmethodID xfer_init = NULL, set_xfer = NULL;
+    bool ok = false;
+
+    cls_mode = (*env)->FindClass(env, "android/graphics/PorterDuff$Mode");
+    if (jni_clear_exc(env) || cls_mode == NULL) goto done;
+    cls_xfer = (*env)->FindClass(env, "android/graphics/PorterDuffXfermode");
+    if (jni_clear_exc(env) || cls_xfer == NULL) goto done;
+    if (!jni_sfid(env, cls_mode, "CLEAR", "Landroid/graphics/PorterDuff$Mode;", &fid_clear)
+        || !jni_mid(env, cls_xfer, "<init>", "(Landroid/graphics/PorterDuff$Mode;)V", &xfer_init)
+        || !jni_mid(env, t->cls_paint, "setXfermode",
+            "(Landroid/graphics/Xfermode;)Landroid/graphics/Xfermode;", &set_xfer)) {
+        goto done;
+    }
+    mode_clear = (*env)->GetStaticObjectField(env, cls_mode, fid_clear);
+    if (jni_clear_exc(env) || mode_clear == NULL) goto done;
+    xfer = (*env)->NewObject(env, cls_xfer, xfer_init, mode_clear);
+    if (jni_clear_exc(env) || xfer == NULL) goto done;
+    paint = (*env)->NewObject(env, t->cls_paint, t->paint_init, (jint)0);
+    if (jni_clear_exc(env) || paint == NULL) goto done;
+    prev = (*env)->CallObjectMethod(env, paint, set_xfer, xfer);
+    if (jni_clear_exc(env)) goto done;
+    t->clear_paint = jni_take_global(env, paint);
+    paint = NULL;
+    ok = t->clear_paint != NULL;
+
+done:
+    jni_unref_local(env, prev);
+    jni_unref_local(env, paint);
+    jni_unref_local(env, xfer);
+    jni_unref_local(env, mode_clear);
+    jni_unref_local(env, cls_xfer);
+    jni_unref_local(env, cls_mode);
+    return ok;
 }
 
 static bool text_init_objects(BloodAndroidText *t, JNIEnv *env, bool encoded) {
@@ -347,6 +434,8 @@ static bool text_init_objects(BloodAndroidText *t, JNIEnv *env, bool encoded) {
     static const jchar k_cap_h[1] = { 'H' };
     jobject sans = NULL, mono = NULL;
     bool ok = false;
+
+    if (!text_init_clear_paint(t, env)) goto done;
 
     t->paint = jni_take_global(env, (*env)->NewObject(
         env, t->cls_paint, t->paint_init,
@@ -454,9 +543,129 @@ jobject blood_android_typeface(JNIEnv *env, BloodAndroidFonts *fonts, uint32_t f
     return asset->typeface;
 }
 
+// Resolve `LocaleList` and `Paint.setTextLocales` on the first locale-tagged run
+// so untagged sessions pay zero extra JNI calls. Caller holds `t->mu`.
+static bool text_ensure_locale_ids(BloodAndroidText *t, JNIEnv *env) {
+    if (t->locale_ids_tried) return t->locale_ids_ok;
+    t->locale_ids_tried = true;
+    t->cls_locale_list = jni_find_class(env, "android/os/LocaleList");
+    if (t->cls_locale_list == NULL) return false;
+    if (!jni_mid(env, t->cls_paint, "setTextLocales",
+            "(Landroid/os/LocaleList;)V", &t->paint_set_text_locales)
+        || !jni_smid(env, t->cls_locale_list, "forLanguageTags",
+            "(Ljava/lang/String;)Landroid/os/LocaleList;", &t->ll_for_tags)
+        || !jni_smid(env, t->cls_locale_list, "getDefault",
+            "()Landroid/os/LocaleList;", &t->ll_get_default)
+        || !jni_mid(env, t->cls_locale_list, "size", "()I", &t->ll_size)) {
+        jni_unref_global(env, t->cls_locale_list);
+        t->cls_locale_list = NULL;
+        return false;
+    }
+    t->locale_ids_ok = true;
+    return true;
+}
+
+static bool text_restore_default_locale(BloodAndroidText *t, JNIEnv *env) {
+    if (!t->paint_locale_set) return true;
+    jobject def = (*env)->CallStaticObjectMethod(env, t->cls_locale_list, t->ll_get_default);
+    if (jni_clear_exc(env) || def == NULL) {
+        jni_unref_local(env, def);
+        return false;
+    }
+    jint sz = (*env)->CallIntMethod(env, def, t->ll_size);
+    if (jni_clear_exc(env) || sz <= 0) {
+        jni_unref_local(env, def);
+        return false;
+    }
+    (*env)->CallVoidMethod(env, t->paint, t->paint_set_text_locales, def);
+    jni_unref_local(env, def);
+    if (jni_clear_exc(env)) return false;
+    t->paint_locale_set = false;
+    t->active_locale_slot = BLOOD_TEXT_LOCALE_SLOTS;
+    return true;
+}
+
+// Allow only ASCII BCP-47 tag-list bytes ([A-Za-z0-9-,]) with no leading or
+// trailing '-' or ',' so malformed tags fall back to default instead of caching
+// Locale.ROOT.
+static bool text_valid_locale_tag(const uint8_t *locale, uint64_t locale_len) {
+    if (locale == NULL || locale_len == 0u || locale_len > BLOOD_TEXT_MAX_LOCALE_BYTES) {
+        return false;
+    }
+    if (locale[0] == '-' || locale[0] == ','
+        || locale[locale_len - 1u] == '-' || locale[locale_len - 1u] == ',') {
+        return false;
+    }
+    for (uint64_t i = 0u; i < locale_len; ++i) {
+        uint8_t c = locale[i];
+        bool ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == ',';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Apply a BCP-47 locale tag to `t->paint`, or restore the default `LocaleList`
+// only when transitioning away from a previously set custom locale.
+static bool text_apply_locale(
+    BloodAndroidText *t, JNIEnv *env, const uint8_t *locale, uint64_t locale_len) {
+    if (!text_valid_locale_tag(locale, locale_len)) {
+        return t->paint_locale_set ? text_restore_default_locale(t, env) : true;
+    }
+    if (!text_ensure_locale_ids(t, env)) return true;
+
+    for (uint32_t i = 0u; i < BLOOD_TEXT_LOCALE_SLOTS; ++i) {
+        if (t->locales[i].list != NULL && t->locales[i].len == locale_len
+            && memcmp(t->locales[i].tag, locale, (size_t)locale_len) == 0) {
+            if (t->paint_locale_set && t->active_locale_slot == i) return true;
+            (*env)->CallVoidMethod(env, t->paint, t->paint_set_text_locales, t->locales[i].list);
+            if (jni_clear_exc(env)) return false;
+            t->paint_locale_set = true;
+            t->active_locale_slot = i;
+            return true;
+        }
+    }
+
+    jstring tag_s = jni_new_string_utf8(env, locale, (size_t)locale_len, NULL);
+    if (tag_s == NULL) return text_restore_default_locale(t, env);
+    jobject local_ll = (*env)->CallStaticObjectMethod(
+        env, t->cls_locale_list, t->ll_for_tags, tag_s);
+    jni_unref_local(env, tag_s);
+    if (jni_clear_exc(env) || local_ll == NULL) {
+        jni_unref_local(env, local_ll);
+        return text_restore_default_locale(t, env);
+    }
+    jint sz = (*env)->CallIntMethod(env, local_ll, t->ll_size);
+    if (jni_clear_exc(env) || sz <= 0) {
+        jni_unref_local(env, local_ll);
+        return text_restore_default_locale(t, env);
+    }
+    jobject global_ll = jni_take_global(env, local_ll);
+    if (global_ll == NULL) return text_restore_default_locale(t, env);
+
+    (*env)->CallVoidMethod(env, t->paint, t->paint_set_text_locales, global_ll);
+    if (jni_clear_exc(env)) {
+        jni_unref_global(env, global_ll);
+        return text_restore_default_locale(t, env);
+    }
+
+    uint32_t slot = t->locale_next;
+    t->locale_next = (slot + 1u) % BLOOD_TEXT_LOCALE_SLOTS;
+    jni_unref_global(env, t->locales[slot].list);
+    t->locales[slot].list = global_ll;
+    t->locales[slot].len = (uint8_t)locale_len;
+    memcpy(t->locales[slot].tag, locale, (size_t)locale_len);
+    t->paint_locale_set = true;
+    t->active_locale_slot = slot;
+    return true;
+}
+
 static bool apply_paint(
     BloodAndroidText *t, JNIEnv *env, float size, uint32_t face,
-    const uint8_t *family, uint64_t family_len) {
+    const uint8_t *family, uint64_t family_len,
+    const uint8_t *locale, uint64_t locale_len) {
     // Paint shapes the full string, including joining scripts and emoji sequences.
     uint32_t spacing = face >> 8;
     face &= 255u;
@@ -502,7 +711,8 @@ static bool apply_paint(
     if (jni_clear_exc(env)) return false;
 
     (*env)->CallVoidMethod(env, t->paint, t->paint_set_features, (slot == 6u || (spacing & 512u)) ? t->tnum_str : NULL);
-    return !jni_clear_exc(env);
+    if (jni_clear_exc(env)) return false;
+    return text_apply_locale(t, env, locale, locale_len);
 }
 
 static bool valid_text_args(
@@ -634,7 +844,7 @@ float blood_android_text_measure(
     }
 
     float width = 0.0f;
-    if (apply_paint(t, env, pt, face, family, family_len)) {
+    if (apply_paint(t, env, pt, face, family, family_len, NULL, 0u)) {
         jsize utf16_len = 0;
         jstring jstr = jni_new_string_utf8(env, text, (size_t)text_len, &utf16_len);
         if (jstr != NULL) {
@@ -674,7 +884,7 @@ bool blood_android_text_font_metrics(
     }
 
     bool ok = false;
-    if (!apply_paint(t, env, pt, face, NULL, 0u)) goto cleanup;
+    if (!apply_paint(t, env, pt, face, NULL, 0u, NULL, 0u)) goto cleanup;
     (void)(*env)->CallFloatMethod(env, t->paint, t->paint_get_fm, t->fm);
     if (jni_clear_exc(env)) goto cleanup;
     jfloat raw_asc = (*env)->GetFloatField(env, t->fm, t->fm_ascent);
@@ -707,13 +917,111 @@ cleanup:
     return ok;
 }
 
+// Reuse a per-handle grow-only ARGB_8888 Bitmap and Canvas (caller holds t->mu).
+// Clears only [0, w_px) x [0, h_px) on reuse; newly created Bitmaps start transparent.
+static bool text_ensure_scratch_surface(
+    BloodAndroidText *t, JNIEnv *env, int32_t w_px, int32_t h_px,
+    jobject *out_bmp, jobject *out_canvas) {
+    if (w_px > BLOOD_TEXT_SCRATCH_MAX_W || h_px > BLOOD_TEXT_SCRATCH_MAX_H) return false;
+    if (t->scratch_bmp != NULL && t->scratch_canvas != NULL
+        && w_px <= t->scratch_w && h_px <= t->scratch_h) {
+        (*env)->CallVoidMethod(
+            env, t->scratch_canvas, t->canvas_draw_rect,
+            (jfloat)0.0f, (jfloat)0.0f, (jfloat)w_px, (jfloat)h_px, t->clear_paint);
+        if (jni_clear_exc(env)) return false;
+        *out_bmp = t->scratch_bmp;
+        *out_canvas = t->scratch_canvas;
+        return true;
+    }
+
+    int32_t new_w = t->scratch_w > 0 ? t->scratch_w : 256;
+    while (new_w < w_px) {
+        new_w = new_w > BLOOD_TEXT_SCRATCH_MAX_W / 2 ? BLOOD_TEXT_SCRATCH_MAX_W : new_w * 2;
+    }
+    int32_t new_h = t->scratch_h > 0 ? t->scratch_h : 64;
+    while (new_h < h_px) {
+        new_h = new_h > BLOOD_TEXT_SCRATCH_MAX_H / 2 ? BLOOD_TEXT_SCRATCH_MAX_H : new_h * 2;
+    }
+
+    jobject bmp_local = (*env)->CallStaticObjectMethod(
+        env, t->cls_bitmap, t->bmp_create, (jint)new_w, (jint)new_h, t->argb_8888);
+    jobject bmp_global = jni_take_global(env, bmp_local);
+    if (bmp_global == NULL) return false;
+
+    if (t->scratch_canvas == NULL) {
+        jobject canvas_local = (*env)->NewObject(env, t->cls_canvas, t->canvas_init, bmp_global);
+        jobject canvas_global = jni_take_global(env, canvas_local);
+        if (canvas_global == NULL) {
+            (*env)->CallVoidMethod(env, bmp_global, t->bmp_recycle);
+            (void)jni_clear_exc(env);
+            jni_unref_global(env, bmp_global);
+            return false;
+        }
+        t->scratch_canvas = canvas_global;
+    } else {
+        (*env)->CallVoidMethod(env, t->scratch_canvas, t->canvas_set_bitmap, bmp_global);
+        if (jni_clear_exc(env)) {
+            (*env)->CallVoidMethod(env, bmp_global, t->bmp_recycle);
+            (void)jni_clear_exc(env);
+            jni_unref_global(env, bmp_global);
+            return false;
+        }
+    }
+
+    // Recycle the previous bitmap only after Canvas points at the new one.
+    if (t->scratch_bmp != NULL) {
+        (*env)->CallVoidMethod(env, t->scratch_bmp, t->bmp_recycle);
+        (void)jni_clear_exc(env);
+        jni_unref_global(env, t->scratch_bmp);
+    }
+    t->scratch_bmp = bmp_global;
+    t->scratch_w = new_w;
+    t->scratch_h = new_h;
+    *out_bmp = t->scratch_bmp;
+    *out_canvas = t->scratch_canvas;
+    return true;
+}
+
+static bool text_ensure_scratch_array(
+    BloodAndroidText *t, JNIEnv *env, size_t total_px, jintArray *out_arr) {
+    size_t max_cap = (size_t)BLOOD_TEXT_SCRATCH_MAX_PIXELS;
+    if (total_px > max_cap) return false;
+    if (t->scratch_arr != NULL && total_px <= t->scratch_arr_cap) {
+        *out_arr = t->scratch_arr;
+        return true;
+    }
+    size_t new_cap = t->scratch_arr_cap > 0u ? t->scratch_arr_cap : 16384u;
+    while (new_cap < total_px) {
+        new_cap = new_cap > max_cap / 2u ? max_cap : new_cap * 2u;
+    }
+    jintArray arr_local = (*env)->NewIntArray(env, (jsize)new_cap);
+    jintArray arr_global = (jintArray)jni_take_global(env, arr_local);
+    if (arr_global == NULL) return false;
+    jni_unref_global(env, t->scratch_arr);
+    t->scratch_arr = arr_global;
+    t->scratch_arr_cap = new_cap;
+    *out_arr = t->scratch_arr;
+    return true;
+}
+
 bool blood_android_text_rasterize(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len, float scale,
     uint32_t ink,
     BloodAndroidTextBitmap *out) {
+    return blood_android_text_rasterize_locale(
+        t, text, text_len, size_pt, face, family, family_len, NULL, 0u, scale, ink, out);
+}
+
+bool blood_android_text_rasterize_locale(
+    BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
+    uint32_t face, const uint8_t *family, uint64_t family_len,
+    const uint8_t *locale, uint64_t locale_len, float scale,
+    uint32_t ink,
+    BloodAndroidTextBitmap *out) {
     if (out != NULL) memset(out, 0, sizeof(*out));
     if (!valid_text_args(t, text, text_len, family, family_len) || out == NULL) return false;
+    if (locale_len > 0u && locale == NULL) return false;
     if (!isfinite(scale) || !(scale > 0.0f)) return false;
 
     float pt = size_milli_quantize(size_pt);
@@ -730,13 +1038,14 @@ bool blood_android_text_rasterize(
     if (!text_enter(t, &env, &attached)) return false;
 
     bool ok = false;
+    bool own_surface = false, own_arr = false;
     jstring jstr = NULL;
     jobject bitmap = NULL, canvas = NULL;
     jintArray arr = NULL;
     uint32_t *argb = NULL;
     uint8_t *alpha = NULL;
 
-    if (!apply_paint(t, env, px_size, face, family, family_len)) goto cleanup;
+    if (!apply_paint(t, env, px_size, face, family, family_len, locale, locale_len)) goto cleanup;
     jsize utf16_len = 0;
     jstr = jni_new_string_utf8(env, text, (size_t)text_len, &utf16_len);
     if (jstr == NULL || utf16_len <= 0) goto cleanup;
@@ -780,19 +1089,31 @@ bool blood_android_text_rasterize(
     (*env)->CallVoidMethod(env, t->paint, t->paint_set_color, (jint)ink);
     if (jni_clear_exc(env)) goto cleanup;
 
-    jobject bmp_local = (*env)->CallStaticObjectMethod(
-        env, t->cls_bitmap, t->bmp_create, (jint)w_px, (jint)h_px, t->argb_8888);
-    if (jni_clear_exc(env) || bmp_local == NULL) { jni_unref_local(env, bmp_local); goto cleanup; }
-    bitmap = bmp_local;
+    if (w_px <= BLOOD_TEXT_SCRATCH_MAX_W && h_px <= BLOOD_TEXT_SCRATCH_MAX_H) {
+        if (!text_ensure_scratch_surface(t, env, (int32_t)w_px, (int32_t)h_px, &bitmap, &canvas)) {
+            goto cleanup;
+        }
+    } else {
+        jobject bmp_local = (*env)->CallStaticObjectMethod(
+            env, t->cls_bitmap, t->bmp_create, (jint)w_px, (jint)h_px, t->argb_8888);
+        if (jni_clear_exc(env) || bmp_local == NULL) { jni_unref_local(env, bmp_local); goto cleanup; }
+        bitmap = bmp_local;
+        own_surface = true;
 
-    canvas = (*env)->NewObject(env, t->cls_canvas, t->canvas_init, bitmap);
-    if (jni_clear_exc(env) || canvas == NULL) goto cleanup;
+        canvas = (*env)->NewObject(env, t->cls_canvas, t->canvas_init, bitmap);
+        if (jni_clear_exc(env) || canvas == NULL) goto cleanup;
+    }
     (*env)->CallVoidMethod(
         env, canvas, t->canvas_draw_text, jstr, (jfloat)(-min_x), (jfloat)baseline_y, t->paint);
     if (jni_clear_exc(env)) goto cleanup;
 
-    arr = (*env)->NewIntArray(env, (jsize)total_px);
-    if (jni_clear_exc(env) || arr == NULL) goto cleanup;
+    if (total_px <= BLOOD_TEXT_SCRATCH_MAX_PIXELS) {
+        if (!text_ensure_scratch_array(t, env, (size_t)total_px, &arr)) goto cleanup;
+    } else {
+        arr = (*env)->NewIntArray(env, (jsize)total_px);
+        if (jni_clear_exc(env) || arr == NULL) { jni_unref_local(env, arr); arr = NULL; goto cleanup; }
+        own_arr = true;
+    }
     (*env)->CallVoidMethod(
         env, bitmap, t->bmp_get_pixels,
         arr, (jint)0, (jint)w_px, (jint)0, (jint)0, (jint)w_px, (jint)h_px);
@@ -847,13 +1168,15 @@ bool blood_android_text_rasterize(
     ok = true;
 
 cleanup:
-    if (bitmap != NULL) {
-        (*env)->CallVoidMethod(env, bitmap, t->bmp_recycle);
-        (void)jni_clear_exc(env);
+    if (own_surface) {
+        if (bitmap != NULL) {
+            (*env)->CallVoidMethod(env, bitmap, t->bmp_recycle);
+            (void)jni_clear_exc(env);
+        }
+        jni_unref_local(env, canvas);
+        jni_unref_local(env, bitmap);
     }
-    jni_unref_local(env, arr);
-    jni_unref_local(env, canvas);
-    jni_unref_local(env, bitmap);
+    if (own_arr) jni_unref_local(env, arr);
     jni_unref_local(env, jstr);
     free(alpha);
     free(argb);

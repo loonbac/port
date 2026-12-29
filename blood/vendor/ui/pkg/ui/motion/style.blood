@@ -11,11 +11,20 @@ priv const OPTED_NODE_LANES: [ui.Prop; 11] = [
     .X, .Y, .Scale, .Rotation, .Alpha, .Radius, .Border, .Red, .Green, .Blue, .FillAlpha
 ]
 
-/// Converts a presented `radius` or `border_w` back to local points at composed `scale`, returning
-/// `fallback` when `scale` is non-positive or `NaN`.
+/// Converts a presented `radius` or `border_w` back to local points at composed `scale`. Returns
+/// `presented` unchanged when `scale == 1.0` (matching `start_tracks`'s `old_scale != 1.0` branch
+/// for `returning_style_track_need`); otherwise returns `fallback` when `scale` is non-positive or
+/// non-finite, when `presented` or the quotient is non-finite, or when
+/// `fallback * scale == presented` (avoiding 1-ULP round-trip drift on unchanged metrics).
 @inline(always)
 priv fn unscale_style_metric(presented: f32, scale: f32, fallback: f32) -> f32 {
-    if scale > 0.0 { presented / scale } else { fallback }
+    if scale == 1.0 { return presented }
+    if !(scale > 0.0) || !std.f32.is_finite(scale) || !std.f32.is_finite(presented) {
+        return fallback
+    }
+    if fallback * scale == presented { return fallback }
+    let local = presented / scale
+    if std.f32.is_finite(local) { local } else { fallback }
 }
 
 @inline(always)
@@ -26,7 +35,7 @@ priv fn finite_or_zero(x: f32) -> f32 {
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-priv fn clamped_vel(p: ui.motion.Pose) -> f32 {
+priv fn clamped_vel(p: motion.Pose) -> f32 {
     if p.x >= 0.0 && p.x <= 1.0 { finite_or_zero(p.v) } else { 0.0 }
 }
 
@@ -69,15 +78,15 @@ priv fn unpremul_lane(t: Tracks, ix: u64, n: u64, ch: f32, ca: f32, a: f32, fa_u
 }
 
 @budget(max_heap_allocs: 0)
-priv fn unpremul_pose(t: Tracks, id: ui.Id, pp: ui.motion.Pose, now: u64) -> ui.motion.Pose {
+priv fn unpremul_pose(t: Tracks, id: ui.Id, pp: motion.Pose, now: u64) -> motion.Pose {
     let sa = slot(t, id, .FillAlpha)
     if sa >= t.items.len() || t.items[sa].pin is .Pinned { .. } { return pp }
     let fp = t.items[sa].s.at(now)
     let a = ui.clamp01(fp.x)
-    if !(a > 0.0) { return ui.motion.Pose { x: 0.0, v: 0.0 } }
+    if !(a > 0.0) { return motion.Pose { x: 0.0, v: 0.0 } }
     let c = finite_or_zero(finite_or_zero(pp.x) / a)
     let dc = finite_or_zero((finite_or_zero(pp.v) - c * clamped_vel(fp)) / a)
-    ui.motion.Pose { x: c, v: dc }
+    motion.Pose { x: c, v: dc }
 }
 
 /// Converts active `.AutoPremul` RGB lanes for `id` back to straight `.Auto` (or `.AutoHold` when
@@ -109,16 +118,16 @@ fn Tracks.unpremul_rgb(mut t: Tracks, id: ui.Id, now: u64) {
                 finite_or_zero((finite_or_zero(pp.v) - c_now * da_now) / a_now)
             } else { 0.0 }
             let c_target: f32 = if a_target > 0.0 { finite_or_zero(it.s.seg.target / a_target) } else { c_now }
-            it.s = Sprung.from(t.spring(lane), ui.motion.Pose { x: c_now, v: dc_now }, c_target, now, eps_of(lane))
+            it.s = Sprung.from(t.spring(lane), motion.Pose { x: c_now, v: dc_now }, c_target, now, eps_of(lane))
         }
         t.items[ix] = it
     }
 }
 
 @budget(max_heap_allocs: 0)
-fn Tracks.value(t: Tracks, id: ui.Id, p: ui.Prop, fallback: f32, now: u64) -> ui.motion.Pose {
+fn Tracks.value(t: Tracks, id: ui.Id, p: ui.Prop, fallback: f32, now: u64) -> motion.Pose {
     let i = slot(t, id, p)
-    if i >= t.items.len() { return ui.motion.Pose { x: fallback, v: 0.0 } }
+    if i >= t.items.len() { return motion.Pose { x: fallback, v: 0.0 } }
     let it = t.items[i]
     let pose = it.s.at(now)
     if it.pin is .AutoPremul { return unpremul_pose(t, id, pose, now) }
@@ -135,7 +144,7 @@ fn Tracks.toward(mut t: Tracks, id: ui.Id, p: ui.Prop, x: f32, v: f32, to: f32, 
         return
     }
     let i = slot(t, id, p)
-    let from = ui.motion.Pose { x, v }
+    let from = motion.Pose { x, v }
     if i < t.items.len() {
         if t.items[i].pin is .Pinned { .. } || t.items[i].s.seg.target == to { return }
         from = t.items[i].s.at(now)
@@ -156,7 +165,7 @@ priv fn Tracks.toward_fill(mut t: Tracks, id: ui.Id, p: ui.Prop, x: f32, v: f32,
         return
     }
     let i = slot(t, id, p)
-    let from = ui.motion.Pose { x, v }
+    let from = motion.Pose { x, v }
     if i < t.items.len() {
         let it = t.items[i]
         if it.pin is .Pinned { .. } { return }
@@ -166,7 +175,7 @@ priv fn Tracks.toward_fill(mut t: Tracks, id: ui.Id, p: ui.Prop, x: f32, v: f32,
         if pin is .AutoPremul && !(it.pin is .AutoPremul) {
             let cx = finite_or_zero(cur.x)
             let cv = finite_or_zero(cur.v)
-            from = ui.motion.Pose {
+            from = motion.Pose {
                 x: finite_or_zero(cx * a_seed)
                 v: finite_or_zero(cv * a_seed + cx * da_seed)
             }
@@ -233,7 +242,7 @@ fn Tracks.surface_to(mut t: Tracks, id: ui.Id, from: ui.handoff.StyleTarget,
     let from_pre = premul_rgba(from.fill_rgba)
     let vel_pre = premul_velocity(from.fill_rgba, velocity.fill_rgba)
     let to_pre = premul_rgba(to.fill_rgba)
-    let fa_seed = if fa_active { t.items[sa].s.at(now) } else { ui.motion.Pose { x: from_a, v: vel_a } }
+    let fa_seed = if fa_active { t.items[sa].s.at(now) } else { motion.Pose { x: from_a, v: vel_a } }
     let a_seed = if fa_active { ui.clamp01(fa_seed.x) } else { from_a }
     let da_seed = if fa_active { clamped_vel(fa_seed) } else { vel_a }
     for k in 0..3u64 {
@@ -345,7 +354,7 @@ fn Tracks.fill_velocity_at(t: Tracks, id: ui.Id, c: ui.Color, now: u64) -> [f32;
     let fa_slot = slot(t, id, .FillAlpha)
     let has_fa = fa_slot < n
     let fa_unpinned = has_fa && !(t.items[fa_slot].pin is .Pinned { .. })
-    let fa_pose = if has_fa { t.items[fa_slot].s.at(now) } else { ui.motion.Pose { x: 0.0, v: 0.0 } }
+    let fa_pose = if has_fa { t.items[fa_slot].s.at(now) } else { motion.Pose { x: 0.0, v: 0.0 } }
     let da_raw = finite_or_zero(fa_pose.v)
     let da: f32 = if has_fa { clamped_vel(fa_pose) } else { 0.0 }
     let a = ui.clamp01(c.a)

@@ -131,9 +131,7 @@ pub fn Tracks.clear(mut t: Tracks) {
     for slot in mut t.keyed.slots { slot = NO_SLOT }
     t.handoffs.clear()
     t.dups.clear()
-    t.sizing = false
-    t.styling = false
-    t.stretching = false
+    clear_track_flags(mut t)
     t.morph.pending = false
     t.morph.samples.clear()
     t.morph.rows.clear()

@@ -19,8 +19,10 @@ typedef __n128 blood_f32x4;
 #endif
 #ifndef blood_f16x4_defined
 #define blood_f16x4_defined
-#if defined(__clang__)
+#if defined(__clang__) && defined(__FLT16_MANT_DIG__)
 typedef _Float16 blood_f16x4 __attribute__((ext_vector_type(4)));
+#elif defined(__clang__)
+typedef uint16_t blood_f16x4 __attribute__((ext_vector_type(4)));
 #elif defined(__GNUC__) && defined(__FLT16_MANT_DIG__)
 typedef _Float16 blood_f16x4 __attribute__((vector_size(8)));
 #elif defined(__GNUC__)
@@ -70,8 +72,10 @@ typedef __n64 blood_f32x2;
 #endif
 #ifndef blood_f16x2_defined
 #define blood_f16x2_defined
-#if defined(__clang__)
+#if defined(__clang__) && defined(__FLT16_MANT_DIG__)
 typedef _Float16 blood_f16x2 __attribute__((ext_vector_type(2)));
+#elif defined(__clang__)
+typedef uint16_t blood_f16x2 __attribute__((ext_vector_type(2)));
 #elif defined(__GNUC__) && defined(__FLT16_MANT_DIG__)
 typedef _Float16 blood_f16x2 __attribute__((vector_size(4)));
 #elif defined(__GNUC__)

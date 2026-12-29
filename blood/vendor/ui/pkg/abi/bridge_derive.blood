@@ -24,9 +24,10 @@ priv fn dialect_name(d: Dialect) -> str {
     match d { Dialect.C => "C", Dialect.Metal => "Metal", Dialect.Wgsl => "WGSL", Dialect.Hlsl => "HLSL" }
 }
 
-/// Whether a C11 prototype describes a foreign `extern service` op, an `@export` function, or a C callback.
+/// Whether a C11 prototype describes a foreign `extern service` op, an `@export` function,
+/// a C callback, or a typed `std.ffi.CFn` signature (matching `compiler/check/foreign.blood`).
 @derive(Copy)
-priv enum ProtoKind { Extern, Export, Callback }
+priv enum ProtoKind { Extern, Export, Callback, CFn }
 
 /// Direction of a value crossing the C boundary (`compiler/check/foreign.blood`'s `ForeignFlow`).
 /// Refined values may cross `ToC` read-only (as their base bits), never `FromC` or mutably.
@@ -44,15 +45,15 @@ priv const SPELL_DEPTH: u32 = 64
 
 priv fn param_flow(kind: ProtoKind) -> Flow {
     match kind {
-        ProtoKind.Extern => Flow.ToC
-        ProtoKind.Export | ProtoKind.Callback => Flow.FromC
+        .Extern => .ToC
+        .Export | .Callback | .CFn => .FromC
     }
 }
 
 priv fn ret_flow(kind: ProtoKind) -> Flow {
     match kind {
-        ProtoKind.Extern => Flow.FromC
-        ProtoKind.Export | ProtoKind.Callback => Flow.ToC
+        .Extern => .FromC
+        .Export | .Callback | .CFn => .ToC
     }
 }
 
@@ -88,6 +89,56 @@ priv const ABI_STR_GUIDANCE: str = "bare `str` and `view str` cannot cross C ABI
 
 priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
 
+/// Whether a bare scalar (or fieldless integer-tag enum emitted as a scalar `typedef`) wrapped in
+/// `@repr(transparent)` must emit a one-field C `struct` so C callers match `StructVal` lowering on
+/// every supported target. Because `abi.C` emits one target-independent header, this takes the union
+/// of `hdr_transparent_scalar_abi_wrap` in `compiler/emit/cdylib_header/render.blood` across all
+/// `CAbi` profiles:
+/// - floats (`f16`, `f32`, `f64`): Win64 passes 1 to 8 byte aggregates in GPRs instead of XMM.
+/// - integers under 64 bits and `bool`: SysV64, Darwin, and Wasm32 extend bare narrow scalars
+///   (`signext`/`zeroext`), Win64 also zero-extends bare `bool`, and Darwin AAPCS64 packs bare
+///   `< 8`-byte integer stack arguments at natural alignment instead of `StructVal`'s 8-byte stride.
+/// - `u64` and `i64`: identical to a one-field `struct` on every supported `CAbi`, so 64-bit
+///   integer wrappers and `priv u64` handles stay `typedef`s.
+priv fn c_scalar_wrapper_needs_struct(k: std.meta.Scalar) -> bool {
+    match k {
+        .U64 | .I64 => false
+        .U8 | .U16 | .U32 | .I8 | .I16 | .I32 | .F16 | .F32 | .F64 | .Bool => true
+    }
+}
+
+/// Whether a `@repr(transparent)` wrapper must emit a one-field C `struct` in `Dialect.C` instead
+/// of a bare `typedef`, mirroring `compiler/emit/cdylib_header/render.blood` (`pkg/abi` is pure and
+/// cannot import `compiler`; tracked as pain #5634).
+/// - `simd` vectors diverge on Win64 (GPR or indirect instead of XMM) and on AAPCS64 when under 8
+///   bytes (GPR instead of `v0`).
+/// - A record wrapper whose schema carries a non-zero `align` on itself or its field (rejected in
+///   source by `compiler/resolve/items.blood`, accepted up to the field's alignment by
+///   `spell_wrapper_at`) stops `bir_unwrap_transparent_record` (`compiler/codegen/abi.blood`), so
+///   AAPCS64 Linux/Android uses the inner record's full alignment instead of its member alignment.
+///   64-bit fieldless enums and enum handles stay `typedef`s even with non-zero `align` because
+///   their alignment is at most 8 (below AAPCS64's 16-byte `CPass.Wide` threshold; `cdylib_header`
+///   wraps all `.Enum`s with non-zero `align`).
+/// - Array wrappers stay `typedef`s because `c_proto.blood` and `type_spell.blood` refuse
+///   `wrapper_is_array` in prototypes and out-sinks.
+priv fn c_wrapper_needs_struct(s: std.meta.Schema, field: std.meta.Field, layout: std.meta.Layout) -> bool fails { std.meta.Refused } {
+    match std.meta.ty_node(s, field_ty(field)) {
+        .Bool | .Simd => true
+        .Scalar { kind } => c_scalar_wrapper_needs_struct(kind)
+        .Named { def, args } => {
+            if args.len() != 0 || is_cstr_path(std.meta.def_info(s, def).path) { return false }
+            let has_align = layout.align != 0 || (layout.fields.get(0) ?? 0) != 0
+            match crossing(s, def, field.name)? {
+                .Int { int, .. } => c_scalar_wrapper_needs_struct(int)
+                .Struct | .Tagged => has_align
+                .Wrapper => has_align && !wrapper_is_array(s, field) && !is_handle_wrapper(s, field)
+                .EnumHandle => false
+            }
+        }
+        _ => false
+    }
+}
+
 priv fn decl(s: std.meta.Schema, d: Dialect) -> str fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let name: str = info.name.clone()
@@ -106,16 +157,16 @@ priv fn decl(s: std.meta.Schema, d: Dialect) -> str fails { std.meta.Refused } {
         _ => ()
     }
     shader_check_ident(d, name, "type name", "")?
-    let body: str = match crossing(s, s.target, "")? {
+    let body: str = match crossing_in(s, s.target, d, "")? {
         Crossing.Struct { linear, fields, layout } => {
             if linear { fail refuse("", "linear struct `${name}` is owned by Blood and has no C layout") }
             for f in fields { if reaches_nominal(s, field_ty(f), s.target) { fail refuse(f.name, "struct `${name}` contains itself recursively, so it has no C layout") } }
-            let p = place_at(s, fields, layout, d, mut pre, 0, PointeeCheck.Needed)?
+            let p = place_at(s, s.target, fields, layout, d, mut pre, 0, .Needed)?
             match d {
                 Dialect.C | Dialect.Metal => {
                     let lines: str = ""
                     for f in p.fields { lines.push("    ${f.decl};\n") }
-                    struct_decl(name, lines, p, d)
+                    struct_decl(name, lines, p, d, mut pre)
                 }
                 Dialect.Wgsl => wgsl_struct_decl(name, p)?
                 Dialect.Hlsl => hlsl_struct_decl(name, p)?
@@ -125,9 +176,10 @@ priv fn decl(s: std.meta.Schema, d: Dialect) -> str fails { std.meta.Refused } {
             if linear { fail refuse("", "linear enum `${name}` has no C layout") }
             match d {
                 Dialect.C | Dialect.Metal => {
-                    let tags: str = tagged_enum_decl(name, variants)?
+                    let tags: str = tagged_enum_decl(name, variants, d)?
                     let t = place_tagged_at(s, s.target, int, variants, align, d, mut pre, 0, PointeeCheck.Needed)?
-                    "${tags}${struct_decl(name, t.lines, t.at, d)}"
+                    let block = struct_decl(name, t.lines, t.at, d, mut pre)
+                    "${tags}${block}"
                 }
                 Dialect.Wgsl | Dialect.Hlsl => fail refuse("", "`${name}` is a `@repr(C, ${lane(int).short})` tagged union, which is not supported in ${dialect_name(d)}")
             }
@@ -135,11 +187,20 @@ priv fn decl(s: std.meta.Schema, d: Dialect) -> str fails { std.meta.Refused } {
         Crossing.Wrapper { linear, field, layout } => {
             if linear && !is_handle_wrapper(s, field) { fail refuse(field.name, "linear wrapper `${name}` is not a `u64` handle and has no C layout") }
             if reaches_nominal(s, field_ty(field), s.target) { fail refuse(field.name, "wrapper `${name}` contains itself recursively, so it has no C layout") }
-            let e = spell_wrapper_at(s, field, layout, d, mut pre, 0, PointeeCheck.Needed)?
+            let md = spell_wrapper_at(s, s.target, field, layout, d, name, mut pre, 0, .Needed)?
+            let e = md.spelled
             match d {
-                Dialect.C | Dialect.Metal => {
-                    let sep: str = if e.base.ends_with("*") { "" } else { " " }
-                    "typedef ${e.base}${sep}${name}${e.suffix};\n${asserts(name, e.size, e.align, [], d)}"
+                .C | .Metal => {
+                    let sep = if e.base.ends_with("*") { "" } else { " " }
+                    let wrap = if d is .C { c_wrapper_needs_struct(s, field, layout)? } else { false }
+                    if wrap {
+                        shader_check_ident(d, field.name, "field name", field.name)?
+                        let p = Placement { fields: [placed_offset(field.name, 0)], size: e.size, align: e.align, member_align: e.align }
+                        struct_decl(name, "    ${e.base}${sep}${field.name}${e.suffix};\n", p, d, mut pre)
+                    } else {
+                        let td = md.decl ?? "${e.base}${sep}${name}${e.suffix}"
+                        "typedef ${td};\n${asserts(name, e.size, e.align, [], d)}"
+                    }
                 }
                 Dialect.Wgsl => wgsl_wrapper_decl(name, e, field.name)?
                 Dialect.Hlsl => "typedef ${e.base} ${name}${e.suffix};\n"

@@ -67,12 +67,15 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #  define UI_LINUX_HAS_TEXT 0
 #endif
 
-// On ELF (Clang or GCC), emit SHT_LLVM_DEPENDENT_LIBRARIES (0x6fff4c04) records only when the
-// matching system headers were present above, so headless links never require desktop -dev libs.
-// Numeric `%0x6fff4c04` is portable across x86_64, aarch64, and 32-bit ARM gas.
+// On ELF (Clang or GCC), emit NUL-terminated `.blood.deplibs` records only when the matching
+// system headers were present above, so headless links never require desktop -dev libs. Using a
+// data section avoids inline asm, keeping external `-fno-gnu-inline-asm` builds working.
 #if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
+#  define UI_LINUX_DEP_CAT_(a, b) a##b
+#  define UI_LINUX_DEP_CAT(a, b) UI_LINUX_DEP_CAT_(a, b)
 #  define UI_LINUX_DEP_LIB(lib) \
-     __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
+     static const char UI_LINUX_DEP_CAT(ui_linux_deplib_, __LINE__)[] \
+       __attribute__((used, section(".blood.deplibs"), aligned(1))) = lib
 #else
 #  define UI_LINUX_DEP_LIB(lib) extern int ui_linux_deplib_unused(void)
 #endif
