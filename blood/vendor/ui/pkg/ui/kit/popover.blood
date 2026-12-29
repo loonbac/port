@@ -155,13 +155,7 @@ pub fn popover<Msg: std.Clone>(
             v.key(.Escape, ui.Mods {}, on_close.clone())
         }
         if config.dismiss_on_outside {
-            let backdrop_st = v.style(ui.Style {
-                bg: .Some(ui.Color.clear())
-                pad: ui.Insets.zero()
-            })
-            v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
-            v.on_click(on_close.clone())
-            v.decorative()
+            overlay_backdrop(mut v, .Some(on_close.clone()))
         }
         let frame_st = v.style(ui.Style { pad: ui.Insets.all(POPOVER_MARGIN) })
         v.col("frame", ui.Box { w: .Fill, h: .Fill, style: frame_st }, |mut v| {

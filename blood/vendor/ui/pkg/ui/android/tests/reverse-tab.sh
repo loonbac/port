@@ -4,13 +4,28 @@
 set -eu
 : "${ANDROID_SERIAL:?select the test emulator}"
 adb -s "$ANDROID_SERIAL" shell 'input keycombination SHIFT_LEFT TAB; input keyevent MOVE_END DPAD_RIGHT; input text Q'
-adb -s "$ANDROID_SERIAL" exec-out uiautomator dump /dev/tty | python3 -c '
-import sys, xml.etree.ElementTree as ET
-xml = sys.stdin.buffer.read().split(b"</hierarchy>")[0]
-tree = ET.fromstring(xml + b"</hierarchy>")
-for field in tree.iter("node"):
-    if field.get("focused") == "true" and field.get("text") == "StudioQ":
-        break
-else:
-    sys.exit("Expected StudioQ in the focused name field")
+adb -s "$ANDROID_SERIAL" exec-out uiautomator dump /dev/tty | awk '
+{ xml = xml (NR > 1 ? "\n" : "") $0 }
+END {
+    i = index(xml, "</hierarchy>")
+    if (i == 0) {
+        print "Expected </hierarchy> in uiautomator dump" > "/dev/stderr"
+        exit 1
+    }
+    xml = substr(xml, 1, i - 1)
+    found = 0
+    while (match(xml, /<node([[:space:]][^>]*)?>/)) {
+        tag = substr(xml, RSTART + 5, RLENGTH - 6)
+        if (tag ~ /(^|[[:space:]])focused="true"([[:space:]\/]|$)/ \
+            && tag ~ /(^|[[:space:]])text="StudioQ"([[:space:]\/]|$)/) {
+            found = 1
+            break
+        }
+        xml = substr(xml, RSTART + RLENGTH)
+    }
+    if (!found) {
+        print "Expected StudioQ in the focused name field" > "/dev/stderr"
+        exit 1
+    }
+}
 '

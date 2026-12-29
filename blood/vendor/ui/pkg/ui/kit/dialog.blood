@@ -4,6 +4,34 @@ namespace ui.kit
 priv const DIALOG_WIDTH: f32 = 420.0
 priv const DIALOG_RADIUS: f32 = 8.0
 
+priv fn modal_scrim_style<Msg>(
+    mut v: ui.View<Msg>, base: ui.Color, theme: ui.tokens.Theme,
+) -> ui.StyleId {
+    let alpha: f32 = if theme is .Dark { 0.56 } else { 0.36 }
+    v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(base.with_alpha(alpha)) })
+}
+
+priv fn overlay_backdrop<Msg>(mut v: ui.View<Msg>, move on_click: Option<Msg>) {
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+    if move on_click is .Some(msg) { v.on_click(move msg) }
+    v.decorative()
+}
+
+priv fn dialog_panel_header<Msg>(
+    mut v: ui.View<Msg>, title: str, text_color: ui.Color, move on_escape: Option<Msg>,
+) {
+    v.describe_dialog()
+    if move on_escape is .Some(msg) { v.key(.Escape, ui.Mods {}, move msg) }
+    if title != "" {
+        let title_st = v.style(ui.Style {
+            font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+            color: .Some(text_color)
+        })
+        v.text("title", title, title_st)
+    }
+}
+
 /// Renders a modal overlay dialog themed by `theme` when `open` is true.
 ///
 /// Window-wide isolation of enclosing or unscoped `View.key` shortcuts requires the scrim to
@@ -21,24 +49,12 @@ pub fn dialog<Msg: std.Clone>(
     body: |mut ui.View<Msg>| -> (),
 ) {
     if !open { return }
-    let scrim_alpha: f32 = if theme is .Dark { 0.56 } else { 0.36 }
-    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, scrim_alpha)
     let t = kit_theme(theme)
     let surface = t.surface
     let border = t.subtle.with_alpha(0.35)
-    let stack_st = v.style(ui.Style {
-        overlay: true
-        blocks_input: true
-        bg: .Some(scrim)
-    })
+    let stack_st = modal_scrim_style(mut v, ui.Color.srgb(0u8, 0u8, 0u8, 1.0), theme)
     v.stack(key, ui.Box { style: stack_st, w: .Fill, h: .Fill }, |mut v| {
-        let backdrop_st = v.style(ui.Style {
-            bg: .Some(ui.Color.clear())
-            pad: ui.Insets.zero()
-        })
-        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
-        v.on_click(on_close.clone())
-        v.decorative()
+        overlay_backdrop(mut v, .Some(on_close.clone()))
         v.col("center", ui.Box.fill(), |mut v| {
             v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
             v.row("middle", ui.Box { h: .Hug }, |mut v| {
@@ -53,15 +69,7 @@ pub fn dialog<Msg: std.Clone>(
                     pad: ui.Insets.all(20.0)
                 })
                 v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: DIALOG_WIDTH }, h: .Hug, gap: 14.0 }, |mut v| {
-                    v.describe_dialog()
-                    v.key(.Escape, ui.Mods {}, on_close.clone())
-                    if title != "" {
-                        let title_st = v.style(ui.Style {
-                            font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
-                            color: .Some(t.text)
-                        })
-                        v.text("title", title, title_st)
-                    }
+                    dialog_panel_header(mut v, title, t.text, .Some(on_close.clone()))
                     body(mut v)
                 })
                 v.spacer("right", .Fill, .Fixed { pt: 0.0 })

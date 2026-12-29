@@ -407,10 +407,11 @@ priv fn sel_flags(selected: bool) -> u8 { if selected { ui.SELECTABLE | ui.SELEC
 priv fn seg_cell(mut v: ui.View<Msg>, key: str, label: str, w: f32, selected: bool, on_t: ui.StyleId, off_t: ui.StyleId, move msg: Msg) {
     let cell = v.style(ui.Style {
         bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
-        pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
+        pad: ui.Insets.zero()
     })
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
-        v.button_box("action", label, .Fill, .Fill, cell, move msg)
+        v.button_box("action", "", .Fill, .Fill, cell, move msg)
+        v.describe_label(label)
         v.describe(sel_flags(selected), "")
         v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
@@ -423,7 +424,7 @@ priv fn mac_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg
     let bg = if on { c_accent() } else { ui.Color.from_rgb(0x48484au32, 1.0) }
     let track = v.style(ui.Style {
         bg: .Some(bg), hover_bg: .Some(bg), pressed_bg: .Some(bg)
-        radius: 10.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
+        radius: 10.0, pad: ui.Insets.zero()
     })
     let pad2 = v.style(ui.Style { pad: ui.Insets.all(2.0) })
     let knob = v.style(ui.Style {
@@ -431,7 +432,8 @@ priv fn mac_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg
         transition: .Curve(motion.SNAP.enter)
     })
     v.stack(key, ui.Box { w: .Fixed(36.0), h: .Fixed(20.0) }) { mut v =>
-        v.button_box("action", label, .Fill, .Fill, track, move msg)
+        v.button_box("action", "", .Fill, .Fill, track, move msg)
+        v.describe_label(label)
         v.describe_switch(on)
         v.row("vis", ui.Box { style: pad2, w: .Fill, h: .Fill, align: .Center, gap: 0.0 }) { mut v =>
             v.decorative()
@@ -598,14 +600,15 @@ priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, sym: str, badge_rgb:
         bg: .Some(if active { c_accent() } else { ui.Color.clear() })
         hover_bg: .Some(if active { c_accent() } else { c_hover() })
         pressed_bg: .Some(if active { c_accent() } else { c_hover() })
-        radius: 7.5, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8)
+        radius: 7.5, pad: ui.Insets.zero()
     })
     let pad_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0) })
     let b_st = v.style(ui.Style { bg: .Some(if active { ui.Color.from_rgb(0xffffffu32, 0.22) } else { ui.Color.from_rgb(badge_rgb, 1.0) }), radius: 5.0 })
     let l_st = txt_st(mut v, if active { c_ink() } else { c_sec() }, 12.5, ui.FACE_MEDIUM)
     let ispec = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 11.0, tint: .Color { color: c_ink() } }
     v.stack(key, ui.Box { w: .Fill, h: .Fixed(30.0) }) { mut v =>
-        v.button_box("action", label, .Fill, .Fill, btn_st, .SelectPage(page))
+        v.button_box("action", "", .Fill, .Fill, btn_st, .SelectPage(page))
+        v.describe_label(label)
         v.describe(sel_flags(active), "")
         v.row("vis", ui.Box { style: pad_st, w: .Fill, h: .Fill, gap: 9.0, align: .Center }) { mut v =>
             v.decorative()

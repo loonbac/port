@@ -333,23 +333,64 @@ priv fn emit_abi_intrinsics_prelude(mut pre: Prelude) {
         "#if defined(_MSC_VER) && !defined(__clang__)\n#include <intrin.h>\n#include <string.h>\n#define blood_abi_memcpy memcpy\n#define blood_abi_trap() __fastfail(7u)\n#elif defined(__clang__) || defined(__GNUC__)\n#define blood_abi_memcpy __builtin_memcpy\n#define blood_abi_trap() __builtin_trap()\n#else\n#include <stdlib.h>\n#include <string.h>\n#define blood_abi_memcpy memcpy\n#define blood_abi_trap() abort()\n#endif\n")
 }
 
+// `emit_typedef_prelude` inserts into `pre.reserved` only after each sink emitter's infallible
+// prerequisites run (and `c_leaf_size` saves and restores `seen` and `reserved` together), so
+// checking `pre.reserved` first skips prerequisite calls and guard-key allocation on hits.
 priv fn emit_bytes_prelude(mut pre: Prelude) {
+    if pre.reserved.contains_str("blood_bytes_t") { return }
     emit_abi_intrinsics_prelude(mut pre)
-    emit_typedef_prelude(mut pre, "blood_bytes_t",
-        "typedef struct blood_bytes_s blood_bytes_t;\nextern uint8_t *blood_bytes_extend(blood_bytes_t *out, size_t n);\nextern const uint8_t *blood_bytes_base(const blood_bytes_t *out);\nstatic inline void blood_bytes_push(blood_bytes_t *out, const void *src, size_t n) {\n    if (n == 0) { return; }\n    uint8_t *dst = blood_bytes_extend(out, n);\n    blood_abi_memcpy(dst, src, n);\n}\n")
+    let p = C_PRELUDE_BINDER_PREFIX
+    let body = "typedef struct blood_bytes_s blood_bytes_t;\n"
+    body.push("extern uint8_t *blood_bytes_extend(blood_bytes_t *${p}out, size_t ${p}n);\n")
+    body.push("extern const uint8_t *blood_bytes_base(const blood_bytes_t *${p}out);\n")
+    body.push("static inline void blood_bytes_push(")
+    body.push("blood_bytes_t *${p}out, const void *${p}src, size_t ${p}n) {\n")
+    body.push("    if (${p}n == 0) { return; }\n")
+    body.push("    uint8_t *${p}dst = blood_bytes_extend(${p}out, ${p}n);\n")
+    body.push("    blood_abi_memcpy(${p}dst, ${p}src, ${p}n);\n}\n")
+    emit_typedef_prelude(mut pre, "blood_bytes_t", body)
 }
 
 priv fn emit_strpool_prelude(mut pre: Prelude) {
+    if pre.reserved.contains_str("blood_strpool_t") { return }
     emit_bytes_prelude(mut pre)
     let _ = pre.reserved.insert("blood_span_t")
-    emit_typedef_prelude(mut pre, "blood_strpool_t",
-        "typedef struct blood_strpool_s blood_strpool_t;\ntypedef struct { uint32_t off; uint32_t len; } blood_span_t;\nstatic inline blood_span_t blood_strpool_push(blood_strpool_t *pool, const char *s, size_t n) {\n    if (n > UINT32_MAX) { blood_abi_trap(); }\n    uint8_t *dst = blood_bytes_extend((blood_bytes_t *)pool, n);\n    uintptr_t raw_off = (uintptr_t)dst - (uintptr_t)blood_bytes_base((const blood_bytes_t *)pool);\n    if (raw_off > (uintptr_t)(UINT32_MAX - (uint32_t)n)) { blood_abi_trap(); }\n    if (n != 0) { blood_abi_memcpy(dst, s, n); }\n    return (blood_span_t){ (uint32_t)raw_off, (uint32_t)n };\n}\n")
+    let p = C_PRELUDE_BINDER_PREFIX
+    let body = "typedef struct blood_strpool_s blood_strpool_t;\n"
+    body.push("typedef struct { uint32_t off; uint32_t len; } blood_span_t;\n")
+    body.push("static inline blood_span_t blood_strpool_push(")
+    body.push("blood_strpool_t *${p}pool, const char *${p}s, size_t ${p}n) {\n")
+    body.push("    if (${p}n > UINT32_MAX) { blood_abi_trap(); }\n")
+    body.push("    uint8_t *${p}dst = blood_bytes_extend(")
+    body.push("(blood_bytes_t *)${p}pool, ${p}n);\n")
+    body.push("    uintptr_t ${p}raw_off = (uintptr_t)${p}dst - ")
+    body.push("(uintptr_t)blood_bytes_base((const blood_bytes_t *)${p}pool);\n")
+    body.push("    if (${p}raw_off > (uintptr_t)(UINT32_MAX - (uint32_t)${p}n)) ")
+    body.push("{ blood_abi_trap(); }\n")
+    body.push("    if (${p}n != 0) { blood_abi_memcpy(${p}dst, ${p}s, ${p}n); }\n")
+    body.push("    return (blood_span_t){ (uint32_t)${p}raw_off, (uint32_t)${p}n };\n}\n")
+    emit_typedef_prelude(mut pre, "blood_strpool_t", body)
 }
 
+/// Emit the `blood_vec_<tag>` out-sink typedef and inline helpers. Callers pass `elem` from
+/// `spell_vec_elem`, which rejects `C_PRELUDE_BINDER_PREFIX` via `check_c_decl_ident`.
 priv fn emit_vec_prelude(mut pre: Prelude, elem: str, tag: str) {
-    emit_prelude(mut pre, "blood_vec_extend_defined", "extern void *blood_vec_extend(void *vec_slot, size_t count, size_t elem_size, size_t elem_align);\n")
-    emit_typedef_prelude(mut pre, "blood_vec_${tag}",
-        "typedef struct blood_vec_${tag}_s blood_vec_${tag};\nstatic inline ${elem} *blood_vec_${tag}_extend(blood_vec_${tag} *out, size_t count) {\n    return (${elem} *)blood_vec_extend((void *)out, count, sizeof(${elem}), _Alignof(${elem}));\n}\nstatic inline void blood_vec_${tag}_push(blood_vec_${tag} *out, ${elem} value) {\n    ${elem} *slot = blood_vec_${tag}_extend(out, 1);\n    *slot = value;\n}\n")
+    let vec_ty = "blood_vec_${tag}"
+    if pre.reserved.contains_str(vec_ty) { return }
+    let p = C_PRELUDE_BINDER_PREFIX
+    let ext = "extern void *blood_vec_extend(void *${p}vec_slot, size_t ${p}count, "
+    ext.push("size_t ${p}elem_size, size_t ${p}elem_align);\n")
+    emit_prelude(mut pre, "blood_vec_extend_defined", ext)
+    let body = "typedef struct ${vec_ty}_s ${vec_ty};\n"
+    body.push("static inline ${elem} *${vec_ty}_extend(")
+    body.push("${vec_ty} *${p}out, size_t ${p}count) {\n")
+    body.push("    return (${elem} *)blood_vec_extend((void *)${p}out, ${p}count, ")
+    body.push("sizeof(${elem}), _Alignof(${elem}));\n}\n")
+    body.push("static inline void ${vec_ty}_push(")
+    body.push("${vec_ty} *${p}out, ${elem} ${p}value) {\n")
+    body.push("    ${elem} *${p}slot = ${vec_ty}_extend(${p}out, 1);\n")
+    body.push("    *${p}slot = ${p}value;\n}\n")
+    emit_typedef_prelude(mut pre, vec_ty, body)
 }
 
 priv fn spell_vec_elem(s: std.meta.Schema, ty: std.meta.Ty, field: str, mut pre: Prelude) -> (str, str) fails { std.meta.Refused } {

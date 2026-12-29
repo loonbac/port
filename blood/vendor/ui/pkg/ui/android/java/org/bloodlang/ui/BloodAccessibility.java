@@ -34,6 +34,12 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
     private static final int FIELD_LABEL_BIT = 1 << 30;
     // TalkBack treats ids in the Android framework range as system actions.
     private static final int CUSTOM = 0x7f010000;
+    private static final int OP_EXPAND = 10;
+    private static final int OP_COLLAPSE = 11;
+    private static final int OP_DISMISS = 12;
+    private static final int TAG_EXPAND = 16;
+    private static final int TAG_COLLAPSE = 17;
+    private static final int TAG_DISMISS = 18;
     private static final class Node {
         long key;
         int id, role, flags;
@@ -42,6 +48,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         ArrayList<Integer> children = new ArrayList<>();
         Rect bounds;
         String label, value, hold, clickLabel, paneTitle, locale;
+        String expandLabel, collapseLabel, dismissLabel;
         int rangeKind, traversal, traversalBefore;
         float rangeCur, rangeMin, rangeMax;
         long focusSeq;
@@ -174,6 +181,23 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
                     n.paneTitle = string(data);
                 } else if (action == 15) {
                     n.locale = string(data);
+                } else if (action == TAG_EXPAND || action == TAG_COLLAPSE || action == TAG_DISMISS) {
+                    if (data.remaining() < 4) {
+                        data.position(data.limit());
+                        break;
+                    }
+                    int count = data.getInt();
+                    if (count < 0 || count > data.remaining()) {
+                        data.position(data.limit());
+                        break;
+                    }
+                    String text = new String(data.array(), data.position(), count, StandardCharsets.UTF_8);
+                    data.position(data.position() + count);
+                    if (!text.isEmpty()) {
+                        if (action == TAG_EXPAND) n.expandLabel = text;
+                        else if (action == TAG_COLLAPSE) n.collapseLabel = text;
+                        else n.dismissLabel = text;
+                    }
                 } else {
                     n.actions.add(string(data));
                 }
@@ -268,7 +292,19 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         }
         boolean fieldLabel = id > 0 && (id & FIELD_LABEL_BIT) != 0;
         Node n = nodes.get(fieldLabel ? (id & ~FIELD_LABEL_BIT) : id);
-        if (n == null || (fieldLabel && (n.role != 8 || n.label.isEmpty()))) return null;
+        if (n == null) return null;
+        String value = n.value;
+        BloodEditor editor = n.role == 8 ? host.editor : null;
+        boolean liveEditor = editor != null && editor.fieldId() == n.key;
+        boolean isPassword = liveEditor && editor.password();
+        if (liveEditor && !isPassword) {
+            CharSequence live = editor.getText();
+            value = live != null ? live.toString() : "";
+        }
+        // Keep the virtual label child only when the field shows text distinct from its label;
+        // an empty field already exposes n.label on the EditText via setHintText/setText.
+        boolean hasFieldLabel = n.role == 8 && !n.label.isEmpty() && !value.isEmpty() && !n.label.equals(value);
+        if (fieldLabel && !hasFieldLabel) return null;
         AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
         info.setSource(host, id);
         if (fieldLabel) info.setParent(host, n.id);
@@ -276,7 +312,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         else info.setParent(host, n.parent.id);
         if (!fieldLabel) {
             for (int child : n.children) info.addChild(host, child);
-            if (n.role == 8 && !n.label.isEmpty()) info.addChild(host, n.id | FIELD_LABEL_BIT);
+            if (hasFieldLabel) info.addChild(host, n.id | FIELD_LABEL_BIT);
         }
         info.setPackageName(host.getContext().getPackageName());
         info.setClassName(fieldLabel ? "android.view.View" : className(n));
@@ -296,13 +332,10 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             info.setEnabled((n.flags & 8) == 0);
             return info;
         }
-        String value = n.value;
         if (n.role == 8) {
-            BloodEditor editor = host.editor;
-            if (editor.fieldId() == n.key) {
-                info.setPassword(editor.password());
-                if (!editor.password()) {
-                    value = editor.getText().toString();
+            if (liveEditor) {
+                info.setPassword(isPassword);
+                if (!isPassword) {
                     info.setTextSelection(editor.getSelectionStart(), editor.getSelectionEnd());
                 }
             }
@@ -325,7 +358,18 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         info.setChecked((n.flags & 1) != 0);
         if ((n.flags & FLAG_LIVE_POLITE) != 0) info.setLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         if (n.traversalBefore != 0) info.setTraversalBefore(host, n.traversalBefore);
-        if ((n.flags & 2) != 0) info.addAction(ACTION_COLLAPSE);
+        boolean isEnabled = (n.flags & 8) == 0;
+        if (isEnabled && n.collapseLabel != null) {
+            info.addAction(new AccessibilityAction(ACTION_COLLAPSE, n.collapseLabel));
+        } else if ((n.flags & 2) != 0) {
+            info.addAction(ACTION_COLLAPSE);
+        }
+        if (isEnabled && n.expandLabel != null) {
+            info.addAction(new AccessibilityAction(ACTION_EXPAND, n.expandLabel));
+        }
+        if (isEnabled && n.dismissLabel != null) {
+            info.addAction(new AccessibilityAction(ACTION_DISMISS, n.dismissLabel));
+        }
         boolean paneOnly = n.paneTitle != null && n.label.isEmpty();
         info.setFocusable(!paneOnly);
         info.setFocused(id == input);
@@ -453,7 +497,24 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         String text = null;
         switch (action) {
             case ACTION_CLICK: lastClickKey = n.key; op = n.role == 8 ? 2 : 1; break;
-            case ACTION_COLLAPSE: op = n.role == 8 ? 2 : 1; break;
+            case ACTION_COLLAPSE:
+                if (n.collapseLabel != null) {
+                    op = OP_COLLAPSE;
+                    text = n.collapseLabel;
+                } else {
+                    op = n.role == 8 ? 2 : 1;
+                }
+                break;
+            case ACTION_EXPAND:
+                if (n.expandLabel == null) return false;
+                op = OP_EXPAND;
+                text = n.expandLabel;
+                break;
+            case ACTION_DISMISS:
+                if (n.dismissLabel == null) return false;
+                op = OP_DISMISS;
+                text = n.dismissLabel;
+                break;
             case ACTION_FOCUS: op = 2; break;
             case ACTION_LONG_CLICK:
                 if (n.hold == null) return false;

@@ -66,6 +66,34 @@ priv fn c_ident_ok(name: str) -> bool {
     is_ascii_ident(name) && !is_c_keyword(name) && !is_c_standard_name(name)
 }
 
+/// Prefix for synthetic parameters and locals in generated `abi.C` prelude helpers. A single
+/// leading underscore followed by a lowercase letter (no `__`) is legal at block and
+/// function-prototype scope under ISO C11 7.1.3 and C++17 `[lex.name]`, while reserved at file
+/// scope for ordinary and tag identifiers (C) and in the global namespace (C++), not macros.
+priv const C_PRELUDE_BINDER_PREFIX: str = "_blood_abi_"
+
+priv fn refuse_c_prelude_binder(name: str, what: str, field: str) fails { std.meta.Refused } {
+    if name.starts_with(C_PRELUDE_BINDER_PREFIX) {
+        let msg = "${what} `${name}` uses the `${C_PRELUDE_BINDER_PREFIX}` prefix "
+        msg.push("`abi.C` reserves for generated prelude binders")
+        fail refuse(field, msg)
+    }
+}
+
+priv fn check_c_ident(name: str, what: str, field: str) fails { std.meta.Refused } {
+    if !c_ident_ok(name) {
+        fail refuse(field, "${what} `${name}` is not a legal non-keyword C identifier")
+    }
+}
+
+/// Validate a C declaration identifier (types, enum constants, fields, variants). Kept separate
+/// from `c_ident_ok` and `check_c_ident` so prototype parameters, `abi.Metal`, and WGSL/HLSL bare
+/// enum variants stay unaffected and `disambiguate_param_name` cannot loop on a reserved prefix.
+priv fn check_c_decl_ident(name: str, what: str, field: str) fails { std.meta.Refused } {
+    check_c_ident(name, what, field)?
+    refuse_c_prelude_binder(name, what, field)?
+}
+
 /// Return renamed copies (`"b_0"`, `"b_1"`, ..., matching `cdylib_c_ident` in
 /// `compiler/emit/cdylib_header/syntax.blood`) when `fields` is a contiguous positional tuple
 /// variant (`"0"`, `"1"`, ...), or `.None` so braced and malformed lists pass straight through
@@ -81,7 +109,7 @@ priv fn tagged_variant_fields(fields: Vec<std.meta.Field>) -> Option<Vec<std.met
 
 /// Validate an exported C file-scope symbol name, rejecting invalid identifiers, C keywords and
 /// standard-header names, `main`, `environ`, and leading-underscore names reserved at file scope
-/// by ISO C §7.1.3 (including `__blood_*`).
+/// by ISO C §7.1.3 (including `__blood_*` and `_blood_abi_*`).
 priv fn export_symbol(name: str) -> str fails { std.meta.Refused } {
     if !c_ident_ok(name) || name == "main" || name == "environ" || name.starts_with("_") {
         fail refuse(name, "exported symbol `${name}` is not a legal non-reserved C identifier")
@@ -157,5 +185,6 @@ priv fn op_binding(s: std.meta.Schema, op: std.meta.OpSig) -> OpBinding fails { 
     let chosen: OpBinding = binding ?? OpBinding.Plain { sym: op.sig.name.clone() }
     let sym: str = match chosen { OpBinding.Plain { sym } => sym, OpBinding.Address { sym } => sym }
     if !c_ident_ok(sym) { fail refuse(op.sig.name, "C symbol `${sym}` is not a valid C identifier") }
+    refuse_c_prelude_binder(sym, "C symbol", op.sig.name)?
     chosen
 }

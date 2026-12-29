@@ -126,8 +126,9 @@ pub fn all_break(checks: Vec<BreakVerdict>) -> Result<u64, str> {
     Result.Ok(checks.len())
 }
 
-/// `s` as one copy-pasteable shell word (matching `blood.runner.sim_shell_arg`): unchanged when
-/// every byte is a plain token byte, else single-quoted via `std.os.shell_quote`.
+/// `s` as one copy-pasteable POSIX shell word (unlike `blood.runner.sim_shell_arg`, this stays
+/// POSIX-only): unchanged when every byte is a plain token byte, else single-quoted via
+/// `std.os.shell_quote`.
 priv fn replay_shell_arg(s: str) -> str {
     if s.len() == 0u64 { return "''" }
     let sb: [u8] = s

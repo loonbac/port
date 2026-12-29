@@ -10,14 +10,14 @@ priv fn field_step(s: str, from: u64, right: bool, unit: ui.CaretUnit) -> u64 {
 
 /// The double-click run around `at` (`ui.edit_run`).
 @budget(max_heap_allocs: 0)
-fn field_run(s: str, at: u64) -> FieldSelection {
+fn field_run(s: str, at: u64) -> ui.doc.Selection {
     let (lo, hi) = ui.edit_run(s, 0, s.len, at)
-    FieldSelection { anchor: lo, caret: hi }
+    ui.doc.Selection { anchor: lo, caret: hi }
 }
 
 priv fn field_move(mut f: TextField, right: bool, extend: bool, unit: ui.CaretUnit) -> FieldAction {
     let s = f.selection
-    let to = if !extend && unit is .Grapheme && !s.empty() {
+    let to = if !extend && unit is .Grapheme && !s.is_empty() {
         if right { s.end() } else { s.start() }
     } else { field_step(f.value, s.caret, right, unit) }
     field_place(mut f, if extend { s.anchor } else { to }, to)
@@ -26,10 +26,10 @@ priv fn field_move(mut f: TextField, right: bool, extend: bool, unit: ui.CaretUn
 
 priv fn field_delete(mut f: TextField, right: bool, unit: ui.CaretUnit, ns: u64) -> FieldAction {
     let range = f.selection
-    if !range.empty() { return f.cut() }
+    if !range.is_empty() { return f.cut() }
     let to = field_step(f.value, range.caret, right, unit)
     let kind = if !(unit is .Grapheme) { FieldEdit.Separate } else if right { FieldEdit.Delete } else { FieldEdit.Backspace }
-    let span = FieldSelection { anchor: range.caret, caret: to }
+    let span = ui.doc.Selection { anchor: range.caret, caret: to }
     field_edit(mut f, span.start(), span.end(), "", kind, ns)
 }
 
@@ -47,8 +47,8 @@ pub fn TextField.key(mut f: TextField, ev: ui.engine.HostEvent) -> FieldAction {
     match ui.edit_key(key, mods) {
         ui.EditKey.Pass => if key is ui.KeyIn.Space && !mods.cmd && !mods.ctrl { f.commit(" ", ev.t_ns) } else { .Pass }
         ui.EditKey.SelectAll => { f.select_all(); .Handled }
-        ui.EditKey.Copy => if f.selection.empty() { .Pass } else { .Copy }
-        ui.EditKey.Cut => if f.read_only || f.selection.empty() { .Handled } else { .Cut }
+        ui.EditKey.Copy => if f.selection.is_empty() { .Pass } else { .Copy }
+        ui.EditKey.Cut => if f.read_only || f.selection.is_empty() { .Handled } else { .Cut }
         ui.EditKey.Paste => if f.read_only { .Handled } else { .Paste }
         ui.EditKey.Undo => field_history(mut f, false)
         ui.EditKey.Redo => field_history(mut f, true)
@@ -63,7 +63,7 @@ struct FieldPointer {
     time: u64 = 0
     x: f32 = 0.0
     clicks: u32 = 0
-    origin: FieldSelection = FieldSelection {}
+    origin: ui.doc.Selection = ui.doc.Selection {}
 }
 
 fn FieldPointer.repeated(p: FieldPointer, x: f32, ns: u64) -> bool {
@@ -77,9 +77,9 @@ pub fn TextField.press(mut f: TextField, at: u64, x: f32, extend: bool, ns: u64)
     let again = !extend && p.repeated(x, ns)
     let clicks = if again { p.clicks % 3 + 1 } else { 1u32 }
     let caret = field_boundary(f.value, at, false)
-    let span = if clicks == 3 { FieldSelection { anchor: 0, caret: f.value.len } }
+    let span = if clicks == 3 { ui.doc.Selection { anchor: 0, caret: f.value.len } }
         else if clicks == 2 { field_run(f.value, caret) }
-        else { FieldSelection { anchor: if extend { f.selection.anchor } else { caret }, caret } }
+        else { ui.doc.Selection { anchor: if extend { f.selection.anchor } else { caret }, caret } }
     field_place(mut f, span.anchor, span.caret)
     f.pointer = FieldPointer { down: true, time: ns, x, clicks, origin: span }
 }
@@ -111,7 +111,7 @@ pub enum FieldOperation { Select, Type, Commit, Paste, Backspace, ForwardDelete,
 
 pub struct FieldChange {
     operation: FieldOperation
-    selection: FieldSelection
+    selection: ui.doc.Selection
     text: str = ""
     time_ns: u64 = 0
     /// Set for offsets derived from a specific text snapshot. An unstamped

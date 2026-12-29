@@ -4,10 +4,13 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 
 ## Files
 
-- `package.blood` — package manifest (no `ffi:` block; depends on `ui` and `ui.tokens`)
+- `package.blood` - package manifest (no `ffi:` block; depends on `ui`, `ui.doc`, and `ui.tokens`)
 - `android.blood` — `Surface<Msg>`, `Insets`, `route`, `cancel`, `visible`, `frame`, and `requests`
 - `AndroidApp.h` — C23 ABI contract exported by a Blood app `cdylib` (opaque generational handles, wire event kinds, request bits, and trap helpers)
-- `android_tests.blood` — pure unit tests
+- `access.blood` - opt-in accessibility projection (`Surface.reader_enabled`, `Surface.project_reader`, `Surface.scroll_page`, `ReaderAction`) and `EV_ACCESS` / `EV_ACCESS_ACTION` constants
+- `editor.blood` - native text editor overlay protocol (`Editor`, `ImeFollow`, `EV_EDIT`, `EV_SUBMIT`, `EV_EDITOR_HEIGHT`, `EV_EDITOR_READY`)
+- `view.blood` - `BloodView` wire events, request bits (`REQ_BACK`, `REQ_BACK_PREVIEW`, `REQ_CAPTURE`, `REQ_STOP_FLING`), and `scroll_velocity`
+- `android_tests.blood`, `access_tests.blood`, `editor_tests.blood`, `display_scale_tests.blood` - unit and regression tests
 - `host/android_renderer.h` — pluggable C23 renderer vtable (`BloodAndroidRendererOps`) and `blood_android_set_renderer_ops` registration hook (defaults to an inert headless fallback when unset)
 - `host/native_activity.c` — C23 `ANativeActivity` host shell (`ALooper`, `AInputQueue`, `AChoreographer`, soft keyboard toggles, Back, instance-state snapshot round-trip, and handle-keyed synchronous `WindowHost` ABI bridge)
 - `host/bootstrap_android.c` — opt-in `__attribute__((constructor))` translation unit that auto-registers `blood_android_vulkan_renderer_ops()` during `dlopen` for zero-Java `android:hasCode="false"` `NativeActivity` APKs (list it in `c_sources` so `.init_array` is retained; omit for headless or custom registration)
@@ -18,7 +21,7 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 
 ## Embedding in an Activity
 
-Compile `java/org/bloodlang/ui/*.java` with the app (compile SDK 30+,
+Compile `java/org/bloodlang/ui/*.java` with the app (compile SDK 34+,
 minimum 28). With R8 use `-keep class org.bloodlang.ui.BloodView { native <methods>; }`.
 
 Use the native host manifest below without `bootstrap_android.c`. Add
@@ -47,16 +50,39 @@ setContentView(view);
 
 Each View serializes `AndroidApp.h` callbacks on its own render thread. Keep
 state there. Route inputs as usual, then call `surface.frame` only on `EV_TICK`.
-Return `surface.requests` after every event. Use `blood_android_snapshot` to
-save app state for activity recreation. Losing the Surface alone keeps the
+Return `surface.view_requests(handle, ...)` (providing `ui.AndroidViewHost`)
+so `BloodView` sleeps via `Handler.postAtTime` until the next `Cmds.after` /
+`Scene.later` timer (`>= 1 ms`) instead of spinning `Choreographer`, or return
+`surface.requests` to keep immediate frame polling. Use `blood_android_snapshot`
+to save app state for activity recreation. Losing the Surface alone keeps the
 same app and images.
 
-BloodView asks Android for the highest refresh rate at the current resolution
-during touch, fling and continuous animation. It clears the request after
-250 ms of rest. Android still applies battery saver and display preferences.
-When only a spinner or other decorative animation is running, call
-`view.setBoostAnimations(false)` on the UI thread. Touch and fling still
-request high refresh. Set it back to `true` for other animations.
+BloodView asks Android for the highest seamless refresh rate during touch,
+scroll, fling, keyboard animation and continuous animation. On API 33+ it
+paces frames with `Choreographer.postVsyncCallback`, uses the preferred
+`FrameTimeline` deadline to tighten the ADPF target, and keeps the next vsync
+armed during active motion so a frame finishing near a vsync boundary does not
+skip a refresh; idle views schedule no callbacks. On API 36+ it listens for
+`EVENT_TYPE_DISPLAY_REFRESH_RATE`, and on adaptive refresh rate (ARR) displays
+it steps down the vote as a post-lift fling decelerates (using
+`Display.getFrameRateVelocityMapping()` on API 37+, or AOSP's 300/125 dp/s
+thresholds otherwise). On API 37+ it disables `Surface` producer throttling on
+each new surface so `Choreographer` and Vulkan fences pace presents without
+extra queue stalls. It clears the request after 3 s without input (including a
+stationary finger) or 750 ms after the last active animation or fling. Android
+still applies battery saver and display preferences. Call
+`scene.set_frame_rate(ui.FrameRate.*)` (forwarded by `surface.view_requests`) to
+choose `.High` (peak, with the 750 ms hold), `.Normal`
+(`Display.getSuggestedFrameRate(FRAME_RATE_CATEGORY_NORMAL)` on API 36+ ARR, or
+`min(60, peak)` otherwise), `.Low` (`min(30, normal)`), or `.Fixed { hz }`
+(`FRAME_RATE_COMPATIBILITY_FIXED_SOURCE`) while animating; `.Normal`, `.Low` and
+`.Fixed` never arm the 750 ms peak hold and never lower active touch, scroll,
+fling, keyboard animation or hold votes. `BloodView` also reports deduplicated
+`EV_DISPLAY_RATE` (`272`) updates (`a` = current milli-Hz, `b` = peak milli-Hz)
+without requesting a frame so `ui.android.route` / `route_with` keep
+`scene.display_hz()` and `scene.peak_display_hz()` current. When the hint is
+`.Auto` (the default), `view.setBoostAnimations(false)` (safe from any thread)
+still disables high-refresh boosting for decorative animations.
 
 The View refreshes the `reduce_motion` argument at attachment and whenever
 the window regains focus. When it is true, use instant transitions.
@@ -95,7 +121,14 @@ For a moving card, use `cmds.animate(ui.key("card"), ui.Prop.Rotation, degrees, 
 Add `Dep { name: "motion", source: .Blood }` to your `package.blood` to reference `motion.SWIFT`
 directly.
 
-The Android Vulkan host caches one rotating subtree per frame (the first nonzero angle in declaration order). Keep its contents in one layer and place it outside scrolling or clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts ignore rotation. If texture allocation fails Android draws the card unrotated.
+The Android Vulkan host caches up to four disjoint offscreen card subtrees per frame (shared with
+stretch, scroll-fade, and group-opacity cards; up to four disjoint nonzero rotations in declaration
+order take priority; the four slots share a 2^24-pixel `VK_CARD_MAX_PIXELS` budget checked in
+marker order against retained textures in other matched slots). Keep each card's contents in one
+layer and place it outside scrolling or
+clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate
+together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts
+ignore rotation. If texture allocation fails Android draws the card unrotated.
 
 ### Callbacks from other threads
 
@@ -327,8 +360,13 @@ for app changes, including clears. Positions are UTF-8 byte offsets. Replacing
 the model directly can let late composing updates overwrite an app change.
 
 On a tick call `surface.step(model, handle)`, then `surface.overlay(id)` for
-the focused editor, then `surface.show(handle)`. Pass 1 as the editor budget
-to `surface.requests` when overlay returns true. Export
+the focused editor, then `surface.show(handle)`. Pass a non-zero editor budget
+(for example `1`) to `surface.requests` when `overlay` returns `true`, or while
+`Editor.hold_ime` is set (even if `overlay` returns `false`), so
+`REQ_WANTS_KEYBOARD` stays set. Skip `surface.overlay` while `hold_ime` is set
+if a focused field's painted text should remain visible (skipping it also
+leaves `QUAD_FIELD_MARK` caret and selection quads on single-line fields; call
+`surface.inner.window.invalidate()` if `hold_ime` is toggled outside `on`). Export
 `blood_android_editor(handle: u64, mut out: [u8]) -> u64` like the snapshot
 callback, returning `model.entry.write(surface, id, mut out)`. The host
 queries the size first. Return zero if there is no active field.
@@ -348,22 +386,41 @@ named actions. It has no default click action.
 `ev.a` to 1 when a service requests the tree and 0 when the last one disconnects.
 On this event store the flag returned by `surface.reader_enabled(ev)`.
 This skips the default WindowHost projection and invalidates on enable.
-Discard the previous projection. Leave the tree empty when disabled.
+While enabled (`ev.a != 0`), `ev.b != 0` defers per-frame `Access.sync`
+without disabling the reader; `ev.b == 0` resumes and immediately rebuilds
+the tree when it was deferred and the live frame is complete. `ev.mods != 0`
+marks an internal toggle (including entering deferral before a tick, or
+resuming before sampling or an action) so resuming skips an extra redraw unless
+the immediate sync had to be skipped. Discard the previous projection and leave
+the tree empty when disabled. Because `BloodView` calls `blood_android_reader`
+immediately after an internal resume (`ev.a != 0`, `ev.b == 0`, `ev.mods != 0`)
+without running `step`, skip `project_reader` while deferred and refresh the
+cached projection after resuming (or lazily on the `blood_android_reader` size
+query, keeping it for the copy call).
 
-After `step`, while enabled, keep the result of
+After `step`, while enabled and not deferred, keep the result of
 `surface.project_reader(actions.view_of())` in the app state. Export
 `blood_android_reader(handle: u64, mut out: [u8]) -> u64` like the editor:
 return the byte count and copy the projection when the buffer fits. An empty
 `Vec<ui.android.ReaderAction>` is fine. Add an entry for each extra named
-action on a node, setting `long_click` for its hold action.
+action on a node, setting `kind` to `.LongClick` for its hold action (or
+`.Expand`, `.Collapse`, or `.Dismiss`; defaults to `.Custom`).
 
 Route `EV_A11Y_ACTION` normally for press and focus. For `EV_ACCESS_ACTION`,
 `ui.engine.a11y_event_id(ev)` identifies the target and `ev.mods` the action:
 
-- `SCROLL_FORWARD` and `SCROLL_BACKWARD`: call `surface.scroll_page(ev)`.
+- `SCROLL_FORWARD` and `SCROLL_BACKWARD`: call `surface.scroll_page(ev)` for
+  scrollable viewports. Enabled adjustable range and slider nodes also advertise
+  these actions while their value can move toward max or min; `scroll_page`
+  returns `false` for non-scroll nodes, so step the range value in the app when
+  the target is one.
 - `SET_TEXT`: apply the UTF-8 payload to the matching editable model with
   `Editor.set`, then invalidate the scene.
-- `LONG_CLICK` and `CUSTOM`: dispatch the UTF-8 action name for that id.
+- `LONG_CLICK`, `CUSTOM`, `EXPAND`, `COLLAPSE`, and `DISMISS`: dispatch the
+  UTF-8 action label for that id.
+- `SET_PROGRESS`: parse the UTF-8 float string payload (from `Float.toString`)
+  for an adjustable range or slider node; the host forwards the raw float, so
+  reject non-finite values and clamp to the node's range.
 
 Check that the action is still allowed in the current screen before applying
 it. Use a blocking overlay container for a modal sheet so only its contents

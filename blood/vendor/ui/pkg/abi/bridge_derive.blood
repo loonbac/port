@@ -6,6 +6,7 @@
 namespace abi
 
 /// The C11 declaration of `Self` with its layout asserts: `abi.C.c_decl(Option<T>.None)`.
+/// Reserves the `_blood_abi_` prefix on declared identifiers for generated prelude binders.
 @deriver(abi.derive_c) pub trait C { fn c_decl(probe: Option<Self>) -> str }
 
 /// The Metal Shading Language declaration of `Self` with its layout asserts.
@@ -34,9 +35,11 @@ priv enum ProtoKind { Extern, Export, Callback, CFn }
 @derive(Copy)
 priv enum Flow { ToC, FromC }
 
-/// Matches `compiler/check/foreign.blood`'s `FlatClass` ranking (`BitExact`/`Flat` <= 1, `CPtrSafe` == 2).
+/// Flatness ranking matching `compiler/check/foreign.blood` (`FlatClass` + `foreign_has_tags`):
+/// `Flat` holds no `bool` or enum tag, `Tagged` is flat with one, and `CPtrSafe` holds a handle,
+/// pointer, or refined field.
 @derive(Copy)
-priv enum FlatKind { Flat, CPtrSafe }
+priv enum FlatKind { Flat, Tagged, CPtrSafe }
 
 /// Maximum record / array nesting depth matching `compiler/check/foreign.blood`'s `FOREIGN_DEPTH`.
 priv const FOREIGN_DEPTH: u32 = 16
@@ -58,7 +61,11 @@ priv fn ret_flow(kind: ProtoKind) -> Flow {
 }
 
 priv fn wider_flat(a: FlatKind, b: FlatKind) -> FlatKind {
-    match a { FlatKind.CPtrSafe => FlatKind.CPtrSafe, FlatKind.Flat => b }
+    match (a, b) {
+        (.CPtrSafe, _) | (_, .CPtrSafe) => .CPtrSafe
+        (.Tagged, _) | (_, .Tagged) => .Tagged
+        _ => .Flat
+    }
 }
 
 priv fn next_depth(depth: u32, field: str) -> u32 fails { std.meta.Refused } {
@@ -266,54 +273,45 @@ priv fn swift_scalar(k: std.meta.Scalar) -> Option<str> {
     }
 }
 
-/// Members every Swift raw-value enum already has (`blood_swift`'s `reserved_enum_member`).
-priv const SWIFT_RESERVED_CASES: [str; 3] = ["rawValue", "allCases", "init"]
-
 /// Maximum flat-record nesting, `blood_swift`'s 64-level flat limit.
 priv const SWIFT_DEPTH: u64 = 64
 
-/// Swift keywords a generated type cannot be named and a value name escapes with a trailing `_`,
-/// the same list as `tools/blood-swift/src/swift.blood`'s `KEYWORDS`, so the derive refuses exactly
-/// what `blood_swift` would refuse when it reads the schema.
-priv fn swift_keyword(name: str) -> bool {
-    let name_b: [u8] = name
-    match name_b.len {
-        2u64 => match std.bytes.load_u16_le(name_b, 0u64) { 0x6f64u16 | 0x6669u16 | 0x6e69u16 | 0x7361u16 | 0x7369u16 => true, _ => false },
-        3u64 => match std.bytes.load_u16_le(name_b, 0u64) { 0x656cu16 => name_b[2u64] == 116u8, 0x6176u16 => name_b[2u64] == 114u8, 0x6f66u16 => name_b[2u64] == 114u8, 0x6e41u16 => name_b[2u64] == 121u8, 0x696eu16 => name_b[2u64] == 108u8, 0x7274u16 => name_b[2u64] == 121u8, _ => false },
-        4u64 => match std.bytes.load_u32_le(name_b, 0u64) { 0x6d756e65u32 | 0x636e7566u32 | 0x74696e69u32 | 0x65736163u32 | 0x65736c65u32 | 0x666c6573u32 | 0x666c6553u32 | 0x65757274u32 | 0x68636165u32 | 0x656d6f73u32 => true, _ => false },
-        5u64 => match std.bytes.load_u32_le(name_b, 0u64) { 0x73616c63u32 => name_b[4u64] == 115u8, 0x756f6e69u32 => name_b[4u64] == 116u8, 0x61657262u32 => name_b[4u64] == 107u8, 0x65666564u32 => name_b[4u64] == 114u8, 0x72617567u32 => name_b[4u64] == 100u8, 0x72656877u32 => name_b[4u64] == 101u8, 0x6c696877u32 => name_b[4u64] == 101u8, 0x63746163u32 => name_b[4u64] == 104u8, 0x736c6166u32 => name_b[4u64] == 101u8, 0x65707573u32 => name_b[4u64] == 114u8, 0x6f726874u32 => name_b[4u64] == 119u8, 0x7263616du32 => name_b[4u64] == 111u8, _ => false },
-        6u64 => match std.bytes.load_u32_le(name_b, 0u64) { 0x6e696564u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x7469u16, 0x6f706d69u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x7472u16, 0x6c627570u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x6369u16, 0x74617473u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x6369u16, 0x75727473u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x7463u16, 0x65706572u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x7461u16, 0x75746572u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x6e72u16, 0x74697773u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x6863u16, 0x6f726874u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x7377u16, _ => false },
-        7u64 => match std.bytes.load_u32_le(name_b, 0u64) { 0x76697270u32 => std.bytes.load_u32_le(name_b, 3u64) == 0x65746176u32, 0x61666564u32 => std.bytes.load_u32_le(name_b, 3u64) == 0x746c7561u32, 0x6b636170u32 => std.bytes.load_u32_le(name_b, 3u64) == 0x6567616bu32, 0x646e6573u32 => std.bytes.load_u32_le(name_b, 3u64) == 0x676e6964u32, _ => false },
-        8u64 => match std.bytes.load_u64_le(name_b, 0u64) { 0x6c616e7265746e69u64 | 0x726f74617265706fu64 | 0x6c6f636f746f7270u64 | 0x73776f7268746572u64 | 0x65756e69746e6f63u64 => true, _ => false },
-        9u64 => name == "extension" || name == "subscript" || name == "typealias" || name == "borrowing" || name == "consuming",
-        11u64 => name == "fileprivate" || name == "fallthrough",
-        14u64 => name == "associatedtype",
-        _ => false,
+/// Whether `name` is a Swift keyword that a generated type cannot use and that
+/// `abi.internal.swift_name` escapes with a trailing `_`.
+/// Not public API and carries no stability promise; shared with `tools/blood-swift`.
+pub fn abi.internal.is_swift_keyword(name: str) -> bool {
+    match name {
+        "associatedtype" | "class" | "deinit" | "enum" | "extension" | "fileprivate" | "func"
+        | "import" | "init" | "inout" | "internal" | "let" | "operator" | "private" | "protocol"
+        | "public" | "rethrows" | "static" | "struct" | "subscript" | "typealias" | "var"
+        | "break" | "case" | "continue" | "default" | "defer" | "do" | "else" | "fallthrough"
+        | "for" | "guard" | "if" | "in" | "repeat" | "return" | "switch" | "where" | "while"
+        | "as" | "Any" | "catch" | "false" | "is" | "nil" | "super" | "self" | "Self" | "throw"
+        | "throws" | "true" | "try" | "borrowing" | "consuming" | "each" | "macro" | "package"
+        | "sending" | "some" => true
+        _ => false
     }
 }
 
-/// Type names the Swift runtime or the generated wrapper already uses (`blood_swift`'s `reserved_type`).
-priv fn swift_reserved_type(name: str) -> bool {
-    let name_b: [u8] = name
-    match name_b.len {
-        3u64 => name == "Int",
-        4u64 => match std.bytes.load_u32_le(name_b, 0u64) { 0x61746144u32 | 0x6c6f6f42u32 | 0x38746e49u32 | 0x64696f56u32 | 0x6b736154u32 | 0x38465455u32 => true, _ => false },
-        5u64 => match std.bytes.load_u32_le(name_b, 0u64) { 0x746e4955u32 => name_b[4u64] == 56u8, 0x31746e49u32 => name_b[4u64] == 54u8, 0x33746e49u32 => name_b[4u64] == 50u8, 0x36746e49u32 => name_b[4u64] == 52u8, 0x616f6c46u32 => name_b[4u64] == 116u8, 0x6f727245u32 => name_b[4u64] == 114u8, _ => false },
-        6u64 => match std.bytes.load_u32_le(name_b, 0u64) { 0x69727453u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x676eu16, 0x746e4955u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x3631u16 || std.bytes.load_u16_le(name_b, 4u64) == 0x3233u16 || std.bytes.load_u16_le(name_b, 4u64) == 0x3436u16, 0x62756f44u32 => std.bytes.load_u16_le(name_b, 4u64) == 0x656cu16, 0x6f4c534eu32 => std.bytes.load_u16_le(name_b, 4u64) == 0x6b63u16, _ => false },
-        8u64 => name == "Sendable",
-        9u64 => name == "Equatable",
-        12u64 => name == "CaseIterable",
-        13u64 => name == "DispatchQueue" || name == "UnsafePointer",
-        16u64 => name == "UnsafeRawPointer",
-        17u64 => name == "CancellationError",
-        19u64 => name == "CheckedContinuation" || name == "UnsafeBufferPointer",
-        20u64 => name == "UnsafeMutablePointer",
-        _ => false,
+/// Whether `name` is a Swift runtime or wrapper type referenced unqualified by the generated
+/// wrapper. Not public API and carries no stability promise; shared with `tools/blood-swift`.
+pub fn abi.internal.is_swift_reserved_type(name: str) -> bool {
+    match name {
+        "String" | "Data" | "Bool" | "Void" | "Error" | "UTF8"
+        | "Int" | "Int8" | "Int16" | "Int32" | "Int64"
+        | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "Float" | "Double"
+        | "Equatable" | "Sendable" | "CaseIterable"
+        | "NSLock" | "DispatchQueue" | "Task" | "CheckedContinuation" | "CancellationError"
+        | "UnsafePointer" | "UnsafeMutablePointer" | "UnsafeBufferPointer"
+        | "UnsafeRawPointer" => true
+        _ => false
     }
 }
 
-/// File-scope values the generated wrapper declares (`blood_swift`'s `reserved_file_value`).
-priv fn swift_reserved_value(name: str) -> bool {
+/// Whether `name` is one of the file-scope names reserved by Blood's generated Swift wrapper
+/// (not Swift stdlib builtins).
+/// Not public API and carries no stability promise; shared with `tools/blood-swift`.
+pub fn abi.internal.is_swift_reserved_value(name: str) -> bool {
     match name {
         "bloodQueue" | "bloodStatus" | "bloodOffload" | "withDataBytes"
         | "bloodMaxBuffer" | "bloodTrapError" | "bloodCheckTrap"
@@ -324,9 +322,13 @@ priv fn swift_reserved_value(name: str) -> bool {
     }
 }
 
-priv fn swift_reserved_case(name: str) -> bool {
-    for k in SWIFT_RESERVED_CASES { if k == name { return true } }
-    false
+/// Whether `name` is a member every generated Swift raw-value enum already has.
+/// Not public API and carries no stability promise; shared with `tools/blood-swift`.
+pub fn abi.internal.is_swift_reserved_case(name: str) -> bool {
+    match name {
+        "rawValue" | "allCases" | "init" => true
+        _ => false
+    }
 }
 
 /// Refuses a type name `blood_swift` would refuse: not an UpperCamel identifier, a Swift keyword,
@@ -336,12 +338,17 @@ priv fn swift_type_name(name: str, field: str) -> () fails { std.meta.Refused } 
     if !is_ascii_ident(name) || !(name.byte(0) >= 'A' && name.byte(0) <= 'Z') {
         fail refuse(field, "type name `${name}` is not an UpperCamel Swift identifier")
     }
-    if swift_keyword(name) { fail refuse(field, "type name `${name}` is a Swift keyword") }
-    if swift_reserved_type(name) { fail refuse(field, "type name `${name}` is reserved by the Swift runtime or the generated wrapper") }
+    if abi.internal.is_swift_keyword(name) {
+        fail refuse(field, "type name `${name}` is a Swift keyword")
+    }
+    if abi.internal.is_swift_reserved_type(name) {
+        let msg = "type name `${name}` is reserved by the Swift runtime or the generated wrapper"
+        fail refuse(field, msg)
+    }
 }
 
-/// snake_case to camelCase with the first byte kept, as `blood_swift`'s `swift_name` spells it
-/// before escaping: `frame_seq` is `frameSeq`, `_x` is `X`.
+/// Converts `snake_case` to `camelCase` keeping the first byte's case before keyword escaping:
+/// `frame_seq` is `frameSeq`, `_x` is `X`.
 priv fn swift_camel(name: str) -> str {
     let bs: [u8] = name
     let n: u64 = bs.len
@@ -357,11 +364,13 @@ priv fn swift_camel(name: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// The Swift spelling `blood_swift` gives a field, parameter, case or function name: camelCase with
-/// a trailing `_` on a keyword, so `default` is `default_`.
-priv fn swift_value(name: str) -> str {
+/// Converts `snake_case` to `camelCase`: strips all `_` (including leading, repeated, and
+/// trailing), uppercases each ASCII `a..=z` after `_`, keeps the first byte's case when it is
+/// not `_` (`_x` -> `X`), and appends `_` on Swift keywords (`default` -> `default_`).
+/// Not public API and carries no stability promise; shared with `tools/blood-swift`.
+pub fn abi.internal.swift_name(name: str) -> str {
     let camel = swift_camel(name)
-    if swift_keyword(camel) { "${camel}_" } else { camel }
+    if abi.internal.is_swift_keyword(camel) { "${camel}_" } else { camel }
 }
 
 /// Refuses a value name `blood_swift` would refuse: not an identifier, not lowerCamel once spelled
@@ -369,11 +378,14 @@ priv fn swift_value(name: str) -> str {
 priv fn swift_value_name(name: str, what: str, field: str) -> () fails { std.meta.Refused } {
     if name.starts_with("__blood") { fail refuse(field, "${what} `${name}` uses the `__blood` prefix `blood_swift` reserves for generated code") }
     if !is_ascii_ident(name) { fail refuse(field, "${what} `${name}` is not a legal Swift identifier") }
-    let sw = swift_value(name)
+    let sw = abi.internal.swift_name(name)
     if sw.len == 0 || !((sw.byte(0) >= 'a' && sw.byte(0) <= 'z') || sw.byte(0) == '_') {
         fail refuse(field, "${what} `${name}` is `${sw}` in Swift, which is not a lowerCamel name")
     }
-    if swift_reserved_value(sw) { fail refuse(field, "${what} `${name}` is `${sw}` in Swift, which the generated wrapper reserves") }
+    if abi.internal.is_swift_reserved_value(sw) {
+        let msg = "${what} `${name}` is `${sw}` in Swift, which the generated wrapper reserves"
+        fail refuse(field, msg)
+    }
 }
 
 /// A record or fieldless enum one `abi.Swift` derive has already proven: its Swift spelling and
@@ -401,7 +413,11 @@ priv fn swift_check_record_fields(s: std.meta.Schema, fields: Vec<std.meta.Field
     let tallest: u64 = 0
     for f in fields {
         swift_value_name(f.name, "field name", f.name)?
-        if !seen.insert(swift_value(f.name)) { fail refuse(f.name, "duplicate field name `${f.name}`: another field is also `${swift_value(f.name)}` in Swift") }
+        if !seen.insert(abi.internal.swift_name(f.name)) {
+            let sw = abi.internal.swift_name(f.name)
+            let msg = "duplicate field name `${f.name}`: another field is also `${sw}` in Swift"
+            fail refuse(f.name, msg)
+        }
         if f.refined is Option.Some { fail refuse(f.name, "refined field `${f.name}` has no Swift wire type yet") }
         let (t, height) = swift_ty(s, f.ty, f.name, false, mut walk)?
         if height > tallest { tallest = height }
@@ -424,8 +440,12 @@ priv fn swift_check_enum_variants(name: str, variants: Vec<std.meta.Variant>) ->
         let sw: str = swift_lower(v.name)
         if sw.len == 0u64 || !is_ascii_ident(v.name) { fail refuse(v.name, "variant name `${v.name}` has no legal Swift binding spelling") }
         swift_value_name(sw, "variant case", v.name)?
-        let case_name = swift_value(sw)
-        if swift_reserved_case(case_name) { fail refuse(v.name, "variant `${v.name}` is `${case_name}` in Swift, which every raw-value enum already has") }
+        let case_name = abi.internal.swift_name(sw)
+        if abi.internal.is_swift_reserved_case(case_name) {
+            let msg = "variant `${v.name}` is `${case_name}` in Swift, "
+            msg.push("which every raw-value enum already has")
+            fail refuse(v.name, msg)
+        }
         if !seen.insert(case_name) { fail refuse(v.name, "variants collapse to the same Swift case `${sw}`") }
         lines.push("  ${sw} ${i} ${v.name}\n")
     }
@@ -559,7 +579,11 @@ priv fn swift_fn(s: std.meta.Schema, info: std.meta.DefInfo, sig: std.meta.FnSig
         }
         if p.refined is Option.Some { fail refuse(p.name, "refined parameter `${p.name}` has no Swift wire type yet") }
         swift_value_name(p.name, "parameter", p.name)?
-        if !seen.insert(swift_value(p.name)) { fail refuse(p.name, "duplicate parameter `${p.name}`: another parameter is also `${swift_value(p.name)}` in Swift") }
+        if !seen.insert(abi.internal.swift_name(p.name)) {
+            let sw = abi.internal.swift_name(p.name)
+            let msg = "duplicate parameter `${p.name}`: another parameter is also `${sw}` in Swift"
+            fail refuse(p.name, msg)
+        }
         if params.len > 0 { params.push(", ") }
         let (t, _) = swift_ty(s, p.ty, p.name, true, mut walk)?
         params.push("${p.name} ${t}")

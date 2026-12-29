@@ -891,7 +891,7 @@ export async function renderer(back, fail, overlay = null) {
         const overlayInk = targets?.overlayInk ?? null
         const showShapes = targets?.showShapes !== false
         const showLabels = targets?.showLabels !== false
-        const prep = passApi.prepare(frame, w, h, scale)
+        const prep = passApi.prepare(frame, w, h, scale, back.width, back.height)
         const { part, baseFirst, ovFirst, strokePart, strokeBaseFirst, strokeOvFirst } = prep
         const baseShapes = part.baseCount + strokePart.baseCount
         const ovShapes = part.overlayCount + strokePart.overlayCount
@@ -1335,7 +1335,7 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
     runs.push({
       x: x + data.getFloat32(p + RUN.shift, true), y: y + data.getFloat32(p + RUN.shift + 4, true), w, h,
       bounds, radii, band,
-      size: (sizeMilli / 16) * runScale,
+      size: (sizeMilli / 64) * runScale,
       scaleY: runScaleY / runScale,
       face,
       weight: face === 1 ? 500 : face === 2 ? 600 : face === 3 ? 700 : face === 5 ? 300 : 400,
@@ -1374,6 +1374,9 @@ async function shapePass(device, code, format) {
   let quadCap = 128, clipCap = 16, frameIx = 0
   let storage = allocate(quadCap * STRIDE.quad, GPUBufferUsage.STORAGE)
   let clips = allocate(clipCap * STRIDE.clip, GPUBufferUsage.STORAGE)
+  const targetPx = allocate(STRIDE.targetPx, GPUBufferUsage.UNIFORM)
+  const targetPxBuf = new ArrayBuffer(STRIDE.targetPx)
+  const targetPxF32 = new Float32Array(targetPxBuf)
   let staging = new Uint8Array(0)
   const bind = () => device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
@@ -1381,6 +1384,7 @@ async function shapePass(device, code, format) {
       { binding: BINDING.uniforms, resource: { buffer: uniforms } },
       { binding: BINDING.quads, resource: { buffer: storage } },
       { binding: BINDING.clips, resource: { buffer: clips } },
+      { binding: BINDING.targetPx, resource: { buffer: targetPx } },
     ],
   })
   let group = bind()
@@ -1391,10 +1395,11 @@ async function shapePass(device, code, format) {
       { binding: BINDING.uniforms, resource: { buffer: uniforms } },
       { binding: BINDING.clips, resource: { buffer: clips } },
       { binding: BINDING.strokes, resource: { buffer: strokeStorage } },
+      { binding: BINDING.targetPx, resource: { buffer: targetPx } },
     ],
   })
 
-  const prepare = (frame, width, height, scale) => {
+  const prepare = (frame, width, height, scale, pxW, pxH) => {
     const quadCount = validCount(frame.quads, frame.count, STRIDE.quad)
     const strokeCount = validCount(frame.strokes, frame.strokeCount, STRIDE.stroke)
     const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
@@ -1436,6 +1441,9 @@ async function shapePass(device, code, format) {
     uniformF32[2] = scale
     uniformU32[3] = frameIx++ >>> 0
     device.queue.writeBuffer(uniforms, 0, uniformBuf)
+    targetPxF32[0] = pxW
+    targetPxF32[1] = pxH
+    device.queue.writeBuffer(targetPx, 0, targetPxBuf)
 
     const { baseFirst, ovFirst } = buildLayerOffsets(part)
     const { baseFirst: strokeBaseFirst, ovFirst: strokeOvFirst } = buildLayerOffsets(strokePart)
@@ -1533,6 +1541,7 @@ async function shapePass(device, code, format) {
     try { uniforms.destroy?.() } catch {}
     try { storage.destroy?.() } catch {}
     try { clips.destroy?.() } catch {}
+    try { targetPx.destroy?.() } catch {}
     try { strokeStorage?.destroy?.() } catch {}
   }
   return { prepare, encodeLayers, submitLayers, destroy }

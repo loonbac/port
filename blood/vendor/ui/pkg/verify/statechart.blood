@@ -262,7 +262,24 @@ priv fn sc_projection(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
         nodes.push(quote { $(node)($tag, $label, $mark, $targets, $via) })
         let id_pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "i_", [])
         ids.push(std.meta.arm(mut b, id_pat, tag))
-        let det_pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "d_", payload)
+        // Keep every slot on positional variants with skipped `()` fields using `_` wildcards so
+        // the pattern stays full-arity without binding unused unit locals.
+        let det_pat = if payload.len() > 0 && payload.len() < v.fields.len() && std.meta.is_positional(v.fields.view_of()) {
+            let pfields: Vec<std.meta.PatField> = Vec.with_capacity(v.fields.len())
+            let ki: u64 = 0
+            for f in v.fields {
+                let pat = if ki < payload.len() && payload[ki].name == f.name {
+                    ki = ki + 1
+                    std.meta.bind_pat(mut b, "d_".concat(f.name))
+                } else {
+                    std.meta.wild_pat(mut b)
+                }
+                pfields.push(std.meta.PatField { name: f.name.clone(), pat })
+            }
+            std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: pfields })
+        } else {
+            std.meta.variant_bind_pat(mut b, s.target, v.name, "d_", payload)
+        }
         details.push(std.meta.arm(mut b, det_pat, detail))
     }
     let all_nodes = quote { [..$nodes] }

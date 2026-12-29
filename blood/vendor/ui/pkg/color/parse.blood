@@ -74,30 +74,42 @@ priv fn strip_rgb_func(bytes: [u8]) -> Option<(bool, u64, u64)> {
     .Some((is_rgba, open + 1, close))
 }
 
-priv fn scan_float_prefix(bytes: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
+/// Scan a CSS Syntax Level 3 sign and significand, consuming `.` only when a digit follows.
+priv fn scan_decimal_end(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
     let i = start
     if i < end && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
-    let d_start = i
-    while i < end && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
-    let has_digits = i > d_start
-    if i < end && bytes[i] == '.' {
-        i += 1
-        let f_start = i
-        while i < end && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
-        if i > f_start { has_digits = true }
+    let int_start = i
+    while i < end && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+    let has_digits = i > int_start
+    if end - i >= 2 && bytes[i] == '.' && std.text.is_ascii_digit(bytes[i + 1]) {
+        i += 2
+        while i < end && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+        has_digits = true
     }
-    if !has_digits { return .None }
+    if has_digits { .Some(i) } else { .None }
+}
+
+priv fn scan_float_prefix(bytes: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
+    let i = scan_decimal_end(bytes, start, end)?
     if i < end && (bytes[i] == 'e' || bytes[i] == 'E') {
         let save = i
         i += 1
         if i < end && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
         let e_start = i
-        while i < end && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+        while i < end && std.text.is_ascii_digit(bytes[i]) { i += 1 }
         if i == e_start { i = save }
     }
     let v = std.num.parse_f64_bytes(bytes[start..i]) ?? return .None
     if !std.f64.is_finite(v) { return .None }
     .Some((v, i))
+}
+
+/// Parse an entire slice as a finite CSS Syntax Level 3 number.
+priv fn parse_css_number(bytes: [u8]) -> Option<f64> {
+    let .Some((v, end)) = scan_float_prefix(bytes, 0, bytes.len()) else { return .None }
+    if end != bytes.len() { return .None }
+    .Some(v)
 }
 
 priv fn parse_rgb_channel(bytes: [u8], pos: u64, end: u64) -> Option<(u8, u64)> {
@@ -129,12 +141,8 @@ priv fn parse_plain_decimal(bytes: [u8], start: u64, end: u64) -> Option<f64> {
     let a = skip_ws(bytes, start, end)
     let b = end
     while b > a && is_ws(bytes[b - 1]) { b -= 1 }
-    if a >= b { return .None }
-    for i in a..b {
-        let c = bytes[i]
-        let ok = (c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-'
-        if !ok { return .None }
-    }
+    let scanned = scan_decimal_end(bytes, a, b)?
+    if scanned != b { return .None }
     let v = std.num.parse_f64_bytes(bytes[a..b]) ?? return .None
     .Some(v)
 }
@@ -142,19 +150,17 @@ priv fn parse_plain_decimal(bytes: [u8], start: u64, end: u64) -> Option<f64> {
 priv fn parse_css_pct(bytes: [u8], pct: f64) -> Option<f64> {
     let n = bytes.len()
     if n > 0 && bytes[n - 1] == '%' {
-        let x = std.num.parse_f64_bytes(bytes[0..(n - 1)]) ?? return .None
+        let x = parse_css_number(bytes[0..(n - 1)])?
         let v = x * pct / 100.0
-        return if std.f64.is_finite(x) && std.f64.is_finite(v) { .Some(v) } else { .None }
+        return if std.f64.is_finite(v) { .Some(v) } else { .None }
     }
-    let x = std.num.parse_f64_bytes(bytes) ?? return .None
-    if std.f64.is_finite(x) { .Some(x) } else { .None }
+    parse_css_number(bytes)
 }
 
 priv fn parse_css_deg(bytes: [u8]) -> Option<f64> {
     let n = bytes.len()
     let end = if n >= 3 && std.bytes.eq_ignore_ascii_case(bytes, n - 3, n, "deg") { n - 3 } else { n }
-    let x = std.num.parse_f64_bytes(bytes[0..end]) ?? return .None
-    if std.f64.is_finite(x) { .Some(x) } else { .None }
+    parse_css_number(bytes[0..end])
 }
 
 /// Parse a CSS/SVG hex color (`#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa`) into packed
@@ -270,15 +276,6 @@ pub fn to_srgb_u8_f64(linear: f64) -> u8 {
     if !std.f64.is_finite(e) || !(e > 0.0) { return 0 }
     if e >= 1.0 { return 255 }
     std.f64.round(e * 255.0).to_u8()
-}
-
-/// Convert Oklch coordinates (`l`, chroma `c` with negative values clamped to `0.0`, and
-/// `hue_deg` in degrees) into linear Rec.709 / sRGB [[Rgb]] via the Oklab inverse matrix.
-@inline
-priv fn oklch_to_rgb(l: f64, c: f64, hue_deg: f64) -> Rgb {
-    let chroma = if c < 0.0 { 0.0 } else { c }
-    let h = hue_deg * DEG_TO_RAD
-    linear709(l, chroma * std.f64.cos(h), chroma * std.f64.sin(h))
 }
 
 /// Parse CSS `oklch(L C H [/ A])` (ASCII case-insensitive) into packed gamma-encoded sRGB

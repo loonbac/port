@@ -4,52 +4,41 @@
 /// where layout put it, an exit leaves a ghost fading at the tail of `Shown`, a shared tag hands
 /// its rect to the node that takes it, and `MotionPref` swaps what each kind of track does while
 /// keeping the edge where it ends.
-namespace ui
-
-/// How much a window moves: everything, only fade, scroll, and reveal channels (the system's
-/// reduce-motion setting), or nothing, snapping every animating curve (a terminal).
-@derive(Eq, Show, Copy)
-pub enum MotionPref {
-    Full
-    Reduced
-    Instant
-}
-
-/// What a track moves. `X` and `Y` are a node's offset from its layout target, `Alpha` its
-/// opacity, `Shared` how far a handed-over rect has come; `Scroll` is a scroll view's offset,
-/// which `Ephemera` keeps. Width/Height feed placement. OffsetW/H are
-/// presentation deltas for intrinsic lengths on an image change.
-@derive(Eq, Show, Copy)
-pub enum Prop {
-    X
-    Y
-    Alpha
-    Shared
-    Scroll
-    Width
-    Height
-    Radius
-    Border
-    Red
-    Green
-    Blue
-    FillAlpha
-    OffsetW
-    OffsetH
-    Scale
-    Rotation
-}
-
-/// Where `p` rests with no track: on the layout target, opaque, any handoff done.
-pub fn Prop.rest(p: ui.Prop) -> f32 {
-    if p == ui.Prop.Scale || p == ui.Prop.Alpha || p == ui.Prop.Shared { 1.0 } else { 0.0 }
-}
-
 namespace ui.engine
 
-/// How near its target a settled `p` is: 1/100 pt, or 1/1000 of full opacity or progress.
+/// Compose's `VelocityThresholdMultiplier` (1000 ms / 16 ms = 62.5 / s).
+priv const COMPOSE_VEL_FACTOR: f32 = 62.5
+
+/// How near its target a settled `p` is. Layout offsets and sizes use 0.25 pt (< 1 px at both
+/// 420 dpi and 3.75 px/dp QHD+), corner radius uses 0.1 pt (Compose `Dp.VisibilityThreshold`), and
+/// node opacity uses 0.01 (Compose `Float` default). Scale, shared progress, premultiplied linear
+/// fill channels, rotation, hairline border width, and scroll stay tight.
 fn eps_of(p: ui.Prop) -> f32 {
-    if p is .Scale | .Alpha | .Shared | .Red | .Green | .Blue | .FillAlpha { 0.001 } else { 0.01 }
+    match p {
+        .X | .Y | .Width | .Height | .OffsetW | .OffsetH => 0.25
+        .Radius => 0.1
+        .Alpha => 0.01
+        .Scale | .Shared | .Red | .Green | .Blue | .FillAlpha => 0.001
+        .Scroll | .Border | .Rotation => 0.01
+    }
+}
+
+/// Builds a track's `Sprung` segment. Relaxed layout, radius, and opacity lanes use Compose's
+/// `62.5 * eps` velocity threshold via `settle_within` so fast critically damped springs do not
+/// linger on `settle_after`'s `10 * eps` speed tail; `Sprung.from` and `settle_after` stay unchanged.
+priv fn sprung_for_prop(spring: Option<motion.Spring>, from: motion.Pose, to: f32, t_ns: u64, prop: ui.Prop) -> ui.engine.Sprung {
+    let eps = eps_of(prop)
+    if !(prop is .X | .Y | .Width | .Height | .OffsetW | .OffsetH | .Radius | .Alpha) {
+        return ui.engine.Sprung.from(spring, from, to, t_ns, eps)
+    }
+    let .Some(value) = spring else { return ui.engine.Sprung.rest(to) }
+    let seg = motion.segment(value, from.x, from.v, to)
+    let settle = motion.settle_within(seg, eps, eps * COMPOSE_VEL_FACTOR)
+    if settle < motion.MAX_SETTLE {
+        let span: u64 = if settle > 0.0 { (settle * NS_PER_S).to_u64() } else { 0u64 }
+        return ui.engine.Sprung { seg, start_ns: t_ns, end_ns: std.u64.saturating_add(t_ns, span) }
+    }
+    ui.engine.Sprung.from(spring, from, to, t_ns, eps)
 }
 
 pub const NS_PER_S: f32 = 1000000000.0
@@ -84,7 +73,7 @@ pub fn Sprung.from(spring: Option<motion.Spring>, from: motion.Pose, to: f32, t_
         .Some(value) => {
             let (use_seg, use_settle) = ui.motion.bounded_spring(value, from.x, from.v, to, eps)
             let span: u64 = if use_settle > 0.0 { (use_settle * NS_PER_S).to_u64() } else { 0u64 }
-            let end_ns: u64 = ui.sat_add_u64(t_ns, span)
+            let end_ns: u64 = std.u64.saturating_add(t_ns, span)
             ui.engine.Sprung { seg: use_seg, start_ns: t_ns, end_ns }
         }
         .None => ui.engine.Sprung.rest(to)
@@ -372,7 +361,7 @@ fn Tracks.put_track(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: mot
         return
     }
     let spring = resolve_spring(t.pref, prop, custom)
-    let track = ui.engine.Moving { id, prop, s: ui.engine.Sprung.from(spring, from, to, t_ns, eps_of(prop)), pin }
+    let track = ui.engine.Moving { id, prop, s: sprung_for_prop(spring, from, to, t_ns, prop), pin }
     let k = track_probe(t, id, prop)
     let at = t.keyed.slots[k]
     if at != NO_SLOT { t.items[at.to_u64()] = track }
@@ -940,6 +929,7 @@ priv fn copy_ghost_payload(
     dst_node: u32,
     src_text: u32,
     src_icon: u32,
+    src_img: u32,
     use_preedit: bool,
     fslide: Option<ui.engine.TextSlide>,
     mut shown: ui.engine.Shown,
@@ -950,7 +940,7 @@ priv fn copy_ghost_payload(
         let (off, len) = if use_preedit {
             let plen = prev.field_text.len()
             let .Some(o) = shown.push_fade_bytes(prev.field_text.view_of(), 0u64, plen) else { return ui.NO_NODE }
-            ft.flags |= FADE_TEXT_FIELD
+            ft.flags = (ft.flags | FADE_TEXT_FIELD) & (FADE_TEXT_PLACEHOLDER ^ 0xFF)
             (o, plen.to_u32())
         } else {
             let .Some(o) = shown.push_fade_bytes(prev.fade_bytes.view_of(), ft.byte_off.to_u64(), ft.byte_len.to_u64()) else {
@@ -980,6 +970,16 @@ priv fn copy_ghost_payload(
         shown.fade_icons.push(FadeIcon { node: dst_node, byte_off: off, ..fi })
         return ix
     }
+    if src_img != ui.NO_NODE && src_img.to_u64() < prev.fade_images.len() {
+        let im = prev.fade_images[src_img.to_u64()]
+        let ix = shown.fade_images.len().to_u32()
+        shown.fade_images.push(FadeImage {
+            node: dst_node,
+            image: im.image,
+            stamp: im.stamp,
+        })
+        return ix
+    }
     ui.NO_NODE
 }
 
@@ -993,6 +993,8 @@ priv fn clear_ghost_payload(mut shown: ui.engine.Shown, victim: u64, live_now: u
         shown.fade_texts[old_p.to_u64()].node = ui.NO_NODE
     } else if k is .Icon && old_p.to_u64() < shown.fade_icons.len() {
         shown.fade_icons[old_p.to_u64()].node = ui.NO_NODE
+    } else if k is .Spacer && old_p.to_u64() < shown.fade_images.len() {
+        shown.fade_images[old_p.to_u64()].node = ui.NO_NODE
     }
 }
 
@@ -1008,10 +1010,27 @@ priv fn find_live_fade_icon(prev: ui.engine.Shown, node: u64, mut cursor: u64) -
     if cursor < limit && prev.fade_icons[cursor].node.to_u64() == node { cursor.to_u32() } else { ui.NO_NODE }
 }
 
-/// Appends row `j` of `prev` as a ghost where it was last shown (preserving its unscrolled
-/// `prev.laid[j]` so re-entry inside a scrolled parent does not jump), bounded by `ghost_limit`
+/// Finds the live `fade_images` slot for `node` in `prev`, advancing `cursor`.
+priv fn find_live_fade_image(prev: ui.engine.Shown, node: u64, mut cursor: u64) -> u32 {
+    let limit = std.num.min<u64>(prev.ghost_images_from.to_u64(), prev.fade_images.len())
+    while cursor < limit && prev.fade_images[cursor].node.to_u64() < node { cursor += 1 }
+    if cursor < limit && prev.fade_images[cursor].node.to_u64() == node {
+        cursor.to_u32()
+    } else {
+        ui.NO_NODE
+    }
+}
+
+/// Appends row `j` of `prev` as a ghost where it was last shown (preserving `prev.laid[j]`,
+/// unscrolled for `Kind.Scroll` and minus committed paint-only residuals for `Kind.List`
+/// descendants, so re-entry inside a scrolled parent does not jump), bounded by `ghost_limit`
 /// so multi-wave churn at `cap` never reallocates `Shown` or `Tracks`.
-priv fn ghost(prev: ui.engine.Shown, j: u64, src_text: u32, src_icon: u32, use_preedit: bool, fslide: Option<ui.engine.TextSlide>, track_payload: bool, mut t: ui.engine.Tracks, t_ns: u64, live_now: u64, ghost_limit: u64, mut shown: ui.engine.Shown) {
+priv fn ghost(
+    prev: ui.engine.Shown, j: u64, src_text: u32, src_icon: u32, src_img: u32,
+    use_preedit: bool, fslide: Option<ui.engine.TextSlide>, track_payload: bool,
+    mut t: ui.engine.Tracks, t_ns: u64, live_now: u64, ghost_limit: u64,
+    mut shown: ui.engine.Shown,
+) {
     let id = prev.id[j]
     if ghost_alive(shown, live_now, id) { return }
     let a = t.at(id, ui.Prop.Alpha, t_ns)
@@ -1034,8 +1053,12 @@ priv fn ghost(prev: ui.engine.Shown, j: u64, src_text: u32, src_icon: u32, use_p
         shown.alpha.push(alpha)
         shown.state.push(0u8)
         shown.style.push(prev.style[j])
+        shown.exit_transition.push(prev.exit_transition_at(j))
         if track_payload {
-            shown.ghost_payload.push(copy_ghost_payload(prev, dst, src_text, src_icon, use_preedit, fslide, mut shown))
+            let p = copy_ghost_payload(
+                prev, dst, src_text, src_icon, src_img, use_preedit, fslide, mut shown,
+            )
+            shown.ghost_payload.push(p)
         }
     } else if ghost_limit > 0u64 {
         let victim = faintest_ghost(shown, live_now)
@@ -1053,8 +1076,12 @@ priv fn ghost(prev: ui.engine.Shown, j: u64, src_text: u32, src_icon: u32, use_p
             shown.alpha[victim] = alpha
             shown.state[victim] = 0u8
             shown.style[victim] = prev.style[j]
+            shown.exit_transition[victim] = prev.exit_transition_at(j)
             if track_payload {
-                shown.ghost_payload[victim - live_now] = copy_ghost_payload(prev, victim.to_u32(), src_text, src_icon, use_preedit, fslide, mut shown)
+                shown.ghost_payload[victim - live_now] = copy_ghost_payload(
+                    prev, victim.to_u32(), src_text, src_icon, src_img, use_preedit, fslide,
+                    mut shown,
+                )
             }
         } else {
             t.drop(id, ui.Prop.Alpha)
@@ -1139,6 +1166,7 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
     // only treats entries appended below as exiting ghost content.
     shown.ghost_texts_from = shown.fade_texts.len().to_u32()
     shown.ghost_icons_from = shown.fade_icons.len().to_u32()
+    shown.ghost_images_from = shown.fade_images.len().to_u32()
     shown.ghost_bytes_from = shown.fade_bytes.len().to_u32()
     if t.pref is .Instant {
         if t.items.len() > 0 { t.now.fill(decl.id); prune_dead_tracks(decl, shown, live_now, mut t) }
@@ -1149,6 +1177,7 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
     let ghost_limit = std.num.max<u64>(shown.ghost_cap, live_now)
     let has_prev_ghost_payload = prev.ghost_texts_from.to_u64() < prev.fade_texts.len()
         || prev.ghost_icons_from.to_u64() < prev.fade_icons.len()
+        || prev.ghost_images_from.to_u64() < prev.fade_images.len()
     let preedit_node = prev.field_preedit_node.to_u64()
     let prev_preedit_live = prev.field_preedit_node != ui.NO_NODE
         && preedit_node < prev_live
@@ -1157,8 +1186,11 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
         && prev.style[preedit_node].fade_exit
         && prev.kind[preedit_node] is .Text | .Button
         && prev.field_text.len() > 0u64
-    let track_payload = has_prev_ghost_payload
-        || (animate && (prev.fade_texts.len() > 0u64 || prev.fade_icons.len() > 0u64 || prev_preedit_live))
+    let has_prev_live_payload = prev.fade_texts.len() > 0
+        || prev.fade_icons.len() > 0
+        || prev.fade_images.len() > 0
+        || prev_preedit_live
+    let track_payload = has_prev_ghost_payload || (animate && has_prev_live_payload)
     for j in prev_live..prev.id.len() {
         let back = t.now.find(decl.id, prev.id[j]) is .Some(_)
         if !back && !t.morph.pending {
@@ -1167,17 +1199,27 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
             let pk = prev.kind[j]
             let src_text = if pk is .Text | .Button { p } else { ui.NO_NODE }
             let src_icon = if pk is .Icon { p } else { ui.NO_NODE }
-            ghost(prev, j, src_text, src_icon, false, .None, track_payload, mut t, t_ns, live_now, ghost_limit, mut shown)
+            let src_img = if pk is .Spacer { p } else { ui.NO_NODE }
+            ghost(
+                prev, j, src_text, src_icon, src_img, false, .None, track_payload,
+                mut t, t_ns, live_now, ghost_limit, mut shown,
+            )
         }
     }
     if animate {
         let prev_ti: u64 = 0u64
         let prev_ii: u64 = 0u64
+        let prev_imi: u64 = 0
         let prev_fsi: u64 = 0u64
         for j in 0..prev_live {
             if !prev.style[j].fade_exit { continue }
             let k = prev.kind[j]
-            if !is_ghostable_kind(k) { continue }
+            let src_img = if k is .Spacer {
+                find_live_fade_image(prev, j, mut prev_imi)
+            } else {
+                ui.NO_NODE
+            }
+            if !is_ghostable_kind(k) && src_img == ui.NO_NODE { continue }
             let id = prev.id[j]
             if t.now.find(decl.id, id) is .Some(_) { continue }
             if ghost_alive(shown, live_now, id) { continue }
@@ -1189,16 +1231,15 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
             // Skip empty text leaves (without active preedit) and empty/prewarm icon leaves.
             if (k is .Text && src_text == ui.NO_NODE && !use_preedit) || (k is .Icon && src_icon == ui.NO_NODE) { continue }
             if !has_tag(decl.shares, tag_of(prev.tags, j)) {
-                let exit_transition = prev.style[j].transition
+                let exit_transition = if prev.style[j].transition is .Inherit {
+                    prev.exit_transition_at(j)
+                } else {
+                    prev.style[j].transition
+                }
                 if exit_transition is .Snap { continue }
                 let cur = t.at(id, ui.Prop.Alpha, t_ns)
                 let (cur_a, cur_v) = prev.style[j].opacity_window.apply_pose(cur.x, cur.v)
-                let raw_prev_a = if prev.group_alpha < 1.0 && j >= prev.rotation_from && j < prev.rotation_end {
-                    prev.alpha[j] * prev.group_alpha
-                } else {
-                    prev.alpha[j]
-                }
-                let prev_a = ui.clamp01(raw_prev_a)
+                let prev_a = ui.clamp01(prev.alpha[j] * prev.group_alpha_at(j))
                 let start_a = std.num.min<f32>(cur_a, prev_a)
                 let scaled_v: f32 = if prev_a < cur_a {
                     if cur_a > 0.0001 {
@@ -1208,7 +1249,10 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
                 } else { cur_v }
                 let start_v = std.num.min<f32>(std.num.max<f32>(scaled_v, -64.0), 0.0)
                 t.transition(id, ui.Prop.Alpha, motion.Pose { x: start_a, v: start_v }, 0.0, t_ns, exit_transition)
-                ghost(prev, j, src_text, src_icon, use_preedit, fslide, track_payload, mut t, t_ns, live_now, ghost_limit, mut shown)
+                ghost(
+                    prev, j, src_text, src_icon, src_img, use_preedit, fslide, track_payload,
+                    mut t, t_ns, live_now, ghost_limit, mut shown,
+                )
             }
         }
     }

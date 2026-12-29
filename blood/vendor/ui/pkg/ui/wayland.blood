@@ -88,7 +88,7 @@ pub fn Window.open_layer(w: f32, h: f32, title: str, theme: ui.tokens.Theme, mod
     ui.Window.open(w, h, title, theme, mode)
 }
 
-/// True only for a live Wayland layer surface, including one opened with `Window.open`.
+/// True only for a live Wayland window using the layer-shell role (including while hidden).
 pub fn Window.uses_layer_shell(sh: ui.Window) -> bool needs { ui.WaylandHost } {
     let handle = sh.core.host_handle()
     handle != 0 && ui.WaylandHost.active(handle) != 0

@@ -3,7 +3,7 @@
 //   DWRITE_GRID_FIT_MODE_ENABLED, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, and
 //   CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1) feeding a 2048x2048 R8 shelf atlas
 //   with 4 quarter-pixel horizontal subbins (subbin * 0.25f).
-// - 1:1 logical pixel sizing: fontEmSize = (size_milli / 16.0f) * scale, pixelsPerDip = 1.0f
+// - 1:1 logical pixel sizing: fontEmSize = (size_milli / 64.0f) * scale, pixelsPerDip = 1.0f
 //   (never scaled by 96/72).
 // - UTF-16 IDWriteFontFallback::MapCharacters (Segoe UI Variable Text / Segoe UI / Cascadia Mono / Consolas + custom
 //   .ttf/.otf files via IDWriteFontSetBuilder1::AddFontFile + IDWriteFontFamily::GetFamilyNames
@@ -1738,15 +1738,15 @@ static uint32_t shape_cached_opsz(
     return n;
 }
 
-// Entry point kept for emit_wrapped, where em_px = (size_milli / 16.0f) * t->scale;
-// rounding back to 1/16 pt recovers the exact TextRun point size at fractional scales.
+// Entry point kept for emit_wrapped, where em_px = (size_milli / 64.0f) * t->scale;
+// rounding back to 1/64 pt recovers the exact TextRun point size at fractional scales.
 static uint32_t shape_cached(
     UiText *t, uint32_t face_slot, const uint8_t *utf8, uint32_t utf8_len,
     float em_px, const ShapedGlyph **out_glyphs, float *out_width_px
 ) {
     uint32_t bucket = UI_OPSZ_TEXT;
     if (t && face_slot < UI_FACE_SLOTS && t->slots[face_slot].set && t->scale > 0.0f) {
-        float pt = roundf((em_px / t->scale) * 16.0f) / 16.0f;
+        float pt = roundf((em_px / t->scale) * 64.0f) / 64.0f;
         bucket = slot_opsz_bucket(&t->slots[face_slot], pt);
     }
     return shape_cached_opsz(t, face_slot, utf8, utf8_len, em_px, bucket, out_glyphs, out_width_px);
@@ -1821,7 +1821,7 @@ static void face_metrics_px(const DWRITE_FONT_METRICS *fm, float em_px, float *a
 static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf8, uint32_t utf8_len, float em_px, const TextRun *tr) {
     FaceSlot *slot = &t->slots[fslot];
     float sc = t->scale;
-    float size_pt = (float)tr->size_milli / 16.0f;
+    float size_pt = (float)tr->size_milli / 64.0f;
     if (size_pt < 6.0f) size_pt = 6.0f;
     uint32_t bucket = slot_opsz_bucket(slot, size_pt);
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
@@ -2051,7 +2051,7 @@ static uint32_t text_shape_impl(
             em.shift_x /= em.zoom;
             em.shift_y /= em.zoom_y;
         }
-        float size_pt = (float)tr->size_milli / 16.0f;
+        float size_pt = (float)tr->size_milli / 64.0f;
         if (!(size_pt > 0.0f) || !isfinite(size_pt)) continue;
         if (size_pt < 6.0f) size_pt = 6.0f;
         // 1:1 logical pixel sizing (pixelsPerDip = 1.0f, never * 96/72).
@@ -2375,11 +2375,11 @@ uint64_t ui_text_field_offsets(
 bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]) {
     if (!t || !out || !(size_pt > 0.0f) || !isfinite(size_pt)) return false;
     uint16_t sm = 65535u;
-    if (size_pt < 4095.9375f) {
-        long long rounded = llround((double)size_pt * 16.0);
+    if (size_pt < 1023.984375f) {
+        long long rounded = llround((double)size_pt * 64.0);
         sm = (uint16_t)(rounded < 1 ? 1 : rounded);
     }
-    float pt = (float)sm / 16.0f;
+    float pt = (float)sm / 64.0f;
     if (pt < 6.0f) pt = 6.0f;
     face = ui_win_sanitize_caller_face(face);
     uint32_t fslot = (face < UI_FACE_SLOTS && t->slots[face].set) ? face : 0u;

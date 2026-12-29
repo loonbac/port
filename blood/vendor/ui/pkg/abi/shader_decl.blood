@@ -225,11 +225,7 @@ priv fn shader_check_ident(d: Dialect, name: str, what: str, field: str) fails {
                 fail refuse(field, msg)
             }
         }
-        .C => {
-            if !c_ident_ok(name) {
-                fail refuse(field, "${what} `${name}` is not a legal non-keyword C identifier")
-            }
-        }
+        .C => check_c_decl_ident(name, what, field)?
     }
 }
 

@@ -153,19 +153,6 @@ pub fn Cmds.scope<Msg, Child, R>(mut c: ui.Cmds<Msg>, wrap: |move Child| -> Msg,
     out
 }
 
-namespace ui.engine
-
-/// Explicit lifetime changes take effect in the same update turn, before
-/// subsequent input. Enable cannot override an inherited disabled mark.
-@derive(Copy)
-pub enum AuthorityChange {
-    Enable { id: ui.Id, enabled: bool }
-    Revoke { id: ui.Id }
-    Retire { id: ui.Id }
-}
-
-namespace ui
-
 /// Enables or disables a control by stable identity in the current update turn.
 pub fn Cmds.set_enabled<Msg>(mut c: ui.Cmds<Msg>, id: ui.Id, enabled: bool) {
     c.items.push(ui.Effect<Msg>.Authority { change: ui.engine.AuthorityChange.Enable { id, enabled } })

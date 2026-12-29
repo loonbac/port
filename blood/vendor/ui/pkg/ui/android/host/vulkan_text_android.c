@@ -765,14 +765,14 @@ BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt, bool had_upl
 }
 
 // Matches size_pt_to_milli in pkg/ui/gpu/abi.blood so layout measures the same
-// 1/16 pt size that TextRun encodes and expand_frame_runs_with checks.
+// 1/64 pt size that TextRun encodes and expand_frame_runs_with checks.
 static float vt_quantize_pt(float pt) {
     if (!isfinite(pt) || !(pt > 0.0f)) return pt;
-    if (pt >= 4095.9375f) return 65535.0f / 16.0f;
-    float q = floorf(pt * 16.0f + 0.5f);
+    if (pt >= 1023.984375f) return 65535.0f / 64.0f;
+    float q = floorf(pt * 64.0f + 0.5f);
     if (q < 1.0f) q = 1.0f;
     else if (q >= 65535.0f) q = 65535.0f;
-    return q / 16.0f;
+    return q / 64.0f;
 }
 
 BLOOD_VK_INTERNAL float blood_vk_text_measure(
@@ -787,7 +787,8 @@ BLOOD_VK_INTERNAL float blood_vk_text_measure(
 BLOOD_VK_INTERNAL bool blood_vk_text_font_metrics(
     BloodVkText *vt, float size_pt, uint32_t face, float out[4]) {
     if (vt == NULL || vt->text == NULL) return false;
-    if (!blood_android_text_font_metrics(vt->text, size_pt * vt->measure_scale, face, out)) return false;
+    float qpt = vt_quantize_pt(size_pt);
+    if (!blood_android_text_font_metrics(vt->text, qpt * vt->measure_scale, face, out)) return false;
     for (int i = 0; i < 4; i++) out[i] /= vt->measure_scale;
     return true;
 }

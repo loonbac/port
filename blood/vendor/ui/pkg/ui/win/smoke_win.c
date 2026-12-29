@@ -45,7 +45,7 @@ static TextRun make_run(float x, float y, float w, float h, uint32_t off, uint32
     t.rect = (blood_f32x4){ x, y, w, h };
     t.byte_off = off;
     t.byte_len = len;
-    t.size_milli = (uint16_t)(size_pt * 16u);
+    t.size_milli = (uint16_t)(size_pt * 64u);
     t.face = face;
     t.rgba[0] = 255u; t.rgba[1] = 255u; t.rgba[2] = 255u; t.rgba[3] = 255u;
     return t;
@@ -1839,12 +1839,12 @@ static bool test_text_opsz_offsets_and_growth(void) {
     // opsz bucket (0 new cache misses after measure), including at fractional scale 1.333x.
     bool cache_parity_ok = true;
     static const float scales[2] = { 1.0f, 1.333f };
-    static const uint16_t check_sm[5] = { 10u * 16u, 12u * 16u - 1u, 12u * 16u, 20u * 16u - 1u, 20u * 16u };
+    static const uint16_t check_sm[5] = { 10u * 64u, 12u * 64u - 1u, 12u * 64u, 20u * 64u - 1u, 20u * 64u };
     for (uint32_t si = 0u; si < 2u; si++) {
         ui_text_set_scale(t, scales[si]);
         ui_text_begin_frame(t);
         for (uint32_t ki = 0u; ki < 5u; ki++) {
-            float pt = (float)check_sm[ki] / 16.0f;
+            float pt = (float)check_sm[ki] / 64.0f;
             float mw = ui_text_measure(t, scales[si], sb, slen, pt, 0u, NULL, 0u);
             uint64_t h0 = 0u, m0 = 0u, h1 = 0u, m1 = 0u;
             ui_text_shape_stats(t, &h0, &m0);

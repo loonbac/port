@@ -52,13 +52,27 @@ pub fn max_text_run_dp_for_scale(scale: f32) -> f32 {
     MAX_TEXT_RUN_PX / s
 }
 
-priv fn display_max_text_run_dp(handle: u64) -> f32 needs { ui.WindowHost } {
-    if handle == 0u64 { return MAX_TEXT_RUN_PX }
+priv fn query_display_scale(handle: u64) -> Option<f32> needs { ui.WindowHost } {
+    if handle == 0u64 { return .None }
     let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
     if ui.WindowHost.window_display(handle, mut slot) == 1u64 {
-        return max_text_run_dp_for_scale(slot[0u64].scale)
+        return .Some(slot[0u64].scale)
     }
-    MAX_TEXT_RUN_PX / FALLBACK_DISPLAY_SCALE
+    .None
+}
+
+priv fn display_max_text_run_dp(handle: u64, scale: Option<f32>) -> f32 {
+    if handle == 0u64 { return MAX_TEXT_RUN_PX }
+    match scale {
+        .Some(sc) => max_text_run_dp_for_scale(sc)
+        .None => MAX_TEXT_RUN_PX / FALLBACK_DISPLAY_SCALE
+    }
+}
+
+priv fn apply_display_scale<Msg>(mut s: Surface<Msg>, scale: Option<f32>) {
+    if scale is .Some(sc) {
+        s.inner.window.set_pixel_scale(sc)
+    }
 }
 
 /// System bar and soft-keyboard (IME) insets in logical density-independent points
@@ -189,9 +203,20 @@ pub fn cancel<Msg>(mut w: ui.Scene<Msg>) {
     ui.ios.cancel(mut w)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn note_display_rate<Msg>(mut w: ui.Scene<Msg>, ev: ui.engine.HostEvent) {
+    let cur: f32 = if ev.a > 0i32 { ev.a.to_f32() / 1000.0 } else { 0.0 }
+    let peak: f32 = if ev.b > 0i32 { ev.b.to_f32() / 1000.0 } else { 0.0 }
+    w.set_display_hz(cur, peak)
+}
+
 /// Route one host wire event into the scene, cancelling active presses/drags on
 /// resize or scroll and ignoring out-of-order `EV_TICK` timestamps.
 pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
+    if ev.kind == EV_DISPLAY_RATE {
+        note_display_rate(mut w, ev)
+        return
+    }
     if ev.kind == EV_EDITOR_READY {
         note_editor_ready(mut w, ev)
         return
@@ -203,7 +228,24 @@ pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, e
         }
         return
     }
-    ui.ios.route(mut w, mut app, ev)
+    if ev.kind == EV_EDITOR_TAP { return }
+    ui.ios.route(mut w, mut app, strip_non_finger(ev))
+}
+
+/// Strip the Android-only non-finger pointer tag before delegating to `ui.ios`
+/// so `hold_touch_focus` still defers focus on stylus/mouse/unknown drag-scrolls.
+@inline
+priv fn strip_non_finger(ev: ui.engine.HostEvent) -> ui.engine.HostEvent {
+    if ev.kind == ui.engine.EV_DOWN && (ev.mods & MOD_NON_FINGER) != 0u32 {
+        return ui.engine.HostEvent {
+            kind: ev.kind,
+            mods: ev.mods & (0xFFFF_FFFFu32 ^ MOD_NON_FINGER),
+            a: ev.a,
+            b: ev.b,
+            t_ns: ev.t_ns,
+        }
+    }
+    ev
 }
 
 @inline
@@ -214,6 +256,10 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) {
+    if ev.kind == EV_DISPLAY_RATE {
+        note_display_rate(mut w, ev)
+        return
+    }
     if ev.kind == EV_EDITOR_READY {
         note_editor_ready(mut w, ev)
         return
@@ -225,7 +271,8 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
         }
         return
     }
-    ui.ios.route_with(mut w, mut app, ev, draw, on)
+    if ev.kind == EV_EDITOR_TAP { return }
+    ui.ios.route_with(mut w, mut app, strip_non_finger(ev), draw, on)
 }
 
 /// Project visible semantic nodes into clipped presentation coordinates for the Android
@@ -287,8 +334,10 @@ pub fn Surface.frame<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u
     s.show(handle)
 }
 
-/// `Surface.frame` without presenting; call `show` once the page is right.
-pub fn Surface.step<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
+priv fn step_at_scale<A: ui.App<Msg>, Msg>(
+    mut s: Surface<Msg>, app: A, handle: u64, scale: Option<f32>,
+) needs { ui.WindowHost } {
+    apply_display_scale(mut s, scale)
     if s.focus_fade.busy() && s.inner.window.now_ns != s.focus_fade.last_ns {
         s.inner.window.pending = s.inner.window.pending.join(.Paint)
     }
@@ -296,14 +345,40 @@ pub fn Surface.step<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u6
     s.sync_focus_fade()
 }
 
+/// `Surface.frame` without presenting; call `show` once the page is right.
+pub fn Surface.step<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
+    step_at_scale(mut s, app, handle, query_display_scale(handle))
+}
+
 /// Presents what `step` drew, if anything.
 pub fn Surface.show<Msg>(mut s: Surface<Msg>, handle: u64) needs { ui.WindowHost } {
-    if !s.overlaid || s.inner.window.platform_editor_drawn != s.inner.window.focused() {
-        s.inner.window.platform_editor_drawn = ui.Id.none()
-    }
+    let overlaid = s.overlaid
     s.overlaid = false
-    let max_dp = display_max_text_run_dp(handle)
+    let has_frame = s.inner.has_unshown()
+    if (!overlaid || s.inner.window.platform_editor_drawn != s.inner.window.focused())
+        && !s.inner.window.platform_editor_drawn.is_none()
+    {
+        s.inner.window.platform_editor_drawn = ui.Id.none()
+        // An idle tick will not present a fresh unstripped frame, and clearing
+        // platform_editor_drawn suppresses note_editor_ready's invalidate on EV_EDITOR_READY(0).
+        if !has_frame { s.inner.window.invalidate() }
+    }
+    if !has_frame { return }
+    let max_dp = display_max_text_run_dp(handle, query_display_scale(handle))
     s.inner.show_single_line(handle, max_dp, MAX_TEXT_RUNS)
+}
+
+@inline
+priv fn frame_with_at_scale<A, Msg: std.Storable>(
+    mut s: Surface<Msg>,
+    app: A,
+    handle: u64,
+    scale: Option<f32>,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+) needs { ui.WindowHost } {
+    apply_display_scale(mut s, scale)
+    let max_dp = display_max_text_run_dp(handle, scale)
+    s.inner.frame_single_line_with(app, handle, max_dp, MAX_TEXT_RUNS, draw)
 }
 
 @inline
@@ -313,8 +388,7 @@ pub fn Surface.frame_with<A, Msg: std.Storable>(
     handle: u64,
     draw: |A, mut ui.View<Msg>| -> () from { draw },
 ) needs { ui.WindowHost } {
-    let max_dp = display_max_text_run_dp(handle)
-    s.inner.frame_single_line_with(app, handle, max_dp, MAX_TEXT_RUNS, draw)
+    frame_with_at_scale(mut s, app, handle, query_display_scale(handle), draw)
 }
 
 /// Low bits drive Choreographer framing, keyboard (IME) visibility, snapshot
@@ -326,4 +400,56 @@ pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) ->
     let flags = s.inner.requests(editor_bytes, dirty)
     if s.focus_fade.busy() { flags = flags | REQ_WANTS_FRAME }
     if s.inner.window.key_handled && !s.inner.window.quit { flags | REQ_HANDLED } else { flags }
+}
+
+/// Relative delay in nanoseconds until the next frame `BloodView` should run:
+/// `0` for an immediate frame (including `now_ns == 0` so `Scene.rebase_clock`
+/// runs once, due timers, and sub-millisecond timers), `-1` when idle with no
+/// pending timer, or `> 0` (clamped to `std.i64.MAX`) for a future timer.
+@budget(max_heap_allocs: 0)
+pub fn Surface.next_wake_delay_ns<Msg>(s: Surface<Msg>) -> i64 {
+    if s.inner.window.wants_frame_now() || s.focus_fade.busy() { return 0i64 }
+    let .Some(due) = s.inner.window.next_deadline_ns() else { return -1i64 }
+    let now = s.inner.window.now_ns
+    if now == 0u64 || due <= now { return 0i64 }
+    let rem = due - now
+    if rem < 1_000_000u64 { return 0i64 }
+    if rem > 0x7FFF_FFFF_FFFF_FFFFu64 { return std.i64.MAX }
+    rem.to_i64()
+}
+
+priv const MAX_FRAME_RATE_MILLI_HZ: u32 = 1_000_000u32
+
+@budget(max_heap_allocs: 0)
+priv fn encode_frame_rate(rate: ui.FrameRate) -> (u32, u32) {
+    match rate {
+        .Auto => (0u32, 0u32)
+        .Low => (1u32, 0u32)
+        .Normal => (2u32, 0u32)
+        .High => (3u32, 0u32)
+        .Fixed { hz } => {
+            if !std.f32.is_finite(hz) || !(hz > 0.0) { return (0u32, 0u32) }
+            if hz >= 1000.0 { return (4u32, MAX_FRAME_RATE_MILLI_HZ) }
+            let milli = std.f32.round(hz * 1000.0).to_u32()
+            if milli == 0u32 { return (0u32, 0u32) }
+            (4u32, if milli > MAX_FRAME_RATE_MILLI_HZ { MAX_FRAME_RATE_MILLI_HZ } else { milli })
+        }
+    }
+}
+
+/// Like `Surface.requests`, for `BloodView` hosts that sleep until the next
+/// `Cmds.after` / `Scene.later` deadline instead of spinning `Choreographer`
+/// and apply `Scene.frame_rate()` while animating. Clears `REQ_WANTS_FRAME`
+/// when only a future timer (`>= 1 ms`) is pending and reports both the delay
+/// and the sticky frame-rate hint to the active borrowed host `handle`.
+pub fn Surface.view_requests<Msg>(s: Surface<Msg>, handle: u64, editor_bytes: u32, dirty: bool) -> u32 needs { ui.AndroidViewHost } requires editor_bytes <= MAX_EDITOR_BYTES {
+    let flags = s.requests(editor_bytes, dirty)
+    let delay = s.next_wake_delay_ns()
+    if delay > 0i64 {
+        flags = flags & (0xFFFF_FFFFu32 ^ REQ_WANTS_FRAME)
+    }
+    let (rate_kind, rate_milli) = encode_frame_rate(s.inner.window.frame_rate())
+    ui.AndroidViewHost.set_wake_delay(handle, delay)
+    ui.AndroidViewHost.set_frame_rate(handle, rate_kind, rate_milli)
+    flags
 }

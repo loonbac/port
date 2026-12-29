@@ -1053,6 +1053,19 @@ priv fn emit_wrapped_line(
     emit_line_chunks(ec, bytes, l_lo, trim_hi, line_y, line_h, mut cache, mut out)
 }
 
+/// Clear pitch and untrimmed bits (19..31) from clip lane 1 once expansion has positioned a run at
+/// natural height, keeping band, feature, and scale lanes intact so hosts do not apply it twice.
+priv fn clear_run_line_pitch(tr: ui.engine.TextRun) -> ui.engine.TextRun {
+    let flags = RUN_CLIP_INDEX | RUN_BANDED
+    if (tr.align & flags) != flags { return tr }
+    let lanes = std.simd.f32x4.to_array(tr.clip)
+    let kept = lanes[1].to_bits() & 0x0007_ffffu32
+    ui.engine.TextRun {
+        clip: std.simd.f32x4.from_array([lanes[0], std.f32.from_bits(kept), lanes[2], lanes[3]]),
+        ..tr
+    }
+}
+
 /// True when `tr` carries the zero-size `RUN_LOCALE_MAGIC` header emitted by `locale_marker_run`
 /// in `pkg/ui/gpu/encode.blood` (host atlases enforce their own tag-length and table caps).
 priv fn is_locale_marker_run(tr: ui.engine.TextRun) -> bool {
@@ -1159,7 +1172,7 @@ pub fn expand_frame_runs_with(
             if expanded { out.push(tr) }
             continue
         }
-        let size_pt = tr.size_milli.to_f32() / 16.0
+        let size_pt = tr.size_milli.to_f32() / 64.0
         let flags = RUN_CLIP_INDEX | RUN_BANDED
         let style = if (tr.align & flags) == flags { std.simd.f32x4.to_array(tr.clip)[1u64].to_bits() } else { 0u32 }
         let pitch = ((style >> 19u32) & 4095u32).to_f32() / 16.0
@@ -1205,7 +1218,10 @@ pub fn expand_frame_runs_with(
             if clip.has_clip && inset >= 0.0 && !(rc[1] < clip.y1) { continue }
             let start = out.len()
             defer { scale_chunks(mut out, start, zoom, zoom_y, rx0, ry0) }
-            let ec = EmitRunCtx { mc, tr, rx0, rw0, zoom, zoom_y, clip, max_run_dp, max_runs }
+            let ec_tr = if pitch > 0.0 { clear_run_line_pitch(tr) } else { tr }
+            let ec = EmitRunCtx {
+                mc, tr: ec_tr, rx0, rw0, zoom, zoom_y, clip, max_run_dp, max_runs,
+            }
             let cur = wrap_cursor_new(mc, bytes, r_lo, r_hi, ui.nonneg_f32(rw0), mut cache)
             let space_w = cur.space_w
             let line_idx: u64 = 0u64
@@ -1224,24 +1240,28 @@ pub fn expand_frame_runs_with(
         }
         // With both outer edges kept, even a single line has leading. The atlas
         // centers ink in its box, so hand it the natural box at the requested baseline.
+        // Skip cap-trimmed runs with a positive cap height, which hosts center on cap height.
         if (style & 0x80000000u32) != 0u32 && pitch > 0.0 {
-            ensure_expanded_prefix(runs, i, max_runs, mut expanded, mut out)
-            if out.len() >= max_runs { break }
             let resolved = txa_resolve_pt_probe(t, mc.size_pt, mc.sc, tr.face)
             let ink = txa_ink(resolved, mc.sc, 0.0, 1u64)
-            let dy = (rh0 - pitch) * 0.5 + ui.line_inset(pitch, ink.h, ink.base)
-            rh0 = ink.h
-            if zoom == zoom_y && zoom != 1.0 && tr.loose == 0.0 {
-                let rest_y = rc[1] + dy
-                sy += dy * (zoom_y - 1.0)
-                ry0 = rest_y / zoom_y
-                tr.rect = std.simd.f32x4.from_array([rc[0], rest_y, rc[2], rh0 * zoom_y])
-                tr.shift = std.simd.f32x2.from_array([sx, sy])
-            } else {
-                ry0 += dy
-                tr.rect = std.simd.f32x4.from_array([rc[0], ry0 * zoom_y, rc[2], rh0 * zoom_y])
+            if (tr.align & RUN_TRIM_CAP) == 0u8 || !(ink.cap > 0.0) {
+                ensure_expanded_prefix(runs, i, max_runs, mut expanded, mut out)
+                if out.len() >= max_runs { break }
+                let dy = (rh0 - pitch) * 0.5 + ui.line_inset(pitch, ink.h, ink.base)
+                rh0 = ink.h
+                if zoom == zoom_y && zoom != 1.0 && tr.loose == 0.0 {
+                    let rest_y = rc[1] + dy
+                    sy += dy * (zoom_y - 1.0)
+                    ry0 = rest_y / zoom_y
+                    tr.rect = std.simd.f32x4.from_array([rc[0], rest_y, rc[2], rh0 * zoom_y])
+                    tr.shift = std.simd.f32x2.from_array([sx, sy])
+                } else {
+                    ry0 += dy
+                    tr.rect = std.simd.f32x4.from_array([rc[0], ry0 * zoom_y, rc[2], rh0 * zoom_y])
+                }
+                tr = clear_run_line_pitch(tr)
+                if !has_drawable_screen_rect(tr) { continue }
             }
-            if !has_drawable_screen_rect(tr) { continue }
         }
         let long = r_len > MAX_TEXT_PROBE_BYTES
         let width = if long { 0.0 } else { host_measure_cached(mc, bytes, r_lo, r_hi, mut cache) }
@@ -1273,13 +1293,11 @@ pub fn expand_frame_runs_with(
                 {
                     continue
                 }
-                if frame_bytes.len() == 0u64 {
-                    for j in 0u64..n_bytes { frame_bytes.push(bytes[j]) }
-                }
+                if frame_bytes.len() == 0u64 { frame_bytes.push_bytes(bytes) }
                 let at = frame_bytes.len()
                 if at + ell_len > std.u32.MAX.to_u64() { continue }
-                for j in r_lo..stop { frame_bytes.push(bytes[j]) }
-                for j in 0u64..3u64 { frame_bytes.push(dots[j]) }
+                frame_bytes.push_bytes(bytes[r_lo..stop])
+                frame_bytes.push_bytes(dots)
                 let hi = frame_bytes.len()
                 let before = out.len()
                 if fits_one {

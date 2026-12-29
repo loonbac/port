@@ -10,6 +10,7 @@ and WASM. `caps: []`, no dependencies and no `unsafe`; every file is namespace `
 | `motion_tokens.blood` | Designer spring tokens (`INSTANT` through `CAMERA`), generated from the motion-preset source |
 | `ease.blood` | Analytic `Ease` curves, presets (`snap`, `whip`, `glide`, `crisp`, `exit`), `ease_eval`, `ease_at`, and eased windows |
 | `flow.blood` | Measured `Reach` paths (`Knot`, `Mark`) and `Pulse` timing, with `FlowError` |
+| `odometer.blood` | Continuous decimal `Odometer` (`Odometer.Wheel`, `Odometer.Faces`) |
 
 ```blood
 let s = motion.POP.enter
@@ -25,4 +26,5 @@ closed form for every damping regime; a `Pose` is a pure function of elapsed sec
 retarget starts a new segment from the exact current position and velocity. `ease.blood` mirrors
 the standalone `ease.blood` kernel with a local `clamp01` and `ramp` so it has no dependency on
 `ui` or the rest of `motion`. `flow.blood` mirrors the standalone `flow.blood` kernel with a local
-one-variant `FlowError.Timeline`. Tests live in `motion_tests.blood`.
+one-variant `FlowError.Timeline`. Tests live in `motion_tests.blood`, `ease_slope_tests.blood`,
+`flow_interp_tests.blood`, and `odometer_tests.blood`.

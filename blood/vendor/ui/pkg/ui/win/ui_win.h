@@ -189,6 +189,7 @@ typedef struct UiWinSurface {
     void            *hwnd;        // HWND when kind == UI_WIN_SURFACE_HWND
     bool             prefer_warp; // Force WARP software rasterizer (deterministic headless CI)
     bool             is_overlay;  // Overlay HUD surface (disables ClearType; 0 B companion atlas)
+    bool             theme_light; // Initial opaque clear theme (false = dark, true = light)
 } UiWinSurface;
 
 typedef struct UiGpu UiGpu;
@@ -198,6 +199,8 @@ typedef struct UiGpu UiGpu;
 void     ui_gpu_refresh_cleartype(void);
 UiGpu   *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 void     ui_gpu_destroy(UiGpu *g);
+// Sets the opaque background clear theme (false = dark, true = light), matching macOS content_bg.
+void     ui_gpu_set_theme(UiGpu *g, bool light);
 bool     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
 uint64_t ui_gpu_pending_fence(UiGpu *g, uint64_t token);
 // Renders one full frame (quads, vibrancy, tris, images, strokes, text) and returns encode+submit us.
@@ -261,9 +264,11 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
 
 // -----------------------------------------------------------------------------
 // Windows capability mask & internal Win32 shell / UIA / IME / Clipboard hooks
-// (UI_CAP_GLASS stays unset until D3D12 implements per-quad QUAD_FROST blur.)
+// (UI_CAP_GLASS is OR'd in at runtime by blood_ui_capabilities() on Windows 11 22H2+
+// when DWMWA_SYSTEMBACKDROP_TYPE accepts DWMSBT_TRANSIENTWINDOW; UI_CAP_QUAD_FROST
+// stays unset until D3D12 implements per-quad QUAD_FROST blur.)
 // -----------------------------------------------------------------------------
-#define UI_CAP_WIN_ALL (        \
+#define UI_CAP_WIN_BASE (       \
     UI_CAP_TRIS               | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \
@@ -290,6 +295,9 @@ typedef enum UiWinCursor {
 // Wakes a UI thread blocked in blood_ui_poll, blood_ui_poll_live, or blood_ui_wait
 // (windowed or headless) without a host handle. Race-free and safe from any thread.
 void     blood_win_wake_ui(void);
+// Returns the live Win32 HWND (opaque void*) owning host, or NULL when invalid or headless.
+// Safe to pass to blood_win_set_titlebar, blood_win_set_window_opacity, and blood_win_set_window_icon.
+void    *blood_win_hwnd_for_host(uint64_t host);
 // Sets whole-window opacity in [0.0f, 1.0f] for the live Blood UI window owning hwnd (opaque HWND)
 // via DirectComposition (IDCompositionEffectGroup) or layered-window alpha on the HWND fallback.
 // Must be called on the window's owner thread. Clamps finite/infinite alpha; rejects NULL or NaN.
@@ -397,6 +405,12 @@ void    *ui_win_hwnd_for_host(uint64_t host);
 // -----------------------------------------------------------------------------
 // C23 UI Automation provider (uia_win.c)
 // -----------------------------------------------------------------------------
+// Shared window-title buffer capacity (255 UTF-8 bytes plus NUL; at most 255 UTF-16 units plus NUL).
+#define UI_WIN_TITLE_CAP 256
+// Converts a NUL-terminated UTF-8 title into dst (including its trailing NUL), or copies fallback
+// when title_utf8 is NULL/empty or conversion fails. Defined in uia_win.c.
+void       ui_win_title_to_wide(const char *title_utf8, wchar_t dst[UI_WIN_TITLE_CAP], const wchar_t *fallback);
+
 typedef struct UiWinA11y UiWinA11y;
 // Invoked while holding UiWinA11y's shared SRWLock so ui_win_a11y_destroy drains in-flight
 // callbacks before teardown frees ctx. Must be non-blocking and never re-enter ui_win_a11y_*.

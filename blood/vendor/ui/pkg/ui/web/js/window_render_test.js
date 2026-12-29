@@ -716,7 +716,7 @@ function assertRestoredPaint(ctx) {
     dv.setFloat32(p + RUN.rect + 12, 16, true)
     dv.setUint32(p + RUN.byteOff, items[i][1], true)
     dv.setUint32(p + RUN.byteLen, items[i][2], true)
-    dv.setUint16(p + RUN.sizeMilli, 14 * 16, true)
+    dv.setUint16(p + RUN.sizeMilli, 14 * 64, true)
     dv.setUint8(p + RUN.align, items[i][3])
   }
   const runs = readRuns(buf, 256, 4, 0, enc.length)
@@ -1275,6 +1275,7 @@ function makeMockWindow() {
   let failed = 0
   let resolveLost
   const makeWebGpuCanvas = () => ({
+    width: 100, height: 100,
     getContext(kind) {
       assert.equal(kind, 'webgpu')
       return {
@@ -1815,7 +1816,7 @@ function makeMockWindow() {
     rdv.setUint32(p + RUN.clip, slot, true)
     rdv.setUint32(p + RUN.byteOff, 0, true)
     rdv.setUint32(p + RUN.byteLen, 2, true)
-    rdv.setUint16(p + RUN.sizeMilli, 12 * 16, true)
+    rdv.setUint16(p + RUN.sizeMilli, 12 * 64, true)
     rdv.setUint8(p + RUN.align, RUN_CLIP_INDEX)
   })
   const runs = readRuns(runBuf, 256, runSlots.length, 0, textBytes.length, clipBytes, slotSpecs.length)
@@ -1866,7 +1867,7 @@ function makeMockWindow() {
     bdv.setUint32(p + RUN.clip + 4, spec.band, true)
     bdv.setUint32(p + RUN.byteOff, 0, true)
     bdv.setUint32(p + RUN.byteLen, 2, true)
-    bdv.setUint16(p + RUN.sizeMilli, 12 * 16, true)
+    bdv.setUint16(p + RUN.sizeMilli, 12 * 64, true)
     bdv.setUint8(p + RUN.align, RUN_CLIP_INDEX | RUN_BANDED)
   })
   const bandedRuns = readRuns(bandedBuf, 256, bandedSpecs.length, 0, textBytes.length, clipBytes, slotSpecs.length)
@@ -1920,7 +1921,7 @@ function makeMockWindow() {
     }
     sdv.setUint32(p + RUN.byteOff, 0, true)
     sdv.setUint32(p + RUN.byteLen, 2, true)
-    sdv.setUint16(p + RUN.sizeMilli, 16 * 16, true)
+    sdv.setUint16(p + RUN.sizeMilli, 16 * 64, true)
     sdv.setUint8(p + RUN.align, spec.align)
   })
   const scaledRuns = readRuns(scaleBuf, 256, scaleCases.length, 0, textBytes.length, clipBytes, slotSpecs.length)
@@ -2012,7 +2013,7 @@ function makeMockWindow() {
     }
     sydv.setUint32(p + RUN.byteOff, 0, true)
     sydv.setUint32(p + RUN.byteLen, 2, true)
-    sydv.setUint16(p + RUN.sizeMilli, 16 * 16, true)
+    sydv.setUint16(p + RUN.sizeMilli, 16 * 64, true)
     sydv.setUint8(p + RUN.align, spec.align)
   })
   const syRuns = readRuns(
@@ -2180,7 +2181,7 @@ function makeMockWindow() {
     shdv.setFloat32(p + RUN.shift + 4, spec.shift[1], true)
     shdv.setUint32(p + RUN.byteOff, 0, true)
     shdv.setUint32(p + RUN.byteLen, 2, true)
-    shdv.setUint16(p + RUN.sizeMilli, 12 * 16, true)
+    shdv.setUint16(p + RUN.sizeMilli, 12 * 64, true)
   })
   const shRuns = readRuns(shBuf, 256, shiftSpecs.length, 0, textBytes.length)
   const shCtx = makeFakeCtx()
@@ -2249,7 +2250,8 @@ function makeMockWindow() {
       destroy() {},
       lost: new Promise(() => {}),
     }
-    const makeCanvas = tag => ({
+    const makeCanvas = (tag, width = 640, height = 400) => ({
+      width, height,
       getContext(kind) {
         assert.equal(kind, 'webgpu')
         return {
@@ -2337,17 +2339,20 @@ function makeMockWindow() {
     draw({ quads: bigQuads, count: 130, clips: bigClips, clipCount: 17 }, 320, 200, 2)
     assert.equal(env.buffers[1].destroyed, 1)
     assert.equal(env.buffers[2].destroyed, 1)
-    assert.equal(env.buffers[3].size, 256 * STRIDE.quad)
-    assert.equal(env.buffers[4].size, 32 * STRIDE.clip)
+    assert.equal(env.buffers[4].size, 256 * STRIDE.quad)
+    assert.equal(env.buffers[5].size, 32 * STRIDE.clip)
     assert.equal(env.bindGroups.length, 2)
-    assert.equal(env.writes.find(w => w.bufferId === 4).size, 17 * STRIDE.clip)
+    assert.equal(env.writes.find(w => w.bufferId === 5).size, 17 * STRIDE.clip)
     assert.equal(new DataView(env.writes[0].copy.buffer).getUint32(12, true), 5)
+    const tp = env.writes.find(w => w.bufferId === 3)
+    assert.deepEqual([...new Float32Array(tp.copy.buffer)], [640, 400])
 
     // Post-destroy draw is a no-op and active GPU buffers are destroyed.
     destroy()
     assert.equal(env.buffers[0].destroyed, 1)
     assert.equal(env.buffers[3].destroyed, 1)
     assert.equal(env.buffers[4].destroyed, 1)
+    assert.equal(env.buffers[5].destroyed, 1)
     const submitsBefore = env.submits.length
     draw({ quads: baseOnly, count: 1, clips: new Uint8Array(0), clipCount: 0 }, 320, 200, 2)
     assert.equal(env.submits.length, submitsBefore)
@@ -2355,7 +2360,7 @@ function makeMockWindow() {
     // 20b. WebGPU without overlay canvas draws all quads in the single base pass.
     const single = makeMockWebGpu()
     Object.defineProperty(globalThis.navigator, 'gpu', { configurable: true, value: single.gpu })
-    const [, drawSingle, destroySingle] = await renderer(single.makeCanvas('base'), () => assert.fail('unexpected fail'), null)
+    const [, drawSingle, destroySingle] = await renderer(single.makeCanvas('base', 100, 100), () => assert.fail('unexpected fail'), null)
     drawSingle({ quads: mkQuads([[1, 0], [2, QUAD_OVERLAY], [3, 0]]), count: 3, clips: new Uint8Array(0), clipCount: 0 }, 100, 100, 1)
     assert.equal(single.submits[0][0].passes.length, 1)
     assert.deepEqual(single.submits[0][0].passes[0].draws, [[6, 3, 0, 0]])
@@ -2606,7 +2611,8 @@ function makeMockWindow() {
       destroy() {},
       lost: new Promise(() => {}),
     }
-    const makeCanvas = tag => ({
+    const makeCanvas = (tag, width = 200, height = 100) => ({
+      width, height,
       getContext(kind) {
         assert.equal(kind, 'webgpu')
         return {
@@ -2762,7 +2768,7 @@ function makeMockWindow() {
     // Single-pass WebGPU (no overlay canvas) draws compacted validCount (base then overlay).
     const single = makeMockWebGpu()
     Object.defineProperty(globalThis.navigator, 'gpu', { configurable: true, value: single.gpu })
-    const [, drawSingle, destroySingle] = await renderer(single.makeCanvas('base'), () => assert.fail('unexpected fail'), null)
+    const [, drawSingle, destroySingle] = await renderer(single.makeCanvas('base', 100, 100), () => assert.fail('unexpected fail'), null)
     const sQuads = mkQuads([
       [1, QUAD_OVERLAY | QUAD_CLIP_INDEX | (0 << 16)],
       [2, QUAD_CLIP_INDEX | (4 << 16)],
@@ -2800,7 +2806,7 @@ function makeMockWindow() {
   orv.setUint32(256 + RUN.clip, 0, true)
   orv.setUint32(256 + RUN.byteOff, 0, true)
   orv.setUint32(256 + RUN.byteLen, 1, true)
-  orv.setUint16(256 + RUN.sizeMilli, 12 * 16, true)
+  orv.setUint16(256 + RUN.sizeMilli, 12 * 64, true)
   orv.setUint8(256 + RUN.align, RUN_CLIP_INDEX)
   for (const bad of [{ byteLength: 32 }, new ArrayBuffer(32), 'bad']) {
     const c = makeFakeCtx()
@@ -3414,7 +3420,7 @@ function makeMockWindow() {
     dv.setFloat32(256 + RUN.rect + 12, 16, true)
     dv.setUint32(256 + RUN.byteOff, 0, true)
     dv.setUint32(256 + RUN.byteLen, text.length, true)
-    dv.setUint16(256 + RUN.sizeMilli, 16 * 16, true)
+    dv.setUint16(256 + RUN.sizeMilli, 16 * 64, true)
     dv.setUint8(256 + RUN.face, 0)
     dv.setUint8(256 + RUN.align, RUN_CLIP_INDEX | RUN_BANDED)
     dv.setUint32(256 + RUN.clip, NO_CLIP, true)
@@ -4126,7 +4132,7 @@ function makeMockWindow() {
     },
   })
   try {
-    const mkCanvas = () => ({ getContext: () => ({ configure() {}, unconfigure() {}, getCurrentTexture: () => ({ createView: () => 'v' }) }) })
+    const mkCanvas = () => ({ width: 300, height: 200, getContext: () => ({ configure() {}, unconfigure() {}, getCurrentTexture: () => ({ createView: () => 'v' }) }) })
     const [, draw, destroy] = await renderer(mkCanvas(), () => assert.fail('unexpected fail'), null)
     const readXs = w => Array.from({ length: w.size / STRIDE.quad }, (_, i) => new DataView(w.copy.buffer).getFloat32(i * STRIDE.quad, true))
 
@@ -4261,6 +4267,81 @@ function makeMockWindow() {
     assert.equal(escIme.prevented, false)
     assert.equal(sent.length, 0)
     inp.oncompositionend()
+
+    // Enter inside #access/#access-overlay <input> forwards EV.key(13); Shift sets shift bit (2).
+    // Repeats prevent default without emitting 13; IME (isComposing, keyCode 229, editor state),
+    // modifiers, defaultPrevented, <textarea>, contenteditable, <select>, and external inputs pass.
+    const innerCe = makeEl('div')
+    innerCe.isContentEditable = true
+    access.appendChild(innerCe)
+    ptrMode = true
+    access.classList.add('pointer-focus')
+    sent.length = 0
+    const entInp = mkKey(inp, { key: 'Enter' })
+    const entShift = mkKey(inp, { key: 'Enter', shiftKey: true })
+    const entOvInp = mkKey(ovInp, { key: 'Enter' })
+    const entRep = mkKey(inp, { key: 'Enter', repeat: true })
+    const entComp = mkKey(inp, { key: 'Enter', isComposing: true })
+    const ent229 = mkKey(inp, { key: 'Enter', keyCode: 229 })
+    const esc229 = mkKey(inp, { key: 'Escape', keyCode: 229 })
+    const entCtrl = mkKey(inp, { key: 'Enter', ctrlKey: true })
+    const entMeta = mkKey(inp, { key: 'Enter', metaKey: true })
+    const entAlt = mkKey(inp, { key: 'Enter', altKey: true })
+    const entPrev = mkKey(inp, { key: 'Enter', defaultPrevented: true })
+    const entArea = mkKey(ovArea, { key: 'Enter' })
+    const entShiftArea = mkKey(ovArea, { key: 'Enter', shiftKey: true })
+    const entCe = mkKey(innerCe, { key: 'Enter' })
+    const entSel = mkKey(innerSel, { key: 'Enter' })
+    const entExt = mkKey(extInp, { key: 'Enter' })
+    access.onkeydown(entInp)
+    assert.equal(access.classList.contains('pointer-focus'), false)
+    access.onkeydown(entShift)
+    accessOverlay.onkeydown(entOvInp)
+    access.onkeydown(entRep)
+    ptrMode = true
+    access.classList.add('pointer-focus')
+    const entRepPtr = mkKey(inp, { key: 'Enter', repeat: true })
+    access.onkeydown(entRepPtr)
+    assert.equal(access.classList.contains('pointer-focus'), false)
+    access.onkeydown(entComp)
+    access.onkeydown(ent229)
+    access.onkeydown(esc229)
+    access.onkeydown(entCtrl)
+    access.onkeydown(entMeta)
+    access.onkeydown(entAlt)
+    access.onkeydown(entPrev)
+    accessOverlay.onkeydown(entArea)
+    accessOverlay.onkeydown(entShiftArea)
+    access.onkeydown(entCe)
+    access.onkeydown(entSel)
+    access.onkeydown(entExt)
+    assert.equal(entInp.prevented, true)
+    assert.equal(entShift.prevented, true)
+    assert.equal(entOvInp.prevented, true)
+    assert.equal(entRep.prevented, true)
+    assert.equal(entRepPtr.prevented, true)
+    assert.equal(entComp.prevented, false)
+    assert.equal(ent229.prevented, false)
+    assert.equal(esc229.prevented, false)
+    assert.equal(entCtrl.prevented, false)
+    assert.equal(entMeta.prevented, false)
+    assert.equal(entAlt.prevented, false)
+    assert.equal(entPrev.prevented, false)
+    assert.equal(entArea.prevented, false)
+    assert.equal(entShiftArea.prevented, false)
+    assert.equal(entCe.prevented, false)
+    assert.equal(entSel.prevented, false)
+    assert.equal(entExt.prevented, false)
+    assert.deepEqual(sent, [[EV.key, 0, 13], [EV.key, 2, 13], [EV.key, 0, 13], [EV.key, 0, 0]])
+
+    sent.length = 0
+    inp.oncompositionstart()
+    const entIme = mkKey(inp, { key: 'Enter' })
+    access.onkeydown(entIme)
+    assert.equal(entIme.prevented, false)
+    assert.equal(sent.length, 0)
+    inp.oncompositionend()
+    innerCe.remove()
 
     ovArea.remove()
     innerSel.remove()
@@ -4781,7 +4862,7 @@ function makeMockWindow() {
         dv.setFloat32(RUN.clip + 8, 200, true); dv.setFloat32(RUN.clip + 12, 100, true)
         dv.setUint32(RUN.byteOff, runByteOff, true)
         dv.setUint32(RUN.byteLen, 5, true)
-        dv.setUint16(RUN.sizeMilli, 14 * 16, true)
+        dv.setUint16(RUN.sizeMilli, 14 * 64, true)
         return 1
       }
       fake.exports.read_surface_names = (_h, ptr) => {
@@ -5434,7 +5515,7 @@ function makeMockWindow() {
   rDv.setFloat32(256 + RUN.rect + 12, 20, true)
   rDv.setUint32(256 + RUN.byteOff, 0, true)
   rDv.setUint32(256 + RUN.byteLen, bomBytes.length, true)
-  rDv.setUint16(256 + RUN.sizeMilli, 14 * 16, true)
+  rDv.setUint16(256 + RUN.sizeMilli, 14 * 64, true)
   rDv.setUint32(256 + RUN.rgba, 0xffffffff, true)
   // A pure-BOM run (3 bytes) must decode to "\uFEFF", not "".
   const p1 = 256 + STRIDE.run
@@ -5442,7 +5523,7 @@ function makeMockWindow() {
   rDv.setFloat32(p1 + RUN.rect + 12, 20, true)
   rDv.setUint32(p1 + RUN.byteOff, 0, true)
   rDv.setUint32(p1 + RUN.byteLen, 3, true)
-  rDv.setUint16(p1 + RUN.sizeMilli, 14 * 16, true)
+  rDv.setUint16(p1 + RUN.sizeMilli, 14 * 64, true)
   rDv.setUint32(p1 + RUN.rgba, 0xffffffff, true)
   const bomRuns = readRuns(rBuf, 256, 2, 0, bomBytes.length)
   assert.deepEqual(bomRuns.map(r => r.text), ['\uFEFFabc', '\uFEFF'])
@@ -5804,18 +5885,27 @@ function makeMockWindow() {
     assert.equal(s4.getAttribute('aria-expanded'), null)
     assert.equal(s4.ariaPressed, undefined)
     assert.equal(i2.readOnly, false)
+    assert.equal(i2.placeholder, 'Search')
     assert.equal(b1.readOnly, false)
+    assert.equal('placeholder' in b1, false)
 
-    // READ_ONLY sets native readOnly on inputs without disabling them, and never touches buttons.
+    // READ_ONLY sets native readOnly on inputs without disabling them, clears placeholder,
+    // and never touches buttons. Disabled editable inputs keep their label placeholder.
     sync(frame([
       btn(1n, A11Y_FLAG.readOnly, 'Menu'),
       inp(2n, A11Y_FLAG.readOnly, 'Locked'),
+      inp(5n, A11Y_FLAG.disabled, 'Muted'),
+      inp(6n, 0, undefined),
     ], 0n), false)
-    const [rb1, ri2] = access.children
+    const [rb1, ri2, di5, ui6] = access.children
     assert.equal(rb1.readOnly, false)
     assert.equal(rb1.disabled, false)
     assert.equal(ri2.readOnly, true)
+    assert.equal(ri2.placeholder, '')
+    assert.equal(ri2.ariaLabel, 'Locked')
     assert.equal(ri2.disabled, false)
+    assert.equal(di5.placeholder, 'Muted')
+    assert.equal(ui6.placeholder, '')
     // Focusing, selecting, or issuing edit events on a readOnly input emits no EDIT_OP and keeps native selection.
     roCommits.length = 0
     sync(frame([inp(2n, A11Y_FLAG.readOnly, 'Locked', 'hello')], 0n), false)
@@ -5839,6 +5929,7 @@ function makeMockWindow() {
     // Locking mid-composition immediately reverts provisional text and discards late compositionend even after unlock.
     sync(frame([inp(2n, 0, 'Unlocked', 'hello')], 2n), false)
     assert.equal(roInp.readOnly, false)
+    assert.equal(roInp.placeholder, 'Unlocked')
     roInp.oncompositionstart()
     roInp.value = 'hello-ime'
     sync(frame([inp(2n, A11Y_FLAG.readOnly, 'Locked', 'hello')], 2n), false)
@@ -5983,7 +6074,7 @@ function makeMockWindow() {
       dv.setFloat32(p + RUN.rect + 12, r.h ?? 10, true)
       dv.setUint32(p + RUN.byteOff, byteOff, true)
       dv.setUint32(p + RUN.byteLen, len, true)
-      dv.setUint16(p + RUN.sizeMilli, Math.round((r.size ?? r.h ?? 10) * 16), true)
+      dv.setUint16(p + RUN.sizeMilli, Math.round((r.size ?? r.h ?? 10) * 64), true)
       dv.setUint8(p + RUN.face, 0)
       const align = r.align ?? 0
       const overlayBits = r.overlay ? RUN_OVERLAY : 0
@@ -8664,37 +8755,69 @@ function makeMockWindow() {
         const [kind, draw, destroy] = await renderer(env.makeCanvas('base'), () => assert.fail('unexpected fail'), env.makeCanvas('ov'))
         assert.equal(kind, 'WebGPU')
         assert.deepEqual(env.pipelines.map(p => [p.entry, p.frag]), [['quad_vs', 'quad_fs'], ['stroke_vs', 'stroke_fs']])
-        assert.equal(env.buffers.length, 3)
+        assert.equal(env.buffers.length, 4)
         assert.equal(env.bindGroups.length, 1)
+        assert.deepEqual(bindingList(env.bindGroups[0]), [0, 1, 3, 9])
         draw({
           quads: mkQuads([[10, 0]]), count: 1,
           strokes: new Uint8Array(0), strokeCount: 0,
           clips: new Uint8Array(0), clipCount: 0,
         }, 100, 100, 1)
-        assert.equal(env.buffers.length, 3)
+        assert.equal(env.buffers.length, 4)
         assert.equal(env.bindGroups.length, 1)
         assert.deepEqual(env.submits[0][0].passes[0].draws, [[6, 1, 0, 0]])
         assert.equal(env.submits[0][0].passes[0].events[0].entry, 'quad_vs')
         destroy()
       }
 
-      // First stroke frame allocates strokeStorage lazily and binds only uniforms/clips/strokes.
+      // First stroke frame allocates strokeStorage lazily and matches shaders.wgsl.inc auto layouts.
       {
         const env = makeStrokeMockGpu()
         useGpu(env)
-        const [kind, draw, destroy] = await renderer(env.makeCanvas('base'), () => assert.fail('unexpected fail'), env.makeCanvas('ov'))
+        const base = Object.assign(env.makeCanvas('base'), { width: 125, height: 27 })
+        const ov = Object.assign(env.makeCanvas('ov'), { width: 125, height: 27 })
+        const [kind, draw, destroy] = await renderer(base, () => assert.fail('unexpected fail'), ov)
         assert.equal(kind, 'WebGPU')
         const strokes = mkStrokes([{ x0: 11, kind: STROKE_KIND.line }])
-        draw(emptyFrame({ strokes, strokeCount: 1 }), 100, 100, 1)
-        assert.equal(env.buffers.length, 4)
-        assert.equal(env.buffers[3].size, 64 * STRIDE.stroke)
-        assert.equal(env.buffers[3].usage & 2, 2)
+        draw(emptyFrame({ strokes, strokeCount: 1 }), 81, 17, 1.5)
+        assert.equal(env.buffers.length, 5)
+        assert.equal(env.buffers[4].size, 64 * STRIDE.stroke)
+        assert.equal(env.buffers[4].usage & 2, 2)
         assert.equal(env.bindGroups.length, 2)
         const sgroup = env.bindGroups[1]
         assert.equal(sgroup.layout.pipeline, 'stroke_vs')
-        assert.deepEqual(bindingList(sgroup), [0, 3, 4])
+        assert.deepEqual(bindingList(sgroup), [0, 3, 4, 9])
         assert.equal(sgroup.entries.some(e => e.binding === 1), false)
-        const sw = env.writes.find(w => w.bufferId === 3)
+        const { readFile } = await import('node:fs/promises')
+        const wgsl = (await readFile(new URL('../../linux/shaders.wgsl.inc', import.meta.url), 'utf8')).replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, '')
+        const g0 = new Map([...wgsl.matchAll(/@group\(0\)\s*@binding\((\d+)\)\s*var(?:<[^>]+>)?\s+(\w+)\s*:/g)].map(m => [m[2], Number(m[1])]))
+        const fns = new Map()
+        for (const m of wgsl.matchAll(/\bfn\s+(\w+)\s*\(/g)) {
+          let i = m.index + m[0].length, pd = 1
+          while (i < wgsl.length && pd > 0) { if (wgsl[i] === '(') pd++; else if (wgsl[i] === ')') pd--; i++ }
+          const open = wgsl.indexOf('{', i)
+          assert.ok(open >= 0, `missing body for ${m[1]}`)
+          let j = open + 1, bd = 1
+          while (j < wgsl.length && bd > 0) { if (wgsl[j] === '{') bd++; else if (wgsl[j] === '}') bd--; j++ }
+          fns.set(m[1], wgsl.slice(open + 1, j - 1))
+        }
+        const usedBindings = roots => {
+          const seen = new Set(roots), q = [...roots], out = new Set()
+          while (q.length) {
+            const name = q.pop()
+            assert.ok(fns.has(name), `missing WGSL fn ${name}`)
+            for (const [, id] of fns.get(name).matchAll(/(?<![.\w])([A-Za-z_]\w*)\b/g)) {
+              if (g0.has(id)) out.add(g0.get(id))
+              if (fns.has(id) && !seen.has(id)) { seen.add(id); q.push(id) }
+            }
+          }
+          return [...out].sort((a, b) => a - b)
+        }
+        assert.deepEqual(bindingList(env.bindGroups[0]), usedBindings(['quad_vs', 'quad_fs']))
+        assert.deepEqual(bindingList(sgroup), usedBindings(['stroke_vs', 'stroke_fs']))
+        const tp = env.writes.find(w => w.bufferId === 3)
+        assert.deepEqual([...new Float32Array(tp.copy.buffer)], [125, 27])
+        const sw = env.writes.find(w => w.bufferId === 4)
         assert.equal(sw.src, strokes.buffer)
         assert.equal(sw.size, STRIDE.stroke)
         const pass = env.submits[0][0].passes[0]
@@ -8720,7 +8843,7 @@ function makeMockWindow() {
         env.writes.length = 0
         env.submits.length = 0
         draw(emptyFrame({ strokes: ordered, strokeCount: 4 }), 100, 100, 1)
-        const wOrdered = env.writes.find(w => w.bufferId === 3)
+        const wOrdered = env.writes.find(w => w.bufferId === 4)
         assert.equal(wOrdered.src, ordered.buffer)
         assert.equal(wOrdered.size, 4 * STRIDE.stroke)
         assert.equal(env.bindGroups.length, 2)
@@ -8739,7 +8862,7 @@ function makeMockWindow() {
         env.writes.length = 0
         env.submits.length = 0
         draw(emptyFrame({ strokes: interleaved, strokeCount: 4 }), 100, 100, 1)
-        const wStaged = env.writes.find(w => w.bufferId === 3)
+        const wStaged = env.writes.find(w => w.bufferId === 4)
         assert.notEqual(wStaged.src, interleaved.buffer)
         assert.equal(wStaged.size, 4 * STRIDE.stroke)
         assert.deepEqual(readXs(wStaged, STRIDE.stroke), [2, 4, 1, 3])
@@ -8755,7 +8878,7 @@ function makeMockWindow() {
         env.writes.length = 0
         env.submits.length = 0
         draw(emptyFrame({ strokes: descending, strokeCount: 3 }), 100, 100, 1)
-        const wDesc = env.writes.find(w => w.bufferId === 3)
+        const wDesc = env.writes.find(w => w.bufferId === 4)
         assert.notEqual(wDesc.src, descending.buffer)
         assert.equal(wDesc.size, 3 * STRIDE.stroke)
         assert.deepEqual(readXs(wDesc, STRIDE.stroke), [0, 10, 20])
@@ -8775,7 +8898,7 @@ function makeMockWindow() {
         env.writes.length = 0
         env.submits.length = 0
         draw(emptyFrame({ strokes: mixed, strokeCount: 3, clips: clips1, clipCount: 1 }), 100, 100, 1)
-        const wMixed = env.writes.find(w => w.bufferId === 3)
+        const wMixed = env.writes.find(w => w.bufferId === 4)
         assert.notEqual(wMixed.src, mixed.buffer)
         assert.equal(wMixed.size, 2 * STRIDE.stroke)
         assert.deepEqual(readXs(wMixed, STRIDE.stroke), [5, 7])
@@ -8920,25 +9043,25 @@ function makeMockWindow() {
         const [, draw, destroy] = await renderer(env.makeCanvas('base'), () => assert.fail('unexpected fail'), null)
         const one = mkStrokes([{ x0: 1 }])
         draw(emptyFrame({ strokes: one, strokeCount: 1 }), 100, 100, 1)
-        assert.equal(env.buffers.length, 4)
-        const oldStroke = env.buffers[3]
+        assert.equal(env.buffers.length, 5)
+        const oldStroke = env.buffers[4]
         assert.equal(oldStroke.size, 64 * STRIDE.stroke)
         assert.equal(env.bindGroups.length, 2)
-        assert.deepEqual(bindingList(env.bindGroups[1]), [0, 3, 4])
+        assert.deepEqual(bindingList(env.bindGroups[1]), [0, 3, 4, 9])
 
         const manySpecs = Array.from({ length: 65 }, (_, i) => ({ x0: i }))
         const many = mkStrokes(manySpecs)
         env.writes.length = 0
         draw(emptyFrame({ strokes: many, strokeCount: 65 }), 100, 100, 1)
         assert.equal(oldStroke.destroyed, 1)
-        assert.equal(env.buffers.length, 5)
-        const grownStroke = env.buffers[4]
+        assert.equal(env.buffers.length, 6)
+        const grownStroke = env.buffers[5]
         assert.equal(grownStroke.size, 128 * STRIDE.stroke)
         assert.equal(grownStroke.destroyed, 0)
         assert.equal(env.bindGroups.length, 3)
-        assert.deepEqual(bindingList(env.bindGroups[2]), [0, 3, 4])
+        assert.deepEqual(bindingList(env.bindGroups[2]), [0, 3, 4, 9])
         assert.equal(resourceBuffer(env.bindGroups[2], 4), grownStroke)
-        assert.equal(env.writes.find(w => w.bufferId === 4).size, 65 * STRIDE.stroke)
+        assert.equal(env.writes.find(w => w.bufferId === 5).size, 65 * STRIDE.stroke)
         assert.deepEqual(env.submits[1][0].passes[0].draws, [[6, 65, 0, 0]])
 
         const oldClips = env.buffers[2]
@@ -8946,23 +9069,25 @@ function makeMockWindow() {
         env.writes.length = 0
         draw(emptyFrame({ clips: clips17, clipCount: 17 }), 100, 100, 1)
         assert.equal(oldClips.destroyed, 1)
-        assert.equal(env.buffers.length, 6)
-        const grownClips = env.buffers[5]
+        assert.equal(env.buffers.length, 7)
+        const grownClips = env.buffers[6]
         assert.equal(grownClips.size, 32 * STRIDE.clip)
-        assert.equal(env.writes.find(w => w.bufferId === 5).size, 17 * STRIDE.clip)
-        assert.equal(env.writes.find(w => w.bufferId === 4), undefined)
+        assert.equal(env.writes.find(w => w.bufferId === 6).size, 17 * STRIDE.clip)
+        assert.equal(env.writes.find(w => w.bufferId === 5), undefined)
         assert.equal(env.bindGroups.length, 5)
         const rebound = env.bindGroups[4]
         assert.equal(rebound.layout.pipeline, 'stroke_vs')
-        assert.deepEqual(bindingList(rebound), [0, 3, 4])
+        assert.deepEqual(bindingList(rebound), [0, 3, 4, 9])
         assert.equal(resourceBuffer(rebound, 3), grownClips)
         assert.equal(resourceBuffer(rebound, 4), grownStroke)
+        assert.equal(resourceBuffer(rebound, 9), env.buffers[3])
 
         destroy()
-        assert.equal(env.buffers[4].destroyed, 1)
+        assert.equal(env.buffers[5].destroyed, 1)
         assert.equal(env.buffers[0].destroyed, 1)
         assert.equal(env.buffers[1].destroyed, 1)
-        assert.equal(env.buffers[5].destroyed, 1)
+        assert.equal(env.buffers[3].destroyed, 1)
+        assert.equal(env.buffers[6].destroyed, 1)
       }
 
       // Non-zero byteOffset views for strokes and clips on both direct and staged WebGPU uploads.
@@ -8987,7 +9112,7 @@ function makeMockWindow() {
           strokes: new Uint32Array(rawDir, dirOff, (2 * STRIDE.stroke) / 4),
           strokeCount: 2, clips: clipView, clipCount: 1,
         }), 100, 100, 1)
-        const wDir = env.writes.find(w => w.bufferId === 3)
+        const wDir = env.writes.find(w => w.bufferId === 4)
         assert.equal(wDir.src, rawDir)
         assert.equal(wDir.srcOff, dirOff)
         assert.equal(wDir.size, 2 * STRIDE.stroke)
@@ -9009,7 +9134,7 @@ function makeMockWindow() {
           strokes: new Uint8Array(rawStg, stgOff, 3 * STRIDE.stroke),
           strokeCount: 3, clips: clipView, clipCount: 1,
         }), 100, 100, 1)
-        const wStg = env.writes.find(w => w.bufferId === 3)
+        const wStg = env.writes.find(w => w.bufferId === 4)
         assert.notEqual(wStg.src, rawStg)
         assert.equal(wStg.srcOff, 0)
         assert.equal(wStg.size, 2 * STRIDE.stroke)

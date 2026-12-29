@@ -81,7 +81,7 @@ priv fn run_terminal() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Host, std.Unsafe } {
     provide { std.Unsafe } {
         provide { pty.PtySys } {
             main_inner()

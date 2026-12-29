@@ -28,11 +28,7 @@ struct FieldLine {
 fn FieldLine.shape(mut line: FieldLine, text: str, host: u64, font: FieldFont) needs { ui.WindowHost } {
     // Ignore non-finite spacing (and normalize -0.0) like Font.feature_bits, while keeping valid
     // negative tracking.
-    let letter_spacing = if std.f32.is_finite(font.letter_spacing) && font.letter_spacing != 0.0 {
-        font.letter_spacing
-    } else {
-        0.0
-    }
+    let letter_spacing = clean_letter_spacing(font.letter_spacing)
     let clean = FieldFont { size: ui.nonneg_f32(font.size), letter_spacing, ..font }
     if !line.dirty && line.host == host && line.font.size == clean.size && line.font.face == clean.face && line.font.letter_spacing == clean.letter_spacing && line.font.tabular_digits == clean.tabular_digits { return }
     line.host = host
@@ -70,7 +66,8 @@ fn FieldLine.shape(mut line: FieldLine, text: str, host: u64, font: FieldFont) n
     line.x.push(0.0)
     for i in 1..count {
         let cells = std.text.grapheme_width(text[line.bytes[i - 1]..line.bytes[i]])
-        line.width += ui.nonneg_f32(cells.to_f32() * clean.size * 0.55 + clean.letter_spacing)
+        let step = tracked_advance(cells.to_f32() * clean.size * 0.55, clean.letter_spacing)
+        line.width = ui.nonneg_f32(line.width + step)
         line.x.push(line.width)
     }
 }
@@ -118,7 +115,7 @@ fn field_limit(x: f32, lo: f32, hi: f32) -> f32 {
     if x < lo { lo } else if x > hi { hi } else { x }
 }
 
-fn field_range(f: TextField) -> FieldSelection {
+fn field_range(f: TextField) -> ui.doc.Selection {
     if f.marked_line.len > 0 { f.clause } else { f.selection }
 }
 
@@ -128,12 +125,7 @@ pub fn TextField.layout(mut f: TextField, host: u64, font: FieldFont, width: f32
     if f.marked_line.len > 0 { f.line.shape(f.marked_line, host, font) }
     else { f.line.shape(f.value, host, font) }
     let x = f.line.offset(field_range(f).caret)
-    let room = if width > 1.5 { width - 1.5 } else { 0.0 }
-    let margin = field_limit(room * 0.2, 0.0, 14.0)
-    let offset = f.line.scroll
-    if x < offset { offset = x - margin }
-    if x > offset + room { offset = x - room + margin }
-    f.line.scroll = if f.line.width <= room { 0.0 } else { field_limit(offset, 0.0, f.line.width - room) }
+    f.line.scroll = field_reveal_scroll(f.line.scroll, x, f.line.width, width)
 }
 
 pub fn TextField.caret_x(f: TextField) -> f32 {
@@ -159,7 +151,7 @@ pub fn TextField.ime_cursor(f: TextField, viewport: ui.Rect) -> ui.ImeCursor {
     if f.read_only { return ui.ImeCursor.inactive() }
     let s = f.selection
     let lo = ui.edit_utf16(f.value, 0, f.value.len, s.start())
-    let hi = if s.empty() { lo } else { ui.edit_utf16(f.value, 0, f.value.len, s.end()) }
+    let hi = if s.is_empty() { lo } else { ui.edit_utf16(f.value, 0, f.value.len, s.end()) }
     ui.ImeCursor { x: viewport.x + f.caret_x(), y: viewport.y, w: 1.5, h: viewport.h,
         sel_start: lo, sel_end: hi, active: 1, pad: 0 }
 }
@@ -185,7 +177,7 @@ fn field_bar(mut fb: ui.engine.FrameBuffers, clip: ui.Rect, x: f32, y: f32, w: f
     }
 }
 
-fn field_span(mut fb: ui.engine.FrameBuffers, line: FieldLine, clip: ui.Rect, span: FieldSelection, y: f32, h: f32, color: ui.Color) {
+fn field_span(mut fb: ui.engine.FrameBuffers, line: FieldLine, clip: ui.Rect, span: ui.doc.Selection, y: f32, h: f32, color: ui.Color) {
     let a = line.offset(span.anchor)
     let b = line.offset(span.caret)
     let x = if a < b { a } else { b }
@@ -195,7 +187,7 @@ fn field_span(mut fb: ui.engine.FrameBuffers, line: FieldLine, clip: ui.Rect, sp
 fn field_run_text(mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>, text: str, r: ui.Rect, clip: ui.Rect, font: FieldFont, ink: ui.Color) {
     if text.len == 0 { return }
     let at = bytes.len()
-    for i in 0..text.len { bytes.push(text.byte(i)) }
+    bytes.push_str(text)
     let run = ui.engine.text_run(r, clip, at.to_u32(), text.len.to_u32(), font.size, font.face, 0,
         ui.linear_to_srgb_u8(ink.r), ui.linear_to_srgb_u8(ink.g), ui.linear_to_srgb_u8(ink.b), ui.engine.alpha_u8(ink.a))
     let style = font.text_font().run_style()
@@ -232,7 +224,7 @@ pub fn TextField.paint(f: TextField, mut fb: ui.engine.FrameBuffers, mut bytes: 
     placeholder: str, ink: FieldInk, focus: FieldFocus) {
     if viewport.w <= 0.0 || viewport.h <= 0.0 { return }
     let s = field_range(f)
-    if !(focus is .Inactive) && !s.empty() {
+    if !(focus is .Inactive) && !s.is_empty() {
         field_span(mut fb, f.line, viewport, s, viewport.y, viewport.h, ink.selection)
     }
     if f.marked_line.len > 0 {
@@ -243,7 +235,7 @@ pub fn TextField.paint(f: TextField, mut fb: ui.engine.FrameBuffers, mut bytes: 
     } else {
         field_run_text(mut fb, mut bytes, placeholder, viewport, viewport, f.line.font, ink.placeholder)
     }
-    if focus is .Visible && s.empty() {
+    if focus is .Visible && s.is_empty() {
         field_bar(mut fb, viewport, viewport.x + f.caret_x(), viewport.y, ink.caret_width, viewport.h, ink.caret)
     }
 }

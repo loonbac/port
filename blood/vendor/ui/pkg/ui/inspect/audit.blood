@@ -374,7 +374,7 @@ pub fn audit_frame_panes(
             let ov = (tr.align & ALIGN_OVERLAY) != 0u8
             audit_check_box(r, c, ov, "run", ri, panes, audit_owner_pane(ri, run_pane, panes.len), cfg, mut out)
             if ui.engine.finite_rect(r) && r.w > 0.0 && r.h > 0.0 && ri < run_advances.len {
-                let size_pt = tr.size_milli.to_f32() / 16.0
+                let size_pt = tr.size_milli.to_f32() / 64.0
                 let single_line = !ui.engine.text_run_is_wrapped(tr.align, size_pt, r.h)
                 let align_base: u8 = tr.align & ALIGN_MASK
                 let hscroll_input = c.w > 0.0 && r.w > c.w + 4.0

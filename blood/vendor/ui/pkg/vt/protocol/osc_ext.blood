@@ -190,17 +190,27 @@ pub struct KittyClipboard {
     pub payload: Option<std.bytes.Bytes>,
 }
 
+priv fn optional_bytes_eq(a: Option<std.bytes.Bytes>, b: Option<std.bytes.Bytes>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(ba) => if b is .Some(bb) { std.bytes.eq(ba.view_of(), bb.view_of()) } else { false },
+    }
+}
+
+priv fn show_optional_bytes_len(v: Option<std.bytes.Bytes>, mut s: str) {
+    match v {
+        .None => { s.push("None") },
+        .Some(bytes) => {
+            s.push("Some(len=")
+            std.Show.show(bytes.len(), mut s)
+            s.push(")")
+        },
+    }
+}
+
 impl std.Eq for KittyClipboard {
     fn eq(a: KittyClipboard, b: KittyClipboard) -> bool {
-        if a.kind != b.kind || !(a.metadata == b.metadata) { return false }
-        match a.payload {
-            .None => b.payload is .None,
-            .Some(pa) => if b.payload is .Some(pb) {
-                std.bytes.eq(pa.view_of(), pb.view_of())
-            } else {
-                false
-            },
-        }
+        a.kind == b.kind && a.metadata == b.metadata && optional_bytes_eq(a.payload, b.payload)
     }
 }
 
@@ -211,14 +221,7 @@ impl std.Show for KittyClipboard {
         s.push(", metadata: ")
         std.Show.show(x.metadata, mut s)
         s.push(", payload: ")
-        match x.payload {
-            .None => { s.push("None") },
-            .Some(p) => {
-                s.push("Some(len=")
-                std.Show.show(p.len(), mut s)
-                s.push(")")
-            },
-        }
+        show_optional_bytes_len(x.payload, mut s)
         s.push(" }")
     }
 }
@@ -361,11 +364,7 @@ impl std.Eq for OscExtEvent {
             },
             .Clipboard { selection: sa, data: da, term: ta } => {
                 if b is .Clipboard { selection: sb, data: db, term: tb } {
-                    let data_eq = match da {
-                        .None => db is .None,
-                        .Some(ba) => if db is .Some(bb) { std.bytes.eq(ba.view_of(), bb.view_of()) } else { false },
-                    }
-                    sa == sb && data_eq && ta == tb
+                    sa == sb && optional_bytes_eq(da, db) && ta == tb
                 } else {
                     false
                 }
@@ -384,122 +383,46 @@ impl std.Eq for OscExtEvent {
 impl std.Show for OscExtEvent {
     fn show(x: Self, mut s: str) {
         match x {
-            .KittyColor { ops, term } => {
-                s.push("KittyColor { ops: ")
-                std.Show.show(ops, mut s)
-                s.push(", term: ")
-                std.Show.show(term, mut s)
-                s.push(" }")
-            },
-            .TextSizing(ts) => {
-                s.push("TextSizing(")
-                std.Show.show(ts, mut s)
-                s.push(")")
-            },
+            .KittyColor { ops, term } => show_pair_variant("KittyColor", "ops", ops, "term", term, mut s),
+            .TextSizing(ts) => show_tuple_variant("TextSizing", ts, mut s),
             .KittyNotification { notification, term } => {
-                s.push("KittyNotification { notification: ")
-                std.Show.show(notification, mut s)
-                s.push(", term: ")
-                std.Show.show(term, mut s)
-                s.push(" }")
+                show_pair_variant("KittyNotification", "notification", notification, "term", term, mut s)
             },
-            .Iterm2(ic) => {
-                s.push("Iterm2(")
-                std.Show.show(ic, mut s)
-                s.push(")")
-            },
+            .Iterm2(ic) => show_tuple_variant("Iterm2", ic, mut s),
             .ProgramStatus { status, term } => {
-                s.push("ProgramStatus { status: ")
-                std.Show.show(status, mut s)
-                s.push(", term: ")
-                std.Show.show(term, mut s)
-                s.push(" }")
+                show_pair_variant("ProgramStatus", "status", status, "term", term, mut s)
             },
-            .ContextSignal(ctx) => {
-                s.push("ContextSignal(")
-                std.Show.show(ctx, mut s)
-                s.push(")")
-            },
+            .ContextSignal(ctx) => show_tuple_variant("ContextSignal", ctx, mut s),
             .KittyClipboard { clipboard, term } => {
-                s.push("KittyClipboard { clipboard: ")
-                std.Show.show(clipboard, mut s)
-                s.push(", term: ")
-                std.Show.show(term, mut s)
-                s.push(" }")
+                show_pair_variant("KittyClipboard", "clipboard", clipboard, "term", term, mut s)
             },
-            .SelectionColor { op, term } => {
-                s.push("SelectionColor { op: ")
-                std.Show.show(op, mut s)
-                s.push(", term: ")
-                std.Show.show(term, mut s)
-                s.push(" }")
-            },
-            .Font { op, term } => {
-                s.push("Font { op: ")
-                std.Show.show(op, mut s)
-                s.push(", term: ")
-                std.Show.show(term, mut s)
-                s.push(" }")
-            },
+            .SelectionColor { op, term } => show_pair_variant("SelectionColor", "op", op, "term", term, mut s),
+            .Font { op, term } => show_pair_variant("Font", "op", op, "term", term, mut s),
             .Clipboard { selection, data, term } => {
                 s.push("Clipboard { selection: ")
                 std.Show.show(selection, mut s)
                 s.push(", data: ")
-                match data {
-                    .None => { s.push("None") },
-                    .Some(bytes) => {
-                        s.push("Some(len=")
-                        std.Show.show(bytes.len(), mut s)
-                        s.push(")")
-                    },
-                }
+                show_optional_bytes_len(data, mut s)
                 s.push(", term: ")
                 std.Show.show(term, mut s)
                 s.push(" }")
             },
-            .Progress { state, progress } => {
-                s.push("Progress { state: ")
-                std.Show.show(state, mut s)
-                s.push(", progress: ")
-                std.Show.show(progress, mut s)
-                s.push(" }")
-            },
-            .Notification { title, body } => {
-                s.push("Notification { title: ")
-                std.Show.show(title, mut s)
-                s.push(", body: ")
-                std.Show.show(body, mut s)
-                s.push(" }")
-            },
-            .PointerShape(name) => {
-                s.push("PointerShape(")
-                std.Show.show(name, mut s)
-                s.push(")")
-            },
+            .Progress { state, progress } => show_pair_variant("Progress", "state", state, "progress", progress, mut s),
+            .Notification { title, body } => show_pair_variant("Notification", "title", title, "body", body, mut s),
+            .PointerShape(name) => show_tuple_variant("PointerShape", name, mut s),
         }
     }
 }
 
 // ============================================================================
-// Private byte & text helpers (all prefixed `ox_`)
+// Private byte & text helpers
 // ============================================================================
 
 @inline(always)
-priv fn ox_trim_ascii_lo(bs: [u8], lo: u64, hi: u64) -> u64 {
-    let i: u64 = lo
-    while i < hi && std.bytes.is_space(bs[i]) {
-        i += 1u64
-    }
-    i
-}
-
-@inline(always)
-priv fn ox_trim_ascii_hi(bs: [u8], lo: u64, hi: u64) -> u64 {
-    let i: u64 = hi
-    while i > lo && std.bytes.is_space(bs[i - 1u64]) {
-        i -= 1u64
-    }
-    i
+priv fn claim_seen_bit(mut seen: u32, bit: u32) -> bool {
+    if (seen & bit) != 0 { return false }
+    seen = seen | bit
+    true
 }
 
 @inline(always)
@@ -529,21 +452,6 @@ priv fn ox_is_safe_utf8(bs: [u8]) -> bool {
         i += 1u64
     }
     true
-}
-
-priv fn ox_parse_u4_dec(tok: [u8]) -> Option<u8> {
-    let n: u64 = tok.len()
-    if n == 0u64 { return .None }
-    let acc: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let b: u8 = tok[i]
-        if b < '0' || b > '9' { return .None }
-        acc = acc * 10u64 + (b - '0').to_u64()
-        if acc > 15u64 { return .None }
-        i += 1u64
-    }
-    .Some(acc.to_u8())
 }
 
 @inline(always)
@@ -657,16 +565,7 @@ priv fn ox_kv_remove(mut fields: Vec<KittyKv>, key: str) {
     let n: u64 = fields.len()
     while i < n {
         if fields[i].key == key {
-            let kept: Vec<KittyKv> = Vec.with_capacity<KittyKv>(n - 1u64)
-            let k: u64 = 0u64
-            while k < n {
-                if k != i {
-                    let cur: KittyKv = fields[k]
-                    kept.push(KittyKv { key: cur.key.clone(), value: cur.value.clone() })
-                }
-                k += 1u64
-            }
-            fields = kept
+            let _ = fields.try_remove(i)
             return
         }
         i += 1u64
@@ -825,7 +724,7 @@ priv fn ox_parse_kitty_color_key(k: [u8]) -> Option<KittyColorKey> {
     if std.bytes.eq(k, b"second_transparent_background") {
         return .Some(.Special(.SecondTransparentBackground))
     }
-    if op_parse_u8_dec(k) is .Some(idx) {
+    if parse_ascii_u8_max(k, 255) is .Some(idx) {
         return .Some(.Palette(idx))
     }
     .None
@@ -1007,7 +906,7 @@ pub fn osc_ext_parse_text_sizing(rest: [u8]) -> Option<TextSizing> {
         pos = if end >= params.len() { params.len() } else { end + 1u64 }
         let eq = find_byte(kv, 0, '=')
         if eq != 1u64 || eq >= kv.len() { continue }
-        let .Some(v) = ox_parse_u4_dec(kv[eq + 1u64..kv.len()]) else { continue }
+        let .Some(v) = parse_ascii_u8_max(kv[eq + 1..kv.len()], 15) else { continue }
         match kv[0u64] {
             's' => { if v >= 1u8 && v <= 7u8 { scale = v } },
             'w' => { if v <= 7u8 { width = v } },
@@ -1098,106 +997,56 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
         let cur: u64 = pos
         pos = next_pos
         if eq >= end { continue }
-        let klo: u64 = ox_trim_ascii_lo(meta, cur, eq)
-        let khi: u64 = ox_trim_ascii_hi(meta, klo, eq)
-        if klo >= khi { continue }
-        let vlo: u64 = ox_trim_ascii_lo(meta, eq + 1u64, end)
-        let vhi: u64 = ox_trim_ascii_hi(meta, vlo, end)
-        let key: [u8] = meta[klo..khi]
-        let val: [u8] = meta[vlo..vhi]
+        let key = std.bytes.trim_ascii(meta[cur..eq])
+        if key.is_empty() { continue }
+        let val = std.bytes.trim_ascii(meta[eq + 1..end])
         if !ox_is_ps_key(key) || !ox_is_kitty_notif_val(val) { continue }
-        if key.len() == 1u64 {
-            let k: u8 = key[0u64]
-            if k == 'a' {
-                if (seen & 1u32) == 0u32 {
-                    seen = seen | 1u32
-                    actions = ox_to_str(val) ?? ""
-                }
-            } else if k == 'c' {
-                if (seen & 2u32) == 0u32 {
-                    seen = seen | 2u32
-                    if ox_parse_bit_bool(val) is .Some(b) { close_event = b }
-                }
-            } else if k == 'd' {
-                if (seen & 4u32) == 0u32 {
-                    seen = seen | 4u32
-                    if ox_parse_bit_bool(val) is .Some(b) { done = b }
-                }
-            } else if k == 'e' {
-                if (seen & 8u32) == 0u32 {
-                    seen = seen | 8u32
-                    if ox_parse_bit_bool(val) is .Some(b) { encoding_base64 = b }
-                }
-            } else if k == 'f' {
-                if (seen & 16u32) == 0u32 {
-                    seen = seen | 16u32
-                    app_name = ox_to_str(val) ?? ""
-                }
-            } else if k == 'g' {
-                if (seen & 32u32) == 0u32 {
-                    seen = seen | 32u32
-                    if ox_is_kitty_ident(val) { group = ox_to_str(val) ?? "" }
-                }
-            } else if k == 'i' {
-                if (seen & 64u32) == 0u32 {
-                    seen = seen | 64u32
-                    if ox_is_kitty_ident(val) { id = ox_to_str(val) ?? "" }
-                }
-            } else if k == 'n' {
-                if (seen & 128u32) == 0u32 {
-                    seen = seen | 128u32
-                    icon_name = ox_to_str(val) ?? ""
-                } else {
-                    extras.push(KittyKv { key: "n", value: ox_to_str(val) ?? "" })
-                }
-            } else if k == 'o' {
-                if (seen & 256u32) == 0u32 {
-                    seen = seen | 256u32
-                    if std.bytes.eq(val, b"always")
-                        || std.bytes.eq(val, b"invisible")
-                        || std.bytes.eq(val, b"unfocused")
-                    {
-                        occasion = ox_to_str(val) ?? "always"
-                    }
-                }
-            } else if k == 'p' {
-                if (seen & 512u32) == 0u32 {
-                    seen = seen | 512u32
-                    payload_type = ox_notif_payload_type(val)
-                }
-            } else if k == 's' {
-                if (seen & 1024u32) == 0u32 {
-                    seen = seen | 1024u32
-                    sound = ox_to_str(val) ?? "system"
-                }
-            } else if k == 'u' {
-                if (seen & 2048u32) == 0u32 {
-                    seen = seen | 2048u32
-                    if val.len() == 1u64 {
-                        match val[0u64] {
-                            '0' => { urgency = .Low },
-                            '1' => { urgency = .Normal },
-                            '2' => { urgency = .Critical },
-                            _ => {},
-                        }
-                    }
-                }
-            } else if k == 'w' {
-                if (seen & 4096u32) == 0u32 {
-                    seen = seen | 4096u32
-                    if parse_ascii_i32(val) is .Some(ms) {
-                        if ms >= -1i32 { timeout_ms = ms }
-                    }
-                }
+        let k: u8 = if key.len() == 1 { key[0] } else { 0 }
+        match k {
+            'a' => if claim_seen_bit(mut seen, 1) { actions = ox_to_str(val) ?? "" },
+            'c' => if claim_seen_bit(mut seen, 2) {
+                if ox_parse_bit_bool(val) is .Some(b) { close_event = b }
+            },
+            'd' => if claim_seen_bit(mut seen, 4) {
+                if ox_parse_bit_bool(val) is .Some(b) { done = b }
+            },
+            'e' => if claim_seen_bit(mut seen, 8) {
+                if ox_parse_bit_bool(val) is .Some(b) { encoding_base64 = b }
+            },
+            'f' => if claim_seen_bit(mut seen, 16) { app_name = ox_to_str(val) ?? "" },
+            'g' => if claim_seen_bit(mut seen, 32) && ox_is_kitty_ident(val) { group = ox_to_str(val) ?? "" },
+            'i' => if claim_seen_bit(mut seen, 64) && ox_is_kitty_ident(val) { id = ox_to_str(val) ?? "" },
+            'n' => if claim_seen_bit(mut seen, 128) {
+                icon_name = ox_to_str(val) ?? ""
             } else {
+                extras.push(KittyKv { key: "n", value: ox_to_str(val) ?? "" })
+            },
+            'o' => if claim_seen_bit(mut seen, 256) {
+                if std.bytes.eq(val, b"always")
+                    || std.bytes.eq(val, b"invisible")
+                    || std.bytes.eq(val, b"unfocused")
+                {
+                    occasion = ox_to_str(val) ?? "always"
+                }
+            },
+            'p' => if claim_seen_bit(mut seen, 512) { payload_type = ox_notif_payload_type(val) },
+            's' => if claim_seen_bit(mut seen, 1024) { sound = ox_to_str(val) ?? "system" },
+            'u' => if claim_seen_bit(mut seen, 2048) && val.len() == 1 {
+                match val[0] {
+                    '0' => { urgency = .Low },
+                    '1' => { urgency = .Normal },
+                    '2' => { urgency = .Critical },
+                    _ => {},
+                }
+            },
+            'w' => if claim_seen_bit(mut seen, 4096) {
+                if parse_ascii_i32(val) is .Some(ms) && ms >= -1 { timeout_ms = ms }
+            },
+            _ => {
                 let .Some(ks) = ox_to_str(key) else { continue }
                 let .Some(vs) = ox_to_str(val) else { continue }
                 extras.push(KittyKv { key: move ks, value: move vs })
-            }
-        } else {
-            let .Some(ks) = ox_to_str(key) else { continue }
-            let .Some(vs) = ox_to_str(val) else { continue }
-            extras.push(KittyKv { key: move ks, value: move vs })
+            },
         }
     }
 
@@ -1347,31 +1196,23 @@ pub fn osc_ext_parse_program_status(rest: [u8]) -> Option<ProgramStatus> {
     if n == 0u64 { return .None }
 
     let parsed_state: Option<ProgramState> = .None
-    let has_title: bool = false
-    let title_lo: u64 = 0u64
-    let title_hi: u64 = 0u64
-    let has_msg: bool = false
-    let msg_lo: u64 = 0u64
-    let msg_hi: u64 = 0u64
+    let title_val: Option<[u8]> = .None
+    let msg_val: Option<[u8]> = .None
     let has_kind: bool = false
     let has_progress: bool = false
     let fields: Vec<KittyKv> = Vec.new<KittyKv>()
 
-    let pos: u64 = 0u64
+    let pos: u64 = 0
     while pos < n {
         let end = std.bytes.find_byte(rest, pos, n, ':')
         let eq = std.bytes.find_byte(rest, pos, end, '=')
-        let cur: u64 = pos
-        pos = if end >= n { n } else { end + 1u64 }
+        let cur = pos
+        pos = if end >= n { n } else { end + 1 }
         if eq >= end { continue }
-        let klo: u64 = ox_trim_ascii_lo(rest, cur, eq)
-        let khi: u64 = ox_trim_ascii_hi(rest, klo, eq)
-        if khi - klo > OX_PS_MAX_KEY_BYTES { return .None }
-        let key: [u8] = rest[klo..khi]
+        let key = std.bytes.trim_ascii(rest[cur..eq])
+        if key.len() > OX_PS_MAX_KEY_BYTES { return .None }
         if !ox_is_ps_key(key) { continue }
-        let vlo: u64 = ox_trim_ascii_lo(rest, eq + 1u64, end)
-        let vhi: u64 = ox_trim_ascii_hi(rest, vlo, end)
-        let val: [u8] = rest[vlo..vhi]
+        let val = std.bytes.trim_ascii(rest[eq + 1..end])
 
         // Validate hard limits on raw values before value-alphabet filtering.
         if std.bytes.eq(key, b"id") {
@@ -1395,23 +1236,11 @@ pub fn osc_ext_parse_program_status(rest: [u8]) -> Option<ProgramStatus> {
                 ox_kv_remove(mut fields, "app")
             }
         } else if std.bytes.eq(key, b"title") {
-            has_title = true
-            title_lo = vlo
-            title_hi = vhi
-            if val.len() == 0u64 {
-                ox_kv_remove(mut fields, "title")
-            } else {
-                ox_kv_upsert(mut fields, key, val)
-            }
+            title_val = .Some(val)
+            if val.is_empty() { ox_kv_remove(mut fields, "title") } else { ox_kv_upsert(mut fields, key, val) }
         } else if std.bytes.eq(key, b"msg") {
-            has_msg = true
-            msg_lo = vlo
-            msg_hi = vhi
-            if val.len() == 0u64 {
-                ox_kv_remove(mut fields, "msg")
-            } else {
-                ox_kv_upsert(mut fields, key, val)
-            }
+            msg_val = .Some(val)
+            if val.is_empty() { ox_kv_remove(mut fields, "msg") } else { ox_kv_upsert(mut fields, key, val) }
         } else if std.bytes.eq(key, b"kind") {
             if ox_is_valid_ps_kind(val) {
                 has_kind = true
@@ -1433,10 +1262,10 @@ pub fn osc_ext_parse_program_status(rest: [u8]) -> Option<ProgramStatus> {
         }
     }
 
-    if has_title && !ox_validate_ps_b64_text(rest[title_lo..title_hi], OX_PS_MAX_TITLE_BYTES) {
+    if title_val is .Some(tv) && !ox_validate_ps_b64_text(tv, OX_PS_MAX_TITLE_BYTES) {
         return .None
     }
-    if has_msg && !ox_validate_ps_b64_text(rest[msg_lo..msg_hi], OX_PS_MAX_MSG_BYTES) {
+    if msg_val is .Some(mv) && !ox_validate_ps_b64_text(mv, OX_PS_MAX_MSG_BYTES) {
         return .None
     }
     let .Some(state) = parsed_state else { return .None }
@@ -1568,13 +1397,9 @@ pub fn osc_ext_parse_kitty_clipboard(rest: [u8]) -> Option<KittyClipboard> {
         let cur: u64 = pos
         pos = if end >= mlen { mlen } else { end + 1u64 }
         if eq >= end { continue }
-        let klo: u64 = ox_trim_ascii_lo(meta, cur, eq)
-        let khi: u64 = ox_trim_ascii_hi(meta, klo, eq)
-        if klo >= khi { continue }
-        let vlo: u64 = ox_trim_ascii_lo(meta, eq + 1u64, end)
-        let vhi: u64 = ox_trim_ascii_hi(meta, vlo, end)
-        let key: [u8] = meta[klo..khi]
-        let val: [u8] = meta[vlo..vhi]
+        let key = std.bytes.trim_ascii(meta[cur..eq])
+        if key.is_empty() { continue }
+        let val = std.bytes.trim_ascii(meta[eq + 1..end])
         let .Some(vs) = ox_to_str(val) else { continue }
         if std.bytes.eq(key, b"type") {
             if !has_kind {
@@ -1662,108 +1487,58 @@ pub fn osc_ext_parse_133_meta(rest: [u8]) -> Osc133Meta {
     }
     if !valid_cmd { return ox_empty_133_meta() }
 
-    let kind: str = ""
-    let aid: str = ""
-    let cl: str = ""
-    let redraw: Option<Osc133Redraw> = .None
-    let special_key: Option<bool> = .None
-    let click_events: Option<Osc133ClickEvents> = .None
-    let cmdline: str = ""
-    let cmdline_url: str = ""
-    let err: str = ""
-    let exit_code: Option<i32> = .None
-    let seen: u32 = 0u32
-    let first: bool = true
+    let out = ox_empty_133_meta()
+    let seen: u32 = 0
+    let first = true
 
-    let pos: u64 = 2u64
+    let pos: u64 = 2
     while pos < n {
         let end = find_byte(rest, pos, ';')
         let tok: [u8] = rest[pos..end]
-        pos = if end >= n { n } else { end + 1u64 }
+        pos = if end >= n { n } else { end + 1 }
         if first {
             first = false
             if cmd_byte == 'D' {
-                exit_code = parse_ascii_i32(tok)
+                out.exit_code = parse_ascii_i32(tok)
             }
         }
         let eq = find_byte(tok, 0, '=')
         if eq >= tok.len() { continue }
-        let k: [u8] = tok[0u64..eq]
-        let v: [u8] = tok[eq + 1u64..tok.len()]
+        let k: [u8] = tok[0..eq]
+        let v: [u8] = tok[eq + 1..tok.len()]
         if std.bytes.eq(k, b"aid") {
-            if (seen & 1u32) == 0u32 {
-                seen = seen | 1u32
-                aid = ox_to_str(v) ?? ""
-            }
+            if claim_seen_bit(mut seen, 1) { out.aid = ox_to_str(v) ?? "" }
         } else if std.bytes.eq(k, b"cl") {
-            if (seen & 2u32) == 0u32 {
-                seen = seen | 2u32
-                if std.bytes.eq(v, b"line")
-                    || std.bytes.eq(v, b"m")
-                    || std.bytes.eq(v, b"v")
-                    || std.bytes.eq(v, b"w")
-                {
-                    cl = ox_to_str(v) ?? ""
-                }
+            if claim_seen_bit(mut seen, 2)
+                && (std.bytes.eq(v, b"line") || std.bytes.eq(v, b"m") || std.bytes.eq(v, b"v") || std.bytes.eq(v, b"w"))
+            {
+                out.cl = ox_to_str(v) ?? ""
             }
         } else if std.bytes.eq(k, b"k") {
-            if (seen & 4u32) == 0u32 {
-                seen = seen | 4u32
-                if v.len() == 1u64 {
-                    match v[0u64] {
-                        'i' => { kind = "i" },
-                        'r' => { kind = "r" },
-                        'c' => { kind = "c" },
-                        's' => { kind = "s" },
-                        _ => {},
-                    }
+            if claim_seen_bit(mut seen, 4) && v.len() == 1 {
+                match v[0] {
+                    'i' => { out.kind = "i" },
+                    'r' => { out.kind = "r" },
+                    'c' => { out.kind = "c" },
+                    's' => { out.kind = "s" },
+                    _ => {},
                 }
             }
         } else if std.bytes.eq(k, b"err") {
-            if (seen & 8u32) == 0u32 {
-                seen = seen | 8u32
-                err = ox_to_str(v) ?? ""
-            }
+            if claim_seen_bit(mut seen, 8) { out.err = ox_to_str(v) ?? "" }
         } else if std.bytes.eq(k, b"redraw") {
-            if (seen & 16u32) == 0u32 {
-                seen = seen | 16u32
-                redraw = ox_parse_133_redraw(v)
-            }
+            if claim_seen_bit(mut seen, 16) { out.redraw = ox_parse_133_redraw(v) }
         } else if std.bytes.eq(k, b"special_key") {
-            if (seen & 32u32) == 0u32 {
-                seen = seen | 32u32
-                special_key = ox_parse_bit_bool(v)
-            }
+            if claim_seen_bit(mut seen, 32) { out.special_key = ox_parse_bit_bool(v) }
         } else if std.bytes.eq(k, b"click_events") {
-            if (seen & 64u32) == 0u32 {
-                seen = seen | 64u32
-                click_events = ox_parse_133_click_events(v)
-            }
+            if claim_seen_bit(mut seen, 64) { out.click_events = ox_parse_133_click_events(v) }
         } else if std.bytes.eq(k, b"cmdline") {
-            if (seen & 128u32) == 0u32 {
-                seen = seen | 128u32
-                cmdline = ox_to_str(v) ?? ""
-            }
+            if claim_seen_bit(mut seen, 128) { out.cmdline = ox_to_str(v) ?? "" }
         } else if std.bytes.eq(k, b"cmdline_url") {
-            if (seen & 256u32) == 0u32 {
-                seen = seen | 256u32
-                cmdline_url = ox_to_str(v) ?? ""
-            }
+            if claim_seen_bit(mut seen, 256) { out.cmdline_url = ox_to_str(v) ?? "" }
         }
     }
-
-    Osc133Meta {
-        kind: move kind,
-        aid: move aid,
-        cl: move cl,
-        redraw,
-        special_key,
-        click_events,
-        cmdline: move cmdline,
-        cmdline_url: move cmdline_url,
-        err: move err,
-        exit_code,
-    }
+    out
 }
 
 // ============================================================================

@@ -37,19 +37,19 @@
     {
       packages = forAllSystems (pkgs:
         let
-          # Blood 0.0.25 no está en nixpkgs: se baja el release oficial
+          # Blood 0.0.26 no está en nixpkgs: se baja el release oficial
           # (`~/.local/blood/blood` en las máquinas de prueba es el mismo
           # binario) y el archivo del repositorio en el commit que fija
           # `blood/package.lock` para las dependencias oficiales `regex`,
           # `toml` e `image`.
           bloodTool = pkgs.fetchurl {
-            url = "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz";
-            hash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
+            url = "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz";
+            hash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
           };
 
           bloodDepsSource = pkgs.fetchurl {
-            url = "https://github.com/anomalyco/blood/archive/427981f4d5a53da52eaa1f70b75170bd23c2de46.tar.gz";
-            hash = "sha256-37jlbSugxttpHJcbXq/5+Qwur/shwwuAzwN7FIF7oKY=";
+            url = "https://github.com/anomalyco/blood/archive/5e39bf1df33b6f948a10ad29dc8060682bf0233d.tar.gz";
+            hash = "sha256-NvsgjVi9b4x0nKPVQP0Wo/o5qdUPeEVjUMf+cr8T9qw=";
           };
 
           # El tarball trae un binario con intérprete GNU `/lib64/ld-linux-...`.
@@ -58,7 +58,7 @@
           # `std-store/sysroot.k2`; cambiar el binario invalida el std-store.
           # Por eso el build lo ejecuta sin tocar dentro de un chroot armado con
           # `unshare -Urm` en el sandbox (ver buildPhase de portBlood).
-          bloodToolchain = pkgs.runCommand "blood-0.0.25-linux-x86_64" { } ''
+          bloodToolchain = pkgs.runCommand "blood-0.0.26-linux-x86_64" { } ''
             mkdir -p "$out"
             tar -xzf ${bloodTool} -C "$out"
             chmod +x "$out/blood" "$out/blood-dev"
@@ -77,35 +77,35 @@
           # (`.ws-*`, `.git-*`, `.tag-*`) que `blood pkg fetch` deja en la
           # máquina. Sin red en el sandbox no se puede correr
           # `blood pkg lock`/`fetch`.
-          bloodPkgCache = pkgs.runCommand "blood-pkg-cache-v0.0.25" { } ''
+          bloodPkgCache = pkgs.runCommand "blood-pkg-cache-v0.0.26" { } ''
             mkdir -p "$out"
             tar -xzf ${bloodDepsSource} -C "$out"
-            cp -a "$out/blood-427981f4d5a53da52eaa1f70b75170bd23c2de46/pkg/regex" \
-                  "$out/e872fa29f55fc1729be6d6f2e55ee4ea6b66c0b7a0e097bbde3ee8ccb839b60d"
-            cp -a "$out/blood-427981f4d5a53da52eaa1f70b75170bd23c2de46/pkg/toml" \
-                  "$out/8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c"
-            cp -a "$out/blood-427981f4d5a53da52eaa1f70b75170bd23c2de46/pkg/image" \
-                  "$out/bee8780476b76997296784ad15dbf615c57e1adab89f4223d501029fb91e6af0"
+            cp -a "$out/blood-5e39bf1df33b6f948a10ad29dc8060682bf0233d/pkg/regex" \
+                  "$out/dafa68882863000d06eb17bad561261bfc732f9e62593191d47f14a988cad823"
+            cp -a "$out/blood-5e39bf1df33b6f948a10ad29dc8060682bf0233d/pkg/toml" \
+                  "$out/8a6e9b4319d2960b54e8b4e28c98e7ed8ea0cc2a61a0a713363bc9de0174becc"
+            cp -a "$out/blood-5e39bf1df33b6f948a10ad29dc8060682bf0233d/pkg/image" \
+                  "$out/6761a7d96cb23baeb6328b6fc69d577be5712f369ebddf77a76d3f1429a50621"
             # `pkg/image` carries a nested `cabi` package (`package.blood` in a
             # subdirectory). `blood pkg fetch` only stages the root package; a
             # nested package dir in the cache is rejected with "nested package
             # directory in staged package". Drop every nested package dir.
             for pkg in \
-              "$out/e872fa29f55fc1729be6d6f2e55ee4ea6b66c0b7a0e097bbde3ee8ccb839b60d" \
-              "$out/8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c" \
-              "$out/bee8780476b76997296784ad15dbf615c57e1adab89f4223d501029fb91e6af0"; do
+              "$out/dafa68882863000d06eb17bad561261bfc732f9e62593191d47f14a988cad823" \
+              "$out/8a6e9b4319d2960b54e8b4e28c98e7ed8ea0cc2a61a0a713363bc9de0174becc" \
+              "$out/6761a7d96cb23baeb6328b6fc69d577be5712f369ebddf77a76d3f1429a50621"; do
               find "$pkg" -mindepth 1 -type d \
                 -exec test -f '{}/package.blood' \; -print0 | \
                 xargs -0 -r rm -r
             done
-            rm -rf "$out/blood-427981f4d5a53da52eaa1f70b75170bd23c2de46"
-            printf '%s' "225c54db280412fc4eac89ba9558dfb85e7d6073e0bc30da975538c28964773d" > "$out/.git-225c54db280412fc4eac89ba9558dfb85e7d6073e0bc30da975538c28964773d"
-            printf '%s' "3098636b2de2bf17b8895b6f401a3be6261b0a5ce90eda32c9bb66f5f4df16f5" > "$out/.git-3098636b2de2bf17b8895b6f401a3be6261b0a5ce90eda32c9bb66f5f4df16f5"
-            printf '%s' "f323f3910ab67ca6dcc43be47e430b64cd9ed1a5fbe75e47dbda687a2486e206" > "$out/.git-f323f3910ab67ca6dcc43be47e430b64cd9ed1a5fbe75e47dbda687a2486e206"
-            printf '%s' "d08081635eaa9e800df76e4e123f2554cd7fba869c90592e55aeb1e3b10fa555" > "$out/.tag-d08081635eaa9e800df76e4e123f2554cd7fba869c90592e55aeb1e3b10fa555"
-            printf '%s\npkg/regex\n' "fd2de138f077c2d7dcc6aa5e054a7980f5da6d5d5a04a22eff92d3b8f7d37343" > "$out/.ws-fd2de138f077c2d7dcc6aa5e054a7980f5da6d5d5a04a22eff92d3b8f7d37343"
-            printf '%s\npkg/image\n' "9413490e7946d641c977780da7cc6c2e826ae7ed96880be4657f8f320c9c6907" > "$out/.ws-9413490e7946d641c977780da7cc6c2e826ae7ed96880be4657f8f320c9c6907"
-            printf '%s\npkg/toml\n' "fb44361029a1237febad3e8f9a79434e7a2d524b1a010e822ea589a2a261cf3a" > "$out/.ws-fb44361029a1237febad3e8f9a79434e7a2d524b1a010e822ea589a2a261cf3a"
+            rm -rf "$out/blood-5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+            printf '%s' "1356a80d9f0f5e4f9206494c7c6561c4d36866217fef649066fc8e4eb52a238b" > "$out/.git-1356a80d9f0f5e4f9206494c7c6561c4d36866217fef649066fc8e4eb52a238b"
+            printf '%s' "48e9e139dc55c83182af6247f316bed566f5ee22fe23d7db1d17c307e9fdf003" > "$out/.git-48e9e139dc55c83182af6247f316bed566f5ee22fe23d7db1d17c307e9fdf003"
+            printf '%s' "f5906d4399661c6d29e10c5ad985959ab240ad30f5c704bf8173738ed4916a1e" > "$out/.git-f5906d4399661c6d29e10c5ad985959ab240ad30f5c704bf8173738ed4916a1e"
+            printf '%s' "b626059db06cc72718f4d38b4834e68c821dea62585fa4cea943190d3cb5f660" > "$out/.tag-b626059db06cc72718f4d38b4834e68c821dea62585fa4cea943190d3cb5f660"
+            printf '%s\npkg/regex\n' "633afa743021f9a588dd4b77499d4533024560da24d54ce23e36715ecf81225b" > "$out/.ws-633afa743021f9a588dd4b77499d4533024560da24d54ce23e36715ecf81225b"
+            printf '%s\npkg/image\n' "be3e058040b66202bda7e0235620cd89bd9bf85f08aa703dfc0123e7acccb26a" > "$out/.ws-be3e058040b66202bda7e0235620cd89bd9bf85f08aa703dfc0123e7acccb26a"
+            printf '%s\npkg/toml\n' "5bf3670646f858cd115433eaaee74d001404697ba5f41a71e8284258b42664c5" > "$out/.ws-5bf3670646f858cd115433eaaee74d001404697ba5f41a71e8284258b42664c5"
           '';
 
           # El paquete Blood necesita las mismas libs en ejecución que el Rust,

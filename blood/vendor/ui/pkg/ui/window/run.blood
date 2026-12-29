@@ -61,6 +61,11 @@ struct RunDriver {
     measure_passes: u8 = 0u8
     poll_i: u64 = 0u64
     poll_n: u64 = 0u64
+    host_hidden: bool = false
+}
+
+pub fn RunDriver.after_on<Msg>(mut d: RunDriver, mut w: ui.Scene<Msg>) -> ui.engine.Pump<Msg> {
+    d.route.after_on(mut w)
 }
 
 priv fn run_present<Msg>(mut sh: ui.Window, mut w: ui.Scene<Msg>, kind: FrameKind) needs { ui.WindowHost } {
@@ -81,6 +86,13 @@ priv fn run_advance<Msg: std.Clone>(
     let do_step = need_step
     loop {
         if do_step {
+            if d.host_hidden {
+                let h = sh.host_handle()
+                if h == 0u64 || ui.WindowHost.set_visible(h, 1u64) == 1u64 {
+                    d.host_hidden = false
+                    w.invalidate()
+                }
+            }
             sync_field_clipboard_out(mut w, sh.host_handle())
             let ht = w.slab.laid.begin_host(sh)
             ui.prepare_host_measure(mut w, ht)
@@ -112,6 +124,10 @@ priv fn run_advance<Msg: std.Clone>(
         while d.poll_i < d.poll_n {
             let cur_ev = d.ev.get(d.poll_i)
             d.poll_i = d.poll_i + 1u64
+            if cur_ev.kind == ui.EV_HIDDEN {
+                d.host_hidden = true
+                continue
+            }
             let (rd, pump) = RouteDriver.begin_step_measured(mut sh, cur_ev, mut w)
             if !(pump is .Done) {
                 d.route = move rd
@@ -217,8 +233,8 @@ pub fn Window.run_with<S, Msg: std.Clone + std.Storable>(
             .On { msg } => {
                 let sink = dispatch_prepare(mut w)
                 let sink2 = on(mut state, move msg, move sink)
-                dispatch_commit(mut w, move sink2)
-                pump = .Draw
+                dispatch_enqueue(mut w, move sink2)
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -248,8 +264,8 @@ pub fn Window.run_app<A: ui.App<Msg>, Msg: std.Clone>(
             .On { msg } => {
                 let sink = dispatch_prepare(mut w)
                 ui.App.on(mut app, msg, mut sink)
-                dispatch_commit(mut w, move sink)
-                pump = .Draw
+                dispatch_enqueue(mut w, move sink)
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -288,8 +304,8 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
             .On { msg } => {
                 let sink = dispatch_prepare(mut scene)
                 let sink2 = on(mut state, move msg, move sink)
-                dispatch_commit(mut scene, move sink2)
-                pump = .Draw
+                dispatch_enqueue(mut scene, move sink2)
+                pump = drv.after_on(mut scene)
             }
         }
     }

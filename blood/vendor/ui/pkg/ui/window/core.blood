@@ -154,12 +154,22 @@ priv struct RunMotion {
     auto_loose: bool = false
 }
 
+/// Sentinel stored in `ShellCore.image_invalid_seq` for a released tracked slot until a later
+/// `Window.upload_image` or `Window.replace_image` reuses it.
+priv const IMAGE_INVALID_RELEASED: u64 = std.u64.MAX
+
+/// Per-slot tracking ceiling in `ShellCore.image_invalid_seq`, matching the 256-slot limit on the
+/// three `blood_ui_adopt` backends (Metal, wgpu, D3D12); larger IDs use `image_invalid_overflow`.
+priv const MAX_TRACKED_IMAGE_SLOTS: u64 = 256
+
 pub struct ShellCore {
     priv handle: u64
     theme: ui.tokens.Theme
-    fb: ui.engine.FrameBuffers
+    /// Encoded GPU instance planes for the latest frame.
+    pub fb: ui.engine.FrameBuffers
     gpu: RenderQueue
-    sidebar_w: f32
+    /// Unified-toolbar sidebar width in logical points.
+    pub sidebar_w: f32
     /// Number of frames encoded; not a receipt from the display.
     presented: u64
     /// Sticky until consumed by the host, even if frames are coalesced.
@@ -187,6 +197,11 @@ pub struct ShellCore {
     priv has_auto_loose: bool = false
     /// True while `sync_moving_run_loose` has stamped `1.0` into `fb.runs` awaiting `restore_auto_loose`.
     priv loose_applied: bool = false
+    /// Per-slot (`ImageId.raw - 1`) ghost-image invalidation watermark on the shared
+    /// `next_image_stamp()` clock; snapshots with `stamp <= entry` are skipped.
+    priv image_invalid_seq: Vec<u64> = []
+    /// Conservative invalidation watermark for slots at or beyond `image_invalid_seq.len()`.
+    priv image_invalid_overflow: u64 = 0
 }
 
 /// Constructs a headless `ShellCore` (`handle == 0`). Live non-zero handles are only minted
@@ -229,6 +244,7 @@ pub fn ShellCore.adopt_host(handle: u64, theme: ui.tokens.Theme) -> ui.engine.Sh
     let core = ui.engine.ShellCore.new(0u64, theme)
     core.handle = adopted
     if adopted != 0u64 { core.gpu.plan.device_gen = adopted }
+    if adopted != 0 { core_note_host_adopted(mut core) }
     core
 }
 
@@ -275,7 +291,9 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
         c.ime_dirty = true
     }
     c.fb.ensure_for(decl, shown)
-    ui.engine.encode_gpu(decl, shown, c.theme, mut c.fb)
+    encode_gpu_filtered(
+        decl, shown, c.theme, c.image_invalid_seq.view_of(), c.image_invalid_overflow, mut c.fb,
+    )
     ui.engine.grow_vec(mut c.last_runs, c.fb.runs.cap())
     c.runs_fresh = true
     c.loose_applied = false
@@ -307,7 +325,115 @@ pub fn ShellCore.has_pending_submit(c: ui.engine.ShellCore) -> bool { c.pending_
 @budget(max_heap_allocs: 0)
 pub fn ShellCore.has_pending_offscreen(c: ui.engine.ShellCore) -> bool { c.pending_offscreen.pending }
 
+/// Drops already-encoded ghost `ImageInst` entries naming `id` from `c.fb.images` in place without
+/// allocating, leaving live images (`0..ghost_images_from`) and any caller-appended tail intact.
+priv fn scrub_encoded_ghost_image(mut c: ShellCore, id: ui.ImageId) {
+    let total = c.fb.images.len()
+    let start = std.num.min<u64>(c.fb.ghost_images_from, total)
+    let end = std.num.min<u64>(c.fb.ghost_images_end, total)
+    if start >= end {
+        c.fb.ghost_images_from = 0
+        c.fb.ghost_images_end = 0
+        return
+    }
+    let raw = id.raw
+    let dst = start
+    for src in start..end {
+        let inst = c.fb.images[src]
+        if inst.image != raw {
+            if dst != src { c.fb.images[dst] = inst }
+            dst += 1
+        }
+    }
+    if dst == end {
+        c.fb.ghost_images_end = end
+        return
+    }
+    let new_end = dst
+    for src in end..total {
+        c.fb.images[dst] = c.fb.images[src]
+        dst += 1
+    }
+    c.fb.images.truncate(dst)
+    if new_end <= start {
+        c.fb.ghost_images_from = 0
+        c.fb.ghost_images_end = 0
+    } else {
+        c.fb.ghost_images_end = new_end
+    }
+}
+
+/// Extends `c.image_invalid_seq` to at least `len` (capped at `MAX_TRACKED_IMAGE_SLOTS`), seeding
+/// new entries from `c.image_invalid_overflow`.
+priv fn core_grow_image_tracking(mut c: ShellCore, len: u64) {
+    let target = std.num.min<u64>(len, MAX_TRACKED_IMAGE_SLOTS)
+    if target <= c.image_invalid_seq.len() { return }
+    let fill = c.image_invalid_overflow
+    c.image_invalid_seq.reserve(target - c.image_invalid_seq.len())
+    while c.image_invalid_seq.len() < target {
+        c.image_invalid_seq.push(fill)
+    }
+}
+
+/// Conservatively invalidates all pre-adoption ghost image snapshots on a freshly created adopted
+/// `ShellCore` and pre-populates `MAX_TRACKED_IMAGE_SLOTS` entries so releasing one retained slot
+/// stays zero-alloc and keeps unrelated post-adoption fades alive.
+priv fn core_note_host_adopted(mut c: ShellCore) {
+    c.image_invalid_overflow = next_image_stamp()
+    core_grow_image_tracking(mut c, MAX_TRACKED_IMAGE_SLOTS)
+}
+
+/// Marks tracked slot `id` released (pinned until reused) and scrubs queued ghosts without
+/// allocating; untracked slots (bypassing `Window.upload_image` or beyond
+/// `MAX_TRACKED_IMAGE_SLOTS`) advance `image_invalid_overflow` to a fresh stamp.
+priv fn core_note_image_release(mut c: ShellCore, id: ui.ImageId) {
+    if id.is_none() || id.is_external() { return }
+    let idx = id.raw.to_u64() - 1
+    if idx < c.image_invalid_seq.len() {
+        c.image_invalid_seq[idx] = IMAGE_INVALID_RELEASED
+    } else {
+        c.image_invalid_overflow = next_image_stamp()
+    }
+    scrub_encoded_ghost_image(mut c, id)
+}
+
+/// Grows per-slot tracking up to `id` (bounded by `MAX_TRACKED_IMAGE_SLOTS`, seeding new entries
+/// from `image_invalid_overflow`), stamps `id` invalidated, and scrubs queued ghosts.
+priv fn core_track_and_invalidate_image(mut c: ShellCore, id: ui.ImageId) {
+    let idx = id.raw.to_u64() - 1
+    let stamp = next_image_stamp()
+    if idx < MAX_TRACKED_IMAGE_SLOTS {
+        core_grow_image_tracking(mut c, idx + 1)
+        c.image_invalid_seq[idx] = stamp
+    } else {
+        c.image_invalid_overflow = stamp
+    }
+    scrub_encoded_ghost_image(mut c, id)
+}
+
+/// Records a completed `Window.upload_image` / `Window.replace_image` call; failed writes
+/// (`out.is_none()`) leave existing ghost image snapshots and queued frames intact.
+priv fn core_note_image_write(mut c: ShellCore, prev_id: ui.ImageId, out: ui.ImageId) {
+    if out.is_none() { return }
+    if !prev_id.is_none() && !prev_id.is_external() {
+        core_track_and_invalidate_image(mut c, prev_id)
+    }
+    if !out.is_external() && out != prev_id {
+        core_track_and_invalidate_image(mut c, out)
+    }
+}
+
 namespace ui
+
+/// Bridge for `Window.upload_image` / `Window.replace_image` without adding `ui.engine` exports.
+priv fn note_window_image_write(mut c: ui.engine.ShellCore, prev_id: ui.ImageId, out: ui.ImageId) {
+    ui.engine.core_note_image_write(mut c, prev_id, out)
+}
+
+/// Zero-alloc bridge for `Window.release_image` without adding `ui.engine` exports.
+priv fn note_window_image_release(mut c: ui.engine.ShellCore, id: ui.ImageId) {
+    ui.engine.core_note_image_release(mut c, id)
+}
 
 /// Whether an encoded onscreen frame is waiting to be presented to the host.
 @budget(max_heap_allocs: 0)
@@ -317,7 +443,19 @@ pub fn Window.has_pending_submit(sh: ui.Window) -> bool { sh.core.pending_onscre
 @budget(max_heap_allocs: 0)
 pub fn Window.has_pending_offscreen(sh: ui.Window) -> bool { sh.core.pending_offscreen.pending }
 
+namespace ui.ios
+
+/// Fails closed on exiting ghost images for borrowed-handle surfaces whose image uploads and
+/// releases bypass `Window` (`host_handle() == 0`); live images still draw.
+priv fn disable_ghost_images(mut c: ui.engine.ShellCore) {
+    ui.engine.core_disable_ghost_images(mut c)
+}
+
 namespace ui.engine
+
+priv fn core_disable_ghost_images(mut c: ShellCore) {
+    c.image_invalid_overflow = IMAGE_INVALID_RELEASED
+}
 
 /// Computes the effective `(FrameKind, extra_flags)` for an onscreen or offscreen flush without
 /// consuming the pending record (so pre-call failures leave it intact).
@@ -355,7 +493,7 @@ priv fn run_anchor(r: ui.engine.TextRun) -> (f32, f32) {
     let rc = std.simd.f32x4.to_array(r.rect)
     let al = r.align & 3u8
     let ax = if al == 1u8 { rc[0u64] + rc[2u64] * 0.5 } else if al == 2u8 { rc[0u64] + rc[2u64] } else { rc[0u64] }
-    let size_pt = r.size_milli.to_f32() / 16.0
+    let size_pt = r.size_milli.to_f32() / 64.0
     let single_line = (r.align & ui.engine.RUN_TRIM_CAP) != 0u8 || rc[3u64] <= size_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO
     let ay = if single_line { rc[1u64] + rc[3u64] * 0.5 } else { rc[1u64] }
     (ax, ay)
@@ -606,6 +744,12 @@ fn RouteDriver.idle() -> RouteDriver {
 
 fn RouteDriver.alive(d: RouteDriver) -> bool {
     (d.flags & RT_ALIVE) != 0u8
+}
+
+/// Internal to `pkg/ui`: returns the next pump step after `ui.dispatch_enqueue`, committing
+/// provisional input transitions before entering a chained `.On` without an intervening draw.
+pub fn RouteDriver.after_on<Msg>(mut d: RouteDriver, mut w: ui.Scene<Msg>) -> Pump<Msg> {
+    d.input.after_on(mut w)
 }
 
 /// Internal to `pkg/ui`: true when the active event has not yet entered `route_start_dispatch`
@@ -914,8 +1058,8 @@ priv fn pump_route_app<A: ui.App<Msg>, Msg: std.Clone>(
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut w)
                 ui.App.on(mut app, msg, mut sink)
-                ui.dispatch_commit(mut w, move sink)
-                pump = .Draw
+                ui.dispatch_enqueue(mut w, move sink)
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -945,8 +1089,8 @@ pub fn route_event_tick_with<A, Msg: std.Clone + std.Storable>(
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut w)
                 let sink2 = on(mut app, move msg, move sink)
-                ui.dispatch_commit(mut w, move sink2)
-                pump = .Draw
+                ui.dispatch_enqueue(mut w, move sink2)
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -972,8 +1116,8 @@ fn route_event_tick<A: ui.App<Msg>, Msg: std.Clone>(
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut w)
                 ui.App.on(mut app, msg, mut sink)
-                ui.dispatch_commit(mut w, move sink)
-                pump = .Draw
+                ui.dispatch_enqueue(mut w, move sink)
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -1005,8 +1149,8 @@ pub fn dispatch_host_event_with<A, Msg: std.Clone + std.Storable>(
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut w)
                 let sink2 = on(mut app, move msg, move sink)
-                ui.dispatch_commit(mut w, move sink2)
-                pump = .Draw
+                ui.dispatch_enqueue(mut w, move sink2)
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -1023,24 +1167,7 @@ pub fn dispatch_host_event<A: ui.App<Msg>, Msg: std.Clone>(
 ) -> bool {
     let (dispatched, drv, pump) = begin_hostless_dispatch(mut w, ev)
     if !dispatched { return false }
-    let done = false
-    defer { if !done { drv.abort(mut w) } }
-    loop {
-        match move pump {
-            .Done => break
-            .Draw => {
-                ui.App.draw(app, mut w.draft)
-                pump = drv.after_draw(mut w)
-            }
-            .On { msg } => {
-                let sink = ui.dispatch_prepare(mut w)
-                ui.App.on(mut app, msg, mut sink)
-                ui.dispatch_commit(mut w, move sink)
-                pump = .Draw
-            }
-        }
-    }
-    done = true
+    ui.pump_input_app(mut w, mut app, mut drv, move pump)
     true
 }
 
@@ -1068,8 +1195,8 @@ pub fn route_event_dispatch_with<A, Msg: std.Clone + std.Storable>(
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut w)
                 let sink2 = on(mut app, move msg, move sink)
-                ui.dispatch_commit(mut w, move sink2)
-                pump = .Draw
+                ui.dispatch_enqueue(mut w, move sink2)
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -1114,8 +1241,8 @@ pub fn Window.route_event_with<A, Msg: std.Clone + std.Storable>(
             .On { msg } => {
                 let sink = dispatch_prepare(mut w)
                 let sink2 = on(mut app, move msg, move sink)
-                dispatch_commit(mut w, move sink2)
-                pump = .Draw
+                dispatch_enqueue(mut w, move sink2)
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -1171,8 +1298,8 @@ fn route_event_step_with<A, Msg: std.Clone + std.Storable>(
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut w)
                 let sink2 = on(mut app, move msg, move sink)
-                ui.dispatch_commit(mut w, move sink2)
-                pump = .Draw
+                ui.dispatch_enqueue(mut w, move sink2)
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -1202,8 +1329,8 @@ fn route_event_step<A: ui.App<Msg>, Msg: std.Clone>(
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut w)
                 ui.App.on(mut app, msg, mut sink)
-                ui.dispatch_commit(mut w, move sink)
-                pump = .Draw
+                ui.dispatch_enqueue(mut w, move sink)
+                pump = drv.after_on(mut w)
             }
         }
     }
@@ -1244,8 +1371,8 @@ pub fn Window.poll_inputs_with<A, Msg: std.Clone + std.Storable>(
                 .On { msg } => {
                     let sink = dispatch_prepare(mut w)
                     let sink2 = on(mut app, move msg, move sink)
-                    dispatch_commit(mut w, move sink2)
-                    pump = .Draw
+                    dispatch_enqueue(mut w, move sink2)
+                    pump = drv.after_on(mut w)
                 }
             }
         }
@@ -1403,10 +1530,10 @@ pub fn Window.set_dock_icon_visible(mut sh: ui.Window, visible: bool) -> bool ne
         && ui.WindowHost.set_dock_icon_visible(sh.core.host_handle(), ui.engine.shell_flag(visible)) == 1u64
 }
 
-/// Whether a visible floating panel currently holds key focus (`CAP_PANEL_ORIGIN`).
+/// Whether a visible floating panel currently holds key focus.
 @budget(max_heap_allocs: 0)
 pub fn Window.panel_has_key_focus(sh: ui.Window) -> bool needs { ui.WindowHost } {
-    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_PANEL_ORIGIN) && ui.WindowHost.panel_has_key_focus(sh.core.host_handle()) == 1u64
+    sh.core.host_handle() != 0u64 && ui.WindowHost.panel_has_key_focus(sh.core.host_handle()) == 1u64
 }
 
 /// Reads the window's screen origin `(x, y)` in logical points (`CAP_PANEL_ORIGIN`).

@@ -106,25 +106,101 @@ priv fn ca_push_rect(mut out: ArtList, x: f32, y: f32, w: f32, h: f32, alpha: f3
     out.push(ArtPrim.Rect { x: x, y: y, w: w, h: h, alpha: alpha })
 }
 
-priv fn ca_push_h(mut out: ArtList, weight: u8, x0: f32, x1: f32, cy: f32, t: f32) {
-    let w: f32 = x1 - x0
-    if weight == 3u8 {
-        ca_push_rect(mut out, x0, ca_nonneg(cy - t * 1.5), w, t, 1.0)
-        ca_push_rect(mut out, x0, ca_nonneg(cy + t * 0.5), w, t, 1.0)
-    } else {
-        let th: f32 = if weight == 2u8 { t * 2.0 } else { t }
-        ca_push_rect(mut out, x0, ca_nonneg(cy - th * 0.5), w, th, 1.0)
+@derive(Copy)
+priv enum BoxDirection {
+    Horizontal
+    Vertical
+}
+
+/// Whole-pixel stroke tracks along one cell axis of length `extent` for light thickness `unit`.
+@derive(Copy)
+priv struct BoxAxis {
+    priv extent: f32
+    priv unit: f32
+    priv light: f32
+    priv heavy: f32
+    priv rail_low: f32
+    priv rail_high: f32
+    priv mid: f32
+}
+
+/// Whole-pixel start of a `span`-wide stroke centered inside `extent`, clamped to `>= 0.0`.
+priv fn snap_stroke_start(extent: f32, span: f32) -> f32 {
+    let raw = (extent - span) * 0.5
+    if raw <= 0.0 { 0.0 } else { std.f32.floor(raw) }
+}
+
+priv fn BoxAxis.new(extent: f32, unit: f32) -> BoxAxis {
+    let light = snap_stroke_start(extent, unit)
+    let heavy = snap_stroke_start(extent, unit * 2.0)
+    let rail_low = ca_nonneg(light - unit)
+    let rail_high = light + unit
+    let half = std.f32.floor(extent * 0.5)
+    let mid = if half <= 0.0 || half >= extent { extent * 0.5 } else { half }
+    BoxAxis { extent, unit, light, heavy, rail_low, rail_high, mid }
+}
+
+priv fn BoxAxis.edges(axis: BoxAxis, weight: u8) -> (f32, f32) {
+    if weight == 3 { return (axis.rail_low, axis.rail_high + axis.unit) }
+    if weight == 2 { return (axis.heavy, axis.heavy + axis.unit * 2.0) }
+    (axis.light, axis.light + axis.unit)
+}
+
+priv fn BoxAxis.join_bounds(axis: BoxAxis, first: u8, second: u8) -> (f32, f32) {
+    if first == 0 && second == 0 { return (axis.mid, axis.mid) }
+    if first == 0 { return axis.edges(second) }
+    if second == 0 { return axis.edges(first) }
+    let (low0, high0) = axis.edges(first)
+    let (low1, high1) = axis.edges(second)
+    (std.f32.min(low0, low1), std.f32.max(high0, high1))
+}
+
+priv fn BoxAxis.solid_track(axis: BoxAxis, weight: u8) -> (f32, f32) {
+    if weight == 2 { (axis.heavy, axis.unit * 2.0) } else { (axis.light, axis.unit) }
+}
+
+priv fn BoxDirection.push_span(
+    dir: BoxDirection, mut out: ArtList, span: (f32, f32), limit: f32, track: (f32, f32),
+) {
+    let (start, raw_end) = span
+    let end = std.f32.min(raw_end, limit)
+    if end <= start { return }
+    let (cross, thickness) = track
+    let length = end - start
+    match dir {
+        .Horizontal => ca_push_rect(mut out, start, cross, length, thickness, 1.0),
+        .Vertical => ca_push_rect(mut out, cross, start, thickness, length, 1.0),
     }
 }
 
-priv fn ca_push_v(mut out: ArtList, weight: u8, y0: f32, y1: f32, cx: f32, t: f32) {
-    let h: f32 = y1 - y0
-    if weight == 3u8 {
-        ca_push_rect(mut out, ca_nonneg(cx - t * 1.5), y0, t, h, 1.0)
-        ca_push_rect(mut out, ca_nonneg(cx + t * 0.5), y0, t, h, 1.0)
+/// Emits solid and double arms along `along` for `(neg, pos, perp_low, perp_high)` weights.
+priv fn BoxAxis.emit(
+    along: BoxAxis, cross: BoxAxis, dir: BoxDirection, arms: (u8, u8, u8, u8), mut out: ArtList,
+) {
+    let (neg, pos, perp_low, perp_high) = arms
+    let limit = along.extent
+    let inner = (along.rail_low + along.unit, along.rail_high)
+    let (join_low, join_high) = along.join_bounds(perp_low, perp_high)
+    let join = (join_high, join_low)
+    let neg_solid = neg == 1 || neg == 2
+    let pos_solid = pos == 1 || pos == 2
+    if neg_solid && neg == pos {
+        dir.push_span(mut out, (0.0, limit), limit, cross.solid_track(neg))
     } else {
-        let th: f32 = if weight == 2u8 { t * 2.0 } else { t }
-        ca_push_rect(mut out, ca_nonneg(cx - th * 0.5), y0, th, h, 1.0)
+        let (end, start) = if perp_low == 3 && perp_high == 3 { inner } else { join }
+        if neg_solid { dir.push_span(mut out, (0.0, end), limit, cross.solid_track(neg)) }
+        if pos_solid { dir.push_span(mut out, (start, limit), limit, cross.solid_track(pos)) }
+    }
+    if neg != 3 && pos != 3 { return }
+    for (rail_pos, adjacent) in [(cross.rail_low, perp_low), (cross.rail_high, perp_high)] {
+        let track = (rail_pos, along.unit)
+        if neg == 3 && pos == 3 && adjacent != 3 {
+            dir.push_span(mut out, (0.0, limit), limit, track)
+            continue
+        }
+        let (end, start) = if adjacent == 3 { inner } else { join }
+        if neg == 3 { dir.push_span(mut out, (0.0, end), limit, track) }
+        if pos == 3 { dir.push_span(mut out, (start, limit), limit, track) }
     }
 }
 
@@ -150,24 +226,15 @@ priv const ca_box_arms_table: [u8; 128] = [
 ]
 
 priv fn ca_box_arms(mut out: ArtList, up: u8, rt: u8, dn: u8, lf: u8, cw: f32, ch: f32, t: f32) {
-    let cx: f32 = cw * 0.5
-    let cy: f32 = ch * 0.5
-    if lf > 0u8 && rt > 0u8 && lf == rt {
-        ca_push_h(mut out, lf, 0.0, cw, cy, t)
-    } else {
-        if lf > 0u8 { ca_push_h(mut out, lf, 0.0, cx, cy, t) }
-        if rt > 0u8 { ca_push_h(mut out, rt, cx, cw, cy, t) }
-    }
-    if up > 0u8 && dn > 0u8 && up == dn {
-        ca_push_v(mut out, up, 0.0, ch, cx, t)
-    } else {
-        if up > 0u8 { ca_push_v(mut out, up, 0.0, cy, cx, t) }
-        if dn > 0u8 { ca_push_v(mut out, dn, cy, ch, cx, t) }
-    }
+    let x_axis = BoxAxis.new(cw, t)
+    let y_axis = BoxAxis.new(ch, t)
+    x_axis.emit(y_axis, .Horizontal, (lf, rt, up, dn), mut out)
+    y_axis.emit(x_axis, .Vertical, (up, dn, lf, rt), mut out)
 }
 
 priv fn ca_dash_h(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: f32) {
     let th: f32 = if weight == 2u8 { t * 2.0 } else { t }
+    let y = snap_stroke_start(ch, th)
     let n: u64 = count.to_u64()
     let slot: f32 = cw / count.to_f32()
     let seg: f32 = slot * 0.62
@@ -175,13 +242,14 @@ priv fn ca_dash_h(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: 
     let i: u64 = 0u64
     while i < n {
         let x: f32 = i.to_f32() * slot + pad
-        ca_push_rect(mut out, x, ca_nonneg(ch * 0.5 - th * 0.5), seg, th, 1.0)
+        ca_push_rect(mut out, x, y, seg, th, 1.0)
         i += 1u64
     }
 }
 
 priv fn ca_dash_v(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: f32) {
     let th: f32 = if weight == 2u8 { t * 2.0 } else { t }
+    let x = snap_stroke_start(cw, th)
     let n: u64 = count.to_u64()
     let slot: f32 = ch / count.to_f32()
     let seg: f32 = slot * 0.62
@@ -189,7 +257,7 @@ priv fn ca_dash_v(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: 
     let i: u64 = 0u64
     while i < n {
         let y: f32 = i.to_f32() * slot + pad
-        ca_push_rect(mut out, ca_nonneg(cw * 0.5 - th * 0.5), y, th, seg, 1.0)
+        ca_push_rect(mut out, x, y, th, seg, 1.0)
         i += 1u64
     }
 }
@@ -243,8 +311,8 @@ priv fn ca_box_art(cp: u32, cw: f32, ch: f32, t: f32, mut out: ArtList) {
         ca_dash_v(mut out, 2u8, 2u8, cw, ch, t)
         return
     }
-    let cx: f32 = cw * 0.5
-    let cy: f32 = ch * 0.5
+    let cx = if cw < t { cw * 0.5 } else { snap_stroke_start(cw, t) + t * 0.5 }
+    let cy = if ch < t { ch * 0.5 } else { snap_stroke_start(ch, t) + t * 0.5 }
     if cp == 0x256du32 {
         out.push(ArtPrim.Quad { x0: cx, y0: ch, cx: cx, cy: cy, x1: cw, y1: cy, thickness: t })
         return

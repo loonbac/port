@@ -863,14 +863,14 @@ priv fn sn_fill_runs(
         if wb == WIDE_TAIL || wb == WIDE_HEAD {
             if styled {
                 let wsbits: u64 = sn_cell_sbits(raw)
-                let eff_raw: PackedColor = if wsbits == 0u64 {
-                    PackedColor.default()
+                let eff_raw: ui.tokens.PackedColor = if wsbits == 0u64 {
+                    ui.tokens.PackedColor.default()
                 } else {
                     let wst: Style = sn_resolve_cached(p, raw, c, wsbits, mut prev_sbits, mut prev_st)
                     if wst.has_attr(ATTR_REVERSE) { wst.fg } else { wst.bg }
                 }
                 if bg_active || !eff_raw.is_default() {
-                    sn_bg_push(mut bg_spans, mut bg_active, mut bg_start, mut bg_end, mut bg_color, col, col + 1u64, eff_raw.to_color())
+                    sn_bg_push(mut bg_spans, mut bg_active, mut bg_start, mut bg_end, mut bg_color, col, col + 1u64, Color.from_packed(eff_raw))
                 }
             }
             col += 1u64
@@ -961,9 +961,9 @@ priv fn sn_fill_runs(
             run_end = col + span_cols
         }
         if styled {
-            let eff_raw: PackedColor = if st.has_attr(ATTR_REVERSE) { st.fg } else { st.bg }
+            let eff_raw: ui.tokens.PackedColor = if st.has_attr(ATTR_REVERSE) { st.fg } else { st.bg }
             if bg_active || !eff_raw.is_default() {
-                sn_bg_push(mut bg_spans, mut bg_active, mut bg_start, mut bg_end, mut bg_color, col, next_col, eff_raw.to_color())
+                sn_bg_push(mut bg_spans, mut bg_active, mut bg_start, mut bg_end, mut bg_color, col, next_col, Color.from_packed(eff_raw))
             }
         }
         col = next_col

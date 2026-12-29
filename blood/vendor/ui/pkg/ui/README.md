@@ -75,7 +75,7 @@ On Linux, a build without the development packages still supports headless tests
 
 ### Linux: install wgpu-native outside the system search paths
 
-Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages. To use an unpacked wgpu-native v29 release, point `BLOOD_CC` at a Clang wrapper. Save this as `wgpu-cc` and set `prefix` to the directory containing `include/webgpu/` and `lib/libwgpu_native.so`:
+Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages. To use an unpacked wgpu-native v29 release, point `BLOOD_CC` at a Clang wrapper. Save this as `wgpu-clang` (with no `.sh` suffix, so Blood recognizes it as Clang for LTO, PGO, and linking) and set `prefix` to the directory containing `include/webgpu/` and `lib/libwgpu_native.so`:
 
 ```sh
 #!/bin/sh
@@ -83,11 +83,11 @@ prefix="$HOME/.local/wgpu-native"
 exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
 ```
 
-`UI_LINUX_HAS_WGPU=1` makes missing headers a build error. The runtime search path lets the executable find the shared library. To check the setup from the repository root:
+`UI_LINUX_HAS_WGPU=1` makes missing headers a build error. The runtime search path lets the executable find the shared library. If you customize the wrapper to filter flags by invocation, keep passing `-L` and `-Wl,-rpath,...` through on `-###` linker probes so Blood's direct `ld.lld` probe either falls back to the wrapper or keeps those flags instead of bypassing the wrapper without them. To check the setup from the repository root:
 
 ```sh
-chmod +x wgpu-cc
-BLOOD_CC="$PWD/wgpu-cc" blood build ui.smoke.main -o smoke
+chmod +x wgpu-clang
+BLOOD_CC="$PWD/wgpu-clang" blood build ui.smoke.main -o smoke
 ./smoke --headless-render out.png --frames 2
 ```
 
@@ -266,8 +266,11 @@ test "clicking Add counts up" {
   `v.on_key(.Backspace, ui.Mods {}, msg)` guarded by `if query.is_empty()` for a scope chip).
 - `v.key` matches modifiers exactly. On Linux and Windows, Ctrl maps to `cmd` and Super or the Windows key maps to `ctrl`.
 - On the desktop (macOS, X11, Wayland, and Windows), left, right, and middle mouse buttons reach
-  `v.on_input`; built-in controls and text fields act only on the left button, and extra buttons
-  beyond middle are not delivered.
+  `v.on_input` and `v.on_input_masked`, and right-button presses also reach a reachable
+  `v.on_right_click` when no covering `v.on_input` or `v.on_input_masked` claims `.Down` with
+  `.Send` or `.Take`;
+  built-in controls and text fields act only on the left button, and extra buttons beyond middle
+  are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
 - The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
 - On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.

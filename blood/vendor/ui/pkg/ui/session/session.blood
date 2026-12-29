@@ -85,12 +85,7 @@ pub fn Session.take_cmds<Msg>(mut s: ui.Session<Msg>) -> ui.Cmds<Msg> {
 /// Moves `sink`'s queued effects onto `scene.cmd_pending` in FIFO emission order (without
 /// opening a `View` draft) and returns the empty reusable `sink` to the scene.
 pub fn Session.queue_cmds<Msg>(mut s: ui.Session<Msg>, move sink: ui.Cmds<Msg>) {
-    // Cmds.pop yields back-to-front and pop_next_send pops back-to-front, preserving FIFO order.
-    loop {
-        let .Some(eff) = sink.pop() else { break }
-        s.scene.cmd_pending.push(move eff)
-    }
-    s.scene.cmd_buf = move sink
+    ui.dispatch_enqueue(mut s.scene, move sink)
 }
 
 /// Executes non-`Send` effects above `floor` (`After`, `Focus`, `Animate`, `Quit`, `Fullscreen`,

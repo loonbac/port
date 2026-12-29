@@ -355,18 +355,6 @@ pub fn is_safe_uri_scheme(uri: str) -> bool {
         || std.text.eq_ignore_ascii_case(scheme, "mailto")
 }
 
-priv fn lt_hex_val(b: u8) -> Option<u8> {
-    if b >= 48u8 && b <= 57u8 {
-        .Some(b - 48u8)
-    } else if b >= 65u8 && b <= 70u8 {
-        .Some(b - 55u8)
-    } else if b >= 97u8 && b <= 102u8 {
-        .Some(b - 87u8)
-    } else {
-        .None
-    }
-}
-
 /// Convert an OSC 7 cwd or file URI into a plain path: file://hostname/home/alice/proj becomes
 /// /home/alice/proj, decoding all valid `%XX` UTF-8 escapes and returning `""` if the decoded bytes
 /// contain NUL, ASCII control characters, or invalid UTF-8. Plain paths pass through unchanged
@@ -406,8 +394,8 @@ pub fn strip_file_uri_cwd(cwd: str) -> str {
             return ""
         }
         if b == 37u8 && j + 2u64 < n {
-            if lt_hex_val(cwd.byte(j + 1u64)) is .Some(hi) {
-                if lt_hex_val(cwd.byte(j + 2u64)) is .Some(lo) {
+            if std.enc.hex_nibble(cwd.byte(j + 1u64)) is .Some(hi) {
+                if std.enc.hex_nibble(cwd.byte(j + 2u64)) is .Some(lo) {
                     let decoded: u8 = (hi << 4u8) | lo
                     if decoded < 32u8 || decoded == 127u8 {
                         return ""
@@ -432,9 +420,19 @@ priv fn lt_next_link(
     mut cwd_cache: str,
     mut cwd_ready: bool,
 ) -> Option<DetectedLink> {
-    let n: u64 = line.len()
-    let lim: u64 = if start_limit < n { start_limit } else { n }
-    let i: u64 = from
+    let bytes: [u8] = line
+    let n = bytes.len()
+    let lim = if start_limit < n { start_limit } else { n }
+    let i = from
+    let at_token_start = true
+    if from > 0 && from < lim {
+        let prev_start = std.text.prev_grapheme_bytes(bytes, from)
+        let prev = classify_path_cluster(bytes, prev_start)
+        at_token_start = prev.kind is .Break
+        if prev.end > i {
+            i = prev.end
+        }
+    }
     while i < lim {
         let plen: u64 = lt_url_prefix_len(line, i)
         if plen > 0u64 && lt_url_start_ok(line, i) {
@@ -447,12 +445,18 @@ priv fn lt_next_link(
                     target: LinkTarget.Url(url),
                 })
             }
-        } else if lt_path_char(line.byte(i)) && lt_token_start(line, i) {
-            if lt_try_file(line, i, raw_cwd, mut cwd_cache, mut cwd_ready) is .Some(link) {
-                return .Some(link)
+            at_token_start = false
+            i += 1
+        } else {
+            let cluster = classify_path_cluster(bytes, i)
+            if at_token_start && cluster.kind is .Path {
+                if lt_try_file(line, i, raw_cwd, mut cwd_cache, mut cwd_ready) is .Some(link) {
+                    return .Some(link)
+                }
             }
+            at_token_start = cluster.kind is .Break
+            i = cluster.end
         }
-        i = i + 1u64
     }
     .None
 }
@@ -552,25 +556,130 @@ priv fn lt_has_sep_or_known_ext(raw: str) -> bool {
     false
 }
 
-priv fn lt_path_char(b: u8) -> bool {
+priv fn lt_ascii_path_char(b: u8) -> bool {
     std.text.is_ascii_alnum(b)
-        || b == 95u8
-        || b == 45u8
-        || b == 46u8
-        || b == 47u8
-        || b == 92u8
-        || b == 126u8
-        || b == 64u8
-        || b == 43u8
-        || b == 37u8
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '/'
+        || b == '\\'
+        || b == '~'
+        || b == '@'
+        || b == '+'
+        || b == '%'
 }
 
-priv fn lt_token_start(line: str, at: u64) -> bool {
-    if at == 0u64 {
+@derive(Copy)
+priv enum PathClusterKind {
+    Path,
+    Break,
+    Block,
+}
+
+@derive(Copy)
+priv struct PathCluster {
+    priv end: u64,
+    priv kind: PathClusterKind,
+}
+
+/// Whether `cp` is ZWNJ (`U+200C`) or ZWJ (`U+200D`), kept inside a path cluster so Persian,
+/// Indic, and emoji-ZWJ names do not split mid-token.
+priv fn is_zero_width_joiner(cp: u32) -> bool {
+    cp == 0x200C || cp == 0x200D
+}
+
+/// Whether a non-ASCII scalar cannot serve as a standalone path-cluster base: either it has zero
+/// terminal cell width (so row-to-cell mapping attaches it to the preceding cell, including
+/// standalone Hangul Jamo vowels and trails) or it joins a preceding plain ASCII base under
+/// UAX #29 (`Extend`, `ZWJ`, or `SpacingMark`).
+priv fn is_non_base_scalar(c: std.text.Char) -> bool {
+    if ui.tokens.scalar_width(c) == 0 {
         return true
     }
-    let p: u8 = line.byte(at - 1u64)
-    !lt_path_char(p) && p != 58u8
+    let probe: [u8; 5] = ['a', 0, 0, 0, 0]
+    let width = std.bytes.encode_utf8_at(mut probe, 1, c) ?? return false
+    std.text.next_grapheme_bytes(probe[0..1 + width], 0) > 1
+}
+
+/// Whether a non-ASCII scalar joins a following plain ASCII base under UAX #29 (GB9b `Prepend`).
+priv fn is_grapheme_prepend(c: std.text.Char) -> bool {
+    let probe: [u8; 5] = [0; 5]
+    let width = std.bytes.encode_utf8_at(mut probe, 0, c) ?? return false
+    probe[width] = 'a'
+    std.text.next_grapheme_bytes(probe[0..width + 1], 0) > width
+}
+
+/// Whether a non-ASCII scalar may serve as a file-path cluster base or path anchor. Excludes
+/// standalone ZWNJ/ZWJ and other hidden/control scalars, Unicode whitespace, terminal cell art
+/// (including Powerline separators), the Kitty image placeholder, general punctuation,
+/// arrow/symbol blocks, guillemets, and CJK/fullwidth punctuation (keeping `U+3005..=U+3007`).
+priv fn is_non_ascii_path_scalar(c: std.text.Char) -> bool {
+    let cp: u32 = c
+    if is_preview_hidden(cp)
+        || std.text.is_whitespace(c)
+        || is_cell_art(cp)
+        || cp == ui.tokens.KITTY_PLACEHOLDER
+    {
+        return false
+    }
+    let cjk_punct = cp >= 0x3000 && cp <= 0x303F && !(cp >= 0x3005 && cp <= 0x3007)
+    let delim = cp == 0x00AB || cp == 0x00BB
+        || (cp >= 0x2000 && cp <= 0x206F)
+        || (cp >= 0x2190 && cp <= 0x2BFF)
+        || cjk_punct
+        || (cp >= 0xFF01 && cp <= 0xFF0F)
+        || (cp >= 0xFF1A && cp <= 0xFF20)
+        || (cp >= 0xFF3B && cp <= 0xFF40)
+        || (cp >= 0xFF5B && cp <= 0xFF65)
+    !delim
+}
+
+/// Classifies the extended grapheme cluster starting at `bytes[at]` (`at < bytes.len()`).
+/// Malformed UTF-8 bytes advance by 1 and return `.Block` so truncated names cannot start a
+/// trailing relative path.
+priv fn classify_path_cluster(bytes: [u8], at: u64) -> PathCluster {
+    let n = bytes.len()
+    let b0 = bytes[at]
+    if b0 < 0x80 && (at + 1 >= n || bytes[at + 1] < 0x80) {
+        let end = if b0 == '\r' && at + 1 < n && bytes[at + 1] == '\n' { at + 2 } else { at + 1 }
+        let kind: PathClusterKind = if lt_ascii_path_char(b0) {
+            .Path
+        } else if b0 == ':' {
+            .Block
+        } else {
+            .Break
+        }
+        return PathCluster { end, kind }
+    }
+    let _ = std.bytes.decode_utf8_at(bytes, at)
+        ?? return PathCluster { end: at + 1, kind: .Block }
+    let end = std.text.next_grapheme_bytes(bytes, at)
+    let p = at
+    let need_base = true
+    while p < end {
+        let dec = std.bytes.decode_utf8_at(bytes, p)
+            ?? return PathCluster { end, kind: .Block }
+        let cp: u32 = dec.c
+        if need_base {
+            if cp < 0x80 {
+                if cp == ':' {
+                    return PathCluster { end, kind: .Block }
+                }
+                if !lt_ascii_path_char(cp.to_u8()) {
+                    return PathCluster { end, kind: .Break }
+                }
+                need_base = false
+            } else if !is_non_ascii_path_scalar(dec.c) || is_non_base_scalar(dec.c) {
+                return PathCluster { end, kind: .Break }
+            } else if !is_grapheme_prepend(dec.c) {
+                need_base = false
+            }
+        } else if !is_zero_width_joiner(cp) && is_preview_hidden(cp) {
+            return PathCluster { end, kind: .Break }
+        }
+        p += dec.len
+    }
+    PathCluster { end, kind: if need_base { .Break } else { .Path } }
 }
 
 priv fn lt_url_prefix_len(line: str, at: u64) -> u64 {
@@ -676,18 +785,22 @@ priv fn lt_try_file(line: str, start: u64, raw_cwd: str, mut cwd_cache: str, mut
 }
 
 priv fn lt_path_end(line: str, start: u64) -> u64 {
-    let n: u64 = line.len()
-    let i: u64 = start
-    let scanning: bool = true
-    while i < n && scanning {
-        let b: u8 = line.byte(i)
-        if lt_path_char(b) {
-            i = i + 1u64
-        } else if b == 58u8 && i == start + 1u64 && std.text.is_ascii_alpha(line.byte(start)) && i + 1u64 < n && (line.byte(i + 1u64) == 92u8 || line.byte(i + 1u64) == 47u8) {
-            i = i + 1u64
-        } else {
-            scanning = false
+    let bytes: [u8] = line
+    let n = bytes.len()
+    let i = start
+    while i < n {
+        if bytes[i] == ':' && i == start + 1
+            && std.text.is_ascii_alpha(bytes[start])
+            && i + 1 < n && (bytes[i + 1] == '\\' || bytes[i + 1] == '/')
+        {
+            i += 1
+            continue
         }
+        let cluster = classify_path_cluster(bytes, i)
+        if !(cluster.kind is .Path) {
+            break
+        }
+        i = cluster.end
     }
     i
 }
@@ -712,10 +825,23 @@ priv fn lt_path_ok(raw: str) -> bool {
         if !std.text.is_ascii_digit(b) {
             all_digits = false
         }
-        if std.text.is_ascii_alpha(b) || b == 47u8 || b == 92u8 || b == 95u8 || b == 126u8 || b == 46u8 {
-            has_anchor = true
+        if b < 0x80 {
+            if std.text.is_ascii_alpha(b)
+                || b == '/' || b == '\\' || b == '_' || b == '~' || b == '.'
+            {
+                has_anchor = true
+            }
+            i += 1
+        } else {
+            let dec = std.bytes.decode_utf8_at(raw, i) ?? return false
+            if is_non_ascii_path_scalar(dec.c)
+                && !is_non_base_scalar(dec.c)
+                && !is_grapheme_prepend(dec.c)
+            {
+                has_anchor = true
+            }
+            i += dec.len
         }
-        i = i + 1u64
     }
     if all_digits || !has_anchor {
         return false
@@ -780,8 +906,8 @@ priv fn lt_parse_colon_suffix(line: str, start: u64, j: u64, raw: str, raw_cwd: 
         }
     }
     if end < n {
-        let b: u8 = line.byte(end)
-        if lt_path_char(b) {
+        let b = line.byte(end)
+        if lt_ascii_path_char(b) {
             return .None
         }
         if b == 58u8 && end + 1u64 < n && line.byte(end + 1u64) > 32u8 {

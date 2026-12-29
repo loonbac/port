@@ -321,19 +321,30 @@ pub fn map_dec_graphics(cp: u32) -> u32 {
     }
 }
 
-/// Parses a non-empty ASCII decimal byte slice as `u32`, rejecting signs, trailing non-digits,
-/// and values above `std.u32.MAX`.
-priv fn parse_ascii_u32(bytes: [u8]) -> Option<u32> {
+/// Parses a non-empty ASCII decimal byte slice as `u64`, rejecting signs, trailing non-digits,
+/// and values above `std.u64.MAX`.
+priv fn parse_ascii_u64(bytes: [u8]) -> Option<u64> {
     let at: u64 = 0
     let value = try {
         std.bytes.parse_u64(bytes, 10, mut at)?
     } catch {
         std.Malformed | std.Overflow => return .None,
     }
-    if at != bytes.len() || value > std.u32.MAX.to_u64() {
-        return .None
-    }
-    .Some(value.to_u32())
+    if at != bytes.len() { return .None }
+    .Some(value)
+}
+
+/// Parses a non-empty ASCII decimal byte slice as `u32`, rejecting signs, trailing non-digits,
+/// and values above `std.u32.MAX`.
+priv fn parse_ascii_u32(bytes: [u8]) -> Option<u32> {
+    let value = parse_ascii_u64(bytes)?
+    if value > std.u32.MAX.to_u64() { .None } else { .Some(value.to_u32()) }
+}
+
+/// Parses a non-empty ASCII decimal byte slice as `u8` bounded by `max_value`.
+priv fn parse_ascii_u8_max(bytes: [u8], max_value: u8) -> Option<u8> {
+    let value = parse_ascii_u64(bytes)?
+    if value > max_value.to_u64() { .None } else { .Some(value.to_u8()) }
 }
 
 /// Parses a non-empty ASCII decimal byte slice with an optional leading `'-'` as `i32`,

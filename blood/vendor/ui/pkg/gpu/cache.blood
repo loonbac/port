@@ -247,23 +247,31 @@ priv fn lru_alloc_slot(mut c: LruIndex) -> Option<u32> {
     .Some(slot)
 }
 
+/// Computes `(slot_cap, table_cap)` before `LruIndex.new` allocates. Slot indices stay in
+/// `0..entry_cap`, strictly below `CACHE_EMPTY` even at `std.u32.MAX`.
+priv fn lru_layout(entry_cap: u32) -> (u64, u64) {
+    let slot_cap = entry_cap.to_u64()
+    (slot_cap, lease_table_cap(slot_cap))
+}
+
+/// Creates an empty index with capacity `entry_cap` and optional `byte_budget` (`0` disables
+/// byte-budget eviction). Eagerly allocates backing storage proportional to `entry_cap`.
 pub fn LruIndex.new(entry_cap: u32, byte_budget: u64) -> LruIndex {
-    assert entry_cap < CACHE_EMPTY
-    let table_cap = lease_table_cap(entry_cap.to_u64())
+    let (slot_cap, table_cap) = lru_layout(entry_cap)
     let empty = LruSlot { key: CacheKey.from_u64(0u64), bytes: 0u64, gen: 0u64 }
     LruIndex {
         entry_cap
         byte_budget
-        slots: Vec.filled(entry_cap.to_u64(), empty)
+        slots: Vec.filled(slot_cap, empty)
         used_count: 0u32
         used_bytes: 0u64
         table: Vec.filled<u32>(table_cap, CACHE_EMPTY)
         table_gen: Vec.filled<u64>(table_cap, 0u64)
-        prev: Vec.filled<u32>(entry_cap.to_u64(), CACHE_EMPTY)
-        next: Vec.filled<u32>(entry_cap.to_u64(), CACHE_EMPTY)
+        prev: Vec.filled<u32>(slot_cap, CACHE_EMPTY)
+        next: Vec.filled<u32>(slot_cap, CACHE_EMPTY)
         head: CACHE_EMPTY
         tail: CACHE_EMPTY
-        freed: Vec.with_capacity<u32>(entry_cap.to_u64())
+        freed: Vec.with_capacity<u32>(slot_cap)
         fresh_next: 0u32
         gen: 1u64
     }
@@ -362,9 +370,6 @@ pub fn LruIndex.clear(mut c: LruIndex) {
     c.freed.clear()
     c.fresh_next = 0u32
 }
-
-/// Test hook for exercising generation wraparound without waiting for `std.u64.MAX` clears.
-priv fn lru_set_gen(mut c: LruIndex, gen: u64) { c.gen = gen }
 
 /// Byte size of an encoded `CacheHeader`.
 pub const CACHE_HEADER_BYTES: u64 = 48u64

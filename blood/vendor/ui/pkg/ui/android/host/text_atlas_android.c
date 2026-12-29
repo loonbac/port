@@ -19,7 +19,9 @@
 #define BLOOD_ATLAS_HASH_MASK     (BLOOD_ATLAS_HASH_CAP - 1u)
 #define BLOOD_ATLAS_MAX_LOAD      2867u
 #define BLOOD_ATLAS_KEY_ARENA_CAP (1024u * 1024u)
-#define BLOOD_ATLAS_METRICS_CAP   32u
+#define BLOOD_ATLAS_METRICS_SETS  16u
+#define BLOOD_ATLAS_METRICS_WAYS  4u
+#define BLOOD_ATLAS_METRICS_CAP   (BLOOD_ATLAS_METRICS_SETS * BLOOD_ATLAS_METRICS_WAYS)
 #define BLOOD_ATLAS_BUCKETS       (2u * (UI_MAX_DRAW_BAND + 1u))
 // Matches `RUN_LOCALE_MAGIC` in `pkg/ui/gpu/encode.blood` ("LOC\0").
 #define BLOOD_ATLAS_LOCALE_MAGIC  0x4c4f4300u
@@ -53,6 +55,7 @@ typedef struct AtlasEntry {
     uint16_t w;
     uint16_t h;
     uint32_t face;
+    uint64_t last_used;
     uint8_t loc_len;
     bool used;
 } AtlasEntry;
@@ -95,6 +98,7 @@ struct BloodAndroidTextAtlas {
     uint32_t dirty_top;
     uint32_t dirty_bot;
     uint64_t generation;
+    uint64_t frame_seq;
 
     AtlasEntry entries[BLOOD_ATLAS_HASH_CAP];
     uint32_t entry_count;
@@ -103,6 +107,7 @@ struct BloodAndroidTextAtlas {
     uint32_t key_cap;
 
     MetricsSlot metrics[BLOOD_ATLAS_METRICS_CAP];
+    uint8_t metrics_hand[BLOOD_ATLAS_METRICS_SETS];
 
     uint32_t *order;
     uint32_t order_cap;
@@ -248,8 +253,10 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
     uint32_t mask_ink = a->src.encoded ? ink : 0u;
     uint32_t paint = a->src.encoded ? ink : UINT32_MAX;
     uint64_t h = hash_run_key(face, size_milli, a->scale_bits, text, byte_len, mask_ink, locale, loc_len);
+    uint64_t frame_seq = a->frame_seq;
     AtlasEntry *empty = find_slot(a, h, face, size_milli, text, byte_len, mask_ink, locale, loc_len);
     if (empty && empty->used) {
+        empty->last_used = frame_seq;
         *out_entry = empty;
         return LOOKUP_OK;
     }
@@ -261,6 +268,7 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
         }
         colored = find_slot(a->color, color_h, face, size_milli, text, byte_len, ink, locale, loc_len);
         if (colored && colored->used) {
+            colored->last_used = frame_seq;
             *out_entry = colored;
             *plane = a->color;
             return LOOKUP_OK;
@@ -274,7 +282,7 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
     }
 
     BloodAndroidTextBitmap bmp = {0};
-    float size_pt = (float)size_milli / 16.0f;
+    float size_pt = (float)size_milli / 64.0f;
     if (!atlas_rasterize(&a->src, text, byte_len, size_pt, face, locale, loc_len, a->scale, paint, &bmp)) {
         return LOOKUP_SKIP;
     }
@@ -360,7 +368,7 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
         .offset_x = bmp.offset_x, .baseline_y = bmp.baseline_y, .advance_dp = bmp.advance_dp,
         .size_milli = size_milli,
         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)bmp.width, .h = (uint16_t)bmp.height,
-        .face = face, .loc_len = (uint8_t)loc_len, .used = true,
+        .face = face, .last_used = frame_seq, .loc_len = (uint8_t)loc_len, .used = true,
     };
     a->entry_count++;
 
@@ -372,16 +380,26 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
 static bool atlas_font_metrics(BloodAndroidTextAtlas *a, uint8_t face, uint16_t size_milli,
                                float out[4]) {
     if (a->src.font_metrics == NULL) return false;
-    uint32_t slot = (((uint32_t)face * 31u) ^ (uint32_t)size_milli) & (BLOOD_ATLAS_METRICS_CAP - 1u);
-    MetricsSlot *ms = &a->metrics[slot];
-    if (ms->valid && ms->face == face && ms->size_milli == size_milli) {
-        if (!ms->ok) return false;
-        memcpy(out, ms->metrics, sizeof(ms->metrics));
-        return true;
+    uint32_t sm = (uint32_t)size_milli;
+    uint32_t set = (((uint32_t)face * 31u) ^ sm ^ (sm >> 6u)) & (BLOOD_ATLAS_METRICS_SETS - 1u);
+    MetricsSlot *base = &a->metrics[set * BLOOD_ATLAS_METRICS_WAYS];
+    MetricsSlot *ms = NULL;
+    for (uint32_t w = 0u; w < BLOOD_ATLAS_METRICS_WAYS; ++w) {
+        if (base[w].valid && base[w].face == face && base[w].size_milli == size_milli) {
+            if (!base[w].ok) return false;
+            memcpy(out, base[w].metrics, sizeof(base[w].metrics));
+            return true;
+        }
+        if (ms == NULL && !base[w].valid) ms = &base[w];
+    }
+    if (ms == NULL) {
+        uint8_t hand = a->metrics_hand[set] & (BLOOD_ATLAS_METRICS_WAYS - 1u);
+        ms = &base[hand];
+        a->metrics_hand[set] = (uint8_t)((hand + 1u) & (BLOOD_ATLAS_METRICS_WAYS - 1u));
     }
 
     float m[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float size_pt = (float)size_milli / 16.0f;
+    float size_pt = (float)size_milli / 64.0f;
     bool ok = a->src.font_metrics(a->src.ctx, size_pt, (uint32_t)face, m)
         && isfinite(m[0]) && m[0] > 0.0f
         && isfinite(m[1]) && m[1] >= 0.0f
@@ -616,6 +634,126 @@ static void clear_plane(BloodAndroidTextAtlas *a) {
     if (a->generation < UINT64_MAX) a->generation++;
 }
 
+// Repack entries used on the current or previous frame so a full atlas at high
+// density does not re-rasterize every visible line through JNI in one frame.
+// Returns true when at least one entry was kept, false after a full clear.
+static bool compact_plane(BloodAndroidTextAtlas *a, uint64_t frame_seq) {
+    if (a == NULL) return false;
+    uint32_t ink_bytes = (a->stride == 4u || a->src.encoded) ? (uint32_t)sizeof(uint32_t) : 0u;
+    size_t plane_bytes = (size_t)a->dim * a->height * a->stride;
+    size_t max_pix = plane_bytes / 2u;
+    size_t max_keys = (size_t)a->key_cap / 2u;
+    uint64_t min_seq = frame_seq > 1u ? frame_seq - 1u : 1u;
+
+    uint32_t keep_n = 0u;
+    size_t pix_bytes = 0u;
+    size_t key_bytes = 0u;
+    for (uint32_t i = 0u; i < BLOOD_ATLAS_HASH_CAP; ++i) {
+        const AtlasEntry *e = &a->entries[i];
+        if (!e->used || e->last_used < min_seq) continue;
+        if (e->w == 0u || e->h == 0u || e->x > a->dim || e->w > a->dim - e->x
+            || e->y > a->height || e->h > a->height - e->y) continue;
+        size_t ksz = (size_t)e->key_len + ink_bytes + (size_t)e->loc_len;
+        if (e->key_off > a->key_used || ksz > (size_t)(a->key_used - e->key_off)) continue;
+        size_t psz = (size_t)e->w * (size_t)e->h * a->stride;
+        if (psz > max_pix - pix_bytes || ksz > max_keys - key_bytes
+            || keep_n >= BLOOD_ATLAS_MAX_LOAD / 2u) {
+            clear_plane(a);
+            return false;
+        }
+        pix_bytes += psz;
+        key_bytes += ksz;
+        keep_n++;
+    }
+    if (keep_n == 0u || pix_bytes == 0u) {
+        clear_plane(a);
+        return false;
+    }
+
+    AtlasEntry *kept = (AtlasEntry *)malloc((size_t)keep_n * sizeof(*kept));
+    uint8_t *kept_pix = (uint8_t *)malloc(pix_bytes);
+    uint8_t *kept_keys = (uint8_t *)malloc(key_bytes > 0u ? key_bytes : 1u);
+    if (kept == NULL || kept_pix == NULL || kept_keys == NULL) {
+        free(kept_keys);
+        free(kept_pix);
+        free(kept);
+        clear_plane(a);
+        return false;
+    }
+
+    uint32_t n = 0u;
+    size_t p_off = 0u;
+    size_t k_off = 0u;
+    for (uint32_t i = 0u; i < BLOOD_ATLAS_HASH_CAP && n < keep_n; ++i) {
+        const AtlasEntry *e = &a->entries[i];
+        if (!e->used || e->last_used < min_seq) continue;
+        if (e->w == 0u || e->h == 0u || e->x > a->dim || e->w > a->dim - e->x
+            || e->y > a->height || e->h > a->height - e->y) continue;
+        size_t ksz = (size_t)e->key_len + ink_bytes + (size_t)e->loc_len;
+        if (e->key_off > a->key_used || ksz > (size_t)(a->key_used - e->key_off)) continue;
+        size_t row_bytes = (size_t)e->w * a->stride;
+        for (uint32_t row = 0u; row < e->h; ++row) {
+            const uint8_t *src = a->pixels + a->stride * ((size_t)(e->y + row) * a->dim + e->x);
+            memcpy(kept_pix + p_off, src, row_bytes);
+            p_off += row_bytes;
+        }
+        memcpy(kept_keys + k_off, a->key_arena + e->key_off, ksz);
+        kept[n] = *e;
+        k_off += ksz;
+        n++;
+    }
+
+    clear_plane(a);
+    // Repacked and later shelf_alloc calls each include their own 1 px zero
+    // border in the dirty rect, so upload only the repacked bounding box.
+    // Keep (0, 0) dirty on the mask plane for a color-only frame.
+    a->dirty_left = a->stride == 4u ? a->dim : 0u;
+    a->dirty_right = a->stride == 4u ? 0u : 1u;
+    a->dirty_top = a->stride == 4u ? a->height : 0u;
+    a->dirty_bot = a->stride == 4u ? 0u : 1u;
+
+    p_off = 0u;
+    k_off = 0u;
+    for (uint32_t j = 0u; j < n; ++j) {
+        AtlasEntry e = kept[j];
+        size_t row_bytes = (size_t)e.w * a->stride;
+        size_t psz = row_bytes * (size_t)e.h;
+        size_t ksz = (size_t)e.key_len + ink_bytes + (size_t)e.loc_len;
+        uint32_t ax = 0u, ay = 0u;
+        if (a->entry_count < BLOOD_ATLAS_MAX_LOAD
+            && ksz <= (size_t)(a->key_cap - a->key_used)
+            && shelf_alloc(a, e.w, e.h, &ax, &ay)) {
+            uint32_t idx = (uint32_t)e.hash & BLOOD_ATLAS_HASH_MASK;
+            AtlasEntry *dst_slot = NULL;
+            for (uint32_t probe = 0u; probe < BLOOD_ATLAS_HASH_CAP; ++probe) {
+                AtlasEntry *cand = &a->entries[(idx + probe) & BLOOD_ATLAS_HASH_MASK];
+                if (!cand->used) { dst_slot = cand; break; }
+            }
+            if (dst_slot != NULL) {
+                for (uint32_t row = 0u; row < e.h; ++row) {
+                    uint8_t *dst = a->pixels + a->stride * ((size_t)(ay + row) * a->dim + ax);
+                    memcpy(dst, kept_pix + p_off + (size_t)row * row_bytes, row_bytes);
+                }
+                memcpy(a->key_arena + a->key_used, kept_keys + k_off, ksz);
+                e.x = (uint16_t)ax;
+                e.y = (uint16_t)ay;
+                e.key_off = a->key_used;
+                e.used = true;
+                *dst_slot = e;
+                a->key_used += (uint32_t)ksz;
+                a->entry_count++;
+            }
+        }
+        p_off += psz;
+        k_off += ksz;
+    }
+
+    free(kept_keys);
+    free(kept_pix);
+    free(kept);
+    return a->entry_count > 0u;
+}
+
 void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a) {
     if (!a) return;
     clear_plane(a);
@@ -674,8 +812,11 @@ bool blood_android_text_atlas_shape(
     uint32_t fb_cn = (clips == NULL) ? 0u : (clip_count > UI_CLIP_CAP ? UI_CLIP_CAP : clip_count);
     float sc = a->scale;
     float inv_dim = 1.0f / (float)a->dim;
-    bool reset_mask = a->entry_count > 0u;
-    bool reset_color = a->color && a->color->entry_count > 0u;
+    if (a->frame_seq < UINT64_MAX) a->frame_seq++;
+    if (a->color) a->color->frame_seq = a->frame_seq;
+    // 2 = try compacting live entries first, 1 = fall back to full clear, 0 = exhausted.
+    uint8_t reset_mask = a->entry_count > 0u ? 2u : 0u;
+    uint8_t reset_color = (a->color && a->color->entry_count > 0u) ? 2u : 0u;
 
     uint32_t emitted = 0u;
     uint32_t base_n = 0u;
@@ -742,14 +883,21 @@ restart:
             a, face_slot, size_milli, text_bytes + byte_off, byte_len,
             loc, loc_len, tr->rgba, &entry, &plane);
         if (st == LOOKUP_FULL) {
-            bool *allow_reset = plane == a ? &reset_mask : &reset_color;
+            uint8_t *allow_reset = plane == a ? &reset_mask : &reset_color;
             // If the visible lines alone fill a fresh color plane, repack at
             // half density. Keep the mask and the original layout untouched.
-            bool compact = plane != a && !reset_color && plane->scale == sc;
-            if (*allow_reset || compact) {
-                if (compact) plane->scale = sc * 0.5f;
-                clear_plane(plane);
-                *allow_reset = false;
+            bool shrink = plane != a && reset_color == 0u && plane->scale == sc;
+            if (*allow_reset > 0u || shrink) {
+                if (shrink) {
+                    plane->scale = sc * 0.5f;
+                    clear_plane(plane);
+                } else if (*allow_reset == 2u) {
+                    bool kept = compact_plane(plane, a->frame_seq);
+                    *allow_reset = kept ? 1u : 0u;
+                } else {
+                    clear_plane(plane);
+                    *allow_reset = 0u;
+                }
                 emitted = 0u;
                 base_n = 0u;
                 ov_n = 0u;

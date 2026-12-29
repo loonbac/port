@@ -2,7 +2,23 @@
 namespace ui.doc
 
 @derive(Copy, Eq)
-pub struct Selection { anchor: u64 = 0, caret: u64 = 0 }
+pub struct Selection { pub anchor: u64 = 0, pub caret: u64 = 0 }
+
+/// Lower UTF-8 byte offset of `s`; reversed selections (`anchor > caret`) are legal.
+@inline
+pub fn Selection.start(s: Selection) -> u64 {
+    if s.anchor < s.caret { s.anchor } else { s.caret }
+}
+
+/// Upper UTF-8 byte offset of `s`; reversed selections (`anchor > caret`) are legal.
+@inline
+pub fn Selection.end(s: Selection) -> u64 {
+    if s.anchor > s.caret { s.anchor } else { s.caret }
+}
+
+/// Returns `true` when `s` is a collapsed caret (`anchor == caret`).
+@inline
+pub fn Selection.is_empty(s: Selection) -> bool { s.anchor == s.caret }
 
 /// Half-open UTF-8 byte span `[start, end)` in a `Document`.
 @derive(Copy, Eq)

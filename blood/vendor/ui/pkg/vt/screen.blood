@@ -21,6 +21,14 @@ pub enum SingleShift {
     G3,
 }
 
+/// Sticky cell-protection flavor for a `Screen` (`DECSCA` vs `SPA`/`EPA`).
+@derive(Copy, Eq)
+priv enum ProtectedMode {
+    Off,
+    Dec,
+    Iso,
+}
+
 /// Cached outcome of binding `Screen.active_link` onto `(cached_link_page_id, cached_link_epoch)`.
 @derive(Copy, Eq, Hash, Show)
 pub enum LinkCache {
@@ -102,7 +110,8 @@ pub struct Screen {
     pub tabs: Vec<u64>,
     pub style: Style,
     pub semantic: SemanticKind,
-    /// `DECSCA` pen state: printed cells carry `CELL_PROTECTED_BIT`, which `DECSED`/`DECSEL` skip.
+    /// `DECSCA`/`SPA`/`EPA` pen state: printed cells carry `CELL_PROTECTED_BIT`, which
+    /// `DECSED`/`DECSEL` skip (and `EL`/`ED`/`ECH` also skip while ISO protection is active).
     pub protected: bool,
     /// Cached `style_id` for `(cached_page_id, cached_page_epoch)` so repeated ASCII
     /// writes skip `StyleTable.try_intern`.
@@ -138,6 +147,7 @@ pub struct Screen {
     priv sc_page_id: u32,
     priv sc_page_epoch: u64,
     priv compress_work: Option<CompressWork>,
+    priv protected_mode: ProtectedMode,
 }
 
 pub fn Screen.new(rows: u64, cols: u64, max_bytes: u64, has_scrollback: bool, initial_row_id: u64) -> Screen {
@@ -196,6 +206,7 @@ pub fn Screen.new(rows: u64, cols: u64, max_bytes: u64, has_scrollback: bool, in
         sc_page_id: 0u32,
         sc_page_epoch: 0u64,
         compress_work: .None,
+        protected_mode: .Off,
     }
     s.mark_all_dirty()
     s

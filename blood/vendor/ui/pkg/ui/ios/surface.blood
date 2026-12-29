@@ -26,15 +26,18 @@ pub struct Surface<Msg> {
     priv revealed_h: f32 = 0.0
     priv expanded_text: Vec<u8> = []
     priv expanded_runs: Vec<ui.engine.TextRun> = []
-    /// Set by a step that drew something, until `show_single_line` presents it.
+    /// Set by a step that drew something, until `show_single_line`, `frame`, `frame_single_line`,
+    /// `frame_with`, or `frame_single_line_with` presents a frame.
     priv unshown: bool = false
     path_breaks: bool = false
 }
 
 pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
+    let shell = ui.Window.headless(theme)
+    disable_ghost_images(mut shell.core)
     Surface<Msg> {
         window: ui.Scene.open<Msg>(capacity, 1.0, 1.0)
-        shell: ui.Window.headless(theme)
+        shell: move shell
     }
 }
 
@@ -46,9 +49,20 @@ pub fn cancel<Msg>(mut w: ui.Scene<Msg>) {
     if w.eph.pointer is .Touches { .. } { w.eph.pointer = .Away }
     let cleared_press = w.eph.press_to(ui.Id.none())
     let cleared_grip = w.eph.input_grip is .Some(_)
-    if cleared_grip { w.eph.input_grip = .None }
+    if cleared_grip { w.eph.input_grip = .None; w.input_down_passed.clear() }
     if cleared_press || cleared_grip { w.pending = w.pending.join(.Paint) }
 }
+
+namespace ui
+
+/// File-local bridge so `ui.ios.hold_touch_focus` reuses `is_fling_cancel_down` without adding a
+/// public helper to `pkg/ui`.
+@budget(max_heap_allocs: 0)
+priv fn ios_is_fling_cancel_down<Msg>(w: Scene<Msg>, x: f32, y: f32, time_ns: u64) -> bool {
+    is_fling_cancel_down(w, x, y, time_ns)
+}
+
+namespace ui.ios
 
 /// Holds keyboard focus state during an undecided left touch-down on either:
 /// - non-interactive background/scroll content while focus is active (so pan-to-scroll never
@@ -65,6 +79,8 @@ priv fn hold_touch_focus<Msg>(mut w: ui.Scene<Msg>, ev: ui.engine.HostEvent) -> 
     if w.has_pointer_capture() || w.eph.input_hover is .Some(_) { return false }
     let x = ev.a.to_f32() / 16.0
     let y = ev.b.to_f32() / 16.0
+    let time_ns = if ev.t_ns != 0 { ev.t_ns } else { w.now_ns }
+    if ui.ios_is_fling_cancel_down(w, x, y, time_ns) { return false }
     let picked = w.pick(.Control, x, y)
     let hold_field: Option<ui.authority.Pick> = match picked {
         .Some(p) => {
@@ -76,7 +92,9 @@ priv fn hold_touch_focus<Msg>(mut w: ui.Scene<Msg>, ev: ui.engine.HostEvent) -> 
         }
         .None => {
             if w.eph.focus.is_none() && w.eph.input_focused is .None { return false }
-            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some(_) { return false }
+            if w.pick_input_below(x, y, w.pointer_routes_len(), ui.InputMask.all()) is .Some(_) {
+                return false
+            }
             .None
         }
     }
@@ -255,7 +273,7 @@ priv fn editor<Msg>(w: ui.Scene<Msg>) -> Option<(ui.engine.FieldBinding, u32, u3
 priv fn select_utf16<Msg>(mut w: ui.Scene<Msg>, anchor_u16: i32, caret_u16: i32) {
     let .Some((f, at, len)) = editor(w) else { return }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
-    let raw = ui.FieldSelection {
+    let raw = ui.doc.Selection {
         anchor: byte_at(bytes, at.to_u64(), len.to_u64(), anchor_u16)
         caret: byte_at(bytes, at.to_u64(), len.to_u64(), caret_u16)
     }
@@ -290,16 +308,20 @@ priv fn push_editor<Msg>(w: ui.Scene<Msg>, handle: u64) needs { ui.WindowHost } 
 /// clipped presentation coordinates, including on paint-only scroll frames.
 pub fn visible<Msg>(w: ui.Scene<Msg>, mut nodes: Vec<ui.engine.A11yNode>) {
     nodes.clear()
-    for i in 0..w.slab.v.decl.len() {
-        let id = w.slab.shown.id[i]
-        if w.a11y.node(id) is .Some(sem) {
-            if sem.label_len > 0 && w.slab.shown.alpha[i] > 0.0 {
-                let r = ui.engine.clip_to(w.slab.shown.clip[i], w.slab.shown.presented[i])
-                if r.w > 0.0 && r.h > 0.0 {
-                    let wire = sem.to_abi(sem.label_at, sem.value_at)
-                    nodes.push(ui.engine.A11yNode { x: r.x, y: r.y, w: r.w, h: r.h, ..wire })
-                }
-            }
+    let decl = w.slab.v.decl
+    let shown = w.slab.shown
+    let n = std.num.min<u64>(decl.len(), shown.live_row_len())
+    for i in 0..n {
+        let id = shown.id[i]
+        if id != decl.id[i] { continue }
+        let alpha = shown.alpha[i]
+        if !std.f32.is_finite(alpha) || !(alpha > 0.0) { continue }
+        let .Some(sem) = w.a11y.node(id) else { continue }
+        if sem.label_len == 0 { continue }
+        let r = ui.engine.clip_to(shown.clip[i], shown.presented[i])
+        if r.w > 0.0 && r.h > 0.0 {
+            let wire = sem.to_abi(sem.label_at, sem.value_at)
+            nodes.push(ui.engine.A11yNode { x: r.x, y: r.y, w: r.w, h: r.h, ..wire })
         }
     }
 }
@@ -414,6 +436,10 @@ pub fn Surface.step_hidden<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, han
         let _ = s.window.step_host_text(app, mut s.shell, text)
     }
 }
+
+/// True after `step_hidden` drew a frame until `show_single_line`, `frame`, `frame_single_line`,
+/// `frame_with`, or `frame_single_line_with` presents a frame.
+pub fn Surface.has_unshown<Msg>(s: Surface<Msg>) -> bool { s.unshown }
 
 /// The second half: presents what the steps since the last call drew. Does nothing if that is nothing.
 pub fn Surface.show_single_line<Msg>(mut s: Surface<Msg>, handle: u64, max_run_dp: f32, max_runs: u64) needs { ui.WindowHost } {

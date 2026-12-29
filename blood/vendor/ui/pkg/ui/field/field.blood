@@ -13,31 +13,12 @@ pub enum FieldAction {
     Paste
 }
 
-@derive(Copy)
-pub struct FieldSelection {
-    anchor: u64 = 0
-    caret: u64 = 0
-}
-
-@budget(max_heap_allocs: 0)
-pub fn FieldSelection.start(s: FieldSelection) -> u64 {
-    if s.anchor < s.caret { s.anchor } else { s.caret }
-}
-
-@budget(max_heap_allocs: 0)
-pub fn FieldSelection.end(s: FieldSelection) -> u64 {
-    if s.anchor > s.caret { s.anchor } else { s.caret }
-}
-
-@budget(max_heap_allocs: 0)
-pub fn FieldSelection.empty(s: FieldSelection) -> bool { s.anchor == s.caret }
-
 @derive(Eq, Copy)
 enum FieldEdit { Separate, Typing, Backspace, Delete }
 
 struct FieldUndo {
     value: str
-    selection: FieldSelection
+    selection: ui.doc.Selection
 }
 
 struct FieldStack {
@@ -51,11 +32,11 @@ pub struct TextField {
     ended_preedit: bool = false
     value: str = ""
     rev: u64 = 0
-    selection: FieldSelection = FieldSelection {}
+    selection: ui.doc.Selection = ui.doc.Selection {}
     /// Display-only replacement for the selected range, with its own IME clause.
     marked_line: str = ""
-    marked: FieldSelection = FieldSelection {}
-    clause: FieldSelection = FieldSelection {}
+    marked: ui.doc.Selection = ui.doc.Selection {}
+    clause: ui.doc.Selection = ui.doc.Selection {}
     undo_stack: FieldStack = FieldStack {}
     redo_stack: FieldStack = FieldStack {}
     group: FieldEdit = FieldEdit.Separate
@@ -69,7 +50,7 @@ pub const FIELD_HISTORY_BYTES: u64 = 1_048_576
 const FIELD_HISTORY_COUNT: u64 = 64
 const FIELD_GROUP_NS: u64 = 750_000_000
 
-fn FieldStack.remember(mut stack: FieldStack, value: str, selection: FieldSelection) {
+fn FieldStack.remember(mut stack: FieldStack, value: str, selection: ui.doc.Selection) {
     if value.len > FIELD_HISTORY_BYTES {
         stack.entries.clear()
         stack.bytes = 0
@@ -114,7 +95,7 @@ pub fn field_single_line(text: str) -> str {
 pub fn TextField.set(mut f: TextField, text: str) {
     f.rev += 1
     f.value = field_single_line(text)
-    f.selection = FieldSelection { anchor: f.value.len, caret: f.value.len }
+    f.selection = ui.doc.Selection { anchor: f.value.len, caret: f.value.len }
     f.undo_stack = FieldStack {}
     f.redo_stack = FieldStack {}
     f.blur()
@@ -133,8 +114,8 @@ fn field_boundary(s: str, at: u64, forward: bool) -> u64 {
 pub fn TextField.unmark(mut f: TextField) {
     if f.marked_line.len == 0 { return }
     f.marked_line = ""
-    f.marked = FieldSelection {}
-    f.clause = FieldSelection {}
+    f.marked = ui.doc.Selection {}
+    f.clause = ui.doc.Selection {}
     f.line.dirty = true
 }
 
@@ -149,7 +130,7 @@ fn field_place(mut f: TextField, anchor: u64, caret: u64) {
     f.unmark()
     f.group = .Separate
     f.ended_preedit = false
-    f.selection = FieldSelection { anchor, caret }
+    f.selection = ui.doc.Selection { anchor, caret }
 }
 
 /// Arbitrary caller offsets, including those inside a surrogate's UTF-8
@@ -183,8 +164,8 @@ pub fn TextField.preedit(mut f: TextField, text: str, start: u64, end: u64) {
     if clean.len == 0 { return }
     let lo = f.selection.start()
     f.marked_line = field_splice(f.value, lo, f.selection.end(), clean)
-    f.marked = FieldSelection { anchor: lo, caret: lo + clean.len }
-    f.clause = FieldSelection {
+    f.marked = ui.doc.Selection { anchor: lo, caret: lo + clean.len }
+    f.clause = ui.doc.Selection {
         anchor: lo + field_boundary(clean, start, false),
         caret: lo + field_boundary(clean, end, false),
     }
@@ -200,7 +181,7 @@ fn field_edit(mut f: TextField, lo: u64, hi: u64, text: str, kind: FieldEdit, ns
         field_place(mut f, hi, hi)
         return .Handled
     }
-    let merge = kind != .Separate && f.group == kind && f.selection.empty()
+    let merge = kind != .Separate && f.group == kind && f.selection.is_empty()
         && ns >= f.last_edit_ns && ns - f.last_edit_ns <= FIELD_GROUP_NS
     if !merge { f.undo_stack.remember(f.value, f.selection) }
     f.redo_stack = FieldStack {}
@@ -215,7 +196,7 @@ fn field_edit(mut f: TextField, lo: u64, hi: u64, text: str, kind: FieldEdit, ns
     f.rev += 1
     // A joiner or regional indicator can merge both sides of the edit.
     let caret = field_boundary(f.value, lo + text.len, true)
-    f.selection = FieldSelection { anchor: caret, caret }
+    f.selection = ui.doc.Selection { anchor: caret, caret }
     f.pointer = FieldPointer {}
     f.line.dirty = true
     .Changed

@@ -180,9 +180,9 @@ pub fn pick_below(routes: RouteTable, lane: Lane, x: f32, y: f32, before: u64) -
     pick_region_below(routes.stamp, routes.rows, lane, x, y, before)
 }
 
-/// Direct focus, keyboard and accessibility activation use the same control projection.
-pub fn lookup(routes: RouteTable, key: u64) -> Option<Pick> {
-    find_control(routes.stamp, routes.rows, key)
+/// Direct focus, keyboard, and accessibility actions share one displayed projection per `lane`.
+pub fn lookup(routes: RouteTable, key: u64, lane: Lane = .Control) -> Option<Pick> {
+    find_in_lane(routes.stamp, routes.rows, lane, key)
 }
 
 pub fn field_route(routes: RouteTable, p: Pick) -> Option<FieldRoute> {

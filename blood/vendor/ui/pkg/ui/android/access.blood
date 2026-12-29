@@ -4,49 +4,70 @@ namespace ui.android
 /// service connects, including when the app would otherwise be idle.
 pub const EV_ACCESS: u32 = 263u32
 pub const EV_ACCESS_ACTION: u32 = 264u32
+// Inbound `ev.mods` action opcodes for `EV_ACCESS_ACTION`; `LONG_CLICK` and `CUSTOM` are also
+// written as outbound projection tags by `project_reader` (10..12 differ from `TAG_*` below).
 pub const LONG_CLICK: u32 = 4u32
 pub const SCROLL_FORWARD: u32 = 5u32
 pub const SCROLL_BACKWARD: u32 = 6u32
 pub const SET_TEXT: u32 = 7u32
 pub const CUSTOM: u32 = 8u32
 pub const SET_PROGRESS: u32 = 9u32
+pub const EXPAND: u32 = 10u32
+pub const COLLAPSE: u32 = 11u32
+pub const DISMISS: u32 = 12u32
 priv const TAG_CLICK_LABEL: u32 = 10u32
 priv const TAG_RANGE: u32 = 11u32
 priv const TAG_TRAVERSAL: u32 = 12u32
 priv const TAG_FOCUS_REQ: u32 = 13u32
 priv const TAG_PANE_TITLE: u32 = 14u32
 priv const TAG_LOCALE: u32 = 15u32
+priv const TAG_EXPAND: u32 = 16u32
+priv const TAG_COLLAPSE: u32 = 17u32
+priv const TAG_DISMISS: u32 = 18u32
 priv const FLAG_LIVE_POLITE: u32 = 256u32
 
-/// Scroll the requested viewport, even when another list covers its centre.
+priv fn reader_scroll_range<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.engine.ScrollRange> {
+    let range = w.scroll_range_of(id)?
+    if range.reader_hidden { .None } else { .Some(range) }
+}
+
+/// Scroll the requested viewport, even when another non-modal list covers its centre.
+/// Returns `false` if the target is not currently admitted or is marked `reader_hidden` on the
+/// confirmed displayed frame.
 pub fn Surface.scroll_page<Msg>(mut s: Surface<Msg>, ev: ui.engine.HostEvent) -> bool {
     if ev.kind != EV_ACCESS_ACTION || (ev.mods != SCROLL_FORWARD && ev.mods != SCROLL_BACKWARD) { return false }
     let id = ui.engine.a11y_event_id(ev)
-    for range in s.inner.window.routing.displayed.scrolls {
-        if range.key != id.bits { continue }
-        let dy = if ev.mods == SCROLL_FORWARD { range.height } else { -range.height }
-        if !s.inner.window.eph.scroll_by(id, dy, range.most, ev.t_ns) { return false }
-        s.inner.window.scroll_moved = true
-        s.inner.window.pending = s.inner.window.pending.join(.Paint)
-        return true
-    }
-    false
+    let .Some(range) = reader_scroll_range(s.inner.window, id) else { return false }
+    let dy = if ev.mods == SCROLL_FORWARD { range.height } else { -range.height }
+    if !s.inner.window.eph.scroll_by(id, dy, range.most, ev.t_ns) { return false }
+    s.inner.window.scroll_moved = true
+    s.inner.window.pending = s.inner.window.pending.join(.Paint)
+    true
 }
 
 /// BloodView uses its own projection. Other hosts retain the default
 /// WindowHost accessibility callbacks.
+/// While enabled (`ev.a != 0`), `ev.b != 0` defers per-frame `Access.sync`
+/// without disabling the reader; `ev.b == 0` resumes and immediately rebuilds
+/// the tree when it was deferred and the live frame is complete. `ev.mods != 0`
+/// marks an internal toggle (including entering deferral before a tick, or
+/// resuming before sampling or an action) so resuming skips an extra redraw
+/// unless the immediate sync had to be skipped. Returns `ev.a != 0` only
+/// (not whether the sync ran immediately).
 pub fn Surface.reader_enabled<Msg>(mut s: Surface<Msg>, ev: ui.engine.HostEvent) -> bool {
     let on = ev.a != 0
+    let deferred = !on || ev.b != 0
     s.inner.platform_semantics = false
-    let was_deferred = s.inner.window.a11y.swap_defer_sync(!on)
-    if on {
+    let was_deferred = s.inner.window.a11y.swap_defer_sync(deferred)
+    if on && !deferred {
         // swap_defer_sync does not latch a skipped laid_out = true, so rebuild
         // the tree right away when decl matches the live prefix of shown
-        // (rows from exiting_from onward are fade_exit ghosts).
+        // (rows from exiting_from onward are fade_exit ghosts). Otherwise
+        // schedule a rebuild even on internal toggles so the sync is not lost.
         let live = s.inner.window.slab.shown.exiting_from.to_u64()
-        if was_deferred
+        let synced = if was_deferred
             && s.inner.window.slab.v.decl.len() == live
-            && live <= s.inner.window.slab.shown.id.len()
+            && live <= s.inner.window.slab.shown.live_row_len()
         {
             s.inner.window.a11y.begin()
             s.inner.window.a11y.sync(
@@ -55,48 +76,46 @@ pub fn Surface.reader_enabled<Msg>(mut s: Surface<Msg>, ev: ui.engine.HostEvent)
                 s.inner.window.eph,
                 true,
             )
+            true
+        } else {
+            false
         }
-        s.inner.window.invalidate()
+        if ev.mods == 0u32 || (was_deferred && !synced) { s.inner.window.invalidate() }
     }
     on
 }
 
 /// Register optional app actions before projecting the frame. The action name
 /// travels back as UTF-8; ids never depend on a node's screen position.
+/// Defaults to `.Custom`; set `kind` to `.LongClick`, `.Expand`, `.Collapse`,
+/// or `.Dismiss` for the matching standard action slot.
 pub struct ReaderAction {
     pub id: ui.Id
     pub label: str
-    pub long_click: bool = false
+    pub kind: ReaderAction.Kind = .Custom
+}
+
+/// Action slot for a `ReaderAction` entry projected to Android accessibility.
+@derive(Copy, Eq)
+pub enum ReaderAction.Kind {
+    Custom,
+    LongClick,
+    Expand,
+    Collapse,
+    Dismiss,
 }
 
 pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> Vec<u8> {
     let w = s.inner.window
     let d = w.slab.v.decl
     let shown = w.slab.shown
-    let start = 0u64
-    let end = d.len()
-    let depth = 0u32
-    let cover = ui.Rect.zero()
-    for i in 0u64..end {
-        if ui.engine.modal_backdrop_cover(d, shown, i) is .Some(r) {
-            // A modal's inner panel (e.g. a bottom sheet surface) blocks taps from reaching its
-            // scrim without covering the scrim; keep the enclosing modal's range so the scrim's
-            // dismiss node stays reachable and depth counts one modal instead of two.
-            let nested_partial = depth > 0u32 && i < end
-                && (r.x > cover.x + 1.0 || r.y > cover.y + 1.0
-                    || r.x + r.w < cover.x + cover.w - 1.0
-                    || r.y + r.h < cover.y + cover.h - 1.0)
-            if !nested_partial {
-                depth += 1u32
-                start = i
-                end = d.end[i].to_u64()
-                cover = r
-            }
-        }
-    }
+    let modal = ui.engine.active_modal_range(d, shown)
+    let start = modal.start
+    let end = modal.end
+    let depth = modal.depth
     let bytes: Vec<u8> = []
-    append_id(mut bytes, w.focused().bits)
-    append_u32(mut bytes, depth)
+    bytes.push_u64_le(w.focused().bits)
+    bytes.push_u32_le(depth)
     let tree = w.a11y.curr
     // Propagate each node's nearest emitted ancestor through skipped nodes in
     // preorder; ancestors outside start..end are never visited and stay 0.
@@ -114,6 +133,8 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
         while reqs.len() > 0u64 && reqs[reqs.len() - 1u64].0 <= i {
             reqs.truncate(reqs.len() - 1u64)
         }
+        let id = shown.id[i]
+        if id != d.id[i] { continue }
         while m < d.marks.len() && d.marks[m].node.to_u64() < i { m += 1u64 }
         let live_polite = false
         let click_at = 0u32
@@ -165,7 +186,6 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
         let prev_live_until = live_until
         let eff_live = live_polite || i < prev_live_until
         if live_polite && sub_end > live_until { live_until = sub_end }
-        let id = shown.id[i]
         let .Some(sem_index) = tree.find(id) else { continue }
         // SemTree.nodes is private to ui, so fetch the entry through Access.node.
         let .Some(sem) = w.a11y.node(id) else { continue }
@@ -176,8 +196,9 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
             ui.Id.none().bits
         }
         resolved[sem_index] = parent_bits
-        if shown.alpha[i] <= 0.0 { live_until = prev_live_until; continue }
-        let r = ui.engine.clip_to(shown.clip[i], shown.presented[i])
+        let alpha = shown.alpha[i]
+        if !std.f32.is_finite(alpha) || !(alpha > 0.0) { live_until = prev_live_until; continue }
+        let r = ui.engine.clip_to(shown.clip[i], ui.engine.a11y_node_rect(d, shown, i))
         if r.w <= 0.0 || r.h <= 0.0 { continue }
         if sem.label_len == 0u32
             && range_kind == 0u32
@@ -192,80 +213,83 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
         }
         live_until = prev_live_until
         resolved[sem_index] = id.bits
-        append_id(mut bytes, id.bits)
-        append_u32(mut bytes, sem.role.raw().to_u32())
+        bytes.push_u64_le(id.bits)
+        bytes.push_u32_le(sem.role.raw().to_u32())
         let wire_flags = sem.flags.to_u32() | (if eff_live { FLAG_LIVE_POLITE } else { 0u32 })
-        append_u32(mut bytes, wire_flags)
-        append_id(mut bytes, parent_bits)
+        bytes.push_u32_le(wire_flags)
+        bytes.push_u64_le(parent_bits)
         if sem.role is .ScrollView || sem.role is .List {
-            let most = 0.0
-            for range in w.routing.displayed.scrolls {
-                if range.key == id.bits { most = range.most; break }
+            // Kind.List emits no Lane.Scroll route and reuses Ephemera's scroll slot for a signed
+            // paint-only residual delta, so it stays (0.0, 0.0).
+            let (scroll_y, most) = if sem.role is .ScrollView
+                && reader_scroll_range(w, id) is .Some(range)
+            {
+                (w.scroll_of(id), range.most)
+            } else {
+                (0.0f32, 0.0f32)
             }
-            append_u32(mut bytes, std.f32.to_bits(w.scroll_of(id)))
-            append_u32(mut bytes, std.f32.to_bits(most))
+            bytes.push_u32_le(std.f32.to_bits(scroll_y))
+            bytes.push_u32_le(std.f32.to_bits(most))
         }
-        append_u32(mut bytes, std.f32.to_bits(r.x))
-        append_u32(mut bytes, std.f32.to_bits(r.y))
-        append_u32(mut bytes, std.f32.to_bits(r.w))
-        append_u32(mut bytes, std.f32.to_bits(r.h))
-        append_u32(mut bytes, sem.label_len)
+        bytes.push_u32_le(std.f32.to_bits(r.x))
+        bytes.push_u32_le(std.f32.to_bits(r.y))
+        bytes.push_u32_le(std.f32.to_bits(r.w))
+        bytes.push_u32_le(std.f32.to_bits(r.h))
         let names = tree.name_bytes()
-        for j in 0u64..sem.label_len.to_u64() { bytes.push(names[sem.label_at.to_u64() + j]) }
-        append_u32(mut bytes, sem.value_len)
-        for j in 0u64..sem.value_len.to_u64() { bytes.push(names[sem.value_at.to_u64() + j]) }
+        push_span(mut bytes, names, sem.label_at, sem.label_len)
+        push_span(mut bytes, names, sem.value_at, sem.value_len)
         for action in actions {
             if action.id != id || action.label.len == 0u64 { continue }
-            append_u32(mut bytes, if action.long_click { LONG_CLICK } else { CUSTOM })
-            append_u32(mut bytes, action.label.len.to_u32())
-            for j in 0u64..action.label.len { bytes.push(action.label.byte(j)) }
+            let tag = match action.kind {
+                .Custom => CUSTOM,
+                .LongClick => LONG_CLICK,
+                .Expand => TAG_EXPAND,
+                .Collapse => TAG_COLLAPSE,
+                .Dismiss => TAG_DISMISS,
+            }
+            bytes.push_u32_le(tag)
+            bytes.push_u32_le(action.label.len.to_u32())
+            bytes.push_str(action.label)
         }
-        if click_len > 0u32 {
-            append_u32(mut bytes, TAG_CLICK_LABEL)
-            append_u32(mut bytes, click_len)
-            for j in 0u64..click_len.to_u64() { bytes.push(dbytes[click_at.to_u64() + j]) }
-        }
+        push_tagged_span(mut bytes, TAG_CLICK_LABEL, dbytes, click_at, click_len)
         if range_kind > 0u32 {
-            append_u32(mut bytes, TAG_RANGE)
-            append_u32(mut bytes, range_kind - 1u32)
-            append_u32(mut bytes, range_cur)
-            append_u32(mut bytes, range_min)
-            append_u32(mut bytes, range_max)
+            bytes.push_u32_le(TAG_RANGE)
+            bytes.push_u32_le(range_kind - 1u32)
+            bytes.push_u32_le(range_cur)
+            bytes.push_u32_le(range_min)
+            bytes.push_u32_le(range_max)
         }
         if eff_trav != 0u32 {
-            append_u32(mut bytes, TAG_TRAVERSAL)
-            append_u32(mut bytes, eff_trav)
+            bytes.push_u32_le(TAG_TRAVERSAL)
+            bytes.push_u32_le(eff_trav)
         }
         // Match BloodAccessibility.java's paneOnly guard so an unlabeled pane-title
         // container does not consume a focus request meant for its first child.
         let pane_only = pane_len > 0u32 && sem.label_len == 0u32
         if !pane_only && reqs.len() > 0u64 {
-            append_u32(mut bytes, TAG_FOCUS_REQ)
-            append_id(mut bytes, reqs[reqs.len() - 1u64].1)
+            bytes.push_u32_le(TAG_FOCUS_REQ)
+            bytes.push_u64_le(reqs[reqs.len() - 1u64].1)
             // BloodAccessibility.java keeps the last emitted TAG_FOCUS_REQ, so clear
             // enclosing requests too once this descendant satisfies them.
             reqs.clear()
         }
-        if pane_len > 0u32 {
-            append_u32(mut bytes, TAG_PANE_TITLE)
-            append_u32(mut bytes, pane_len)
-            for j in 0u64..pane_len.to_u64() { bytes.push(dbytes[pane_at.to_u64() + j]) }
-        }
-        if locale_len > 0u32 {
-            append_u32(mut bytes, TAG_LOCALE)
-            append_u32(mut bytes, locale_len)
-            for j in 0u64..locale_len.to_u64() { bytes.push(dbytes[locale_at.to_u64() + j]) }
-        }
-        append_u32(mut bytes, 0u32)
+        push_tagged_span(mut bytes, TAG_PANE_TITLE, dbytes, pane_at, pane_len)
+        push_tagged_span(mut bytes, TAG_LOCALE, dbytes, locale_at, locale_len)
+        bytes.push_u32_le(0u32)
     }
     bytes
 }
 
-priv fn append_id(mut bytes: Vec<u8>, id: u64) {
-    append_u32(mut bytes, (id & 0xffffffffu64).to_u32())
-    append_u32(mut bytes, (id >> 32).to_u32())
+priv fn push_span(mut bytes: Vec<u8>, src: [u8], at: u32, len: u32) {
+    bytes.push_u32_le(len)
+    if len > 0u32 {
+        let lo = at.to_u64()
+        bytes.push_bytes(src[lo..lo + len.to_u64()])
+    }
 }
 
-priv fn append_u32(mut bytes: Vec<u8>, value: u32) {
-    for i in 0u32..4u32 { bytes.push(((value >> (i * 8u32)) & 255u32).to_u8()) }
+priv fn push_tagged_span(mut bytes: Vec<u8>, tag: u32, src: [u8], at: u32, len: u32) {
+    if len == 0u32 { return }
+    bytes.push_u32_le(tag)
+    push_span(mut bytes, src, at, len)
 }

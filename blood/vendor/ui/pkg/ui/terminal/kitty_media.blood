@@ -100,7 +100,7 @@ pub struct ResolvedKittyDraw {
 @derive(Copy, Eq, Show)
 pub struct WantGlyphTex {
     cp: u32,
-    fg: Srgb,
+    fg: vt.Rgb,
     box_w_pt: f32,
     box_h_pt: f32,
     ascent_pt: f32,
@@ -225,6 +225,27 @@ priv struct KmClipped {
     cy: u32,
     cw_px: u32,
     ch_px: u32,
+}
+
+@derive(Copy, Eq)
+priv struct PlacementSrc {
+    priv img_idx: u64,
+    priv frame: u32,
+    priv x: u32,
+    priv y: u32,
+    priv w: u32,
+    priv h: u32,
+}
+
+@derive(Copy)
+priv struct SyncBudget {
+    priv kitty_slots: u64,
+    priv glyph_slots: u64,
+    priv planned_kitty: u64 = 0u64,
+    priv planned_glyph: u64 = 0u64,
+    priv resident: u64,
+    priv pending: u64 = 0u64,
+    priv now_tick: u64,
 }
 
 /// Construct an empty `MediaSnapshot` with zero heap allocations.
@@ -455,7 +476,7 @@ priv fn km_quantize_ascent(ascent_pt: f32) -> u32 {
 /// Build the texture cache key for one rasterized custom glyph bitmap (including quantized ascent).
 pub fn glyph_tex_key(
     cp: u32,
-    fg: Srgb,
+    fg: vt.Rgb,
     width_px: u32,
     height_px: u32,
     ascent_pt: f32,
@@ -509,8 +530,8 @@ pub fn crop_rgba_rect(rgba: [u8], img_w: u32, img_h: u32, sx: u32, sy: u32, sw: 
     if sx >= img_w || sy >= img_h {
         return .None
     }
-    let cw: u64 = km_min_u32(sw, img_w - sx).to_u64()
-    let ch: u64 = km_min_u32(sh, img_h - sy).to_u64()
+    let cw: u64 = std.num.min(sw, img_w - sx).to_u64()
+    let ch: u64 = std.num.min(sh, img_h - sy).to_u64()
     if cw == 0u64 || ch == 0u64 {
         return .None
     }
@@ -943,11 +964,12 @@ pub fn plan_media_sync(
 
     // 4. Plan Replace / Upload for missing Kitty draws (deduplicated, slot-, byte-, and decode-budgeted).
     let planned_keys: Vec<MediaTexKey> = Vec.new<MediaTexKey>()
-    let planned_kitty_ops: u64 = 0u64
-    let cur_kitty_slots: u64 = km_count_slots(cache.slots.view_of(), .Kitty)
-    let cur_glyph_slots: u64 = km_count_slots(cache.slots.view_of(), .Glyph)
-    let resident_bytes: u64 = km_total_resident_bytes(cache.slots.view_of())
-    let pending_bytes: u64 = 0u64
+    let b: SyncBudget = SyncBudget {
+        kitty_slots: km_count_slots(cache.slots.view_of(), .Kitty),
+        glyph_slots: km_count_slots(cache.slots.view_of(), .Glyph),
+        resident: km_total_resident_bytes(cache.slots.view_of()),
+        now_tick,
+    }
     let transient_png: Option<KmPngEntry> = .None
     let png_decode_bytes: u64 = 0u64
     let first_deferred_kitty: Option<u64> = .None
@@ -964,13 +986,15 @@ pub fn plan_media_sync(
             && !km_contains_key(cache.failed_decode.view_of(), fkey)
         {
             let need_bytes: u64 = km_slot_bytes(key)
-            let rep_idx: Option<u64> = km_find_kitty_replace_candidate(cache.slots.view_of(), key, now_tick)
+            let rep_idx: Option<u64> = find_lru_slot(cache.slots.view_of(), now_tick, { s =>
+                !s.image_id.is_none() && s.key.same_kitty_rect(key)
+            })
             let slot_ok: bool = if cache.max_kitty_slots == 0u64 {
                 false
             } else if rep_idx is .Some(_) {
-                cur_kitty_slots + planned_kitty_ops <= cache.max_kitty_slots
+                b.kitty_slots + b.planned_kitty <= cache.max_kitty_slots
                     || km_find_lru_victim(cache.slots.view_of(), .Kitty, now_tick) is .Some(_)
-            } else if cur_kitty_slots + planned_kitty_ops < cache.max_kitty_slots {
+            } else if b.kitty_slots + b.planned_kitty < cache.max_kitty_slots {
                 true
             } else {
                 km_find_lru_victim(cache.slots.view_of(), .Kitty, now_tick) is .Some(_)
@@ -979,16 +1003,19 @@ pub fn plan_media_sync(
                 && need_bytes <= cache.max_resident_bytes
                 && need_bytes <= cache.max_pending_bytes
             let evictable: u64 = km_evictable_bytes(cache.slots.view_of(), now_tick)
-            let pinned: u64 = resident_bytes.saturating_sub(evictable)
+            let pinned: u64 = b.resident.saturating_sub(evictable)
             let resident_ok: bool = pinned <= cache.max_resident_bytes && need_bytes <= cache.max_resident_bytes - pinned
-            let pending_ok: bool = pending_bytes <= cache.max_pending_bytes && need_bytes <= cache.max_pending_bytes - pending_bytes
+            let pending_ok: bool = b.pending <= cache.max_pending_bytes
+                && need_bytes <= cache.max_pending_bytes - b.pending
             if single_fits {
-                if slot_ok && resident_ok && !pending_ok && pending_bytes > 0u64 {
+                if slot_ok && resident_ok && !pending_ok && b.pending > 0u64 {
                     if first_deferred_kitty is .None {
                         first_deferred_kitty = .Some(di)
                     }
                     cache.deferred_pending = true
-                } else if (!slot_ok && planned_kitty_ops > 0u64) || (!resident_ok && pending_bytes > 0u64) {
+                } else if (!slot_ok && b.planned_kitty > 0u64)
+                    || (!resident_ok && b.pending > 0u64)
+                {
                     if first_deferred_kitty is .None {
                         first_deferred_kitty = .Some(di)
                     }
@@ -1012,68 +1039,21 @@ pub fn plan_media_sync(
                             let old_id: ui.ImageId = cache.slots[r_idx].image_id
                             let old_bytes: u64 = km_slot_bytes(cache.slots[r_idx].key)
                             let _ = cache.slots.try_remove(r_idx)
-                            cur_kitty_slots -= 1u64
-                            resident_bytes = resident_bytes.saturating_sub(old_bytes)
-                            resident_bytes = km_evict_bytes_until(
-                                mut cache,
-                                resident_bytes,
-                                actual_bytes,
-                                now_tick,
-                                mut ops,
-                                mut cur_kitty_slots,
-                                mut cur_glyph_slots,
-                            )
-                            planned_kitty_ops += 1u64
-                            resident_bytes = resident_bytes.saturating_add(actual_bytes)
-                            pending_bytes = pending_bytes.saturating_add(actual_bytes)
+                            b.kitty_slots -= 1u64
+                            b.resident = b.resident.saturating_sub(old_bytes)
+                            km_evict_bytes_until(mut cache, mut b, actual_bytes, mut ops)
+                            b.planned_kitty += 1u64
+                            b.resident = b.resident.saturating_add(actual_bytes)
+                            b.pending = b.pending.saturating_add(actual_bytes)
                             cache.replaced_kitty_keys.push(key)
                             ops.push(MediaGpuOp.Replace { slot_key: key, image_id: old_id, width, height, rgba: move rgba })
                             planned_keys.push(key)
-                        } else {
-                            let ev2: u64 = km_evictable_bytes(cache.slots.view_of(), now_tick)
-                            let pin2: u64 = resident_bytes.saturating_sub(ev2)
-                            let actual_fits: bool = actual_bytes > 0u64
-                                && actual_bytes <= cache.max_resident_bytes
-                                && pin2 <= cache.max_resident_bytes
-                                && actual_bytes <= cache.max_resident_bytes - pin2
-                                && (cur_kitty_slots + planned_kitty_ops < cache.max_kitty_slots
-                                    || km_find_lru_victim(cache.slots.view_of(), .Kitty, now_tick) is .Some(_))
-                            if actual_fits {
-                                while cur_kitty_slots + planned_kitty_ops >= cache.max_kitty_slots {
-                                    match km_find_lru_victim(cache.slots.view_of(), .Kitty, now_tick) {
-                                        .Some(vi) => {
-                                            let victim_id: ui.ImageId = cache.slots[vi].image_id
-                                            let victim_bytes: u64 = km_slot_bytes(cache.slots[vi].key)
-                                            let _ = cache.slots.try_remove(vi)
-                                            cur_kitty_slots -= 1u64
-                                            resident_bytes = resident_bytes.saturating_sub(victim_bytes)
-                                            if !victim_id.is_none() {
-                                                ops.push(MediaGpuOp.Release { image_id: victim_id })
-                                            }
-                                        },
-                                        .None => break,
-                                    }
-                                }
-                                resident_bytes = km_evict_bytes_until(
-                                    mut cache,
-                                    resident_bytes,
-                                    actual_bytes,
-                                    now_tick,
-                                    mut ops,
-                                    mut cur_kitty_slots,
-                                    mut cur_glyph_slots,
-                                )
-                                if cur_kitty_slots + planned_kitty_ops < cache.max_kitty_slots
-                                    && resident_bytes <= cache.max_resident_bytes
-                                    && actual_bytes <= cache.max_resident_bytes - resident_bytes
-                                {
-                                    planned_kitty_ops += 1u64
-                                    resident_bytes = resident_bytes.saturating_add(actual_bytes)
-                                    pending_bytes = pending_bytes.saturating_add(actual_bytes)
-                                    ops.push(MediaGpuOp.Upload { slot_key: key, width, height, rgba: move rgba })
-                                    planned_keys.push(key)
-                                }
-                            }
+                        } else if cache.reserve_upload(mut b, .Kitty, actual_bytes, mut ops)
+                        {
+                            ops.push(MediaGpuOp.Upload {
+                                slot_key: key, width, height, rgba: move rgba,
+                            })
+                            planned_keys.push(key)
                         }
                     },
                     .Failed => {
@@ -1108,14 +1088,8 @@ pub fn plan_media_sync(
             let slot: KmSlot = cache.slots[ri]
             if slot.key.kind is .Kitty && slot.last_used != now_tick {
                 if km_is_kitty_slot_stale_idx(term.sink.kitty, img_idx_tbl.view_of(), slot.key) {
-                    let sz: u64 = km_slot_bytes(slot.key)
-                    let _ = cache.slots.try_remove(ri)
-                    cur_kitty_slots -= 1u64
-                    resident_bytes = resident_bytes.saturating_sub(sz)
+                    let sz: u64 = cache.release_slot(mut b, ri, mut ops)
                     cache.last_reserved_kitty_bytes = cache.last_reserved_kitty_bytes.saturating_sub(sz)
-                    if !slot.image_id.is_none() {
-                        ops.push(MediaGpuOp.Release { image_id: slot.image_id })
-                    }
                     released_in_step5 = true
                 }
             }
@@ -1159,7 +1133,6 @@ pub fn plan_media_sync(
     // 6. Plan Upload for missing custom glyphs (deduplicated, slot- and byte-budgeted).
     // Glyphs that cannot obtain a GPU slot (including prior upload failures) are memoized as alpha
     // spans in `cache.fallback_glyphs`; raster failures are cached color-independently in `failed_decode`.
-    let planned_glyph_ops: u64 = 0u64
     let fb_checked: u64 = 0u64
     let raster_count: u64 = 0u64
 
@@ -1229,24 +1202,26 @@ pub fn plan_media_sync(
             let upload_allowed: bool = !km_contains_key(cache.failed_keys.view_of(), key)
             let need_bytes: u64 = km_slot_bytes(key)
             let slot_ok: bool = cache.max_glyph_slots > 0u64
-                && (cur_glyph_slots + planned_glyph_ops < cache.max_glyph_slots
+                && (b.glyph_slots + b.planned_glyph < cache.max_glyph_slots
                     || km_find_lru_victim(cache.slots.view_of(), .Glyph, now_tick) is .Some(_))
             let evictable: u64 = km_evictable_bytes(cache.slots.view_of(), now_tick)
-            let pinned: u64 = resident_bytes.saturating_sub(evictable)
+            let pinned: u64 = b.resident.saturating_sub(evictable)
             let single_fits: bool = need_bytes > 0u64
                 && need_bytes <= cache.max_resident_bytes
                 && need_bytes <= cache.max_pending_bytes
             let resident_ok: bool = pinned <= cache.max_resident_bytes
                 && need_bytes <= cache.max_resident_bytes - pinned
-            let pending_ok: bool = pending_bytes <= cache.max_pending_bytes
-                && need_bytes <= cache.max_pending_bytes - pending_bytes
+            let pending_ok: bool = b.pending <= cache.max_pending_bytes
+                && need_bytes <= cache.max_pending_bytes - b.pending
             if upload_allowed && single_fits {
-                if slot_ok && resident_ok && !pending_ok && pending_bytes > 0u64 {
+                if slot_ok && resident_ok && !pending_ok && b.pending > 0u64 {
                     if first_deferred_glyph is .None {
                         first_deferred_glyph = .Some(gi)
                     }
                     cache.deferred_pending = true
-                } else if (!slot_ok && planned_glyph_ops > 0u64) || (!resident_ok && pending_bytes > 0u64) {
+                } else if (!slot_ok && b.planned_glyph > 0u64)
+                    || (!resident_ok && b.pending > 0u64)
+                {
                     if first_deferred_glyph is .None {
                         first_deferred_glyph = .Some(gi)
                     }
@@ -1283,77 +1258,22 @@ pub fn plan_media_sync(
                     )
                     match move rast {
                         .Some(rg) => {
-                            if can_upload {
-                                let px_count: u64 = rg.width.to_u64() * rg.height.to_u64()
-                                let actual_bytes: u64 = rg.rgba.len()
-                                let ev2: u64 = km_evictable_bytes(cache.slots.view_of(), now_tick)
-                                let pin2: u64 = resident_bytes.saturating_sub(ev2)
-                                let actual_fits: bool = rg.width > 0u32
-                                    && rg.height > 0u32
-                                    && px_count <= KM_MAX_IMAGE_PIXELS
-                                    && actual_bytes == px_count * 4u64
-                                    && actual_bytes <= cache.max_resident_bytes
-                                    && pin2 <= cache.max_resident_bytes
-                                    && actual_bytes <= cache.max_resident_bytes - pin2
-                                    && (cur_glyph_slots + planned_glyph_ops < cache.max_glyph_slots
-                                        || km_find_lru_victim(cache.slots.view_of(), .Glyph, now_tick) is .Some(_))
-                                if actual_fits {
-                                    while cur_glyph_slots + planned_glyph_ops >= cache.max_glyph_slots {
-                                        match km_find_lru_victim(cache.slots.view_of(), .Glyph, now_tick) {
-                                            .Some(vi) => {
-                                                let victim_id: ui.ImageId = cache.slots[vi].image_id
-                                                let victim_bytes: u64 = km_slot_bytes(cache.slots[vi].key)
-                                                let _ = cache.slots.try_remove(vi)
-                                                cur_glyph_slots -= 1u64
-                                                resident_bytes = resident_bytes.saturating_sub(victim_bytes)
-                                                if !victim_id.is_none() {
-                                                    ops.push(MediaGpuOp.Release { image_id: victim_id })
-                                                }
-                                            },
-                                            .None => break,
-                                        }
-                                    }
-                                    resident_bytes = km_evict_bytes_until(
-                                        mut cache,
-                                        resident_bytes,
-                                        actual_bytes,
-                                        now_tick,
-                                        mut ops,
-                                        mut cur_kitty_slots,
-                                        mut cur_glyph_slots,
-                                    )
-                                    if cur_glyph_slots + planned_glyph_ops < cache.max_glyph_slots
-                                        && resident_bytes <= cache.max_resident_bytes
-                                        && actual_bytes <= cache.max_resident_bytes - resident_bytes
-                                    {
-                                        let RasterizedGlyph { width, height, rgba } = move rg
-                                        planned_glyph_ops += 1u64
-                                        resident_bytes = resident_bytes.saturating_add(actual_bytes)
-                                        pending_bytes = pending_bytes.saturating_add(actual_bytes)
-                                        // Keep any existing fallback spans until `commit_media_sync` confirms success.
-                                        ops.push(MediaGpuOp.Upload { slot_key: key, width, height, rgba: move rgba })
-                                        planned_keys.push(key)
-                                    } else if fb_room {
-                                        let spans: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(
-                                            rg,
-                                            want_glyphs[gi].box_w_pt,
-                                            want_glyphs[gi].box_h_pt,
-                                            km_MAX_FALLBACK_SPANS,
-                                        )
-                                        km_insert_fallback(mut cache, key, move spans, now_tick)
-                                        fb_checked += 1u64
-                                    }
-                                } else if fb_room {
-                                    let spans: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(
-                                        rg,
-                                        want_glyphs[gi].box_w_pt,
-                                        want_glyphs[gi].box_h_pt,
-                                        km_MAX_FALLBACK_SPANS,
-                                    )
-                                    km_insert_fallback(mut cache, key, move spans, now_tick)
-                                    fb_checked += 1u64
-                                }
-                            } else {
+                            let px_count: u64 = rg.width.to_u64() * rg.height.to_u64()
+                            let nbytes: u64 = rg.rgba.len()
+                            let do_upload: bool = can_upload
+                                && rg.width > 0u32
+                                && rg.height > 0u32
+                                && px_count <= KM_MAX_IMAGE_PIXELS
+                                && nbytes == px_count * 4u64
+                                && cache.reserve_upload(mut b, .Glyph, nbytes, mut ops)
+                            if do_upload {
+                                let RasterizedGlyph { width, height, rgba } = move rg
+                                // Keep existing fallback spans until `commit_media_sync` succeeds.
+                                ops.push(MediaGpuOp.Upload {
+                                    slot_key: key, width, height, rgba: move rgba,
+                                })
+                                planned_keys.push(key)
+                            } else if fb_room {
                                 let spans: Vec<GlyphAlphaSpan> = rasterized_glyph_spans(
                                     rg,
                                     want_glyphs[gi].box_w_pt,
@@ -1756,11 +1676,6 @@ priv fn km_anim_step(
 }
 
 @inline(always)
-priv fn km_min_u32(a: u32, b: u32) -> u32 {
-    if a < b { a } else { b }
-}
-
-@inline(always)
 priv fn km_slot_bytes(key: MediaTexKey) -> u64 {
     key.sw.to_u64().saturating_mul(key.sh.to_u64()).saturating_mul(4u64)
 }
@@ -1832,52 +1747,88 @@ priv fn km_evictable_bytes(slots: [KmSlot], now_tick: u64) -> u64 {
     total
 }
 
-priv fn km_find_lru_victim_any(slots: [KmSlot], now_tick: u64) -> Option<u64> {
-    let best: Option<u64> = .None
-    let best_tick: u64 = std.u64.MAX
-    let i: u64 = 0u64
-    while i < slots.len() {
-        let s: KmSlot = slots[i]
-        if s.last_used != now_tick {
-            if best is .None || s.last_used < best_tick {
-                best = .Some(i)
-                best_tick = s.last_used
-            }
-        }
-        i += 1u64
+@inline(always)
+priv fn SyncBudget.used_slots(b: SyncBudget, kind: MediaTexKind) -> u64 {
+    match kind {
+        .Kitty => b.kitty_slots + b.planned_kitty,
+        .Glyph => b.glyph_slots + b.planned_glyph,
     }
-    best
+}
+
+priv fn MediaCache.release_slot(
+    mut cache: MediaCache,
+    mut b: SyncBudget,
+    idx: u64,
+    mut ops: Vec<MediaGpuOp>,
+) -> u64 {
+    let victim: KmSlot = cache.slots[idx]
+    let sz: u64 = km_slot_bytes(victim.key)
+    let _ = cache.slots.try_remove(idx)
+    match victim.key.kind {
+        .Kitty => b.kitty_slots -= 1u64,
+        .Glyph => b.glyph_slots -= 1u64,
+    }
+    b.resident = b.resident.saturating_sub(sz)
+    if !victim.image_id.is_none() {
+        ops.push(MediaGpuOp.Release { image_id: victim.image_id })
+    }
+    sz
 }
 
 priv fn km_evict_bytes_until(
     mut cache: MediaCache,
-    resident_in: u64,
+    mut b: SyncBudget,
     need_bytes: u64,
-    now_tick: u64,
     mut ops: Vec<MediaGpuOp>,
-    mut cur_kitty_slots: u64,
-    mut cur_glyph_slots: u64,
-) -> u64 {
-    let resident: u64 = resident_in
-    while resident > cache.max_resident_bytes || need_bytes > cache.max_resident_bytes - resident {
-        match km_find_lru_victim_any(cache.slots.view_of(), now_tick) {
-            .Some(vi) => {
-                let victim: KmSlot = cache.slots[vi]
-                let _ = cache.slots.try_remove(vi)
-                if victim.key.kind is .Kitty {
-                    cur_kitty_slots -= 1u64
-                } else {
-                    cur_glyph_slots -= 1u64
-                }
-                resident = resident.saturating_sub(km_slot_bytes(victim.key))
-                if !victim.image_id.is_none() {
-                    ops.push(MediaGpuOp.Release { image_id: victim.image_id })
-                }
-            },
-            .None => break,
+) {
+    while b.resident > cache.max_resident_bytes
+        || need_bytes > cache.max_resident_bytes - b.resident
+    {
+        let .Some(vi) = find_lru_slot(cache.slots.view_of(), b.now_tick, { _ => true }) else {
+            break
         }
+        let _ = cache.release_slot(mut b, vi, mut ops)
     }
-    resident
+}
+
+priv fn MediaCache.reserve_upload(
+    mut cache: MediaCache,
+    mut b: SyncBudget,
+    kind: MediaTexKind,
+    actual_bytes: u64,
+    mut ops: Vec<MediaGpuOp>,
+) -> bool {
+    let max_slots: u64 = match kind {
+        .Kitty => cache.max_kitty_slots,
+        .Glyph => cache.max_glyph_slots,
+    }
+    let pin: u64 = b.resident.saturating_sub(km_evictable_bytes(cache.slots.view_of(), b.now_tick))
+    if actual_bytes == 0u64
+        || pin > cache.max_resident_bytes
+        || actual_bytes > cache.max_resident_bytes - pin
+        || (b.used_slots(kind) >= max_slots
+            && km_find_lru_victim(cache.slots.view_of(), kind, b.now_tick) is .None)
+    {
+        return false
+    }
+    while b.used_slots(kind) >= max_slots {
+        let .Some(vi) = km_find_lru_victim(cache.slots.view_of(), kind, b.now_tick) else { break }
+        let _ = cache.release_slot(mut b, vi, mut ops)
+    }
+    km_evict_bytes_until(mut cache, mut b, actual_bytes, mut ops)
+    if b.used_slots(kind) >= max_slots
+        || b.resident > cache.max_resident_bytes
+        || actual_bytes > cache.max_resident_bytes - b.resident
+    {
+        return false
+    }
+    match kind {
+        .Kitty => b.planned_kitty += 1u64,
+        .Glyph => b.planned_glyph += 1u64,
+    }
+    b.resident = b.resident.saturating_add(actual_bytes)
+    b.pending = b.pending.saturating_add(actual_bytes)
+    true
 }
 
 @inline(always)
@@ -2164,8 +2115,8 @@ priv fn km_crop_with_dims(rgba: [u8], img_w: u32, img_h: u32, sx: u32, sy: u32, 
     if img_w == 0u32 || img_h == 0u32 || sw == 0u32 || sh == 0u32 || sx >= img_w || sy >= img_h {
         return .None
     }
-    let cw: u32 = km_min_u32(sw, img_w - sx)
-    let ch: u32 = km_min_u32(sh, img_h - sy)
+    let cw: u32 = std.num.min(sw, img_w - sx)
+    let ch: u32 = std.num.min(sh, img_h - sy)
     let res: Option<Vec<u8>> = crop_rgba_rect(rgba, img_w, img_h, sx, sy, cw, ch)
     match move res {
         .Some(px) => .Some(KmDecodedRgba { width: cw, height: ch, rgba: move px }),
@@ -2192,8 +2143,8 @@ priv fn km_crop_rgb_to_rgba(
     if sx >= img_w || sy >= img_h {
         return .None
     }
-    let cw: u32 = km_min_u32(sw, img_w - sx)
-    let ch: u32 = km_min_u32(sh, img_h - sy)
+    let cw: u32 = std.num.min(sw, img_w - sx)
+    let ch: u32 = std.num.min(sh, img_h - sy)
     if cw == 0u32 || ch == 0u32 {
         return .None
     }
@@ -2740,6 +2691,26 @@ priv fn km_resolve_positions(
     pos
 }
 
+priv fn resolve_placement_src(
+    st: vt.KittyGraphicsStore,
+    img_idx_tbl: [KmIdxEntry],
+    pl_idx: u64,
+    image_id: u32,
+) -> Option<PlacementSrc> {
+    let .Some(img_idx) = km_idx_find_k1(img_idx_tbl, image_id) else { return .None }
+    let frame: u32 = km_active_frame(st.images[img_idx])
+    let (fw, fh): (u32, u32) = km_frame_dims(st.images[img_idx], frame)
+    if fw == 0u32 || fh == 0u32 { return .None }
+    let x: u32 = std.num.min(st.placements[pl_idx].src_x, fw)
+    let y: u32 = std.num.min(st.placements[pl_idx].src_y, fh)
+    let pw: u32 = st.placements[pl_idx].src_w
+    let ph: u32 = st.placements[pl_idx].src_h
+    let w: u32 = if pw > 0u32 && pw < fw - x { pw } else { fw - x }
+    let h: u32 = if ph > 0u32 && ph < fh - y { ph } else { fh - y }
+    if w == 0u32 || h == 0u32 { return .None }
+    .Some(PlacementSrc { img_idx, frame, x, y, w, h })
+}
+
 priv fn km_emit_direct_placement(
     st: vt.KittyGraphicsStore,
     img_idx_tbl: [KmIdxEntry],
@@ -2755,10 +2726,6 @@ priv fn km_emit_direct_placement(
 ) {
     let image_id: u32 = st.placements[pl_idx].image_id
     let placement_id: u32 = st.placements[pl_idx].placement_id
-    let p_src_x: u32 = st.placements[pl_idx].src_x
-    let p_src_y: u32 = st.placements[pl_idx].src_y
-    let p_src_w: u32 = st.placements[pl_idx].src_w
-    let p_src_h: u32 = st.placements[pl_idx].src_h
     // Use pre-inferred requested dimensions so natural pixel size and aspect ratio are preserved
     // even after `Terminal.resize_with_pixels` fills rounded-up cursor-coverage `cols`/`rows`.
     let p_cols: u32 = st.placements[pl_idx].req_cols
@@ -2767,24 +2734,8 @@ priv fn km_emit_direct_placement(
     let p_y_off: u32 = st.placements[pl_idx].cell_y_off
     let z_index: i32 = st.placements[pl_idx].z_index
 
-    let img_idx: u64 = match km_idx_find_k1(img_idx_tbl, image_id) {
-        .Some(i) => i,
-        .None => return,
-    }
-    let cur_frame: u32 = km_active_frame(st.images[img_idx])
-    let (fw, fh): (u32, u32) = km_frame_dims(st.images[img_idx], cur_frame)
-    if fw == 0u32 || fh == 0u32 {
-        return
-    }
-    let src_x: u32 = km_min_u32(p_src_x, fw)
-    let src_y: u32 = km_min_u32(p_src_y, fh)
-    let avail_w: u32 = fw - src_x
-    let avail_h: u32 = fh - src_y
-    let src_w: u32 = if p_src_w > 0u32 && p_src_w < avail_w { p_src_w } else { avail_w }
-    let src_h: u32 = if p_src_h > 0u32 && p_src_h < avail_h { p_src_h } else { avail_h }
-    if src_w == 0u32 || src_h == 0u32 {
-        return
-    }
+    let .Some(src) = resolve_placement_src(st, img_idx_tbl, pl_idx, image_id) else { return }
+    let PlacementSrc { img_idx, frame: cur_frame, x: src_x, y: src_y, w: src_w, h: src_h } = src
 
     let dst_w: f32 = if p_cols > 0u32 {
         p_cols.to_f32() * cw
@@ -2839,10 +2790,6 @@ priv fn km_emit_virtual_run(
         .Some(i) => i,
         .None => return,
     }
-    let p_src_x: u32 = st.placements[pl_idx].src_x
-    let p_src_y: u32 = st.placements[pl_idx].src_y
-    let p_src_w: u32 = st.placements[pl_idx].src_w
-    let p_src_h: u32 = st.placements[pl_idx].src_h
     let total_cols: u32 = if st.placements[pl_idx].cols > 0u32 { st.placements[pl_idx].cols } else { 1u32 }
     let total_rows: u32 = if st.placements[pl_idx].rows > 0u32 { st.placements[pl_idx].rows } else { 1u32 }
     let z_index: i32 = st.placements[pl_idx].z_index
@@ -2850,30 +2797,16 @@ priv fn km_emit_virtual_run(
     if run.src_col >= total_cols || run.src_row >= total_rows {
         return
     }
-    let vis_cols: u32 = km_min_u32(run.width_cols, total_cols - run.src_col)
-    let vis_rows: u32 = km_min_u32(run.height_rows, total_rows - run.src_row)
+    let vis_cols: u32 = std.num.min(run.width_cols, total_cols - run.src_col)
+    let vis_rows: u32 = std.num.min(run.height_rows, total_rows - run.src_row)
     if vis_cols == 0u32 || vis_rows == 0u32 {
         return
     }
 
-    let img_idx: u64 = match km_idx_find_k1(img_idx_tbl, run.image_id) {
-        .Some(i) => i,
-        .None => return,
-    }
-    let cur_frame: u32 = km_active_frame(st.images[img_idx])
-    let (fw, fh): (u32, u32) = km_frame_dims(st.images[img_idx], cur_frame)
-    if fw == 0u32 || fh == 0u32 {
+    let .Some(src) = resolve_placement_src(st, img_idx_tbl, pl_idx, run.image_id) else {
         return
     }
-    let src_x: u32 = km_min_u32(p_src_x, fw)
-    let src_y: u32 = km_min_u32(p_src_y, fh)
-    let avail_w: u32 = fw - src_x
-    let avail_h: u32 = fh - src_y
-    let src_w: u32 = if p_src_w > 0u32 && p_src_w < avail_w { p_src_w } else { avail_w }
-    let src_h: u32 = if p_src_h > 0u32 && p_src_h < avail_h { p_src_h } else { avail_h }
-    if src_w == 0u32 || src_h == 0u32 {
-        return
-    }
+    let PlacementSrc { img_idx, frame: cur_frame, x: src_x, y: src_y, w: src_w, h: src_h } = src
 
     let sw64: u64 = src_w.to_u64()
     let sh64: u64 = src_h.to_u64()
@@ -2882,13 +2815,13 @@ priv fn km_emit_virtual_run(
 
     let ox0: u32 = (run.src_col.to_u64() * sw64 / tc64).to_u32()
     let ox1_raw: u32 = (((run.src_col.to_u64() + vis_cols.to_u64()) * sw64 + tc64 - 1u64) / tc64).to_u32()
-    let ox0_c: u32 = km_min_u32(ox0, src_w - 1u32)
-    let ox1_c: u32 = km_min_u32(if ox1_raw > ox0_c { ox1_raw } else { ox0_c + 1u32 }, src_w)
+    let ox0_c: u32 = std.num.min(ox0, src_w - 1u32)
+    let ox1_c: u32 = std.num.min(if ox1_raw > ox0_c { ox1_raw } else { ox0_c + 1u32 }, src_w)
 
     let oy0: u32 = (run.src_row.to_u64() * sh64 / tr64).to_u32()
     let oy1_raw: u32 = (((run.src_row.to_u64() + vis_rows.to_u64()) * sh64 + tr64 - 1u64) / tr64).to_u32()
-    let oy0_c: u32 = km_min_u32(oy0, src_h - 1u32)
-    let oy1_c: u32 = km_min_u32(if oy1_raw > oy0_c { oy1_raw } else { oy0_c + 1u32 }, src_h)
+    let oy0_c: u32 = std.num.min(oy0, src_h - 1u32)
+    let oy1_c: u32 = std.num.min(if oy1_raw > oy0_c { oy1_raw } else { oy0_c + 1u32 }, src_h)
 
     let raw_x: f32 = run.col.to_f32() * cw
     let raw_y: f32 = run.row.to_f32() * ch
@@ -3057,18 +2990,17 @@ priv fn km_count_slots(slots: [KmSlot], kind: MediaTexKind) -> u64 {
     count
 }
 
+@inline(always)
+priv fn MediaTexKey.same_kitty_rect(a: MediaTexKey, b: MediaTexKey) -> bool {
+    a.kind is .Kitty && a.id == b.id && a.sx == b.sx
+        && a.sy == b.sy && a.sw == b.sw && a.sh == b.sh
+}
+
 priv fn km_draws_want_kitty_rect(draws: [ResolvedKittyDraw], slot_key: MediaTexKey) -> bool {
     let i: u64 = 0u64
     let n: u64 = draws.len()
     while i < n {
-        let dk: MediaTexKey = draws[i].tex_key
-        if dk.kind is .Kitty
-            && dk.id == slot_key.id
-            && dk.sx == slot_key.sx
-            && dk.sy == slot_key.sy
-            && dk.sw == slot_key.sw
-            && dk.sh == slot_key.sh
-        {
+        if draws[i].tex_key.same_kitty_rect(slot_key) {
             return true
         }
         i += 1u64
@@ -3076,26 +3008,15 @@ priv fn km_draws_want_kitty_rect(draws: [ResolvedKittyDraw], slot_key: MediaTexK
     false
 }
 
-priv fn km_find_kitty_replace_candidate(slots: [KmSlot], want: MediaTexKey, now_tick: u64) -> Option<u64> {
+priv fn find_lru_slot(slots: [KmSlot], now_tick: u64, keep: (KmSlot) -> bool) -> Option<u64> {
     let best: Option<u64> = .None
     let best_tick: u64 = std.u64.MAX
     let i: u64 = 0u64
-    let n: u64 = slots.len()
-    while i < n {
+    while i < slots.len() {
         let s: KmSlot = slots[i]
-        if s.last_used != now_tick
-            && !s.image_id.is_none()
-            && s.key.kind is .Kitty
-            && s.key.id == want.id
-            && s.key.sx == want.sx
-            && s.key.sy == want.sy
-            && s.key.sw == want.sw
-            && s.key.sh == want.sh
-        {
-            if best is .None || s.last_used < best_tick {
-                best = .Some(i)
-                best_tick = s.last_used
-            }
+        if s.last_used != now_tick && keep(s) && (best is .None || s.last_used < best_tick) {
+            best = .Some(i)
+            best_tick = s.last_used
         }
         i += 1u64
     }
@@ -3103,21 +3024,7 @@ priv fn km_find_kitty_replace_candidate(slots: [KmSlot], want: MediaTexKey, now_
 }
 
 priv fn km_find_lru_victim(slots: [KmSlot], kind: MediaTexKind, now_tick: u64) -> Option<u64> {
-    let best: Option<u64> = .None
-    let best_tick: u64 = std.u64.MAX
-    let i: u64 = 0u64
-    let n: u64 = slots.len()
-    while i < n {
-        let s: KmSlot = slots[i]
-        if s.key.kind == kind && s.last_used != now_tick {
-            if best is .None || s.last_used < best_tick {
-                best = .Some(i)
-                best_tick = s.last_used
-            }
-        }
-        i += 1u64
-    }
-    best
+    find_lru_slot(slots, now_tick, { s => s.key.kind == kind })
 }
 
 priv fn km_is_kitty_slot_stale_idx(st: vt.KittyGraphicsStore, img_idx_tbl: [KmIdxEntry], key: MediaTexKey) -> bool {

@@ -459,15 +459,6 @@ priv fn replay<M: Model<S, A>, S: std.Clone + std.Eq, A: std.Clone>(m: M, start:
     }
 }
 
-/// Replays a lasso's stem from its initial state and then its cycle, and answers whether the cycle
-/// lands exactly where it started. A folded space's edges name classes, and a cycle of classes only
-/// lifts to a real run when the concrete replay closes: the check Ip and Dill's quotient automata
-/// need, and the reason a folded liveness verdict is never trusted on its own. An empty cycle lifts
-/// only at a deadlock, the one place a run stutters forever without a step.
-priv fn lasso_lifts<M: Model<S, A>, S: std.Clone + std.Eq, A: std.Clone>(m: M, start: S, l: Lasso<A>) -> bool {
-    replay<M, S, A>(m, start, l) is .Some(_)
-}
-
 /// Whether the concrete cycle a replayed lasso repeats keeps every fairness law: a weak law enabled
 /// in all of its states, or a strong one in any of them, is taken on one of its steps. The cycle is
 /// `seen` from `turn` on, so enabledness is the machine's own at the states the run really visits,

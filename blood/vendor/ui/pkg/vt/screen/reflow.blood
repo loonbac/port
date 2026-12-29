@@ -296,7 +296,8 @@ priv fn rf_last_nonzero(sl: [u64], n: u64) -> u64 {
 }
 
 /// Copy a narrow, grapheme/hyperlink-free slice using only the populated style cache on `w`.
-/// Returns `(done, saw_text, saw_styled)`, stopping at the first style cache miss.
+/// Returns `(done, cp_or, saw_styled)`, stopping at the first style cache miss, where `cp_or`
+/// is the bitwise OR of all written `TAG_CODEPOINT` cell words (excluding `TAG_BG_*` payloads).
 @inline(always)
 @overflow(wrap)
 priv fn rf_copy_styled_cached(
@@ -304,7 +305,7 @@ priv fn rf_copy_styled_cached(
     mut dst_sl: [u64],
     w: RfWriter,
     n: u64,
-) -> (u64, bool, bool) {
+) -> (u64, u64, bool) {
     let lim: u64 = if n < src_sl.len() {
         if n < dst_sl.len() { n } else { dst_sl.len() }
     } else if src_sl.len() < dst_sl.len() {
@@ -316,14 +317,13 @@ priv fn rf_copy_styled_cached(
     let valid: u16 = w.cache_st_valid
     let prev_sid: u16 = 0u16
     let prev_shifted: u64 = 0u64
-    let nz_or: u64 = 0u64
-    let saw_text: bool = false
+    let cp_or: u64 = 0
     let saw_styled: bool = false
     let k: u64 = 0u64
     while k < lim {
         let raw: u64 = src_sl[k]
         if (raw & RF_PLAIN_STYLED_MASK) == 0u64 {
-            nz_or = nz_or | raw
+            cp_or = cp_or | raw
             dst_sl[k] = raw
             k += 1u64
             continue
@@ -336,7 +336,7 @@ priv fn rf_copy_styled_cached(
                 let slot: u64 = sid_low.to_u64()
                 let bit: u16 = 1u16 << sid_low
                 if (valid & bit) == 0u16 || w.cache_st_src_sids[slot] != sid {
-                    return (k, saw_text || nz_or != 0u64, saw_styled)
+                    return (k, cp_or, saw_styled)
                 }
                 let hit: u16 = w.cache_st_dst_sids[slot]
                 if hit != 0u16 {
@@ -345,15 +345,16 @@ priv fn rf_copy_styled_cached(
                 prev_sid = sid
                 prev_shifted = hit.to_u64() << CELL_STYLE_SHIFT
             }
-            saw_text = true
-            dst_sl[k] = (raw & style_clear) | prev_shifted
+            let out_raw = (raw & style_clear) | prev_shifted
+            cp_or = cp_or | out_raw
+            dst_sl[k] = out_raw
         } else {
             dst_sl[k] = raw
             saw_styled = true
         }
         k += 1u64
     }
-    (k, saw_text || nz_or != 0u64, saw_styled)
+    (k, cp_or, saw_styled)
 }
 
 /// Copy `take` cells from a narrow, styled-only row into the live current output row at `emit_col`.
@@ -377,19 +378,17 @@ priv fn rf_copy_styled_chunk(
         w.cache_st_valid = 0u16
     }
     let d_base: u64 = w.cur_loc.cell_off + emit_col
-    let saw_text: bool = false
+    let cp_or: u64 = 0
     let saw_styled: bool = false
     let k: u64 = 0u64
     while k < take {
         let rem: u64 = take - k
-        let (done, run_text, run_styled): (u64, bool, bool) = {
+        let (done, run_cp_or, run_styled) = {
             let src_sl: [u64] = std.buf.slice<u64>(src.pages[sp].cells, s_base + k, s_base + take)
             let dst_sl: [u64] = std.buf.slice_mut<u64>(mut dst.pages[dp].cells, d_base + k, d_base + take)
             rf_copy_styled_cached(src_sl, mut dst_sl, w, rem)
         }
-        if run_text {
-            saw_text = true
-        }
+        cp_or = cp_or | run_cp_or
         if run_styled {
             saw_styled = true
         }
@@ -404,20 +403,20 @@ priv fn rf_copy_styled_chunk(
             if nid != 0u16 {
                 saw_styled = true
             }
-            saw_text = true
+            cp_or = cp_or | new_raw
             k += 1u64
         }
     }
     if saw_styled {
         w.cur_flags = w.cur_flags | ROW_STYLED
     }
-    if saw_text {
+    if (cp_or & CELL_SCALAR_MASK) != 0 {
         w.last_text_end = w.cur_out_row + 1u64
     }
-    if saw_text || saw_styled {
-        let src_all: [u64] = std.buf.slice<u64>(src.pages[sp].cells, s_base, s_base + take)
-        let last_nz: u64 = rf_last_nonzero(src_all, take)
-        if last_nz > 0u64 {
+    if cp_or != 0 || saw_styled {
+        let dst_all = std.buf.slice<u64>(dst.pages[dp].cells, d_base, d_base + take)
+        let last_nz = rf_last_nonzero(dst_all, take)
+        if last_nz > 0 {
             w.cur_used_cols = emit_col + last_nz
         }
     }
@@ -521,24 +520,43 @@ priv fn rf_row_meta(pl: PageList, abs_row: u64) -> RowMeta {
     std.buf.get<RowMeta>(pl.pages[loc.page_id.to_u64()].meta, loc.row_in_page.to_u64())
 }
 
-/// Return whether live row `abs_row` contains no text (only default-empty or BCE background-only cells).
-priv fn page_list_row_has_no_text(pl: PageList, abs_row: u64) -> bool {
+/// Return whether `raw` carries text (a non-zero codepoint or grapheme) or a hyperlink,
+/// excluding unlinked empty cells (even when styled or protected) and unlinked BCE cells.
+@inline(always)
+priv fn cell_has_text(raw: u64) -> bool {
+    let cell = Cell.from_raw(raw)
+    !cell.is_empty() || cell.has_hyperlink()
+}
+
+/// Return whether live row `abs_row` contains no text (only unlinked empty or BCE background-only
+/// cells) within the first `max_cols` physical columns. When `max_cols < pl.cols`, also applies
+/// the row's cropped double-width limit and skips a `WIDE_PRIMARY` split at that right edge.
+priv fn page_list_row_has_no_text(pl: PageList, abs_row: u64, max_cols: u64) -> bool {
     let loc: RowLoc = pl.locate(abs_row)
     let sp: u64 = loc.page_id.to_u64()
     let m: RowMeta = std.buf.get<RowMeta>(pl.pages[sp].meta, loc.row_in_page.to_u64())
-    if m.used_cols == 0u16 {
+    if m.used_cols == 0 || max_cols == 0 {
         return true
     }
-    let limit: u64 = if m.used_cols.to_u64() > pl.cols { pl.cols } else { m.used_cols.to_u64() }
+    let used = m.used_cols.to_u64()
+    let limit = if max_cols < pl.cols {
+        let eff = line_size_effective_cols(max_cols, m.line_size())
+        if used < eff {
+            used
+        } else {
+            let edge = std.buf.get<u64>(pl.pages[sp].cells, loc.cell_off + eff - 1)
+            if Cell.from_raw(edge).width_bits() == WIDE_PRIMARY { eff - 1 } else { eff }
+        }
+    } else if used > pl.cols {
+        pl.cols
+    } else {
+        used
+    }
     let c: u64 = 0u64
     while c < limit {
         let raw: u64 = std.buf.get<u64>(pl.pages[sp].cells, loc.cell_off + c)
-        if raw != 0u64 {
-            let cell: Cell = Cell.from_raw(raw)
-            let tb: u64 = cell.tag_bits()
-            if (tb != TAG_BG_PALETTE && tb != TAG_BG_RGB) || (raw & CELL_HYPERLINK_BIT) != 0u64 {
-                return false
-            }
+        if raw != 0 && cell_has_text(raw) {
+            return false
         }
         c += 1u64
     }
@@ -833,7 +851,16 @@ priv fn rf_reflow_line(
                         let src_sl: [u64] = std.buf.slice<u64>(src.pages[sp].cells, s_base, s_base + take)
                         let nz: u64 = rf_last_nonzero(src_sl, take)
                         if nz > 0u64 {
-                            w.last_text_end = w.cur_out_row + 1u64
+                            if w.last_text_end != w.cur_out_row + 1 {
+                                let k = nz
+                                while k > 0 {
+                                    k -= 1
+                                    if (src_sl[k] & CELL_SCALAR_MASK) != 0 {
+                                        w.last_text_end = w.cur_out_row + 1
+                                        break
+                                    }
+                                }
+                            }
                             if w.cur_live {
                                 let dp: u64 = w.cur_loc.page_id.to_u64()
                                 std.buf.copy_from_slice<u64>(
@@ -855,7 +882,7 @@ priv fn rf_reflow_line(
                     let k: u64 = 0u64
                     while k < take {
                         let raw: u64 = src_sl[k]
-                        if raw != 0u64 && ((raw >> CELL_TAG_SHIFT) & CELL_TAG_MASK) == TAG_CODEPOINT {
+                        if raw != 0 && cell_has_text(raw) {
                             w.last_text_end = w.cur_out_row + 1u64
                             break
                         }
@@ -906,12 +933,25 @@ priv fn rf_reflow_line(
                             if w.cur_col == dst_cols - 1u64 {
                                 if w.cur_live {
                                     let dp_s: u64 = w.cur_loc.page_id.to_u64()
+                                    let src_cell: Cell = Cell.from_raw(raw)
+                                    let src_tag: u64 = src_cell.tag_bits()
+                                    let src_sid: u16 = src_cell.style_id()
+                                    let is_text: bool = src_tag == TAG_CODEPOINT
+                                        || src_tag == TAG_GRAPHEME
+                                    let sp_sid: u16 = if src_sid != 0u16 && is_text {
+                                        w.map_style(mut dst, src, sp, dp_s, src_sid)
+                                    } else {
+                                        0u16
+                                    }
                                     let base: Cell = Cell.codepoint_styled(
-                                        0u32, .WideHead, 0u16, false,
+                                        0u32, .WideHead, sp_sid, false,
                                     )
                                     let prot: u64 = raw & CELL_PROTECTED_BIT
                                     let spacer: u64 = cell_with_pen(base, prot).raw()
                                     std.buf.set<u64>(mut dst.pages[dp_s].cells, w.cur_loc.cell_off + w.cur_col, spacer)
+                                    if sp_sid != 0u16 {
+                                        w.cur_flags = w.cur_flags | ROW_STYLED
+                                    }
                                 }
                                 w.cur_flags = w.cur_flags | ROW_HAS_WIDE
                                 w.cur_used_cols = dst_cols
@@ -982,23 +1022,21 @@ priv fn rf_reflow_line(
                     }
                     if raw != 0u64 {
                         let needs_emit: bool = has_extras && (raw & RF_PLAIN_SLOW_MASK) != 0u64
-                        if !needs_emit {
-                            w.last_text_end = emit_row + 1u64
-                        } else {
-                            let tb: u64 = Cell.from_raw(raw).tag_bits()
-                            if (tb != TAG_BG_PALETTE && tb != TAG_BG_RGB) || (raw & CELL_HYPERLINK_BIT) != 0u64 {
-                                w.last_text_end = emit_row + 1u64
-                            }
+                        if cell_has_text(raw) {
+                            w.last_text_end = emit_row + 1
                         }
                         if w.cur_live {
-                            if needs_emit {
-                                let _ = w.emit_cell(mut dst, src, sp, sl.cell_off + c, emit_col, raw)
+                            let written = if needs_emit {
+                                w.emit_cell(mut dst, src, sp, sl.cell_off + c, emit_col, raw)
                             } else {
                                 let dp: u64 = w.cur_loc.page_id.to_u64()
                                 std.buf.set<u64>(mut dst.pages[dp].cells, w.cur_loc.cell_off + emit_col, raw)
+                                raw
+                            }
+                            if written != 0 {
+                                w.cur_used_cols = emit_col + 1
                             }
                         }
-                        w.cur_used_cols = emit_col + 1u64
                     }
                     w.cur_col = emit_col + 1u64
                     if pcur.has_row_pins { rf_step_cell_pins(pins, mut pcur, c, (emit_row, emit_col), .Some(w.cur_col), mut results) }
@@ -1239,12 +1277,11 @@ priv fn rf_emit_double_width_row(
             if wb == WIDE_PRIMARY && c + 1u64 >= copy_lim {
                 break
             }
-            let tag: u64 = cell.tag_bits()
-            if tag == TAG_CODEPOINT || tag == TAG_GRAPHEME || cell.has_hyperlink() {
+            if cell_has_text(raw) {
                 w.last_text_end = w.cur_out_row + 1u64
             }
             if w.cur_live {
-                let _ = w.emit_cell(mut dst, src, sp, sl.cell_off + c, c, raw)
+                let written = w.emit_cell(mut dst, src, sp, sl.cell_off + c, c, raw)
                 if wb != WIDE_NARROW {
                     w.cur_flags = w.cur_flags | ROW_HAS_WIDE
                 }
@@ -1252,7 +1289,7 @@ priv fn rf_emit_double_width_row(
                     let raw1: u64 = std.buf.get<u64>(src.pages[sp].cells, sl.cell_off + c + 1u64)
                     let _ = w.emit_cell(mut dst, src, sp, sl.cell_off + c + 1u64, c + 1u64, raw1)
                     w.cur_used_cols = c + 2u64
-                } else {
+                } else if written != 0 {
                     w.cur_used_cols = c + 1u64
                 }
             }
@@ -1517,16 +1554,7 @@ priv fn rf_clear_last_row_wrap(mut dst: PageList, dst_cols: u64) {
     if !is_wh && (m.flags & ROW_WRAP) == 0u16 { return }
     let uc: u64 = m.used_cols.to_u64()
     if is_wh {
-        if (raw & CELL_HYPERLINK_BIT) != 0u64 {
-            dst.pages[pid].links.unbind(off.to_u32())
-        }
-        std.buf.set<u64>(mut dst.pages[pid].cells, off, 0u64)
-        if uc >= dst_cols {
-            uc = dst_cols - 1u64
-            while uc > 0u64 && std.buf.get<u64>(dst.pages[pid].cells, loc.cell_off + uc - 1u64) == 0u64 {
-                uc -= 1u64
-            }
-        }
+        uc = exit_trailing_wide_head(mut dst.pages[pid], loc.cell_off, dst_cols, uc, .Demote)
     }
     std.buf.set<RowMeta>(mut dst.pages[pid].meta, rip, RowMeta {
         id: m.id,
@@ -1550,8 +1578,8 @@ priv fn rf_mapped_point(
 }
 
 /// Clamp a cursor pushed above the active viewport top, matching `libghostty-vt` 1.1.0:
-/// reset to `(0, 0)`, then advance one column when `advance_pw` is set (live cursor that had
-/// `pending_wrap` before resize).
+/// reset to `(0, 0)`, then advance one column when `advance_pw` is set (a live cursor with
+/// `pending_wrap`, or a saved cursor with `pending_wrap` evicted when no scrollback remains).
 priv fn rf_clamp_top_cursor(advance_pw: bool, dst_cols: u64) -> RfCursorPos {
     if advance_pw {
         if dst_cols > 1u64 {
@@ -1660,77 +1688,11 @@ priv fn rf_height_only_resize(
     modes: Modes,
     mut saved_ext: Option<SavedCursor>,
 ) {
-    let old_rows: u64 = s.rows
-    let old_sb: u64 = s.scrollback_len()
-    let old_cur_row: u64 = if s.cursor.row >= old_rows { old_rows - 1u64 } else { s.cursor.row }
-    let old_cur_abs: u64 = old_sb + old_cur_row
-    let old_cur_pw: bool = s.cursor.pending_wrap
-    let old_saved_abs: Option<u64> = if s.saved is .Some(sc) {
-        let sr: u64 = if sc.row >= old_rows { old_rows - 1u64 } else { sc.row }
-        .Some(old_sb + sr)
-    } else {
-        .None
-    }
-    let old_saved_ext_abs: Option<u64> = if saved_ext is .Some(sc) {
-        let sr: u64 = if sc.row >= old_rows { old_rows - 1u64 } else { sc.row }
-        .Some(old_sb + sr)
-    } else {
-        .None
-    }
     let res: ResizeResult =
         screen_resize_with_scroll(mut s, dst_rows, dst_cols, modes, .AnchorTop)
     let rmap: ResizeMap = res.map
-    if old_cur_abs < rmap.src_start || old_cur_abs - rmap.src_start < rmap.new_sb {
-        let clamped: RfCursorPos = rf_clamp_top_cursor(old_cur_pw, dst_cols)
-        s.cursor.col = clamped.col
-        s.cursor.pending_wrap = clamped.pending_wrap
-        if s.has_double_width {
-            s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
-            if s.cursor.col + 1u64 < screen_row_effective_cols(s, s.cursor.row) {
-                s.cursor.pending_wrap = false
-            }
-        }
-    }
-    if old_saved_abs is .Some(sa) {
-        if sa < rmap.src_start || sa - rmap.src_start < rmap.new_sb {
-            if s.saved is .Some(sc) {
-                s.saved = .Some(SavedCursor { row: 0u64, col: 0u64, pending_wrap: false, ..sc })
-            }
-        }
-    }
     if saved_ext is .Some(sc) {
-        let updated: SavedCursor = sc
-        let old_sc_col: u64 = sc.col
-        let old_sc_pw: bool = sc.pending_wrap
-        remap_saved_cursor(mut updated, dst_rows, dst_cols, rmap)
-        if s.has_double_width {
-            let ssz: LineSize = screen_row_line_size(s, updated.row)
-            if ssz.is_double_width() {
-                let deff: u64 = line_size_effective_cols(dst_cols, ssz)
-                let dmax: u64 = if deff > 0u64 { deff - 1u64 } else { 0u64 }
-                if old_sc_pw {
-                    if old_sc_col + 1u64 < deff {
-                        updated.col = old_sc_col + 1u64
-                        updated.pending_wrap = false
-                    } else {
-                        updated.col = dmax
-                        updated.pending_wrap = true
-                    }
-                } else if old_sc_col > dmax {
-                    updated.col = dmax
-                    updated.pending_wrap = false
-                } else {
-                    updated.col = old_sc_col
-                    updated.pending_wrap = false
-                }
-            }
-        }
-        if old_saved_ext_abs is .Some(sa) {
-            if sa < rmap.src_start || sa - rmap.src_start < rmap.new_sb {
-                updated = SavedCursor { row: 0u64, col: 0u64, pending_wrap: false, ..updated }
-            }
-        }
-        saved_ext = .Some(updated)
+        saved_ext = .Some(remap_saved_on_screen(s, sc, rmap))
     }
     let src_end: u64 = rmap.src_start + res.kept_rows
     let mark_count: u64 = s.marks.len()
@@ -1859,7 +1821,7 @@ pub fn screen_reflow_resize_with_kitty(
         let cur_floor: u64 = if old_cur_abs < old_total { old_cur_abs + 1u64 } else { old_total }
         // When shrinking both width and height, trim trailing BCE-only (no-text) rows down to
         // `max(old_sb + dst_rows, cur_floor)` before reflowing width (height-then-width, matching
-        // `screen_resize` and `libghostty-vt` 1.1.0; do not stop at `ROW_WRAP` so wrapped BCE-only
+        // `libghostty-vt` 1.1.0; do not stop at `ROW_WRAP` so wrapped BCE-only
         // tails trim too, and `rf_clear_last_row_wrap` clears any exposed wrap flag afterward).
         // When widening width while shrinking height, keep them through width reflow at `old_rows`
         // and trim excess trailing no-text emitted rows afterward (width-then-height).
@@ -1867,7 +1829,7 @@ pub fn screen_reflow_resize_with_kitty(
             let min_rows: u64 = old_sb + dst_rows
             let bce_floor: u64 = if min_rows > cur_floor { min_rows } else { cur_floor }
             while content_end > bce_floor {
-                if !page_list_row_has_no_text(s.pages, content_end - 1u64) {
+                if !page_list_row_has_no_text(s.pages, content_end - 1, old_cols) {
                     break
                 }
                 content_end -= 1u64
