@@ -65,7 +65,7 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
 - **Stack:** Blood 0.0.26 (toolchain fijado en `flake.nix` y en `blood/package.lock`,
   `refs/tags/v0.0.26`) sobre el workspace `blood/`; ventana con `pkg/ui` vendoreada
   (shell Linux Wayland/X11 + wgpu vendorizado); empaquetado Nix en `flake.nix`
-  (`packages.<system>.port-blood`, versión PORT 0.1.13). La versión Rust anterior quedó
+  (`packages.<system>.port-blood`, versión PORT 0.1.16). La versión Rust anterior quedó
   preservada en la rama `rust`; no mezclar ambos stacks.
 - **Comandos:** desde la raíz del repo; los de `blood` dentro de `blood/` y con la
   toolchain 0.0.26 disponible (`blood` en PATH, `$HOME/.local/blood/blood` o `$BLOOD`):

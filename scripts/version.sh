@@ -6,5 +6,5 @@
 # aqui para que los scripts de empaquetado no dependan de Cargo.toml.
 #
 # Uso:  source scripts/version.sh ; $PORT_VERSION
-PORT_VERSION="0.1.13"
+PORT_VERSION="0.1.16"
 : "${PORT_VERSION:?version vacia}"
