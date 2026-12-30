@@ -1,6 +1,6 @@
 /// Single-line declarative field chrome, grapheme-boundary caret movement, and pointer hit-testing.
-/// Uses shaped `GlyphStop`s when available and `Laid.line` + UAX #29 grapheme clusters otherwise,
-/// keeping every pointer click, caret step, and paint pass under `@budget(max_heap_allocs: 0)`.
+/// Uses caller-supplied or retained `GlyphStop`s when measured, and `Laid.line` + UAX #29 grapheme
+/// clusters otherwise, keeping clicks, caret steps, and paint under `@budget(max_heap_allocs: 0)`.
 namespace ui
 
 /// Reveals `caret_x` inside the visible text span of `viewport_w` while keeping `prev_scroll`
@@ -26,7 +26,62 @@ priv fn field_fallback_width(font: ui.Font, clusters: u64) -> f32 {
     tracked_span_width(tracked_advance(font.effective_pt() * 0.6, font.letter_spacing), clusters)
 }
 
+/// Clamps `line_h` to `box_h` and vertically centers it inside `[box_y, box_y + box_h]`.
+/// Returns `(box_y, box_h)` unchanged when `line_h` is non-positive, non-finite, or at least
+/// `box_h`. Shared with `TextField.paint` and `TextField.ime_cursor`.
+priv fn field_line_band(box_y: f32, box_h: f32, line_h: f32) -> (f32, f32) {
+    if std.f32.is_finite(box_h) && std.f32.is_finite(line_h) && line_h > 0.0 && line_h < box_h {
+        (box_y + (box_h - line_h) * 0.5, line_h)
+    } else {
+        (box_y, box_h)
+    }
+}
+
+/// Same-file forwarder so `TextField.paint` reuses `single_line_field_text_band` without
+/// duplicating the wrap-threshold clamp or widening `ui.engine`'s public API.
+priv fn field_text_band(tr: ui.Rect, size_pt: f32) -> ui.Rect {
+    ui.engine.field_text_band_unscaled(tr, size_pt)
+}
+
+/// Same-file forwarders so `field_stops.blood` stays single-namespace (`ui`) while reusing
+/// `ui.engine`'s private font and span helpers without widening its public API.
+priv fn field_stop_font(decl: ui.engine.Decl, i: u64) -> ui.Font {
+    ui.engine.field_stop_layout_font(decl, i)
+}
+
+priv fn field_stop_avail(bytes: [u8], at: u32, len: u32) -> u32 {
+    ui.engine.field_span_avail(bytes, at, len)
+}
+
 namespace ui.engine
+
+priv fn field_text_band_unscaled(tr: ui.Rect, size_pt: f32) -> ui.Rect {
+    single_line_field_text_band(tr, size_pt, 1.0, 1.0)
+}
+
+priv fn field_stop_layout_font(decl: ui.engine.Decl, i: u64) -> ui.Font { layout_font(decl, i) }
+
+/// Vertical `(mark_y, mark_h, ime_y, ime_h)` relative to `at.y` for a single-line field.
+/// `field_paints` marks are stored in unscaled local points because `emit_paint_rect` multiplies
+/// them by `Shown.scale_y_at`; `ime_cursor` is in presented window points.
+priv fn field_chrome_vspan(at: ui.Rect, tr: ui.Rect, line_h: f32, raw_sy: f32) -> (f32, f32, f32, f32) {
+    let box_y = tr.y - at.y
+    let has_text_h = tr.h > 0.0
+    let box_h = if has_text_h { tr.h } else { at.h }
+    let sy = if raw_sy > 0.0 && std.f32.is_finite(raw_sy) { raw_sy } else { 1.0 }
+    let nat_y = box_y / sy
+    let nat_h = box_h / sy
+    let finite = std.f32.is_finite(nat_y) && std.f32.is_finite(nat_h)
+    if !has_text_h {
+        if finite { (nat_y, nat_h, box_y, box_h) } else { (box_y, box_h, box_y, box_h) }
+    } else if finite {
+        let (ly, lh) = ui.field_line_band(nat_y, nat_h, line_h)
+        (ly, lh, ly * sy, lh * sy)
+    } else {
+        let (ly, lh) = ui.field_line_band(box_y, box_h, line_h)
+        (ly, lh, ly, lh)
+    }
+}
 
 @budget(max_heap_allocs: 0)
 priv fn field_span_avail(bytes: [u8], at: u32, len: u32) -> u32 {
@@ -172,7 +227,7 @@ fn field_line_width(decl: ui.engine.Decl, laid: Laid, f: ui.engine.FieldBinding,
         0.0
     } else if field_stops_valid(stops, f.first_stop, f.stop_count) {
         field_stops_width(stops, f.first_stop, f.stop_count)
-    } else if i < laid.line.len() && laid.line[i] > 0.0 {
+    } else if i < laid.line.len() && laid.line[i] > 0.0 && std.f32.is_finite(laid.line[i]) {
         laid.line[i]
     } else if i < decl.text_at.len() && i < decl.font.len() {
         let clusters = field_cluster_pos(decl.bytes.view_of(), decl.text_at[i], f.value_len, f.value_len).1
@@ -298,8 +353,8 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
             .Some((scroll_id, offset)) => if scroll_id == f.id { offset } else { 0.0 }
             .None => 0.0
         }
-        let oy = tr.y - at.y
-        let h = if tr.h > 0.0 { tr.h } else { at.h }
+        let raw_lh = if !laid.is_cell_medium() && i < laid.line_h.len() { laid.line_h[i] } else { 0.0 }
+        let (oy, h, ime_oy, ime_h) = field_chrome_vspan(at, tr, raw_lh, shown.scale_y_at(i))
         if pre_info is .Some((plen, p_cs, p_ce)) {
             let base = text_at.to_u64()
             let avail = field_span_avail(bytes, text_at, value_len)
@@ -368,7 +423,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
             }
             let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), lo.to_u64(), lo.to_u64())
             let u16_hi = if lo == hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), hi.to_u64(), hi.to_u64()) }
-            shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
+            shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + ime_oy, 1.5, ime_h), u16_lo, u16_hi)
             continue
         }
         let line_w = field_line_width(decl, laid, f, stops)
@@ -409,7 +464,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         })
         let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
         let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
-        shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
+        shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + ime_oy, 1.5, ime_h), u16_lo, u16_hi)
     }
 }
 

@@ -382,6 +382,19 @@ priv fn ll_accum_pill_span(
             continue
         }
         let is_surf = ll_has_surface(stj, kj)
+        if mode is .Container {
+            if is_surf {
+                acc.nested = true
+                return
+            }
+            if kj is ui.engine.Kind.Button && ui.engine.field_flags(d, j).1 {
+                let cr = ll_local_clip(d, s, j, owner, rj)
+                if ui.engine.finite_rect(cr) && cr.w > 0.5 && cr.h > 0.5 {
+                    acc.nested = true
+                    return
+                }
+            }
+        }
         let is_text = !is_surf && kj is ui.engine.Kind.Text && d.text_len[j] > 0u32
         let icon_layers = if !is_surf && !is_text { ll_icon_layers(d, marks, j) } else { 0u8 }
         let is_embed = !is_surf && !is_text && mode is .Container
@@ -390,10 +403,6 @@ priv fn ll_accum_pill_span(
         if !is_surf && !is_text && !is_icon {
             j += 1u64
             continue
-        }
-        if is_surf && mode is .Container {
-            acc.nested = true
-            return
         }
         let align = stj.text_align ?? d.font[j].align
         let item_r = if is_text {
@@ -832,8 +841,9 @@ priv fn ll_check_squircle_clips(d: ui.engine.Decl, s: ui.engine.Shown, mut out: 
     }
 }
 
-/// Flags direct visible non-pill children nestled inside a rounded container corner whose clamped
-/// corner radius differs from `max(0, outer_r - inset)` by more than `ui.CONCENTRIC_TOL_PT`.
+/// Flags direct visible non-pill children nestled strictly inside a rounded container corner
+/// (`inset < outer_r`) whose clamped corner radius differs from `outer_r - inset`, clamped to the
+/// child's `min(w, h) * 0.5`, by more than `ui.CONCENTRIC_TOL_PT`.
 priv fn ll_check_concentric_radius(d: ui.engine.Decl, s: ui.engine.Shown, marks: [u8], mut out: Vec<ui.LayoutFinding>) {
     let tol = ui.CONCENTRIC_TOL_PT
     let n = d.len()
@@ -850,6 +860,7 @@ priv fn ll_check_concentric_radius(d: ui.engine.Decl, s: ui.engine.Shown, marks:
         if !ui.engine.finite_rect(pr) || !ui.engine.finite_rect(cr) || !(pr.w > 0.0 && pr.h > 0.0 && cr.w > 0.0 && cr.h > 0.0) { continue }
         let outer = ll_clamp_radii(ui.engine.resolve_corner_radii(s.style[p], pr), pr)
         let inner = ll_clamp_radii(ui.engine.resolve_corner_radii(cs, cr), cr)
+        let inner_max = ui.nonneg_f32(std.num.min<f32>(cr.w, cr.h) * 0.5)
         let dl = cr.x - pr.x
         let dt = cr.y - pr.y
         let dr = pr.right() - cr.right()
@@ -865,8 +876,8 @@ priv fn ll_check_concentric_radius(d: ui.engine.Decl, s: ui.engine.Shown, marks:
             let dy = if k == 0u64 || k == 1u64 { dt } else { db }
             if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || !(dx >= -0.5 && dy >= -0.5) { continue }
             let inset = if dx >= dy { dx } else { dy }
-            if !(inset <= orad) { continue }
-            let expected = ui.nonneg_f32(orad - inset)
+            if !(inset < orad) { continue }
+            let expected = std.num.min<f32>(ui.nonneg_f32(orad - inset), inner_max)
             let diff = (irad - expected).abs()
             if diff > worst_diff {
                 worst_diff = diff

@@ -791,18 +791,16 @@ priv fn blank_cell_and_unbind(mut s: Screen, loc: RowLoc, col: u64) {
 
 /// Blank any wide-character pair straddling the boundaries of `[start_col..end_col)` on `loc`
 /// without unbinding hyperlinks strictly inside the range (used on source rows before copying).
-priv fn op_clear_edge_wide_overlaps(mut s: Screen, loc: RowLoc, start_col: u64, end_col: u64) -> bool {
-    if start_col >= end_col { return false }
+priv fn op_clear_edge_wide_overlaps(mut s: Screen, loc: RowLoc, start_col: u64, end_col: u64) {
+    if start_col >= end_col { return }
     let pid: u64 = loc.page_id.to_u64()
     let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, loc.row_in_page.to_u64())
-    if (m.flags & ROW_HAS_WIDE) == 0u16 { return false }
-    let split_left: bool = false
+    if (m.flags & ROW_HAS_WIDE) == 0u16 { return }
     if start_col > 0u64 {
         let first_raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + start_col)
         if Cell.from_raw(first_raw).width_bits() == WIDE_TAIL {
             blank_cell_and_unbind(mut s, loc, start_col - 1u64)
             blank_cell_and_unbind(mut s, loc, start_col)
-            split_left = true
         }
     }
     if end_col < s.cols {
@@ -813,7 +811,6 @@ priv fn op_clear_edge_wide_overlaps(mut s: Screen, loc: RowLoc, start_col: u64, 
             blank_cell_and_unbind(mut s, loc, end_col)
         }
     }
-    split_left
 }
 
 priv fn op_copy_cells_range(
@@ -936,17 +933,9 @@ priv fn op_copy_row_cols_dw(mut s: Screen, dst_row: u64, src_row: u64, left: u64
     let dst_end: u64 = if end_col < dst_eff { end_col } else { dst_eff }
     if left >= dst_end { return }
     let copy_end: u64 = if dst_end < src_eff { dst_end } else { src_eff }
-    if left <= 1u64
-        && (dm0.flags & ROW_HAS_WIDE) != 0u16
-        && Cell.from_raw(std.buf.get<u64>(s.pages.pages[dp].cells, d_off)).width_bits() == WIDE_PRIMARY {
-        demote_prev_wide_head(mut s, dst_row)
-    }
     clear_range_overlaps(mut s, dloc, left, dst_end)
     if left < copy_end {
-        let src_split_left: bool = op_clear_edge_wide_overlaps(mut s, sloc, left, copy_end)
-        if src_split_left && left == 1u64 {
-            demote_prev_wide_head(mut s, src_row)
-        }
+        op_clear_edge_wide_overlaps(mut s, sloc, left, copy_end)
     }
     let dm_old: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dp].meta, dloc.row_in_page.to_u64())
     let sm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[sp].meta, sloc.row_in_page.to_u64())
@@ -974,7 +963,8 @@ priv fn op_copy_row_cols_dw(mut s: Screen, dst_row: u64, src_row: u64, left: u64
 }
 
 /// Copy columns `[left..end_col)` from live `src_row` to live `dst_row` (re-interning styles,
-/// graphemes, and hyperlinks when crossing page boundaries).
+/// graphemes, and hyperlinks when crossing page boundaries). Callers must demote preceding
+/// `WIDE_HEAD` spacers for rows whose leading wide cell will be erased or split (see `scroll_rect`).
 priv fn op_copy_row_cols(mut s: Screen, dst_row: u64, src_row: u64, left: u64, end_col: u64) {
     if dst_row == src_row || left >= end_col || dst_row >= s.rows || src_row >= s.rows { return }
     let dloc: RowLoc = s.pages.locate(s.live_abs_row(dst_row))
@@ -990,18 +980,8 @@ priv fn op_copy_row_cols(mut s: Screen, dst_row: u64, src_row: u64, left: u64, e
             return
         }
     }
-    if left <= 1u64 {
-        let dm0: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dp].meta, dloc.row_in_page.to_u64())
-        if (dm0.flags & ROW_HAS_WIDE) != 0u16
-            && Cell.from_raw(std.buf.get<u64>(s.pages.pages[dp].cells, d_off)).width_bits() == WIDE_PRIMARY {
-            demote_prev_wide_head(mut s, dst_row)
-        }
-    }
     clear_range_overlaps(mut s, dloc, left, end_col)
-    let src_split_left: bool = op_clear_edge_wide_overlaps(mut s, sloc, left, end_col)
-    if src_split_left && left == 1u64 {
-        demote_prev_wide_head(mut s, src_row)
-    }
+    op_clear_edge_wide_overlaps(mut s, sloc, left, end_col)
     let dm_old: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dp].meta, dloc.row_in_page.to_u64())
     let sm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[sp].meta, sloc.row_in_page.to_u64())
     let new_flags: u16 = dm_old.flags & ~ROW_WRAP
@@ -1059,6 +1039,19 @@ priv fn scroll_rect(mut s: Screen, top: u64, bottom: u64, left: u64, right: u64,
     let end_col = right + 1
     if left <= 1 {
         demote_prev_wide_head(mut s, top)
+        // Demote before erasing or splitting any row in the region so column 0 is still intact.
+        for r in top + 1..bottom + 1 {
+            let loc = s.pages.locate(s.live_abs_row(r))
+            let pid = loc.page_id.to_u64()
+            let m = std.buf.get<RowMeta>(s.pages.pages[pid].meta, loc.row_in_page.to_u64())
+            if left == 1 && m.is_double_width() && line_size_effective_cols(s.cols, m.line_size()) <= 1 {
+                continue
+            }
+            if (m.flags & ROW_HAS_WIDE) != 0u16
+                && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off)).width_bits() == WIDE_PRIMARY {
+                demote_prev_wide_head(mut s, r)
+            }
+        }
     }
     let up = dir is .Up
     let doomed_start = if up { top } else { top + shift }
@@ -1617,10 +1610,8 @@ priv fn op_is_join_candidate(prev_last: u32, cp: u32) -> bool {
 priv fn op_measure_join_slice(prev: [u32], cp: u32, method: ui.tokens.WidthMethod, require_join: bool, need_width: bool) -> Option<u64> {
     if !require_join && !need_width { return .Some(1u64) }
     let plen: u64 = prev.len()
-    let first_cp: u32 = if plen > 0u64 { prev[0u64] } else { 0u32 }
     if !require_join && (method is .Unicode) {
         if ((cp < 0x2000u32 && !op_is_conjunct_linker(cp)) || cp == 0x200Du32)
-            && first_cp != 0x1160u32
             && !op_slice_has_widener(prev)
         {
             return .Some(1u64)
@@ -1692,7 +1683,7 @@ priv fn op_measure_join_pair(base_cp: u32, cp: u32, method: ui.tokens.WidthMetho
     if !require_join && (method is .Unicode) {
         // U+00AD is the sole width-1 Control scalar (UAX #29 GB4 breaks before U+FE0F).
         if cp == 0xFE0F && base_cp != 0x00AD { return .Some(2) }
-        if ((cp < 0x2000u32 && !op_is_conjunct_linker(cp)) || cp == 0x200Du32) && base_cp != 0x1160u32 {
+        if (cp < 0x2000u32 && !op_is_conjunct_linker(cp)) || cp == 0x200Du32 {
             return .Some(1u64)
         }
     }
@@ -1707,11 +1698,6 @@ priv fn op_measure_join_pair(base_cp: u32, cp: u32, method: ui.tokens.WidthMetho
     if n == 0u64 { return .None }
     if join_req && std.text.next_grapheme_bytes(raw[0u64..n], 0u64) != n { return .None }
     if !need_width { return .Some(1u64) }
-    if method is .Unicode {
-        if base_cp >= 0x1F1E6u32 && base_cp <= 0x1F1FFu32 && cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32 {
-            return .Some(2u64)
-        }
-    }
     .Some(op_width_from_utf8(raw[0u64..n], method))
 }
 
@@ -1769,7 +1755,7 @@ priv fn op_attach_combining_mark(mut s: Screen, modes: Modes, cp: u32) {
     let new_gidx: u32 = 0u32
     if tb == TAG_CODEPOINT {
         let base_cp: u32 = c.codepoint()
-        if base_cp == 0u32 || base_cp == 0x1160u32 {
+        if base_cp == 0u32 {
             op_attach_combining_slow(mut s, modes, cp)
             return
         }
@@ -1782,7 +1768,7 @@ priv fn op_attach_combining_mark(mut s: Screen, modes: Modes, cp: u32) {
         if sn == 0u64
             || (modes.grapheme_cluster
                 && sn < MAX_GRAPHEME_SCALARS
-                && (sc[0u64] == 0x1160u32 || op_slice_has_widener(sc)))
+                && op_slice_has_widener(sc))
         {
             op_attach_combining_slow(mut s, modes, cp)
             return
@@ -1848,7 +1834,7 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
         } else {
             if require_join && !op_is_join_candidate(base_cp, cp) { return false }
             if require_join || need_width {
-                if !require_join && cp < 0x2000u32 && base_cp != 0x1160u32 && !(method is .UnicodeWide) {
+                if !require_join && cp < 0x2000u32 && !(method is .UnicodeWide) {
                     new_w = 1u64
                 } else {
                     let .Some(mw) = op_measure_join_pair(base_cp, cp, method, require_join, need_width) else { return false }
@@ -1865,7 +1851,7 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
             let sc: [u32] = s.pages.pages[pid].graphemes.get(cur_idx)
             let sn: u64 = sc.len()
             if sn == 0u64 { return false }
-            if !need_width || sn >= MAX_GRAPHEME_SCALARS || (sc[0u64] != 0x1160u32 && !op_slice_has_widener(sc)) {
+            if !need_width || sn >= MAX_GRAPHEME_SCALARS || !op_slice_has_widener(sc) {
                 need_probe = false
             }
         } else if require_join && !need_width && cp >= 0x1F000u32 && op_is_ext_pict_w2_fast(cp) {
@@ -3559,7 +3545,7 @@ priv fn op_dispatch_osc_dynamic(mut sink: TermSink, mut palette: Palette, term: 
 priv fn op_dispatch_osc104(mut sink: TermSink, mut palette: Palette, has_rest: bool, rest: [u8]) {
     if !has_rest || rest.len() == 0u64 {
         let idx: u64 = 0u64
-        while idx < palette.overrides.len() {
+        while idx < 256u64 && idx < palette.overrides.len() {
             if palette.overrides[idx] is .Some(_) {
                 palette.overrides[idx] = .None
                 sink.push_event(.PaletteChanged { target: .Palette(idx.to_u8()), color: .None })
@@ -3991,8 +3977,10 @@ priv fn screen_resize_with_scroll(
                             }
                             fill_u64_range(mut fresh.pages[dpid].cells, dloc.cell_off + eff, new_cols - eff, 0u64)
                         }
-                        if eff > 0u64 && (dm2.flags & ROW_HAS_WIDE) != 0u16 {
-                            demote_wide_head_at(mut fresh.pages[dpid], dloc.cell_off + eff - 1)
+                        let old_eff: u64 = line_size_effective_cols(old_cols, dm2.line_size())
+                        let edge_eff: u64 = std.num.min(old_eff, eff)
+                        if edge_eff > 0u64 && (dm2.flags & ROW_HAS_WIDE) != 0u16 {
+                            demote_wide_head_at(mut fresh.pages[dpid], dloc.cell_off + edge_eff - 1)
                         }
                         let uc2: u64 = dm2.used_cols.to_u64()
                         if uc2 > eff { uc2 = eff }
@@ -4291,14 +4279,22 @@ priv fn term_hard_reset(mut t: Terminal) {
     if t.palette.fg_override is .Some(_) {
         t.sink.push_event(.PaletteChanged { target: .Foreground, color: .None })
     }
-    // Mirror fg_override: emit reset events in wire order only when an override was delivered.
-    // TermSink.push_event clears each flag only when queued, so a full queue retries on a later RIS.
+    if t.palette.bg_override is .Some(_) {
+        t.sink.push_event(.PaletteChanged { target: .Background, color: .None })
+    }
+    if t.palette.cursor_override is .Some(_) {
+        t.sink.push_event(.PaletteChanged { target: .Cursor, color: .None })
+    }
+    // Queue progress and pointer-shape resets before the up-to-256 indexed palette burst so a
+    // crowded queue does not starve them. TermSink.push_event clears these two flags only when
+    // queued, so a full queue retries them on a later RIS (palette resets follow OSC 104/110-112).
     if t.sink.has_progress {
         t.sink.push_event(.OscExt(.Progress { state: .Hidden, progress: .None }))
     }
     if t.sink.has_pointer_shape {
         t.sink.push_event(.OscExt(.PointerShape(.None)))
     }
+    op_dispatch_osc104(mut t.sink, mut t.palette, false, b"")
     t.palette.reset_all()
     t.parser.reset()
     t.sink.title_str = ""

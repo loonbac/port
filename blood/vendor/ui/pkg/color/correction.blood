@@ -94,17 +94,21 @@ priv fn levels_gamma(ur: f64, ug: f64, ub: f64, gamma: f32, a: f64, b: f64, out_
 pub fn Levels.apply(l: Levels, rgb: Rgb) -> Rgb {
     let c = rgb.clean()
     let black = l.input_black.to_f64()
-    let span = l.input_white.to_f64() - black
+    let white = l.input_white.to_f64()
+    let span = white - black
     if !(span > 0.0) || !std.f64.is_finite(span) { return c }
     let a = control(l.output_black, 0.0).to_f64()
     let b = control(l.output_white, 1.0).to_f64()
     if a == b { let v = a.to_f32(); return Rgb.new(v, v, v) }
+    let has_gamma = l.gamma != 1.0 && l.gamma > 0.0 && std.f32.is_finite(l.gamma)
+    // Adding +0.0 normalizes -0.0 to +0.0 while leaving every other finite f32 unchanged.
+    if !has_gamma && a == black && b == white { return Rgb.new(c.r + 0.0, c.g + 0.0, c.b + 0.0) }
     let out_span = b - a
     let unit_span = span == 1.0
     let tr = if unit_span { c.r.to_f64() - black } else { (c.r.to_f64() - black) / span }
     let tg = if unit_span { c.g.to_f64() - black } else { (c.g.to_f64() - black) / span }
     let tb = if unit_span { c.b.to_f64() - black } else { (c.b.to_f64() - black) / span }
-    if l.gamma != 1.0 && l.gamma > 0.0 && std.f32.is_finite(l.gamma) {
+    if has_gamma {
         return levels_gamma(tr, tg, tb, l.gamma, a, b, out_span)
     }
     Rgb.new(level_remap(tr, a, b, out_span), level_remap(tg, a, b, out_span), level_remap(tb, a, b, out_span))
@@ -195,7 +199,7 @@ pub fn Perceptual.apply(p: Perceptual, rgb: Rgb) -> Rgb {
     let c = rgb.clean()
     let angle = if p.hue_deg == 0.0 { p.hue_deg.to_f64() }
         else if !std.f32.is_finite(p.hue_deg) { 0.0 }
-        else { let turns = p.hue_deg.to_f64() / 360.0; (turns - std.f64.trunc(turns)) * std.f64.TAU }
+        else { hue_deg_to_rad(p.hue_deg.to_f64()) }
     let sat = std.f32.clamp(control(p.saturation, 1.0), 0.0, 4.0).to_f64()
     let delta = std.f32.clamp(control(p.lightness, 0.0), -1.0, 1.0).to_f64()
     let v = std.f32.clamp(control(p.vibrance, 0.0), -1.0, 1.0).to_f64()

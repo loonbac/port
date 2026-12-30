@@ -63,17 +63,60 @@ priv fn bidi_interval_packed(text: Vec<u8>, lo: u64, hi: u64) -> u8 {
     cl.finish()
 }
 
-/// A positive finite advance of `text[lo..hi]`, or zero.
-priv fn bidi_measure(text: Vec<u8>, lo: u64, hi: u64) -> f32 needs { ui.SpanWidth } {
-    if hi <= lo { return 0.0 }
-    let w = ui.SpanWidth.width(text, lo, hi)
-    if std.f32.is_finite(w) && w > 0.0 { w } else { 0.0 }
+@derive(Copy)
+priv enum BidiSource {
+    SpanService
+    Text(ui.Font)
+}
+
+/// Reusable UAX #9 level and visual-run buffers for `bidi_offsets_text`.
+priv struct BidiScratch {
+    priv lvl: Vec<u8> = []
+    priv runs: Vec<ui.tokens.BidiRun> = []
+}
+
+priv layer SpanWidth.Unused: ui.SpanWidth {
+    fn width(_text: Vec<u8>, _lo: u64, _hi: u64) -> f32 { 0.0 }
+}
+
+/// A non-negative finite advance of `text[lo..hi]`, or `.None` on non-finite or negative widths.
+priv fn bidi_measure<T: ui.engine.TextSystem>(
+    src: BidiSource, t: T, text: Vec<u8>, lo: u64, hi: u64,
+) -> Option<f32> needs { ui.SpanWidth, ui.engine.HostTextOps } {
+    if hi <= lo || hi > text.len() { return .Some(0.0) }
+    let w = match src {
+        .SpanService => ui.SpanWidth.width(text, lo, hi)
+        .Text(font) => ui.engine.text_line(t, font, text, lo.to_u32(), (hi - lo).to_u32()).w
+    }
+    if !std.f32.is_finite(w) || w < 0.0 { return .None }
+    .Some(if w > 0.0 { w } else { 0.0 })
 }
 
 /// Grapheme byte stops `bytes` (from 0, strictly increasing, at most `text.len()`) to x offsets in
 /// points from the left edge, in visual order, written to `out`. Returns `bytes.len()`, or zero when
 /// the input is malformed or measures nothing; `out` then holds nothing useful.
 pub fn bidi_offsets(text: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> u64 needs { ui.SpanWidth } {
+    let scratch = BidiScratch {}
+    provide { ui.engine.NoHostText } {
+        bidi_offsets_inner(.SpanService, ui.OutlineText {}, text, bytes, mut out, mut scratch)
+    }
+}
+
+/// Same UAX #9 layout as `bidi_offsets`, measuring spans through `text_line` for generic
+/// `TextSystem`s and unbound (`handle == 0`) `LiveHostText` (Blood has no generic `layer`).
+priv fn bidi_offsets_text<T: ui.engine.TextSystem>(
+    t: T, font: ui.Font, text: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>,
+    mut scratch: BidiScratch,
+) -> u64 needs { ui.engine.HostTextOps } {
+    provide { SpanWidth.Unused } {
+        bidi_offsets_inner(.Text(font), t, text, bytes, mut out, mut scratch)
+    }
+}
+
+priv fn bidi_offsets_inner<T: ui.engine.TextSystem>(
+    src: BidiSource, t: T, text: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>,
+    mut scratch: BidiScratch,
+) -> u64 needs { ui.SpanWidth, ui.engine.HostTextOps } {
     out.clear()
     let len = text.len()
     let count = bytes.len()
@@ -103,89 +146,118 @@ pub fn bidi_offsets(text: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> u64 ne
     }
 
     if count == 1u64 {
-        let w = bidi_measure(text, 0u64, len)
+        let .Some(w) = bidi_measure(src, t, text, 0, len) else { return 0 }
         if !(w > 0.0) { return 0u64 }
         out[0u64] = if first_strong == 2u8 { w } else { 0.0 }
         return 1u64
     }
 
-    // Pure left-to-right: one pass of bounded prefix widths.
+    // Pure left-to-right: one pass of bounded prefix widths, accumulated in f64 to avoid drift.
     if !has_rtl {
         let start: u64 = 0u64
+        let start_x: f64 = 0.0
+        let prev_x: f64 = 0.0
         for i in 1..count {
-            if i - 1u64 > start && bytes[i] - bytes[start] > BIDI_CHUNK { start = i - 1u64 }
-            out[i] = out[start] + bidi_measure(text, bytes[start], bytes[i])
+            if i - 1u64 > start && bytes[i] - bytes[start] > BIDI_CHUNK {
+                start = i - 1u64
+                start_x = prev_x
+            }
+            let .Some(seg) = bidi_measure(src, t, text, bytes[start], bytes[i]) else { return 0 }
+            let x64 = start_x + seg.to_f64()
+            let x = x64.to_f32()
+            if !std.f32.is_finite(x) { return 0 }
+            out[i] = x
+            prev_x = x64
         }
         let last = out[count - 1u64]
         return if std.f32.is_finite(last) && last > 0.0 { count } else { 0u64 }
     }
 
     let base: u8 = if first_strong == 2u8 { 1u8 } else { 0u8 }
-    let total = bidi_layout(text, bytes, base, mut out)
+    let total = bidi_layout(src, t, text, bytes, base, mut out, mut scratch.lvl, mut scratch.runs)
     if std.f32.is_finite(total) && total > 0.0 { count } else { 0u64 }
 }
 
 /// One unchunked UAX #9 pass over every grapheme, then each directional run measured in bounded
 /// chunks and placed in visual order. Returns the line width.
-priv fn bidi_layout(text: Vec<u8>, bytes: Vec<u64>, base: u8, mut out: Vec<f32>) -> f32 needs { ui.SpanWidth } {
+priv fn bidi_layout<T: ui.engine.TextSystem>(
+    src: BidiSource, t: T, text: Vec<u8>, bytes: Vec<u64>, base: u8, mut out: Vec<f32>,
+    mut lvl: Vec<u8>, mut vis_runs: Vec<ui.tokens.BidiRun>,
+) -> f32 needs { ui.SpanWidth, ui.engine.HostTextOps } {
     let n = bytes.len() - 1u64
-    let lvl: Vec<u8> = Vec.with_capacity<u8>(n)
+    lvl.clear()
+    lvl.reserve(n)
     for i in 0..n {
         lvl.push(bidi_interval_packed(text, bytes[i], bytes[i + 1u64]))
     }
     ui.tokens.bidi_resolve_implicit_in_place(mut lvl, base == 1u8)
 
     // Level runs: contiguous graphemes at one level, ordered visually via UAX #9 L2.
-    let vis_runs: Vec<ui.tokens.BidiRun> = Vec.new<ui.tokens.BidiRun>()
     ui.tokens.bidi_coalesce_and_reorder(lvl.view_of(), mut vis_runs)
     let nruns = vis_runs.len()
 
     // Walk the runs left to right in O(n). Each interior run boundary takes the edge of the
     // strictly lower-level (enclosing) adjacent run, so it is written once without a second pass.
-    let pen: f32 = 0.0
+    let pen: f64 = 0.0
     for vi in 0..nruns {
         let vr = vis_runs[vi]
         let lo = vr.start
         let hi = vr.start + vr.len
         let rtl = vr.is_rtl()
-        let rw: f32 = 0.0
+        let rw: f64 = 0.0
         if hi - lo == 1u64 {
-            rw = bidi_measure(text, bytes[lo], bytes[hi])
+            let .Some(w) = bidi_measure(src, t, text, bytes[lo], bytes[hi]) else { return 0.0 }
+            rw = w.to_f64()
         } else {
-            let run_base: f32 = 0.0
+            let run_base: f64 = 0.0
+            let prev_w: f64 = 0.0
             let cstart = lo
             let first = lo + 1u64
             let past = hi + 1u64
             for k in first..past {
                 if k - 1u64 > cstart && bytes[k] - bytes[cstart] > BIDI_CHUNK {
                     cstart = k - 1u64
-                    run_base = out[cstart]
+                    run_base = prev_w
                 }
-                let w = run_base + bidi_measure(text, bytes[cstart], bytes[k])
-                if k < hi { out[k] = w } else { rw = w }
+                let .Some(seg) = bidi_measure(src, t, text, bytes[cstart], bytes[k])
+                    else { return 0.0 }
+                let w64 = run_base + seg.to_f64()
+                let w = w64.to_f32()
+                if !std.f32.is_finite(w) { return 0.0 }
+                if k < hi { out[k] = w } else { rw = w64 }
+                prev_w = w64
             }
             for k in first..hi {
-                if rtl {
-                    let local = if out[k] > rw { rw } else { out[k] }
-                    out[k] = pen + (rw - local)
+                let local64 = out[k].to_f64()
+                let x = (if rtl {
+                    let local = if local64 > rw { rw } else { local64 }
+                    pen + (rw - local)
                 } else {
-                    out[k] = pen + out[k]
-                }
+                    pen + local64
+                }).to_f32()
+                if !std.f32.is_finite(x) { return 0.0 }
+                out[k] = x
             }
         }
+        let next_pen = pen + rw
+        let pen_f = pen.to_f32()
+        let next_f = next_pen.to_f32()
+        if !std.f32.is_finite(next_f) { return 0.0 }
         if lo > 0u64 && vr.level < lvl[lo - 1u64] {
-            out[lo] = if rtl { pen + rw } else { pen }
+            out[lo] = if rtl { next_f } else { pen_f }
         }
         if hi < n && vr.level < lvl[hi] {
-            out[hi] = if rtl { pen } else { pen + rw }
+            out[hi] = if rtl { pen_f } else { next_f }
         }
-        pen = pen + rw
+        pen = next_pen
     }
 
     // Line ends take the outer edges of the paragraph's base direction.
-    out[0u64] = if base == 1u8 { pen } else { 0.0 }
-    out[n] = if base == 1u8 { 0.0 } else { pen }
-    pen
+    let total = pen.to_f32()
+    if !std.f32.is_finite(total) { return 0.0 }
+    out[0] = if base == 1u8 { total } else { 0.0 }
+    out[n] = if base == 1u8 { 0.0 } else { total }
+    total
 }
 
 /// Caret offsets for `bytes` stops in `text` on `host`: the host's own caret map where it has one

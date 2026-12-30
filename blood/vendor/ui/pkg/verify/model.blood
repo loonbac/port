@@ -209,12 +209,14 @@ pub enum RenderedInput {
 /// `campaign_seed`, 0-based `attempt` index, prior `rejected_before` count, shrunk `draws`,
 /// optional `bt1_` replay `token`, and optional step count) or a campaign-end failure with no
 /// single-trial witness (carrying the campaign base `seed` and total `attempted` trials).
+/// `campaign_seed` is `.Some` on fresh runs and `.None` on strict `bt1_` replays because the token
+/// encodes only `trial_seed`; formatters omit `campaign_seed` when `.None`.
 @derive(Eq)
 pub enum WitnessOrigin {
     Trial {
         attempt: u64,
         trial_seed: u64,
-        campaign_seed: u64,
+        campaign_seed: Option<u64>,
         rejected_before: u64,
         draws: Vec<u64>,
         token: Option<str>,
@@ -242,6 +244,34 @@ priv fn make_tape_witness(
     protocol: TapeProtocol,
 ) -> TapeWitness {
     TapeWitness { origin, shrink, masked, rendered, protocol }
+}
+
+/// Builds a `TapeWitness` for a strict `bt1_` replay, whose token carries only `trial_seed`.
+priv fn make_replay_tape_witness(
+    attempt: u64,
+    trial_seed: u64,
+    move draws: Vec<u64>,
+    move token: Option<str>,
+    steps: Option<u64>,
+    move rendered: Option<RenderedInput>,
+    protocol: TapeProtocol,
+) -> TapeWitness {
+    let draws_len = draws.len()
+    let origin: WitnessOrigin = .Trial {
+        attempt, trial_seed, campaign_seed: .None, rejected_before: 0, draws, token, steps,
+    }
+    let shrink = ShrinkReport {
+        draws_before: draws_len, draws_after: draws_len, replays: 0, stopped: false,
+    }
+    make_tape_witness(move origin, shrink, 0, move rendered, protocol)
+}
+
+/// Formats a trial's seed metadata, omitting `campaign_seed` when unknown (such as on replay).
+priv fn format_trial_seeds(trial_seed: u64, campaign_seed: Option<u64>) -> str {
+    match campaign_seed {
+        .Some(cs) => "trial_seed ${trial_seed}, campaign_seed ${cs}",
+        .None => "trial_seed ${trial_seed}",
+    }
 }
 
 /// Encodes a `bt1_` replay token when `suite` is non-empty, or `.None` when empty.

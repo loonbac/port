@@ -156,7 +156,7 @@ static inline float ui_run_line_pitch(const TextRun *tr, bool *out_untrimmed) {
     return (float)pitch_16 / 16.0f;
 }
 
-// Matches ui.line_inset in pkg/ui/slab/slab.blood: extra leading follows the ascent ratio;
+// Matches ui.line_inset in pkg/ui/style.blood: extra leading follows the ascent ratio;
 // contracting a line reverses the split.
 static inline float ui_line_inset(float pitch, float natural, float baseline) {
     if (!(natural > 0.0f) || !isfinite(natural) || !isfinite(pitch) || !isfinite(baseline)) {
@@ -167,6 +167,37 @@ static inline float ui_line_inset(float pitch, float natural, float baseline) {
     return extra * (extra >= 0.0f ? ratio : (1.0f - ratio));
 }
 
+// Matches ui_text_font_metrics and FontMetrics.{line_h,base} (pkg/ui/text/metrics.blood).
+static inline void ui_norm_line_metrics(
+    float asc, float desc, float line, float *nat_px, float *nat_base
+) {
+    float d = desc > 0.0f ? desc : 0.0f;
+    float sum = asc + d;
+    float l = line > sum ? line : sum;
+    *nat_px = l;
+    *nat_base = (l + asc - d) * 0.5f;
+}
+
+// Single-line baseline in device pixels for trim-cap, untrimmed explicit pitch, or centered box.
+static inline float ui_single_line_baseline(
+    const TextRun *tr, float sc, float asc, float desc, float line, float cap_px
+) {
+    float top = tr->rect[1] * sc, h = tr->rect[3] * sc;
+    if ((tr->align & UI_RUN_TRIM_CAP) != 0u && cap_px > 0.0f) return top + (h + cap_px) * 0.5f;
+    bool untrimmed = false;
+    float pitch_pt = ui_run_line_pitch(tr, &untrimmed);
+    if (untrimmed) {
+        float nat_px = 0.0f, nat_base = 0.0f;
+        ui_norm_line_metrics(asc, desc, line, &nat_px, &nat_base);
+        if (nat_px > 0.0f && isfinite(nat_px)) {
+            float pitch_px = pitch_pt * sc;
+            float line_y = top + (h - pitch_px) * 0.5f
+                + ui_line_inset(pitch_px, nat_px, nat_base);
+            return line_y + nat_base;
+        }
+    }
+    return top + (h + asc - desc) * 0.5f;
+}
 // Unions the run's screen-space vertical box [*box_y, *box_y + *box_h] with a natural-space span
 // [ly0, ly1] (scaled by zoom_y, shifted by shift_y), writes back the finite positive unclipped
 // union, intersects with the parent clip, and reports whether the resulting height exceeds 0.5 pt.
@@ -202,6 +233,17 @@ static inline bool ui_apply_run_vspan(
     *out_cy = cy;
     *out_ch = ch;
     return isfinite(cy) && isfinite(ch) && ch > 0.5f;
+}
+
+// Horizontal offset for TextRun.align bits 0..1 (0 left, 1 center, 2 right) when line_w < box_w.
+static inline float ui_align_offset(uint8_t align, float box_w, float line_w) {
+    uint8_t al = align & 0x03u;
+    if (!isfinite(box_w) || !isfinite(line_w)) return 0.0f;
+    float w = line_w > 0.0f ? line_w : 0.0f;
+    if (!(w < box_w)) return 0.0f;
+    if (al == 1u) return (box_w - w) * 0.5f;
+    if (al == 2u) return box_w - w;
+    return 0.0f;
 }
 
 // Shape in natural coordinates, then scale the glyph instances. Clip boxes stay in screen space.
@@ -469,6 +511,131 @@ static inline ClipRect ui_clip_intersect_aabb(ClipRect parent, float x, float y,
     return out;
 }
 
+static inline bool ui_clip_rect_valid(ClipRect c) {
+    return c.rect[2] > 0.0f && c.rect[3] > 0.0f && c.rect[2] < 1e9f && c.rect[3] < 1e9f;
+}
+
+static inline ClipRect ui_make_run_clip(
+    bool has_ref, ClipRect ref_clip, float x, float y, float w, float h
+) {
+    if (has_ref) return ui_clip_intersect_aabb(ref_clip, x, y, w, h);
+    ClipRect out;
+    out.rect = (blood_f32x4){ x, y, w, h };
+    out.radii = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
+    return out;
+}
+
+static inline bool ui_run_has_fade_y(
+    const TextRun *tr, bool clip_indexed, bool has_ref, ClipRect ref_clip
+) {
+    if (!(isfinite(tr->fade_y) && tr->fade_y > 0.0f)) return false;
+    return clip_indexed ? (has_ref && ref_clip.rect[2] > 0.0f && ref_clip.rect[3] > 0.0f)
+                        : (tr->clip[2] > 0.0f && tr->clip[3] > 0.0f);
+}
+
+typedef enum { UI_VCLIP_DROP = 0, UI_VCLIP_READY = 1, UI_VCLIP_COUNT = 2 } UiVclipStatus;
+
+// Shared deferred vertical-clip state for untrimmed pitched TextRuns (text_linux.c, text_win.c).
+typedef struct {
+    bool defer, single_pass, have_span, has_ref, has_clip, has_fade_y;
+    float sc, box_y, box_h, cx, cy, cw, ch, zoom_y, shift_y, parent_y, parent_h;
+    float nat_px, pitch_px;
+    double top_inset, ly0;
+    ClipRect ref_clip;
+} UiVclipPlan;
+
+static inline bool ui_vclip_apply_span(UiVclipPlan *p, double ly1) {
+    return ui_apply_run_vspan(&p->box_y, &p->box_h, p->ly0, ly1, p->have_span,
+        p->zoom_y, p->shift_y, p->has_clip, p->parent_y, p->parent_h, &p->cy, &p->ch);
+}
+
+static inline double ui_vclip_wrap_ly1(const UiVclipPlan *p, double lines) {
+    return (p->top_inset + (lines - 1.0) * (double)p->pitch_px + (double)p->nat_px) / (double)p->sc;
+}
+
+static inline bool ui_vclip_apply_count(UiVclipPlan *p, uint32_t drawn) {
+    return drawn > 0u && ui_vclip_apply_span(p, ui_vclip_wrap_ly1(p, (double)drawn));
+}
+
+// Plans the vertical clip for a deferred (untrimmed, pitch_pt > 0) run. On UI_VCLIP_COUNT, the
+// caller counts wrapped lines without rasterizing and calls ui_vclip_apply_count.
+static inline UiVclipStatus ui_vclip_plan(
+    UiVclipPlan *p, const TextRun *tr, bool wrapped, bool trim_cap,
+    float pitch_pt, float asc, float desc, float line, float cap_px
+) {
+    float sc = p->sc;
+    if (!isfinite(sc) || !(sc > 0.0f)) return UI_VCLIP_DROP;
+    float nat_base = 0.0f;
+    ui_norm_line_metrics(asc, desc, line, &p->nat_px, &nat_base);
+    p->pitch_px = pitch_pt * sc;
+    p->have_span = p->nat_px > 0.0f && isfinite(p->nat_px);
+    if (!wrapped) {
+        p->have_span = p->have_span && !(trim_cap && cap_px > 0.0f);
+        double ly1 = 0.0;
+        if (p->have_span) {
+            float line_y = tr->rect[1] * sc + (tr->rect[3] * sc - p->pitch_px) * 0.5f
+                + ui_line_inset(p->pitch_px, p->nat_px, nat_base);
+            p->ly0 = (double)line_y / (double)sc;
+            ly1 = ((double)line_y + (double)p->nat_px) / (double)sc;
+        }
+        return ui_vclip_apply_span(p, ly1) ? UI_VCLIP_READY : UI_VCLIP_DROP;
+    }
+    if (!p->have_span && !(p->ch > 0.5f)) return UI_VCLIP_DROP;
+    p->top_inset = (double)(tr->rect[1] * sc)
+        + (double)ui_line_inset(p->pitch_px, p->nat_px, nat_base);
+    p->ly0 = p->top_inset / (double)sc;
+    // (double)float * (double)float is exact, so rel_bottom matches emit_wrapped.
+    double rel_bottom = (double)tr->rect[3] * (double)sc + 0.5;
+    if (isfinite(rel_bottom) && isfinite(p->pitch_px) && p->pitch_px > 0.0f) {
+        double ml = floor(rel_bottom / (double)p->pitch_px);
+        if ((ml + 1.0) * (double)p->pitch_px <= rel_bottom) ml += 1.0;
+        if (ml * (double)p->pitch_px > rel_bottom) ml -= 1.0;
+        if (!(ml >= 1.0)) return UI_VCLIP_DROP;
+        double ply1 = ui_vclip_wrap_ly1(p, fmin(ml, (double)UINT32_MAX));
+        float uby = p->box_y, ubh = p->box_h, ucy = 0.0f, uch = 0.0f;
+        bool upper_ok = ui_apply_run_vspan(&uby, &ubh, p->ly0, ply1, p->have_span,
+            p->zoom_y, p->shift_y, p->has_clip, p->parent_y, p->parent_h, &ucy, &uch);
+        if (p->has_clip && p->have_span && !upper_ok) return UI_VCLIP_DROP;
+        // Skip the NULL pre-pass when drawn=1 is already visible and the upper bound fits < 1e9;
+        // ly1 is monotone in drawn, so only bottom-overhang runs pre-count.
+        if (upper_ok && p->cw < 1e9f && (p->has_fade_y ? p->parent_h : uch) < 1e9f) {
+            double d1_ly1 = (p->top_inset + (double)p->nat_px) / (double)sc;
+            float dby = p->box_y, dbh = p->box_h, dcy = 0.0f, dch = 0.0f;
+            if (ui_apply_run_vspan(&dby, &dbh, p->ly0, d1_ly1, p->have_span,
+                    p->zoom_y, p->shift_y, p->has_clip, p->parent_y, p->parent_h, &dcy, &dch)) {
+                p->cy = dcy;
+                p->ch = dch;
+                p->single_pass = true;
+                return UI_VCLIP_READY;
+            }
+        }
+    }
+    return UI_VCLIP_COUNT;
+}
+
+// Builds the run's ClipRect (stationary parent span when fading vertically) and validates it when
+// vertical clipping was deferred.
+static inline bool ui_vclip_make_clip(const UiVclipPlan *p, ClipRect *out) {
+    float clip_y = p->has_fade_y ? p->parent_y : p->cy;
+    float clip_h = p->has_fade_y ? p->parent_h : p->ch;
+    *out = ui_make_run_clip(p->has_ref, p->ref_clip, p->cx, clip_y, p->cw, clip_h);
+    return !p->defer || ui_clip_rect_valid(*out);
+}
+
+// Finalizes a run's ClipRect after glyph emission; false means roll back glyphs and drop the run.
+static inline bool ui_vclip_finish(
+    UiVclipPlan *p, bool emitted, uint32_t drawn, ClipRect *want_clip
+) {
+    if (p->defer && !emitted) return false;
+    if (p->single_pass && drawn != 1u) {
+        if (!ui_vclip_apply_count(p, drawn)) return false;
+        if (!p->has_fade_y) {
+            *want_clip = ui_make_run_clip(p->has_ref, p->ref_clip, p->cx, p->cy, p->cw, p->ch);
+            return ui_clip_rect_valid(*want_clip);
+        }
+    }
+    return true;
+}
 // Whether strokes[0..sn] upload as they are: base strokes before overlay strokes, no overlay
 // stroke cut off past cap, and every clip index in 0..fb_cn. When so, *base_n is the base count.
 static inline bool strokes_direct(

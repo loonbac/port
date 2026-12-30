@@ -34,7 +34,8 @@ and one `Proof<A>` verdict.
     `Internal`)
 - `Witness<A>`: `Trace { steps, root }`, `Lasso { stem, cycle, root }`, `Edge { steps, stutters, root }`,
   or `Tape { witness: TapeWitness }` (with `WitnessOrigin.Trial { attempt, trial_seed, campaign_seed,
-  rejected_before, draws, token, steps }` or `WitnessOrigin.CampaignEnd { seed, attempted }`,
+  rejected_before, draws, token, steps }` — where `campaign_seed: Option<u64>` is `.Some` on fresh
+  runs and `.None` on strict `bt1_` replays — or `WitnessOrigin.CampaignEnd { seed, attempted }`,
   `ShrinkReport`, `masked`, and `Option<RenderedInput>`).
 - `FailureKind`: typed built-in kinds (`DiffDiverge`, `Conform*`, `HistoryMalformed`,
   `Linearizability`, `InitNone`, `StepNone`, `Deadlock`, `Liveness`, `DuplicateLawBit`,
@@ -155,14 +156,16 @@ test "fast matches reference oracle" (seed: u64) {
 ### Replay tokens
 
 In-process asserting shells and formatters (`verify.property`, `verify.compare`, `Spec.campaign`,
-`Spec.linearizable`, `Proof.assert_*`, `BreakVerdict.render`, `Spec.format_proof` /
+`Spec.linearizable`, `Proof.assert_*`, `BreakVerdict.render`, `all_break`, `assert_all_break`,
+`Spec.format_proof` /
 `Spec.format_tape`, and `Spec.render_statechart`; pure drivers like `simulate` return the token inside
 `Proof`) emit `replay token: <quoted>` rather than `blood test --replay`, because the
 test runner replays only tests whose signature takes `(seed: u64)` (plus optional trailing
 `mut t: std.Tape`) with a token matching the exact test root name. Pass an in-process token back via
 `replay:` or `regress:` in `TrialOptions`, `LinearOptions.replay`, `verify.replay_simulate`, or
 `Spec.replay_trace`. Empty-suite and drifted tokens are omitted; `trial_seed` and `campaign_seed`
-are printed separately.
+are printed separately on fresh runs, and `campaign_seed` is `.None` (omitted when printed) on
+strict `bt1_` replays because the token encodes only `trial_seed`.
 
 ## Allocation contract & caching
 

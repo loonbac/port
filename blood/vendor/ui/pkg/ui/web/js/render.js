@@ -38,11 +38,36 @@ function linToSrgbByte(c) {
   return Math.min(255, Math.max(0, Math.round(255 * s)))
 }
 
-function decodePremulColor(data, off) {
+function decodePremulRgba(data, off) {
   const rawA = decodeHalf(data.getUint16(off + 6, true))
-  if (!(rawA > 0) || !Number.isFinite(rawA)) return 'transparent'
-  const a = Math.min(1, rawA)
-  return `rgba(${linToSrgbByte(decodeHalf(data.getUint16(off, true)) / rawA)},${linToSrgbByte(decodeHalf(data.getUint16(off + 2, true)) / rawA)},${linToSrgbByte(decodeHalf(data.getUint16(off + 4, true)) / rawA)},${a})`
+  if (!(rawA > 0) || !Number.isFinite(rawA)) return null
+  return [
+    linToSrgbByte(decodeHalf(data.getUint16(off, true)) / rawA),
+    linToSrgbByte(decodeHalf(data.getUint16(off + 2, true)) / rawA),
+    linToSrgbByte(decodeHalf(data.getUint16(off + 4, true)) / rawA),
+    Math.min(1, rawA),
+  ]
+}
+
+function formatRgba(c, a = c[3]) {
+  return `rgba(${c[0]},${c[1]},${c[2]},${a})`
+}
+
+function decodePremulColor(data, off) {
+  const c = decodePremulRgba(data, off)
+  return c ? formatRgba(c) : 'transparent'
+}
+
+// Canvas 2D interpolates gradient stops in non-premultiplied sRGB, so a transparent stop must
+// carry the other stop's RGB instead of rgba(0,0,0,0) to avoid fading through grey.
+function decodeGradientStops(data, off0, off1) {
+  const c0 = decodePremulRgba(data, off0)
+  const c1 = decodePremulRgba(data, off1)
+  if (!c0 && !c1) return ['transparent', 'transparent']
+  return [
+    c0 ? formatRgba(c0) : formatRgba(c1, 0),
+    c1 ? formatRgba(c1) : formatRgba(c0, 0),
+  ]
 }
 
 function finiteNonNeg(v) {
@@ -431,8 +456,9 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
         const g = vertical
           ? ctx.createLinearGradient(x, y, x, y + h)
           : ctx.createLinearGradient(x, y, x + w, y)
-        g.addColorStop(0, color(p + QUAD.fill))
-        g.addColorStop(1, color(p + QUAD.secondInk))
+        const [stop0, stop1] = decodeGradientStops(data, p + QUAD.fill, p + QUAD.secondInk)
+        g.addColorStop(0, stop0)
+        g.addColorStop(1, stop1)
         ctx.fillStyle = g
         const rimAlpha = Math.min(1, finiteNonNeg(half(p + QUAD.shadow + 2)))
         if (border > 0 && rimAlpha > 0.001) strokeStyle = `rgba(255,255,255,${rimAlpha})`
@@ -870,16 +896,24 @@ export async function renderer(back, fail, overlay = null) {
       device = await adapter.requestDevice()
       if (!device) throw Error('No WebGPU device')
       const format = navigator.gpu.getPreferredCanvasFormat()
-      const target = format + '-srgb'
-      const passApi = await shapePass(device, await (await load(new URL('ui.wgsl', import.meta.url))).text(), target)
+      const wgsl = await (await load(new URL('ui.wgsl', import.meta.url))).text()
+      const passApi = await shapePass(device, wgsl, format)
       const gpu = back.getContext('webgpu')
       if (!gpu) throw Error('No WebGPU context')
-      gpu.configure({ device, format, viewFormats: [target], alphaMode: 'premultiplied' })
+      gpu.configure({ device, format, alphaMode: 'premultiplied' })
       let overlayGpu = null
       if (overlay) {
         overlayGpu = overlay.getContext('webgpu')
         if (!overlayGpu) throw Error('No WebGPU overlay context')
-        overlayGpu.configure({ device, format, viewFormats: [target], alphaMode: 'premultiplied' })
+        overlayGpu.configure({ device, format, alphaMode: 'premultiplied' })
+      }
+      const acquireTarget = (ctx, canvas) => {
+        const cw = canvas.width, ch = canvas.height
+        if (!(Number.isFinite(cw) && cw >= 1 && Number.isFinite(ch) && ch >= 1)) return null
+        const tex = ctx.getCurrentTexture()
+        const tw = tex.width ?? cw, th = tex.height ?? ch
+        if (!(Number.isFinite(tw) && tw >= 1 && Number.isFinite(th) && th >= 1)) return null
+        return { view: tex.createView(), width: Math.floor(tw), height: Math.floor(th) }
       }
       device.lost?.then?.(() => {
         if (!destroyed) fail(Error('Graphics device lost. Reload to reconnect.'))
@@ -971,20 +1005,24 @@ export async function renderer(back, fail, overlay = null) {
           const doBase = showShapes && showLabels && baseInterleave
           const doOv = showShapes && showLabels && ovInterleave
           if (!doBase && !doOv) {
-            const baseView = gpu.getCurrentTexture().createView({ format: target })
+            const baseView = acquireTarget(gpu, back)
             const hasOv = ovShapes > 0
-            const command = device.createCommandEncoder()
-            passApi.encodeLayers(command, baseView, [baseLayer])
-            if (hasOv || overlayDirty) {
-              const ovView = overlayGpu.getCurrentTexture().createView({ format: target })
-              passApi.encodeLayers(command, ovView, [ovLayer])
+            const ovView = (hasOv || overlayDirty) ? acquireTarget(overlayGpu, overlay) : null
+            if (baseView || ovView) {
+              try {
+                const command = device.createCommandEncoder()
+                if (baseView) passApi.encodeLayers(command, baseView, [baseLayer])
+                if (ovView) passApi.encodeLayers(command, ovView, [ovLayer])
+                device.queue.submit([command.finish()])
+              } finally {
+                passApi.flushRetired()
+              }
             }
-            device.queue.submit([command.finish()])
-            overlayDirty = hasOv
+            overlayDirty = hasOv && !!ovView
             if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'base', true)
             if (overlayInk) labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
           } else {
-            const baseView = gpu.getCurrentTexture().createView({ format: target })
+            const baseView = acquireTarget(gpu, back)
             if (doBase) {
               const baseRunBuckets = bucketRunsByBand(frame.runs, false, baseRuns)
               compositeLayer(back, baseView, baseInk, baseLayer, baseRuns, baseRunBuckets)
@@ -993,23 +1031,23 @@ export async function renderer(back, fail, overlay = null) {
               if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'base', true)
             }
             if (doOv) {
-              const ovView = overlayGpu.getCurrentTexture().createView({ format: target })
+              const ovView = acquireTarget(overlayGpu, overlay)
               const ovRunBuckets = bucketRunsByBand(frame.runs, true, ovRuns)
               compositeLayer(overlay, ovView, overlayInk, ovLayer, ovRuns, ovRunBuckets)
               overlayDirty = false
             } else {
               const hasOv = ovShapes > 0
               if (hasOv || overlayDirty) {
-                const ovView = overlayGpu.getCurrentTexture().createView({ format: target })
-                passApi.submitLayers(ovView, [ovLayer])
-                overlayDirty = hasOv
+                const ovView = acquireTarget(overlayGpu, overlay)
+                if (ovView) passApi.submitLayers(ovView, [ovLayer])
+                overlayDirty = hasOv && !!ovView
               }
               if (overlayInk) labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
             }
           }
           return baseInterleave || ovInterleave
         }
-        const baseView = gpu.getCurrentTexture().createView({ format: target })
+        const baseView = acquireTarget(gpu, back)
         const ovRuns = baseInk ? scanRuns(frame.runs, true) : null
         const ovInterleave = needsInterleave(ovShapes, ovBandMax, ovRuns)
         const crossLayer = crossesLayer(baseRuns, ovShapes)
@@ -1348,23 +1386,86 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
   return runs
 }
 
-// Identical shader, uniforms, instance stride and blend to pkg/ui/linux/wgpu_linux.c.
+// Converts linear-premultiplied (C_lin * a, a) loaded from an *-srgb offscreen target
+// (hardware sRGB -> linear decode and [0, 1] blend clamping) into sRGB-encoded premultiplied
+// (sRGB(C_lin) * a, a) as expected by WebGPU canvas alphaMode: 'premultiplied' and Canvas 2D
+// drawImage. Writing directly to an *-srgb swapchain view stores sRGB(C_lin * a).
+const PRESENT_WGSL = `
+@group(0) @binding(0) var src: texture_2d<f32>;
+
+@vertex
+fn present_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+  let x = f32((i << 1u) & 2u) * 2.0 - 1.0;
+  let y = f32(i & 2u) * 2.0 - 1.0;
+  return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+fn lin_to_srgb(c: vec3<f32>) -> vec3<f32> {
+  let lo = c * 12.92;
+  let hi = 1.055 * pow(max(c, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055;
+  return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+@fragment
+fn present_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let p = textureLoad(src, vec2<i32>(pos.xy), 0);
+  if (!(p.a > 0.0)) {
+    return vec4<f32>(0.0);
+  }
+  let a = min(p.a, 1.0);
+  let straight = clamp(p.rgb / p.a, vec3<f32>(0.0), vec3<f32>(1.0));
+  return vec4<f32>(min(lin_to_srgb(straight) * a, vec3<f32>(a)), a);
+}
+`
+
+function hasLayerDraws(layers) {
+  for (const layer of layers) {
+    if (!layer.qTotal && !layer.sTotal) continue
+    const max = Math.max(layer.qMax, layer.sMax)
+    const lo = layer.loBand ?? 0
+    const hi = Math.min(layer.hiBand ?? max, max)
+    for (let b = lo; b <= hi; b++) {
+      if (bandCount(layer.qCounts, layer.qTotal, b) > 0) return true
+      if (bandCount(layer.sCounts, layer.sTotal, b) > 0) return true
+    }
+  }
+  return false
+}
+
+// Identical shader, uniforms, instance stride and blend to pkg/ui/linux/wgpu_linux.c,
+// rendered into a fixed-point *-srgb offscreen target (matching native [0, 1] blend clamping)
+// and encoded to sRGB-premultiplied on present.
 // Storage and clip buffers double on demand and upload directly from Wasm linear memory
 // when quads and strokes are base-before-overlay in ascending draw bands and every indexed
 // clip fits in the frame's clips (staging interleaved or band-decreasing frames in stable
 // (overlay, band) order and dropping out-of-range indexed clips like inst_clip_ok/clip_ok).
-async function shapePass(device, code, format) {
+async function shapePass(device, code, presentFormat) {
+  if (presentFormat !== 'bgra8unorm' && presentFormat !== 'rgba8unorm') {
+    throw Error(`Unsupported WebGPU canvas format: ${presentFormat}`)
+  }
+  const linearFormat = presentFormat + '-srgb'
   const module = device.createShaderModule({ code })
+  const presentModule = device.createShaderModule({ code: PRESENT_WGSL })
   const over = { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
+  const linearTargets = [{ format: linearFormat, blend: { color: over, alpha: over } }]
   const pipeline = await device.createRenderPipelineAsync({
     layout: 'auto',
     vertex: { module, entryPoint: 'quad_vs' },
-    fragment: { module, entryPoint: 'quad_fs', targets: [{ format, blend: { color: over, alpha: over } }] },
+    fragment: { module, entryPoint: 'quad_fs', targets: linearTargets },
   })
   const strokePipeline = await device.createRenderPipelineAsync({
     layout: 'auto',
     vertex: { module, entryPoint: 'stroke_vs' },
-    fragment: { module, entryPoint: 'stroke_fs', targets: [{ format, blend: { color: over, alpha: over } }] },
+    fragment: { module, entryPoint: 'stroke_fs', targets: linearTargets },
+  })
+  const presentPipeline = await device.createRenderPipelineAsync({
+    layout: 'auto',
+    vertex: { module: presentModule, entryPoint: 'present_vs' },
+    fragment: {
+      module: presentModule,
+      entryPoint: 'present_fs',
+      targets: [{ format: presentFormat }],
+    },
   })
   const allocate = (size, usage) => device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST })
   const uniforms = allocate(STRIDE.uniforms, GPUBufferUsage.UNIFORM)
@@ -1490,9 +1591,75 @@ async function shapePass(device, code, format) {
     return { part, baseFirst, ovFirst, strokePart, strokeBaseFirst, strokeOvFirst }
   }
 
-  const encodeLayers = (command, view, layers) => {
+  let offTex = null, offView = null, offGroup = null, offW = 0, offH = 0
+  const retiredTex = []
+  const flushRetired = () => {
+    while (retiredTex.length) {
+      try { retiredTex.pop().destroy?.() } catch {}
+    }
+  }
+  const ensureOffscreen = (w, h) => {
+    if (offTex && offW === w && offH === h) return { view: offView, group: offGroup }
+    const scoped = typeof device.pushErrorScope === 'function'
+      && typeof device.popErrorScope === 'function'
+    if (scoped) {
+      device.pushErrorScope('out-of-memory')
+      device.pushErrorScope('validation')
+    }
+    let tex = null, view = null, nextGroup = null
+    try {
+      tex = device.createTexture({
+        size: [w, h],
+        format: linearFormat,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      })
+      view = tex.createView()
+      nextGroup = device.createBindGroup({
+        layout: presentPipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: view }],
+      })
+    } catch (err) {
+      try { tex?.destroy?.() } catch {}
+      throw err
+    } finally {
+      if (scoped) {
+        // Evict asynchronously on OOM/validation so a transient failure is not cached forever;
+        // draw() is synchronous through queue.submit(), so this never runs mid-encoder.
+        const created = tex
+        const evict = err => {
+          if (!err || !created || offTex !== created) return
+          offTex = null
+          offView = null
+          offGroup = null
+          offW = 0
+          offH = 0
+          try { created.destroy?.() } catch {}
+        }
+        Promise.resolve(device.popErrorScope()).then(evict, () => {})
+        Promise.resolve(device.popErrorScope()).then(evict, () => {})
+      }
+    }
+    if (offTex) retiredTex.push(offTex)
+    offTex = tex
+    offView = view
+    offGroup = nextGroup
+    offW = w
+    offH = h
+    return { view: offView, group: offGroup }
+  }
+
+  const encodeLayers = (command, dst, layers) => {
+    if (!dst) return
+    if (!hasLayerDraws(layers)) {
+      const clear = command.beginRenderPass({ colorAttachments: [{
+        view: dst.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
+      }] })
+      clear.end()
+      return
+    }
+    const off = ensureOffscreen(dst.width, dst.height)
     const pass = command.beginRenderPass({ colorAttachments: [{
-      view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
+      view: off.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
     }] })
     let activeKind = null
     let pending = null
@@ -1529,20 +1696,39 @@ async function shapePass(device, code, format) {
     }
     flush()
     pass.end()
+    const present = command.beginRenderPass({ colorAttachments: [{
+      view: dst.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
+    }] })
+    present.setPipeline(presentPipeline)
+    present.setBindGroup(0, off.group)
+    present.draw(3)
+    present.end()
   }
 
-  const submitLayers = (view, layers) => {
-    const command = device.createCommandEncoder()
-    encodeLayers(command, view, layers)
-    device.queue.submit([command.finish()])
+  const submitLayers = (dst, layers) => {
+    if (!dst) return
+    try {
+      const command = device.createCommandEncoder()
+      encodeLayers(command, dst, layers)
+      device.queue.submit([command.finish()])
+    } finally {
+      flushRetired()
+    }
   }
 
   const destroy = () => {
+    flushRetired()
+    try { offTex?.destroy?.() } catch {}
+    offTex = null
+    offView = null
+    offGroup = null
+    offW = 0
+    offH = 0
     try { uniforms.destroy?.() } catch {}
     try { storage.destroy?.() } catch {}
     try { clips.destroy?.() } catch {}
     try { targetPx.destroy?.() } catch {}
     try { strokeStorage?.destroy?.() } catch {}
   }
-  return { prepare, encodeLayers, submitLayers, destroy }
+  return { prepare, encodeLayers, submitLayers, flushRetired, destroy }
 }

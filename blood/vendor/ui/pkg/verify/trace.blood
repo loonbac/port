@@ -30,10 +30,7 @@ priv fn replay_bt1_inner<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Cl
     let limit: u64 = rp.draws.len()
     let tr: Trial = trial_replaying_strict(rp.draws, cap)
     trial_set_draw_limit(mut tr, strict_draw_ceiling(limit))
-    let seed_info: str = match campaign_seed {
-        .Some(cs) => "trial_seed ${rp.seed}, campaign_seed ${cs}",
-        .None => "trial_seed ${rp.seed}",
-    }
+    let seed_info = format_trial_seeds(rp.seed, campaign_seed)
     let out: str = "TRACE ${rp.suite} (${seed_info}, ${tr.planned()} planned steps)\n"
     let end: ModelWalkEnd = walk_model_judge<M, S, A>(m, rp.suite, mut tr, true, true, |ev: ModelWalkEv<S>| {
         match ev {
@@ -96,7 +93,8 @@ pub fn Spec.replay_trace<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Cl
 
 /// Picks the initial state that replays `stem` + `cycle` and satisfies `witness` (matching safety
 /// failure id, deadlock stuckness, or lasso cycle closure across multi-root models). Falls back to
-/// the first root that merely replays the trace only when no root satisfies the exact condition;
+/// a root that merely replays the trace (preferring a recorded `Witness.Trace` root, else the
+/// first replayable root) only when no root satisfies the exact condition;
 /// returns `WitnessStart.None` when no initial state can replay the trace at all.
 @derive(Copy)
 priv enum WitnessStart<S> {
@@ -248,7 +246,9 @@ priv fn start_of_witness<M: Model<S, A>, S: Clone + Eq, A: Clone>(
             } else if fallback_idx is .None {
                 fallback_idx = Option.Some(k)
             }
-        } else if fallback_idx is .None {
+        } else if fallback_idx is .None
+            || (witness is Witness.Trace { root: .Some(ri), .. } && k == ri)
+        {
             fallback_idx = Option.Some(k)
         }
     }
@@ -299,7 +299,7 @@ priv fn format_tape_witness<M: Model<S, A> + Named<A>, S: Clone + Statechart, A:
             _ => "FAIL ${id.text()}: ${detail}\n  (no replay token recorded)\n",
         }
     }
-    let seeds: str = "trial_seed ${trial_seed}, campaign_seed ${campaign_seed}"
+    let seeds = format_trial_seeds(trial_seed, campaign_seed)
     let .Some(token) = tok_opt else {
         return "FAIL ${id.text()}: ${detail}\n  (${seeds}; no replay token recorded)\n"
     }
@@ -307,7 +307,7 @@ priv fn format_tape_witness<M: Model<S, A> + Named<A>, S: Clone + Statechart, A:
         let rline: str = replay_token_line("  ", token) ?? ""
         return "FAIL ${id.text()}: ${detail}\n  (${seeds}; tape uses ${tape_protocol_name(tw.protocol)} protocol; cannot replay as ModelJudge trace)\n${rline}"
     }
-    match replay_bt1_inner<M, S, A>(m, token, max_steps, Option.Some(campaign_seed)) {
+    match replay_bt1_inner<M, S, A>(m, token, max_steps, campaign_seed) {
         Replay.Fails { info, .. } => if info.id == id {
             info.text
         } else {
@@ -476,8 +476,8 @@ pub fn Spec.format_proof<M: Model<S, A> + Named<A>, S: Clone + Eq + Statechart, 
 }
 
 /// Formats a tape-backed `Proof<B>` (such as `Proof<StepFrame>` from `campaign` or `simulate`)
-/// against `s` using `S`'s `@derive(verify.Statechart)`, printing `trial_seed` and
-/// `campaign_seed` separately and omitting the replay token on empty suites or drift.
+/// against `s` using `S`'s `@derive(verify.Statechart)`, printing `trial_seed` and (on fresh
+/// runs) `campaign_seed` separately and omitting the replay token on empty suites or drift.
 pub fn Spec.format_tape<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Clone, C, B>(
     s: Spec<M, S, A, C>,
     suite: str,

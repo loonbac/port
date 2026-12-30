@@ -63,7 +63,7 @@ priv fn emit_paint_texts_at(
     let overlay = st.overlay
     // Node `i` itself is the immediate surface underneath its local paint marks.
     let bg_lin = resolve_backdrop_lin_y(decl, shown, theme, i, true)
-    let overlay_bit: u8 = if overlay { 128u8 } else { 0u8 }
+    let overlay_bit: u8 = if overlay { ui.engine.RUN_OVERLAY } else { 0u8 }
     let bytes_len = decl.bytes.len()
     let scale = shown.scale_at(i)
     let scale_y = shown.scale_y_at(i)

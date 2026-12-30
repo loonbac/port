@@ -1,12 +1,14 @@
 namespace ui.doc
 
-/// One committed splice, kept for undo and redo: the forward delta plus the exact bytes it
-/// replaced and inserted. Replay uses those bytes, so a splice that fused clusters still
-/// restores the original seam.
-struct Change {
-    delta: EditDelta
-    removed: str
-    inserted: str
+/// One committed splice, kept for undo and redo: the forward delta, the cluster-snapped pre-edit
+/// and post-edit carets, and the exact bytes it replaced and inserted. Replay uses those bytes,
+/// so a splice that fused clusters still restores the original seam.
+priv struct Change {
+    priv delta: EditDelta
+    priv before_caret: u64
+    priv after_caret: u64
+    priv removed: str
+    priv inserted: str
 }
 
 /// At most this many history slots are reserved at construction, whatever the limit asks for.
@@ -95,8 +97,14 @@ priv fn replace(mut doc: Document, sel: Selection, text: str) -> Option<EditDelt
     if doc.text[lo..hi] == text { return .None }
     let removed: str = doc.text[lo..hi].clone()
     let kept: str = text.clone()
-    let delta: EditDelta = commit_splice(mut doc, lo, hi - lo, text.len, text)
-    remember(mut doc.history, Change { delta, removed: move removed, inserted: move kept })
+    let before_caret = if sel.anchor <= sel.caret { hi } else { lo }
+    let delta: EditDelta = commit_splice(mut doc, lo, hi - lo, text.len(), text)
+    let after_caret = snap(doc.text, lo + delta.inserted_len, .After)
+    doc.last_caret = .Some(after_caret)
+    let change = Change {
+        delta, before_caret, after_caret, removed: move removed, inserted: move kept,
+    }
+    remember(mut doc.history, move change)
     .Some(delta)
 }
 
@@ -118,6 +126,7 @@ priv fn history_step(mut doc: Document, dir: HistoryDir) -> Option<EditDelta> {
     } else {
         commit_splice(mut doc, d.at, del_len, ins_len, change.inserted)
     }
+    doc.last_caret = .Some(if to_redo { change.before_caret } else { change.after_caret })
     if to_redo { doc.history.redo.push(move change) } else { doc.history.undo.push(move change) }
     if shift_bytes(mut doc.history, d, to_redo) { trim(mut doc.history) } else { trim_evict(mut doc.history) }
     .Some(delta)

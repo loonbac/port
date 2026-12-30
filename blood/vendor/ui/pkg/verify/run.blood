@@ -103,7 +103,7 @@ priv fn sweep_in<J: Judge>(suite: str, options: CampaignOptions, mode: SweepMode
                         WitnessOrigin.Trial {
                             attempt: k,
                             trial_seed,
-                            campaign_seed: options.seed,
+                            campaign_seed: .Some(options.seed),
                             rejected_before,
                             draws: found.draws,
                             token,
@@ -313,7 +313,7 @@ pub fn simulate_with(
                 WitnessOrigin.Trial {
                     attempt: k,
                     trial_seed,
-                    campaign_seed: options.seed,
+                    campaign_seed: .Some(options.seed),
                     rejected_before: rejected,
                     draws: shrunk.draws,
                     token,

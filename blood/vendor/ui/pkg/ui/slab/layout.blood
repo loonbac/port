@@ -635,7 +635,11 @@ priv fn fit_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Sizi
             sum + gaps(decl, i, count) + px
         }
         ui.engine.Kind.Grid { at, cols } => fit_tracks(decl, i, at.to_u64(), cols.to_u64(), mut laid) + px
-        ui.engine.Kind.Col { align: _ } | ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } | ui.engine.Kind.Stack => widest(decl, i, laid) + px
+        ui.engine.Kind.Col { align: _ } | ui.engine.Kind.Stack => widest(decl, i, laid) + px
+        ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } => {
+            let bw = border_w_of(decl, i)
+            widest(decl, i, laid) + px + bw + bw
+        }
     }
     laid.nat[i].w = clamp_w(decl, i, fixed_or(widths[i], content))
 }
@@ -873,7 +877,16 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             let room = if unnarrowed && px > 0.0 { more(inner_w, widest(decl, i, laid)) } else { inner_w }
             stretch_w(decl, widths, i, x0, room, align, mut laid)
         }
-        ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } | ui.engine.Kind.Stack => {
+        ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } => {
+            let bw = border_w_of(decl, i)
+            let (sx0, view_w) = inset_span(r.x, r.w, bw)
+            let s_inner_w = ui.nonneg_f32(view_w - px)
+            let room = if unnarrowed && (px > 0.0 || bw > 0.0) {
+                more(s_inner_w, widest(decl, i, laid))
+            } else { s_inner_w }
+            stretch_w(decl, widths, i, sx0 + ui.nonneg_f32(pad.left), room, ui.Align.Start, mut laid)
+        }
+        ui.engine.Kind.Stack => {
             let room = if unnarrowed && px > 0.0 { more(inner_w, widest(decl, i, laid)) } else { inner_w }
             stretch_w(decl, widths, i, x0, room, ui.Align.Start, mut laid)
         }
@@ -995,7 +1008,18 @@ priv fn fit_h(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, i: u64, mut laid: u
             }
             tall + py
         }
-        ui.engine.Kind.Col { align: _ } | ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } => content_h(decl, i, laid.nat)
+        ui.engine.Kind.Col { align: _ } => content_h(decl, i, laid.nat)
+        ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } => {
+            let c = content_h(decl, i, laid.nat)
+            let bw = border_w_of(decl, i)
+            if bw == 0.0 { c } else {
+                let two = bw.to_f64() + bw.to_f64()
+                let h = (c.to_f64() + two).to_f32()
+                if h > 0.0 && h < ui.MAX_LAYOUT_F32 && (h.to_f64() - two).to_f32() < c {
+                    std.f32.from_bits(h.to_bits() + 1)
+                } else { h }
+            }
+        }
     }
     let h = clamp_h(decl, i, fixed_or(heights[i], natural))
     laid.nat[i].h = h

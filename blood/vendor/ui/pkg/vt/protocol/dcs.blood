@@ -339,14 +339,49 @@ priv const DC_XTGETTCAP_ENTRIES: [DcCapEntry; 273] = [
     DcCapEntry { name: "xr", value: "\x1bP>\\\\|[ -~]+a\x1b\\\\" },
 ]
 
+priv const XTGETTCAP_COUNT: u64 = 273u64
+
+/// Compile-time-packed view of [[DC_XTGETTCAP_ENTRIES]] storing interleaved `name` and `value`
+/// slices in one flat string with `u16` offsets (`2*i` is name, `2*i + 1` is value).
+priv struct PackedXtgettcap {
+    priv data: str,
+    priv offsets: [u16; 547],
+}
+
+priv fn pack_xtgettcap() -> PackedXtgettcap {
+    assert DC_XTGETTCAP_ENTRIES.len() == XTGETTCAP_COUNT
+    let data: str = ""
+    let offsets: [u16; 547] = [0u16; 547]
+    for i in 0u64..XTGETTCAP_COUNT {
+        let entry = DC_XTGETTCAP_ENTRIES[i]
+        data.push(entry.name)
+        assert data.len() <= 65_535u64
+        offsets[i * 2u64 + 1u64] = data.len().to_u16()
+        data.push(entry.value)
+        assert data.len() <= 65_535u64
+        offsets[i * 2u64 + 2u64] = data.len().to_u16()
+    }
+    PackedXtgettcap { data, offsets }
+}
+
+priv const PACKED_XTGETTCAP: PackedXtgettcap = pack_xtgettcap()
+priv const XTGETTCAP_DATA: str = PACKED_XTGETTCAP.data
+priv const XTGETTCAP_OFFSETS: [u16; 547] = PACKED_XTGETTCAP.offsets
+
+priv fn xtgettcap_bounds(slot: u64) -> (u64, u64) {
+    (XTGETTCAP_OFFSETS[slot].to_u64(), XTGETTCAP_OFFSETS[slot + 1u64].to_u64())
+}
+
 priv fn dc_xtgettcap_find_index(raw: [u8]) -> Option<u64> {
     let n: u64 = raw.len()
     if n == 0u64 || n > DC_MAX_CAP_NAME_BYTES { return .None }
+    let data: [u8] = XTGETTCAP_DATA
     let lo: u64 = 0u64
-    let hi: u64 = DC_XTGETTCAP_ENTRIES.len()
+    let hi: u64 = XTGETTCAP_COUNT
     while lo < hi {
         let mid: u64 = lo + (hi - lo) / 2u64
-        match std.bytes.cmp(raw, DC_XTGETTCAP_ENTRIES[mid].name) {
+        let (start, stop) = xtgettcap_bounds(mid * 2u64)
+        match std.bytes.cmp(raw, data[start..stop]) {
             .Less => { hi = mid },
             .Greater => { lo = mid + 1u64 },
             .Equal => return .Some(mid),
@@ -364,6 +399,9 @@ priv fn dc_xtgettcap_find_index(raw: [u8]) -> Option<u64> {
 /// terminfo source format, and non-parameterized strings expand `\E` and `^X`.
 pub fn dcs_xtgettcap_lookup(name: str) -> Option<str> {
     if dc_xtgettcap_find_index(name[0u64..name.len()]) is .Some(idx) {
+        // Return the static `cap == 0` entry so values > 23 bytes stay zero-allocation; slicing
+        // `XTGETTCAP_DATA` as an owned `str` copies in `std.rt.str_slice_v2`.
+        // `dcs_handle_xtgettcap` reads `XTGETTCAP_DATA` as `[u8]` and drops the raw table.
         .Some(DC_XTGETTCAP_ENTRIES[idx].value.clone())
     } else {
         .None
@@ -407,8 +445,7 @@ priv fn dc_push_ascii_upper(mut out: std.bytes.Bytes, src: [u8]) {
     }
 }
 
-priv fn dc_push_hex_upper(mut out: std.bytes.Bytes, s: str) {
-    let src: [u8] = s[0u64..s.len()]
+priv fn dc_push_hex_upper(mut out: std.bytes.Bytes, src: [u8]) {
     let n: u64 = src.len()
     if n == 0u64 { return }
     out.reserve(n * 2u64)
@@ -428,7 +465,10 @@ priv enum DcXtgettcapStep {
 
 priv fn dc_emit_xtgettcap_one(tok: [u8], mut out: std.bytes.Bytes) -> DcXtgettcapStep {
     let .Some(idx) = dc_xtgettcap_lookup_hex(tok) else { return .Skipped }
-    let val_len: u64 = DC_XTGETTCAP_ENTRIES[idx].value.len()
+    let data: [u8] = XTGETTCAP_DATA
+    let (vlo, vhi) = xtgettcap_bounds(idx * 2u64 + 1u64)
+    let val: [u8] = data[vlo..vhi]
+    let val_len: u64 = val.len()
     let val_extra: u64 = if val_len > 0u64 { 1u64 + val_len * 2u64 } else { 0u64 }
     let reply_len: u64 = 7u64 + tok.len() + val_extra
     if out.len() > DC_XTGETTCAP_MAX_REPLY_BYTES
@@ -440,7 +480,7 @@ priv fn dc_emit_xtgettcap_one(tok: [u8], mut out: std.bytes.Bytes) -> DcXtgettca
     dc_push_ascii_upper(mut out, tok)
     if val_len > 0u64 {
         out.push_byte('=')
-        dc_push_hex_upper(mut out, DC_XTGETTCAP_ENTRIES[idx].value)
+        dc_push_hex_upper(mut out, val)
     }
     out.push_str("\x1b\\")
     .Emitted

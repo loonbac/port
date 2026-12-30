@@ -110,6 +110,12 @@ typedef enum DWRITE_TEXTURE_TYPE {
     DWRITE_TEXTURE_CLEARTYPE_3x1 = 1
 } DWRITE_TEXTURE_TYPE;
 
+typedef enum DWRITE_PIXEL_GEOMETRY {
+    DWRITE_PIXEL_GEOMETRY_FLAT = 0,
+    DWRITE_PIXEL_GEOMETRY_RGB = 1,
+    DWRITE_PIXEL_GEOMETRY_BGR = 2
+} DWRITE_PIXEL_GEOMETRY;
+
 typedef enum DWRITE_READING_DIRECTION {
     DWRITE_READING_DIRECTION_LEFT_TO_RIGHT = 0,
     DWRITE_READING_DIRECTION_RIGHT_TO_LEFT = 1
@@ -191,6 +197,7 @@ typedef struct IDWriteFontSet           IDWriteFontSet;
 typedef struct IDWriteFontSetBuilder    IDWriteFontSetBuilder;
 typedef struct IDWriteFontSetBuilder1   IDWriteFontSetBuilder1;
 typedef struct IDWriteFontFallback      IDWriteFontFallback;
+typedef struct IDWriteRenderingParams   IDWriteRenderingParams;
 typedef struct IDWriteGlyphRunAnalysis  IDWriteGlyphRunAnalysis;
 typedef struct IDWriteTextAnalysisSource IDWriteTextAnalysisSource;
 typedef struct IDWriteTextAnalysisSink  IDWriteTextAnalysisSink;
@@ -380,11 +387,26 @@ typedef struct IDWriteFontSetBuilder1Vtbl {
 } IDWriteFontSetBuilder1Vtbl;
 struct IDWriteFontSetBuilder1 { const IDWriteFontSetBuilder1Vtbl *lpVtbl; };
 
-// IDWriteGlyphRunAnalysis (GetAlphaTextureBounds=3, CreateAlphaTexture=4).
+// IDWriteRenderingParams (GetGamma=3, GetEnhancedContrast=4, GetClearTypeLevel=5, GetPixelGeometry=6, GetRenderingMode=7).
+typedef struct IDWriteRenderingParamsVtbl {
+    DW_IUNKNOWN_VTBL(IDWriteRenderingParams);
+    FLOAT                 (STDMETHODCALLTYPE *GetGamma)(IDWriteRenderingParams *This);            // 3
+    FLOAT                 (STDMETHODCALLTYPE *GetEnhancedContrast)(IDWriteRenderingParams *This); // 4
+    FLOAT                 (STDMETHODCALLTYPE *GetClearTypeLevel)(IDWriteRenderingParams *This);   // 5
+    DWRITE_PIXEL_GEOMETRY (STDMETHODCALLTYPE *GetPixelGeometry)(IDWriteRenderingParams *This);    // 6
+    UINT32                (STDMETHODCALLTYPE *GetRenderingMode)(IDWriteRenderingParams *This);    // 7
+} IDWriteRenderingParamsVtbl;
+struct IDWriteRenderingParams { const IDWriteRenderingParamsVtbl *lpVtbl; };
+
+// IDWriteGlyphRunAnalysis (GetAlphaTextureBounds=3, CreateAlphaTexture=4, GetAlphaBlendParams=5).
 typedef struct IDWriteGlyphRunAnalysisVtbl {
     DW_IUNKNOWN_VTBL(IDWriteGlyphRunAnalysis);
     HRESULT (STDMETHODCALLTYPE *GetAlphaTextureBounds)(IDWriteGlyphRunAnalysis *This, DWRITE_TEXTURE_TYPE tt, RECT *bounds); // 3
     HRESULT (STDMETHODCALLTYPE *CreateAlphaTexture)(IDWriteGlyphRunAnalysis *This, DWRITE_TEXTURE_TYPE tt, const RECT *bounds, BYTE *buf, UINT32 size); // 4
+    HRESULT (STDMETHODCALLTYPE *GetAlphaBlendParams)(
+        IDWriteGlyphRunAnalysis *This, IDWriteRenderingParams *rendering_params,
+        FLOAT *blend_gamma, FLOAT *blend_enhanced_contrast, FLOAT *blend_cleartype_level
+    ); // 5
 } IDWriteGlyphRunAnalysisVtbl;
 struct IDWriteGlyphRunAnalysis { const IDWriteGlyphRunAnalysisVtbl *lpVtbl; };
 
@@ -456,8 +478,8 @@ typedef struct IDWriteFactory3Vtbl {
     HRESULT (STDMETHODCALLTYPE *CreateFontFileReference)(IDWriteFactory3 *This, const WCHAR *path, const FILETIME *last_write, IDWriteFontFile **out); // 7
     void   *slot08_CreateCustomFontFileReference;                                                      // 8
     void   *slot09_CreateFontFace;                                                                     // 9
-    void   *slot10_CreateRenderingParams;                                                              // 10
-    void   *slot11_CreateMonitorRenderingParams;                                                       // 11
+    HRESULT (STDMETHODCALLTYPE *CreateRenderingParams)(IDWriteFactory3 *This, IDWriteRenderingParams **out); // 10
+    HRESULT (STDMETHODCALLTYPE *CreateMonitorRenderingParams)(IDWriteFactory3 *This, HMONITOR monitor, IDWriteRenderingParams **out); // 11
     void   *slot12_CreateCustomRenderingParams;                                                        // 12
     void   *slot13_RegisterFontFileLoader;                                                             // 13
     void   *slot14_UnregisterFontFileLoader;                                                           // 14

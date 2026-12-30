@@ -246,10 +246,6 @@ priv fn sim_state_new() -> SimState {
 /// simulator mutex.
 priv fn sim_require_owner(ok: bool) requires ok {}
 
-priv fn sim_unwrap<T>(move r: Result<T, Error>) -> T fails { Error } {
-    match move r { .Ok(v) => v, .Err(e) => fail e }
-}
-
 /// Mints a simulator handle ID with bit 63 (`SIM_HANDLE_TAG`) set and a non-zero 63-bit payload.
 priv fn sim_alloc_id(mut st: SimState) -> Option<u64> {
     if st.next_id == 0u64 || (st.next_id & SIM_HANDLE_TAG) != 0u64 { return .None }

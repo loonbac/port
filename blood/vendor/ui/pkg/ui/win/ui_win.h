@@ -155,6 +155,19 @@ void           ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1
 // Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to
 // flag glyphs eligible for ClearType (non-icon, non-PUA/symbol/emoji, unzoomed, has 3x1 bitmap).
 void           ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
+
+// DirectWrite ClearType blend parameters resolved from IDWriteRenderingParams (per-monitor when
+// hmonitor is non-NULL, otherwise the system default) and IDWriteGlyphRunAnalysis::GetAlphaBlendParams.
+typedef struct UiClearTypeParams {
+    float gamma;                       // DirectWrite blend gamma (default 1.8)
+    float enhanced_contrast;           // DirectWrite ClearType enhanced contrast (default 0.5)
+    float grayscale_enhanced_contrast; // DirectWrite grayscale enhanced contrast (default 1.0)
+    float cleartype_level;             // 0.0 (grayscale) .. 1.0 (full ClearType)
+    bool  bgr;               // true when pixel geometry is DWRITE_PIXEL_GEOMETRY_BGR
+    bool  flat;              // true when pixel geometry is DWRITE_PIXEL_GEOMETRY_FLAT
+} UiClearTypeParams;
+
+bool           ui_text_query_cleartype_params(const UiText *t, void *hmonitor, UiClearTypeParams *out);
 float          ui_text_measure(
     UiText *t, float scale,
     const uint8_t *text, uint64_t text_len,
@@ -186,7 +199,7 @@ typedef enum UiWinSurfaceKind {
 
 typedef struct UiWinSurface {
     UiWinSurfaceKind kind;
-    void            *hwnd;        // HWND when kind == UI_WIN_SURFACE_HWND
+    void            *hwnd;        // HWND when kind == UI_WIN_SURFACE_HWND or UI_WIN_SURFACE_DCOMP
     bool             prefer_warp; // Force WARP software rasterizer (deterministic headless CI)
     bool             is_overlay;  // Overlay HUD surface (disables ClearType; 0 B companion atlas)
     bool             theme_light; // Initial opaque clear theme (false = dark, true = light)
@@ -194,8 +207,8 @@ typedef struct UiWinSurface {
 
 typedef struct UiGpu UiGpu;
 
-// Re-reads OS ClearType settings (SPI_GETFONTSMOOTHING{,TYPE,CONTRAST,ORIENTATION}) and the
-// BLOOD_UI_CLEARTYPE environment override. Safe to call on WM_SETTINGCHANGE from any thread.
+// Re-reads OS ClearType enablement (SPI_GETFONTSMOOTHING{,TYPE}) and BLOOD_UI_CLEARTYPE, and
+// invalidates cached per-monitor DirectWrite IDWriteRenderingParams. Safe from any thread.
 void     ui_gpu_refresh_cleartype(void);
 UiGpu   *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 void     ui_gpu_destroy(UiGpu *g);

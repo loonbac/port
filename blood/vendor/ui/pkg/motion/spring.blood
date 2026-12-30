@@ -166,7 +166,13 @@ pub fn pose(seg: Segment, t: f32) -> Pose {
                 if !(e > 0.0) || !std.f32.is_finite(e) {
                     Pose { x: safe_target, v: 0.0 }
                 } else {
-                    taper_pose(scaled_lin(x_const, x_lin, t, e), scaled_lin(v_const, v_lin, t, e), safe_target, t)
+                    let v: f32 = scaled_lin(v_const, v_lin, t, e)
+                    let u: f64 = decay.to_f64() * t.to_f64()
+                    if !(t > SETTLE_TAPER_START) && decay > 0.0 && u < 1.0 && matches_critical_start(seg, decay, x_const, x_lin) {
+                        finite_pose(critical_pos_small_u(seg.x0, seg.v0, safe_target, t, u), v, safe_target)
+                    } else {
+                        taper_pose(scaled_lin(x_const, x_lin, t, e), v, safe_target, t)
+                    }
                 }
             },
             Form.Over { slow, fast, x_slow, x_fast } => {
@@ -193,6 +199,42 @@ pub fn sample(s: Spring, x0: f32, v0: f32, target: f32, t: f32) -> Pose {
 pub fn retarget_at(s: Spring, seg: Segment, t: f32, target: f32) -> Segment {
     let p: Pose = pose(seg, t)
     segment(s, p.x, p.v, target)
+}
+
+/// Whether `seg`'s stored critical position coefficients match `segment()`'s `(x0, v0, target)`.
+/// Directly constructed `Segment` values with custom coefficients keep the `x_const`/`x_lin` path.
+@inline
+priv fn matches_critical_start(seg: Segment, decay: f32, x_const: f32, x_lin: f32) -> bool {
+    std.f32.is_finite(seg.target)
+        && std.f32.is_finite(seg.x0)
+        && std.f32.is_finite(seg.v0)
+        && std.f32.is_finite(x_const)
+        && std.f32.is_finite(x_lin)
+        && x_const == seg.x0 - seg.target
+        && x_lin == seg.v0 + decay * x_const
+}
+
+/// `1 - (1 + u) * exp(-u)` for `u in [0, 1)`, avoiding cancellation near `u = 0`.
+@inline
+priv fn critical_step(u: f64, e: f64) -> f64 {
+    if u < 1.0e-2 {
+        // Alternating Taylor series sum_{k>=2} (-1)^k (k - 1) / k! * u^k;
+        // alternating-series remainder is < u^6 / 2880 relative to u^2 / 2 (< 4e-16 at u = 1e-2).
+        u * u * (0.5 - u * (1.0 / 3.0 - u * (0.125 - u * (1.0 / 30.0 - u * (1.0 / 144.0 - u / 840.0)))))
+    } else {
+        -(std.f64.expm1(-u) + u * e)
+    }
+}
+
+/// Critically damped position for `u = decay * t < 1` anchored at `x0` in `f64`, so `x0` is not
+/// lost when `|target| >> |x0|` rounds `x0 - target` in `f32`.
+@inline
+priv fn critical_pos_small_u(x0: f32, v0: f32, target: f32, t: f32, u: f64) -> f32 {
+    let x0_f: f64 = x0.to_f64()
+    let e: f64 = std.f64.exp(-u)
+    let phi: f64 = critical_step(u, e)
+    let dx: f64 = (target.to_f64() - x0_f) * phi + v0.to_f64() * t.to_f64() * e
+    (x0_f + dx).to_f32()
 }
 
 @inline

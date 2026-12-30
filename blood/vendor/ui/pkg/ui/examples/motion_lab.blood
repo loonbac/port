@@ -900,6 +900,25 @@ priv fn sync_clock(mut app: Lab, raw_ns: u64, mut w: ui.Scene<Msg>) -> u64 {
     now
 }
 
+/// Advances `app.clock` and ticks `w` on the raw host monotonic clock domain so `Scene.now_ns`
+/// stays aligned with `Window.poll_window` live-relayout timestamps.
+priv fn tick_lab(mut app: Lab, raw_ns: u64, mut w: ui.Scene<Msg>) {
+    let _ = sync_clock(mut app, raw_ns, mut w)
+    if w.now_ns == 0u64 { w.rebase_clock(raw_ns) }
+    w.input(mut app, ui.Input.Tick { now_ns: raw_ns })
+}
+
+/// Steps one fallback frame before the first live `EV_TICK`, keeping `w` monotonic with any host
+/// timestamp already recorded on `Scene.now_ns`.
+priv fn step_fallback_tick(mut app: Lab, mut w: ui.Scene<Msg>) {
+    if app.needs_tick() {
+        let now = app.clock.step((FRAME_NS * app.clock.scale_milli().to_u64()) / 1000)
+        app.prune(now)
+        w.invalidate()
+    }
+    w.input(mut app, ui.Input.Tick { now_ns: std.u64.saturating_add(w.now_ns, FRAME_NS) })
+}
+
 /// The executable entry: `blood run ui.motion_lab.main`.
 pub fn main() -> u8 { provide { ui.WindowHost } { ui.motion_lab.run() } }
 
@@ -927,7 +946,7 @@ pub fn run() -> u8 needs { ui.WindowHost } {
         }
     }
     let last_proj_frame = finish_lab_step(mut app, mut w, mut sh, init, init_reused)
-    let last_tick = !(init is .Idle) && !app.clock.is_frozen() && (w.wants_frame() || app.needs_tick())
+    let last_tick = !(init is .Idle) && (w.wants_frame() || app.needs_tick())
     if !(init is .Idle) {
         let _ = sh.present(mut w, init, last_tick)
     }
@@ -949,30 +968,33 @@ pub fn run() -> u8 needs { ui.WindowHost } {
             }
             let is_tick = e.kind == ui.engine.EV_TICK; let live_paced = saw_live_tick && (last_tick || saw_tick)
             if !is_tick && e.kind != ui.engine.EV_MOVE && e.kind != ui.engine.EV_SCROLL { had_discrete = true }
-            let now = if is_tick { saw_live_tick = true; saw_tick = true; sync_clock(mut app, e.t_ns, mut w) }
-                else if live_paced { app.clock.now_ns() } else { sync_clock(mut app, e.t_ns, mut w) }
             if is_tick {
-                w.input(mut app, ui.Input.Tick { now_ns: now })
-            } else if e.kind == ui.engine.EV_SCROLL && route_lab_scroll(w, mut app, now, has_ptr, ptr_x, ptr_y, e.b) {
-                w.invalidate()
+                saw_live_tick = true
+                saw_tick = true
+                tick_lab(mut app, e.t_ns, mut w)
             } else {
-                let scaled_e = ui.engine.HostEvent { t_ns: now, ..e }
-                if !route_lab_event(mut sh, scaled_e, mut w, mut app) { open = false; break }
+                let now = if live_paced { app.clock.now_ns() } else { sync_clock(mut app, e.t_ns, mut w) }
+                if e.kind == ui.engine.EV_SCROLL && route_lab_scroll(w, mut app, now, has_ptr, ptr_x, ptr_y, e.b) {
+                    w.invalidate()
+                } else if !route_lab_event(mut sh, e, mut w, mut app) {
+                    open = false
+                    break
+                }
             }
         }
         if open && w.frames != last_proj_frame { w.invalidate(); had_discrete = true }
-        if !saw_live_tick && n == 0 && app.needs_tick() {
-            let now = app.clock.step((FRAME_NS * app.clock.scale_milli().to_u64()) / 1000)
-            saw_tick = true; app.prune(now); w.invalidate(); w.input(mut app, ui.Input.Tick { now_ns: now })
+        if !saw_live_tick && n == 0 && (app.needs_tick() || w.wants_frame()) {
+            step_fallback_tick(mut app, mut w)
+            saw_tick = true
         }
         if open && !w.quit {
             w.prefer(app.pref)
-            let pre_active = !app.clock.is_frozen() && (w.wants_frame() || app.needs_tick())
+            let pre_active = w.wants_frame() || app.needs_tick()
             let need_rearm = modal_ran || (n == 0u64 && saw_live_tick && last_tick && pre_active)
             if !saw_live_tick || !last_tick || saw_tick || had_discrete || need_rearm || sh.has_pending_submit() || pre_active != last_tick {
                 let (kind, reused_pose) = step_lab_deferred(mut w, app, mut sh)
                 last_proj_frame = finish_lab_step(mut app, mut w, mut sh, kind, reused_pose)
-                let tick_active = !app.clock.is_frozen() && (w.wants_frame() || app.needs_tick())
+                let tick_active = w.wants_frame() || app.needs_tick()
                 if !(kind is .Idle) || sh.has_pending_submit() {
                     let _ = sh.present(mut w, kind, tick_active); last_tick = tick_active
                 } else if tick_active != last_tick || (need_rearm && tick_active) {

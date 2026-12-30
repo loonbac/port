@@ -1,7 +1,7 @@
-// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 59
+// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 60
 // host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows (pkg/ui/win/).
 // GPU instance and event structs come from mac/ui_types.h (derived from pkg/ui/gpu_abi.blood).
-// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 59 blood_ui_* prototypes
+// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 60 blood_ui_* prototypes
 // come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
@@ -71,6 +71,24 @@
 // Wayland zwlr_layer_surface_v1.closed on output removal); mods and a are 0.
 // Matches ui.EV_HIDDEN in pkg/ui/host/abi.blood.
 #define UI_EV_HIDDEN      20u
+// Native window-attached alert sheet completion (from blood_ui_show_alert).
+// a is the non-zero token returned by blood_ui_show_alert (1..=INT32_MAX);
+// b is UI_ALERT_CONFIRM (1) or UI_ALERT_CANCEL (0); mods is 0.
+// Matches ui.EV_ALERT in pkg/ui/host/abi.blood.
+#define UI_EV_ALERT       21u
+#define UI_ALERT_CANCEL   0
+#define UI_ALERT_CONFIRM  1
+// blood_ui_show_alert flags: bits 0..=1 select style (3 is rejected), bit 2 marks the primary
+// button destructive, and bit 3 replaces an active host-owned alert sheet on the same window.
+#define UI_ALERT_STYLE_MASK          3uLL
+#define UI_ALERT_STYLE_WARNING       0uLL
+#define UI_ALERT_STYLE_INFORMATIONAL 1uLL
+#define UI_ALERT_STYLE_CRITICAL      2uLL
+#define UI_ALERT_DESTRUCTIVE         4uLL
+#define UI_ALERT_REPLACE             8uLL
+#define UI_ALERT_FLAGS_MASK          (UI_ALERT_STYLE_MASK | UI_ALERT_DESTRUCTIVE | UI_ALERT_REPLACE)
+#define UI_ALERT_MAX_TEXT_BYTES      4096uLL
+#define UI_ALERT_MAX_BUTTON_BYTES    256uLL
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.
@@ -131,7 +149,7 @@
 #define UI_A11Y_ROLE_EMBED        11u
 #define UI_A11Y_ROLE_RADIO_BUTTON 12u
 #define UI_A11Y_ROLE_IMAGE        13u
-// UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
+// UiA11yNode.flags bits matching pkg/ui/sem.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u
 #define UI_A11Y_FLAG_SELECTED 4u
@@ -202,8 +220,10 @@
 
 // An ImageInst.image with UI_IMAGE_EXTERNAL set samples external texture slot
 // (image & ~UI_IMAGE_EXTERNAL), 1..UI_MAX_EXTERNAL, rather than an uploaded image.
+// Uploaded image ids are 1..UI_MAX_IMAGES; 0 names none.
 #define UI_IMAGE_EXTERNAL 0x80000000u
 #define UI_MAX_EXTERNAL   64u
+#define UI_MAX_IMAGES     1024u
 
 // UiDisplayMetrics.flags bits (pkg/ui/display.blood's DISPLAY_*).
 #define UI_DISPLAY_HAS_NOTCH       1u
@@ -232,7 +252,7 @@
 #define UI_CAP_QUAD_FROST        (1uLL << 18)
 #endif
 
-// Prototype contracts for ui_host_abi_gen.h (59 WindowHost functions + Blood-side callback
+// Prototype contracts for ui_host_abi_gen.h (60 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
@@ -263,6 +283,15 @@
 // - blood_ui_watch_fd: registers a one-shot read-readiness watcher (macOS GCD dispatch source, Linux poll;
 //   returns 0 when unsupported, e.g. Windows, or on invalid host/fd/capacity).
 // - blood_ui_font_features: sets comma-separated OpenType features on face (0..255; empty clears); returns 1 on success, 0 on invalid syntax or when unsupported (Linux/Windows).
+// - blood_ui_show_alert: presents a non-blocking native alert sheet attached to host (macOS NSAlert
+//   beginSheetModalForWindow:). title and confirm must be non-empty valid UTF-8 with no embedded NUL
+//   (title/message <= UI_ALERT_MAX_TEXT_BYTES, confirm/cancel <= UI_ALERT_MAX_BUTTON_BYTES; empty
+//   cancel omits the cancel button). Returns a non-zero token in 1..=INT32_MAX delivered in
+//   UI_EV_ALERT (a = token, b = UI_ALERT_CONFIRM or UI_ALERT_CANCEL), or 0 when unsupported
+//   (Linux/Windows), headless, closed, hidden (not miniaturized), non-keyable, off the main thread,
+//   inside a live-poll callback, busy with an undrained latched completion or an active sheet
+//   (unless UI_ALERT_REPLACE is set and the sheet is host-owned; if a foreign sheet attaches during
+//   dismissal, UI_ALERT_CANCEL is delivered for the dismissed sheet), or given invalid args/flags.
 // - blood_ui_wait: waits up to wait_ms (capped at 2000 ms per call) for app-level wakeups when
 //   zero windows are open; returns immediately on wait_ms == 0, inside a live-poll callback, in
 //   stub builds, or on macOS when a scripted headless shell exists or any live shell inbox has

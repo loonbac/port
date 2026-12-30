@@ -15,13 +15,16 @@ Package {
         Dep { name: "vt" }
         Dep { name: "pty", allow_ffi: true }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", caps: [.Fs] }
     ]
     test_deps: [
         Dep { name: "regex" }
     ]
     // POSIX file/temp-file/shared-memory helper for local Kitty `t=f`/`t=t`/`t=s` transfers; other FFI layers come from `pkg/ui` and `pkg/pty`.
     ffi: Ffi {
-        symbols: ["blood_ui_terminal_kt_*"]
+        // The libc symbols below are bound only by the test-local `KttShmSys` in
+        // `kitty_transfer_tests.blood` to create POSIX shared-memory fixtures without Python.
+        symbols: ["blood_ui_terminal_kt_*", "shm_open", "shm_unlink", "mmap", "memcpy", "munmap"]
         macos: Link {
             c_sources: ["kitty_transfer.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]

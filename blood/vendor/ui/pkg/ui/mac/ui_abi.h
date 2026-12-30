@@ -125,6 +125,14 @@ bool     ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint6
 uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t msg_cap);
 uint64_t ui_metal_dropped_frames(UiMetal *m);
 uint64_t ui_metal_dropped_quads(UiMetal *m);
+// Monotonic cumulative glyph-cache counters (NULL-safe, returning 0).
+// ui_metal_atlas_overflows counts committed frames that hit a glyph-atlas, hash-table, or
+// stale/spilled dedicated-pool overflow, including offscreen frames recovered by the one-shot
+// reset-and-retry.
+// ui_metal_dropped_glyphs counts fallback missing-glyph boxes emitted in committed frames (0 when
+// the one-shot offscreen retry recovers the frame).
+uint64_t ui_metal_atlas_overflows(UiMetal *m);
+uint64_t ui_metal_dropped_glyphs(UiMetal *m);
 bool     ui_metal_trace_enabled(const UiMetal *m);
 void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint64_t flush_ns);
 bool     ui_metal_save_png(UiMetal *m, const char *path);

@@ -4,9 +4,9 @@
 /// check on `std.test.Asserts` when satisfied.
 namespace verify
 
-/// Renders a single-line summary of `proof` for assertion failure messages, appending separate
-/// `trial_seed` / `campaign_seed` metadata and a quoted `replay token:` line when `proof` carries
-/// a valid, non-empty-suite `Witness.Tape`.
+/// Renders a single-line summary of `proof` for assertion failure messages, appending
+/// `trial_seed` (plus `campaign_seed` on fresh runs, omitted on strict `bt1_` replays) and a
+/// quoted `replay token:` line when `proof` carries a valid, non-empty-suite `Witness.Tape`.
 priv fn format_proof_failure<A>(proof: Proof<A>) -> str {
     match proof {
         Proof.Proved { stats } => match stats {
@@ -21,7 +21,7 @@ priv fn format_proof_failure<A>(proof: Proof<A>) -> str {
             if witness is Witness.Tape { witness: tw } {
                 match tw.origin {
                     WitnessOrigin.Trial { trial_seed, campaign_seed, token, .. } => {
-                        out.push(" (trial_seed ${trial_seed}, campaign_seed ${campaign_seed})")
+                        out.push(" (${format_trial_seeds(trial_seed, campaign_seed)})")
                         if token is .Some(tok) {
                             if replay_token_line("  ", tok) is .Some(rline) {
                                 out.push("\n${rline}")

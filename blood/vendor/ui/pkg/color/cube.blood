@@ -335,19 +335,27 @@ priv fn axis_dom(x: f32, lo: f32, hi: f32, span: f64, max_i: i32, scale: f64) ->
 @cold
 priv fn sample_1d(data: [Rgb], r: Axis, g: Axis, b: Axis) -> Rgb {
     Rgb.new(
-        blend(data[r.i].r, data[r.i + 1].r, r.t),
-        blend(data[g.i].g, data[g.i + 1].g, g.t),
-        blend(data[b.i].b, data[b.i + 1].b, b.t))
+        blend(data[r.i].r.to_f64(), data[r.i + 1].r.to_f64(), r.t).to_f32(),
+        blend(data[g.i].g.to_f64(), data[g.i + 1].g.to_f64(), g.t).to_f32(),
+        blend(data[b.i].b.to_f64(), data[b.i + 1].b.to_f64(), b.t).to_f32())
 }
 
 @inline
-priv fn blend(a: f32, b: f32, t: f64) -> f32 {
-    ((1.0 - t) * a.to_f64() + t * b.to_f64()).to_f32()
+priv fn blend(a: f64, b: f64, t: f64) -> f64 {
+    // Preserve identical operands so constant axes cannot drift by 1 f64 ULP before canceling.
+    if a.to_bits() == b.to_bits() { a } else { (1.0 - t) * a + t * b }
 }
 
 @inline
-priv fn blend_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
-    Rgb.new(blend(a.r, b.r, t), blend(a.g, b.g, t), blend(a.b, b.b, t))
+priv fn blend_rgb(a: Rgb, b: Rgb, t: f64) -> [f64; 3] {
+    [blend(a.r.to_f64(), b.r.to_f64(), t),
+     blend(a.g.to_f64(), b.g.to_f64(), t),
+     blend(a.b.to_f64(), b.b.to_f64(), t)]
+}
+
+@inline
+priv fn blend3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [blend(a[0], b[0], t), blend(a[1], b[1], t), blend(a[2], b[2], t)]
 }
 
 /// Sample `lut` at `c` in `O(1)` without allocating. Inputs clamp to the LUT domain (`NaN`
@@ -372,11 +380,12 @@ pub fn CubeLut.sample(lut: CubeLut, c: Rgb, mode: Interpolation) -> Rgb {
     let last = i + plane + n + 1
     if last >= data.len { return Rgb.new(0.0, 0.0, 0.0) }
     if mode == Interpolation.Trilinear {
-        let rg0 = blend_rgb(blend_rgb(data[i], data[i + 1], r.t),
-                            blend_rgb(data[i + n], data[i + n + 1], r.t), g.t)
-        let rg1 = blend_rgb(blend_rgb(data[i + plane], data[i + plane + 1], r.t),
-                            blend_rgb(data[last - 1], data[last], r.t), g.t)
-        return blend_rgb(rg0, rg1, b.t)
+        let rg0 = blend3(blend_rgb(data[i], data[i + 1], r.t),
+                         blend_rgb(data[i + n], data[i + n + 1], r.t), g.t)
+        let rg1 = blend3(blend_rgb(data[i + plane], data[i + plane + 1], r.t),
+                         blend_rgb(data[last - 1], data[last], r.t), g.t)
+        let out = blend3(rg0, rg1, b.t)
+        return Rgb.new(out[0].to_f32(), out[1].to_f32(), out[2].to_f32())
     }
     // Branchless 3-element sorting network preserving tie priority r >= g >= b.
     let t0 = r.t; let s0: u64 = 1

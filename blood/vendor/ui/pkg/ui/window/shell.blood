@@ -58,6 +58,8 @@ pub struct Window {
     priv defer_encode: bool = false
     /// True when the latest onscreen `present_frame` carried bit 0 (`active`); unaffected by offscreen submits.
     priv last_onscreen_active: bool = false
+    /// True when the latest caller-driven onscreen present requested `active` ticks.
+    priv app_active: bool = false
 }
 
 priv fn new_window_shell(move core: ui.engine.ShellCore, mode: ui.SurfaceMode, caps: ui.Capabilities) -> ui.Window {
@@ -187,6 +189,64 @@ pub fn Window.set_title(sh: ui.Window, title: str) -> bool needs { ui.WindowHost
     if sh.core.host_handle() == 0u64 { return false }
     let bytes = ui.engine.shell_bytes(title)
     ui.WindowHost.set_title(sh.core.host_handle(), bytes.view_of()) == 1u64
+}
+
+/// Presents a non-blocking native alert sheet attached to this window and returns its
+/// `AlertId`, later delivered in `ui.EV_ALERT` (`a = id.raw()`, `b = ui.ALERT_CONFIRM` or
+/// `ui.ALERT_CANCEL`, `mods = 0`). Delivered only as a raw `HostEvent` (not yet routed by
+/// `ui.app.Runner`). All four strings must be valid UTF-8 with no embedded NUL (`title` and
+/// `message` up to 4096 bytes, `confirm` and `cancel` up to 256 bytes), with `title`, `confirm`,
+/// and any `cancel: .Some(...)` non-empty. Miniaturized windows are accepted and deminiaturized.
+/// Returns `.None` when closed, headless, hidden (not miniaturized), non-keyable, off the main
+/// thread, inside a live-poll callback, busy with an undrained latched `EV_ALERT` completion (even
+/// when `replace` is `true`) or an active sheet (unless `replace` is `true` and the sheet is
+/// host-owned), given invalid text, or unsupported (Linux/Windows).
+pub fn Window.show_alert(sh: ui.Window, alert: ui.Alert) -> Option<ui.AlertId> needs { ui.WindowHost } {
+    provide { AlertHost.Live } { show_alert_with(sh.core.host_handle(), alert) }
+}
+
+priv service AlertHost {
+    fn show(
+        host: u64,
+        title: [u8],
+        message: [u8],
+        confirm: [u8],
+        cancel: [u8],
+        flags: u64,
+    ) -> u64
+}
+
+priv layer AlertHost.Live: AlertHost needs { ui.WindowHost } {
+    fn show(
+        host: u64,
+        title: [u8],
+        message: [u8],
+        confirm: [u8],
+        cancel: [u8],
+        flags: u64,
+    ) -> u64 {
+        ui.WindowHost.show_alert(host, title, message, confirm, cancel, flags)
+    }
+}
+
+priv fn show_alert_with(host: u64, alert: ui.Alert) -> Option<ui.AlertId> needs { AlertHost } {
+    if host == 0u64 || alert.title.is_empty() || alert.confirm.is_empty() { return .None }
+    let cancel: view str = match alert.cancel {
+        .Some(label) => {
+            if label.is_empty() { return .None }
+            label
+        }
+        .None => "",
+    }
+    let tok = AlertHost.show(
+        host,
+        alert.title,
+        alert.message,
+        alert.confirm,
+        cancel,
+        alert_flags(alert),
+    )
+    if tok >= 1u64 && tok <= 0x7FFF_FFFFu64 { ui.AlertId.from_raw(tok.to_i32()) } else { .None }
 }
 
 /// Updates the window's theme and syncs native chrome appearance; returns `true` when the native host applied it.
@@ -412,7 +472,7 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
         } else if st.has_later {
             // Timers are pending: yield this tick to the host so the app loop can
             // dispatch due Cmds.after messages instead of swallowing the tick forever.
-            if !st.wake_timers && st.sh.needs_active_disarm(false) {
+            if !st.wake_timers && !st.sh.app_active && st.sh.needs_active_disarm(false) {
                 let _ = st.sh.flush(st.decl.bytes.view_of(), ui.engine.FrameKind.Idle, false)
             }
             return 0u64
@@ -424,6 +484,8 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
         || ui.nonneg_f32(st.vh) != st.laid.viewport_h
     if st.motion.sizing_busy(st.shown_ns) || (kind is .Paint && vp_stale) { kind = .Relayout }
     if kind is ui.engine.FrameKind.Idle {
+        // Yield to the caller without disarming when the app explicitly asked for ticks.
+        if st.sh.app_active { return 0u64 }
         // Turn a still-running display link off once nothing moves and no timer remains.
         let _ = st.sh.flush(st.decl.bytes.view_of(), ui.engine.FrameKind.Idle, false)
         return 1u64
@@ -465,8 +527,8 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
     st.shown_ns = st.now_ns
     st.frames = st.frames + 1u64
     let animating = st.motion.busy(st.shown_ns) || st.eph.scroll_busy(st.shown_ns) || st.decl.drifting()
-    let active = live_relayout_active(animating, st.has_later, st.wake_timers)
-    let _ = flush_with_flags(mut st.sh, st.decl.bytes.view_of(), kind, active, animating, 0u64)
+    let active = live_relayout_active(animating, st.has_later, st.wake_timers) || st.sh.app_active
+    let _ = flush_with_flags(mut st.sh, st.decl.bytes.view_of(), kind, active, animating, 0u64, .Keep)
     if st.sh.core.gpu.error is .None { st.routing.publish(mut st.latch) }
     st.eph.cancel_ime = false
     1u64
@@ -475,8 +537,17 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
 priv fn can_live_relayout<Msg>(sh: ui.Window, w: ui.Scene<Msg>) -> bool {
     w.auto_confirm && !(w.pending is .Rebuild(_)) && !springing(w) && !w.needs_routes_step() && w.slab.v.decl.len() > 0u64
         && !w.slab.v.reads_viewport && !w.measure_host_changed(sh.host_text())
+        && !field_stops_host_changed(w.field_stop_cache, sh.host_text())
         && w.slab.v.decl.surfaces.len() == 0u64 && w.slab.shown.surfaces.len() == 0u64
         && w.input_pending_leave is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn finish_live_relayout<Msg>(sh: ui.Window, mut w: ui.Scene<Msg>, prev_frames: u64) {
+    // Queue one paint after a settled modal frame so manual loops resubmit their current `active`.
+    if w.frames != prev_frames && sh.app_active && !w.wants_frame_now() {
+        w.pending = w.pending.join(ui.engine.FrameKind.Paint)
+    }
 }
 
 /// Polls pending `HostEvent`s for `sh` into `ev` while synchronously running phases 2–4
@@ -485,6 +556,8 @@ priv fn can_live_relayout<Msg>(sh: ui.Window, w: ui.Scene<Msg>) -> bool {
 /// and `draw` did not depend on viewport dimensions or host any `View.surface` slots.
 /// Callers that manage `Cmds.after` through the poll timeout (such as `ui.app.Runner`) pass
 /// `wake_timers = false` so live resize does not re-arm the display link for future timers.
+/// Preserves `active: true` from the latest submitted `present`, `flush`, or `flush_sync` call;
+/// callers must submit `active: false` to stop app-requested ticks.
 /// For `SurfaceMode.Headless`, the `live_box` is allocated for the duration of the call and destroyed before returning so the window stays free of thread-pinned state when idle.
 pub fn Window.poll_window<Msg>(
     mut sh: ui.Window,
@@ -612,8 +685,10 @@ pub fn Window.poll_window<Msg>(
         w.slab.v.vh = out_vh
         w.now_ns = out_now
         w.shown_ns = out_shown_ns
+        let prev_frames = w.frames
         w.frames = out_frames
         w.fullscreen = out_fs
+        finish_live_relayout(sh, mut w, prev_frames)
     } else {
         // The slot is always refilled before poll_live returns; this branch only satisfies
         // the linear place check if a foreign callback consumed it.
@@ -801,8 +876,10 @@ pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.
         w.slab.v.vh = spare.vh
         w.now_ns = spare.now_ns
         w.shown_ns = spare.shown_ns
+        let prev_frames = w.frames
         w.frames = spare.frames
         w.fullscreen = spare.fullscreen
+        finish_live_relayout(sh, mut w, prev_frames)
         spare.text = ui.engine.HostText.headless()
         spare.vw = 0.0
         spare.vh = 0.0
@@ -988,8 +1065,12 @@ pub fn Window.upload_external(mut sh: ui.Window, slot: ui.ExternalSlot, pixels: 
 }
 
 /// Binds a raw native texture handle to external slot `slot` (`MacUnsafeHost`, costs `Cap.Unsafe`).
+/// Always returns `false` on non-Darwin targets without referencing the macOS-only host symbol.
+/// `std.os.target() is .MacOs` covers all Darwin targets (including iOS, simulators, and
+/// Catalyst), where `blood_mac_set_external_texture` is not pruned.
 @budget(max_heap_allocs: 0)
 pub fn Window.bind_external(mut sh: ui.Window, slot: ui.ExternalSlot, source: ui.ExternalSource, object: u64, premultiplied: bool) -> bool needs { ui.WindowHost, ui.MacUnsafeHost } {
+    if !(std.os.target() is .MacOs) { return false }
     if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_EXTERNAL_TEX) { return false }
     let kind: u64 = match source {
         ui.ExternalSource.MetalTexture => 0u64
@@ -1218,7 +1299,17 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
     }
 }
 
-priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
+@derive(Copy, Eq)
+priv enum ActiveSource {
+    /// Caller-driven onscreen present (`present`, `flush`, `flush_sync`).
+    App
+    /// Managed scene-driven present (`ui.run`, `ui.app.Runner`).
+    Scene
+    /// Modal live-relayout or offscreen present; leaves `app_active` unchanged.
+    Keep
+}
+
+priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64, source: ActiveSource) -> u64 needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 { return 0u64 }
     if sh.core.fullscreen {
         let _ = ui.WindowHost.toggle_fullscreen(sh.core.host_handle())
@@ -1237,7 +1328,14 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     let icons = sh.core.fb.icons.len()
     let args = sh.core.present_args(eff_kind, active)
     sh.core.last_present_flags = args.flags | extra_flags
-    if onscreen { sh.last_onscreen_active = active }
+    if onscreen {
+        sh.last_onscreen_active = active
+        match source {
+            .App => { sh.app_active = active }
+            .Scene => { sh.app_active = false }
+            .Keep => {}
+        }
+    }
     let prev = ui.WindowHost.gpu_fence(sh.core.host_handle(), 0)
     let frame_text: [u8] = if sh.core.fb.text.len() > 0u64 { sh.core.fb.text.view_of() } else { text_bytes }
     let us = ui.WindowHost.present_frame(
@@ -1268,23 +1366,23 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
 /// Internal to `pkg/ui`: submits `sh.core.fb` with separate display-link `active` (which includes
 /// queued `Cmds.after` timers) and `animating` (which gates moving-text auto-loosening).
 fn Window.flush_with_anim(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
-    flush_with_flags(mut sh, text_bytes, kind, active, animating, req_flags)
+    flush_with_flags(mut sh, text_bytes, kind, active, animating, req_flags, .Scene)
 }
 
 pub fn Window.flush(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool) -> u64 needs { ui.WindowHost } {
-    flush_with_flags(mut sh, text_bytes, kind, active, active, 0u64)
+    flush_with_flags(mut sh, text_bytes, kind, active, active, 0u64, .App)
 }
 
 /// Submits `sh.core.fb` offscreen (`PRESENT_OFFSCREEN`) without acquiring a swapchain drawable.
 pub fn Window.flush_offscreen(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool) -> u64 needs { ui.WindowHost } {
-    flush_with_flags(mut sh, text_bytes, kind, active, active, ui.PRESENT_OFFSCREEN)
+    flush_with_flags(mut sh, text_bytes, kind, active, active, ui.PRESENT_OFFSCREEN, .Keep)
 }
 
 /// Submits `sh.core.fb` with `PRESENT_SYNC_TX`: on macOS (main thread), commits the Metal drawable
 /// inside the active `CATransaction` in lockstep with hosted native subviews; on Linux, Windows, and
 /// iOS, performs an ordinary present.
 pub fn Window.flush_sync(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool) -> u64 needs { ui.WindowHost } {
-    flush_with_flags(mut sh, text_bytes, kind, active, active, ui.PRESENT_SYNC_TX)
+    flush_with_flags(mut sh, text_bytes, kind, active, active, ui.PRESENT_SYNC_TX, .App)
 }
 
 /// Encodes `w`'s current declaration and shown slabs into `sh`'s GPU frame buffers without
@@ -1320,6 +1418,7 @@ pub fn Window.close(mut sh: ui.Window) needs { ui.WindowHost } {
     if sh.core.close_host() || !sh.core.is_open() {
         retire_live_state(mut sh)
         sh.last_onscreen_active = false
+        sh.app_active = false
         clear_staged_a11y(mut sh)
         sh.overlay_hits.clear()
         sh.overlay_hits_blocking = 0u64
