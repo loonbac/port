@@ -51,6 +51,8 @@ pub const WHEEL_MOMENTUM_SHIFT: u32 = 19u32
 pub const WHEEL_PHASE_MASK: u32 = 0x00070000u32
 pub const WHEEL_MOMENTUM_MASK: u32 = 0x00380000u32
 pub const WHEEL_PRECISE: u32 = 0x00400000u32
+pub const WHEEL_NOTCH: u32 = 0x00800000u32
+pub const WHEEL_PAGE: u32 = 0x01000000u32
 
 /// `EV_DOWN` / `EV_UP` `mods` packing (bits 16..17; `0` = Left, `1` = Right, `2` = Middle).
 pub const BUTTON_SHIFT: u32 = 16u32
@@ -635,6 +637,8 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) 
                 phase: ui.engine.wheel_phase(ev.mods)
                 momentum_phase: ui.engine.wheel_momentum_phase(ev.mods)
                 precise: ui.engine.wheel_precise(ev.mods)
+                notch: ui.engine.wheel_notch(ev.mods)
+                page: ui.engine.wheel_page(ev.mods)
             }
         }
     } else if ev.kind == ui.engine.EV_KEY && ev.a > 0 {
@@ -1479,6 +1483,18 @@ pub fn wheel_momentum_phase(mods: u32) -> ui.ScrollPhase {
 @budget(max_heap_allocs: 0)
 pub fn wheel_precise(mods: u32) -> bool {
     (mods & ui.engine.WHEEL_PRECISE) != 0u32
+}
+
+/// Whether `EV_SCROLL`'s `HostEvent.mods` reports a discrete physical mouse-wheel notch.
+@budget(max_heap_allocs: 0)
+pub fn wheel_notch(mods: u32) -> bool {
+    (mods & ui.engine.WHEEL_NOTCH) != 0u32
+}
+
+/// Whether `EV_SCROLL`'s `HostEvent.mods` reports page-granularity scrolling (`WHEEL_PAGESCROLL`).
+@budget(max_heap_allocs: 0)
+pub fn wheel_page(mods: u32) -> bool {
+    (mods & ui.engine.WHEEL_PAGE) != 0u32
 }
 
 /// Packs modifier keys, direct-touch phase, momentum phase, and precision into `EV_SCROLL`'s `HostEvent.mods`.

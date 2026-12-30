@@ -281,7 +281,7 @@ priv fn stretch_set_axis(mut e: ui.engine.Ephemera, id: ui.Id, stretch: StretchP
     if i < n {
         let y = e.scroll[i].y
         let other = if horizontal { e.scroll[i].stretch } else { e.scroll[i].stretch_x }
-        if !stretch.is_active() && !other.is_active() && !y.busy(t_ns) && y.seg.target == 0.0 {
+        if !stretch.is_active() && !other.is_active() && !y.busy(t_ns) && e.scroll[i].wheel is .None && y.seg.target == 0.0 {
             if i + 1u64 < n { e.scroll[i] = e.scroll[n - 1u64] }
             e.scroll.truncate(n - 1u64)
             e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
@@ -595,7 +595,7 @@ pub fn Ephemera.stretch_finish_all(mut e: ui.engine.Ephemera, t_ns: u64) -> bool
             e.scroll[i].stretch_x = StretchPair {}
             changed = true
             let y = e.scroll[i].y
-            if !y.busy(t_ns) && y.seg.target == 0.0 {
+            if !y.busy(t_ns) && e.scroll[i].wheel is .None && y.seg.target == 0.0 {
                 let last = e.scroll.len() - 1u64
                 if i < last { e.scroll[i] = e.scroll[last] }
                 e.scroll.truncate(last)
@@ -622,7 +622,7 @@ pub fn Ephemera.advance_stretches(mut e: ui.engine.Ephemera, t_ns: u64) -> bool 
             e.scroll[i].stretch_x = next_x
             changed = true
             let y = e.scroll[i].y
-            if !next.is_active() && !next_x.is_active() && !y.busy(t_ns) && y.seg.target == 0.0 {
+            if !next.is_active() && !next_x.is_active() && !y.busy(t_ns) && e.scroll[i].wheel is .None && y.seg.target == 0.0 {
                 let last = e.scroll.len() - 1u64
                 if i < last { e.scroll[i] = e.scroll[last] }
                 e.scroll.truncate(last)

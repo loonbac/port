@@ -46,7 +46,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private static native android.graphics.Typeface typeface(long token, int face);
     private static native void close(long token);
     private static native boolean window(long token, Surface surface, int w, int h, float scale);
-    private static native int event(long token, int kind, int mods, int a, int b, long ns, byte[] text, boolean[] surface, boolean reduced);
+    private static native int event(long token, int kind, int mods, int a, int b, long ns,
+            byte[] text, boolean[] surface, boolean reduced, boolean a11y);
+    private static native byte[] takeAnnouncements(long token);
     final BloodEditor editor;
     private static native byte[] readerState(long token);
     private static native byte[] editorState(long token);
@@ -75,7 +77,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private volatile byte[] restored;
     // One gate per Surface. Only the render thread starts GPU work.
     private static final int LIVE = 0, BUSY = 1;
-    private boolean[] surfaceLive;
+    private volatile boolean[] surfaceLive;
     private volatile float density;
     private volatile boolean visible, ready;
     private volatile boolean reduced;
@@ -131,6 +133,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     // Only accessed by the render thread, including during save and detach.
     private long token;
     private boolean configured, dragging;
+    private boolean[] configuredLive;
 
     public enum Blending { LINEAR, SRGB }
     public enum SurfaceMode { OPAQUE, TRANSLUCENT }
@@ -524,11 +527,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             } finally {
                 finishGpuWork(live);
             }
+            configuredLive = configured ? live : null;
             if (!configured) {
                 post(() -> { if (worker == owner) ready = false; });
                 return;
             }
-            event(token, RESIZE, 0, Math.round(16 * w / d), Math.round(16 * h / d), System.nanoTime(), null, null, reduced);
+            callEvent(owner, RESIZE, 0, Math.round(16 * w / d), Math.round(16 * h / d),
+                    System.nanoTime(), null, null);
         });
         accessChanged();
         cancelImeStep();
@@ -572,6 +577,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             cancelReaderFlush(owner);
             window(token, null, 0, 0, 0);
             configured = false;
+            configuredLive = null;
         });
     }
 
@@ -622,6 +628,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             snapshot();
             if (token != 0) close(token);
             token = 0;
+            configured = false;
+            configuredLive = null;
             requestedBack = 0;
             main.post(() -> {
                 // A quick reattach queues open behind close on this same thread.
@@ -649,7 +657,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         animations = 0;
         rateHintKind = RATE_AUTO;
         rateHintFixedHz = 0f;
-        readerMotionActive = false;
+        readerImeActive = false;
+        readerPeakActive = false;
         lastReportedCurrentMilliHz = 0;
         lastReportedPeakMilliHz = 0;
         DisplayManager displays = getContext().getSystemService(DisplayManager.class);
@@ -933,25 +942,44 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     // semantic tree on every 60/120 Hz scroll or animation frame.
     private static final long READER_INTERVAL_MS = 100L;
     private volatile boolean readerUrgent;
-    // Written on the UI thread (IME or peak-rate animation); read on the worker thread.
-    private volatile boolean readerMotionActive;
+    // Written on the UI thread; read on the worker thread. Peak-rate animation
+    // can run without end, so its deferral is capped at READER_INTERVAL_MS.
+    private volatile boolean readerImeActive, readerPeakActive;
     // Worker thread only.
     private long lastReaderSyncMs;
     private boolean readerDirty, readerFlushScheduled, readerSyncDeferred;
     private boolean[] readerLive;
     private final Runnable flushReader = this::runReaderFlush;
 
-    private boolean deferReaderForScroll() {
+    private long readerRemainingMs(long nowMs) {
+        if (lastReaderSyncMs == 0) return 0L;
+        long elapsed = nowMs - lastReaderSyncMs;
+        if (elapsed < 0 || elapsed >= READER_INTERVAL_MS) return 0L;
+        return READER_INTERVAL_MS - elapsed;
+    }
+
+    // Returns 0 when the reader may sync now, or the remaining hold delay in ms.
+    private long readerDeferDelayMs(long nowMs) {
         boolean draggingTouch = velocity != null && (scrolling || scrubbing);
-        if (!draggingTouch && !coasting() && !readerMotionActive) return false;
-        return !isTouchExplorationEnabled();
+        long delay;
+        if (draggingTouch || coasting() || readerImeActive) {
+            delay = READER_INTERVAL_MS;
+        } else if (readerPeakActive) {
+            delay = readerRemainingMs(nowMs);
+        } else {
+            return 0L;
+        }
+        return delay > 0L && !isTouchExplorationEnabled() ? delay : 0L;
     }
 
     private void syncReaderMotion() {
-        boolean active = imeAnimating || imeStepActive || isPeakAnimating();
-        if (readerMotionActive == active) return;
-        readerMotionActive = active;
-        if (!active) flushDeferredReader();
+        boolean ime = imeAnimating || imeStepActive;
+        boolean peak = isPeakAnimating();
+        boolean wasIme = readerImeActive;
+        if (wasIme == ime && readerPeakActive == peak) return;
+        readerImeActive = ime;
+        readerPeakActive = peak;
+        if (!ime && (wasIme || !peak)) flushDeferredReader();
     }
 
     private void flushDeferredReader() {
@@ -969,7 +997,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private void flushDeferredReaderNow(Handler owner) {
         if (!readerDirty && !readerSyncDeferred) return;
-        if (!readerUrgent && deferReaderForScroll()) return;
+        if (!readerUrgent && readerDeferDelayMs(SystemClock.uptimeMillis()) > 0L) return;
         if (readerFlushScheduled) {
             owner.removeCallbacks(flushReader);
             readerFlushScheduled = false;
@@ -1001,15 +1029,17 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             readerLive = null;
             return;
         }
-        if (!readerUrgent && deferReaderForScroll()) {
+        long nowMs = SystemClock.uptimeMillis();
+        long deferMs = readerUrgent ? 0L : readerDeferDelayMs(nowMs);
+        if (deferMs > 0L) {
             readerFlushScheduled = true;
-            owner.postDelayed(flushReader, READER_INTERVAL_MS);
+            owner.postDelayed(flushReader, deferMs);
             return;
         }
         readerDirty = false;
         readerLive = null;
         readerUrgent = false;
-        lastReaderSyncMs = SystemClock.uptimeMillis();
+        lastReaderSyncMs = nowMs;
         setReaderSyncDeferred(owner, false);
         byte[] tree = readerState(token);
         if (tree == null) return;
@@ -1036,8 +1066,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
         long nowMs = SystemClock.uptimeMillis();
         boolean force = urgent || readerUrgent;
-        boolean hold = !force && deferReaderForScroll();
-        boolean due = !hold && (lastReaderSyncMs == 0 || nowMs - lastReaderSyncMs >= READER_INTERVAL_MS);
+        long deferMs = force ? 0L : readerDeferDelayMs(nowMs);
+        boolean hold = deferMs > 0L;
+        long remainingMs = readerRemainingMs(nowMs);
+        boolean due = !hold && remainingMs == 0L;
         if (due || (!busy && !hold) || force) {
             cancelReaderFlush(owner);
             readerUrgent = false;
@@ -1049,8 +1081,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         readerLive = live;
         if (!readerFlushScheduled) {
             readerFlushScheduled = true;
-            long delay = hold ? READER_INTERVAL_MS : Math.max(1L, READER_INTERVAL_MS - (nowMs - lastReaderSyncMs));
-            owner.postDelayed(flushReader, delay);
+            owner.postDelayed(flushReader, hold ? deferMs : remainingMs);
         }
         return null;
     }
@@ -1265,12 +1296,31 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         else owner.post(() -> dispatch(owner, kind, mods, a, b, ns, bytes));
     }
 
+    private int callEvent(Handler owner, int kind, int mods, int a, int b, long ns,
+            byte[] text, boolean[] surface) {
+        final boolean[] live = surface != null ? surface : configuredLive;
+        boolean a11y = reader.enabled && worker == owner && visible && ready && configured
+                && live != null && surfaceLive == live;
+        int flags = event(token, kind, mods, a, b, ns, text, surface, reduced, a11y);
+        if (a11y) {
+            byte[] packed = takeAnnouncements(token);
+            if (packed != null && packed.length > 0) {
+                main.post(() -> {
+                    if (worker == owner && visible && ready && surfaceLive == live) {
+                        reader.announceBatch(packed);
+                    }
+                });
+            }
+        }
+        return flags;
+    }
+
     private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes) {
         return dispatch(owner, kind, mods, a, b, ns, bytes, true);
     }
 
     private int dispatch(Handler owner, int kind, int mods, int a, int b, long ns, byte[] bytes, boolean request) {
-        int flags = event(token, kind, mods, a, b, ns, bytes, null, reduced);
+        int flags = callEvent(owner, kind, mods, a, b, ns, bytes, null);
         final long wakeNs = nextWakeDelayNs(token);
         final long wakeSampleNs = wakeNs > 0L ? System.nanoTime() : 0L;
         if ((flags & SNAPSHOT) != 0) snapshot();
@@ -2260,9 +2310,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (keepArmed) armVsync();
     }
 
-    private int tick(long ns, boolean[] live) {
+    private int tick(Handler owner, long ns, boolean[] live) {
         try {
-            return event(token, TICK, 0, 0, 0, ns, null, live, reduced);
+            return callEvent(owner, TICK, 0, 0, 0, ns, null, live);
         } finally {
             finishGpuWork(live);
         }
@@ -2313,10 +2363,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     flingDpPerSec = 0f;
                 }
                 rendered = visible && ready && configured;
-                if (rendered && reader.enabled && !afterTab && !readerUrgent && deferReaderForScroll()) {
+                if (rendered && reader.enabled && !afterTab && !readerUrgent
+                        && readerDeferDelayMs(SystemClock.uptimeMillis()) > 0L) {
                     setReaderSyncDeferred(owner, true);
                 }
-                flags = rendered ? tick(ns, live) : 0;
+                flags = rendered ? tick(owner, ns, live) : 0;
                 wakeNs = rendered ? nextWakeDelayNs(token) : WAKE_UNREPORTED;
                 wakeSampleNs = wakeNs > 0L ? System.nanoTime() : 0L;
                 rateHint = rendered ? frameRateHint(token) : RATE_HINT_UNREPORTED;

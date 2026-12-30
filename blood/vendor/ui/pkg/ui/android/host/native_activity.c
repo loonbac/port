@@ -37,6 +37,9 @@
 #include "android_renderer.h"
 #include "image_store.h"
 #include "font_assets.h"
+#ifdef BLOOD_ANDROID_VIEW
+#include "a11y_announce.h"
+#endif
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
@@ -166,6 +169,8 @@ typedef struct BloodAndroidHost {
     // Local references borrowed only during the JNI tick call.
     JNIEnv                     *view_env;
     jbooleanArray               surface_live;
+    bool                        a11y_enabled;
+    BloodAndroidAnnouncements   announcements;
 #endif
 } BloodAndroidHost;
 
@@ -513,6 +518,9 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
             host->saved_state = NULL;
             host->saved_state_len = 0;
             for (uint32_t id = 1; id <= ANDROID_IMAGE_SLOTS; id++) android_image_release(&host->images, id);
+#ifdef BLOOD_ANDROID_VIEW
+            blood_android_announce_close(&host->announcements);
+#endif
             free(host);
             return false;
         }
@@ -1547,6 +1555,36 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_update(
     (void)focus_id;
     (void)focus_changed;
     return 0uLL;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_announce(
+    uint64_t host,
+    const uint8_t *text_ptr,
+    uint64_t text_len,
+    uint64_t polite) {
+#ifdef BLOOD_ANDROID_VIEW
+    if (text_ptr == NULL || text_len == 0uLL ||
+        text_len > BLOOD_ANDROID_MAX_ANNOUNCE_BYTES) {
+        return 0uLL;
+    }
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return 0uLL;
+    bool ok = false;
+    if (s->view_env != NULL && s->a11y_enabled &&
+        !s->destroyed && !s->stopped && !s->trapped) {
+        ok = blood_android_announce_push(
+            &s->announcements, text_ptr, text_len, polite != 0uLL);
+    }
+    (void)blood_android_unpin(s);
+    return ok ? 1uLL : 0uLL;
+#else
+    // ANativeActivity has no BloodAccessibility host; return 0 cleanly.
+    (void)host;
+    (void)text_ptr;
+    (void)text_len;
+    (void)polite;
+    return 0uLL;
+#endif
 }
 
 // --- Input translation ---
