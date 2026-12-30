@@ -287,3 +287,45 @@ test "external_invoke_failure_keeps_prior_appearance" (seed: u64, mut t: std.Tap
         assert opacity == 0.85
     }
 }
+
+test "probe_route_key_consumed_and_order_preserved" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("port-wire-route-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pa = dir.join("a")?
+        let pb = dir.join("b")?
+        let script_a = "#!/bin/sh\nopacity=0.9\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *hello*)\n      printf '{\"t\":\"ready\",\"name\":\"A\",\"version\":\"0.1.0\",\"capabilities\":[\"appearance\"],\"bindings\":[],\"appearance\":{\"opacity\":%s,\"font_family\":null,\"font_size\":null,\"background\":null}}\\n' \"$$opacity\"\n      ;;\n    *invoke*)\n      opacity=0.11\n      seq=$(printf '%s' \"$$line\" | sed -n 's/.*\"seq\":\\([0-9]*\\).*/\\1/p')\n      printf '{\"t\":\"result\",\"seq\":%s,\"ok\":true,\"value\":null}\\n' \"$$seq\"\n      ;;\n  esac\ndone\n"
+        let script_b = "#!/bin/sh\nopacity=0.8\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *hello*)\n      printf '{\"t\":\"ready\",\"name\":\"B\",\"version\":\"0.1.0\",\"capabilities\":[\"appearance\"],\"bindings\":[{\"key\":\"z\",\"ctrl\":false,\"alt\":false,\"shift\":false,\"action\":\"zoom_in\"}],\"appearance\":{\"opacity\":%s,\"font_family\":null,\"font_size\":null,\"background\":null}}\\n' \"$$opacity\"\n      ;;\n    *invoke*)\n      opacity=0.25\n      seq=$(printf '%s' \"$$line\" | sed -n 's/.*\"seq\":\\([0-9]*\\).*/\\1/p')\n      printf '{\"t\":\"result\",\"seq\":%s,\"ok\":true,\"value\":null}\\n' \"$$seq\"\n      ;;\n  esac\ndone\n"
+        if !port.plugin_api.host.write_executable(pa.clone(), script_a) { assert false }
+        if !port.plugin_api.host.write_executable(pb.clone(), script_b) { assert false }
+        let ma = port.plugin_sdk.protocol.PluginManifest { id: "a", name: "A", version: "0.1.0", executable: pa.clone(), source: "test", capabilities: [port.plugin_sdk.protocol.Capability.Appearance] }
+        let mb = port.plugin_sdk.protocol.PluginManifest { id: "b", name: "B", version: "0.1.0", executable: pb.clone(), source: "test", capabilities: [port.plugin_sdk.protocol.Capability.Appearance] }
+        let registry = port.ui.registry_wire.new_registry()
+        let configs: Map<str, port.plugin_api.config.PluginConfig> = Map.new()
+        let handles = port.ui.registry_wire.sync_externals_with(mut registry, [], [ma, mb], configs)
+        assert port.ui.registry_wire.appearance_of(mut registry).opacity == 0.8
+        let handle = match std.hot.try_box_new<port.plugin_api.registry.PluginRegistry<port.ui.registry_wire.UiPlugin, port.ui.registry_wire.UiService>>(move registry) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; 0u64 }
+        }
+        let miss = port.ui.registry_wire.route_key(handle, handles.clone(), port.term_core.input.Key.new("q"))
+        assert !miss.consumed
+        assert miss.appearance is .None
+        let hit = port.ui.registry_wire.route_key(handle, handles.clone(), port.term_core.input.Key.new("z"))
+        assert hit.consumed
+        match hit.appearance {
+            .Some(ap) => assert ap.opacity == 0.25,
+            .None => assert false,
+        }
+        let r = std.hot.box_take<port.plugin_api.registry.PluginRegistry<port.ui.registry_wire.UiPlugin, port.ui.registry_wire.UiService>>(handle)
+        assert r.externals.len() == 2u64
+        assert r.externals[0].id == "a"
+        assert r.externals[1].id == "b"
+        assert (r.externals[0].appearance.opacity ?? 0.0f32) == 0.9f32
+        assert (r.externals[1].appearance.opacity ?? 0.0f32) == 0.25f32
+        std.hot.box_put<port.plugin_api.registry.PluginRegistry<port.ui.registry_wire.UiPlugin, port.ui.registry_wire.UiService>>(handle, move r)
+        port.ui.registry_wire.shutdown_externals(handles)
+    }
+}
