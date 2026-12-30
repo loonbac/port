@@ -1018,8 +1018,15 @@ priv fn route_packed_key(mut s: AppState, packed: u32) -> Option<port.ui.registr
 /// Applies a fresh appearance snapshot after an external invoke: repaint
 /// with the new values and re-derive the measured metrics/grid so a font
 /// size change (e.g. font-zoom) applies on the next frame, not at reload.
-priv fn apply_live_appearance(mut s: AppState, mut sh: ui.Window, ap: port.ui.registry_wire.AppliedAppearance) needs { pty.PtySys, std.os.Libc, ui.WindowHost } {
+/// Mirrors the config-reload path (main.blood reload block + reload_tick):
+/// the mouse policy is re-composed and pushed to the session manager; the
+/// font family binding is NOT rebound on reload either (parity: sh.font is
+/// only bound once at startup in run_window), so it is left as-is here.
+priv fn apply_live_appearance(mut s: AppState, mut sh: ui.Window, ap: port.ui.registry_wire.AppliedAppearance) needs { pty.PtySys, std.os.Libc, ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
     s.appearance = ap.clone()
+    let policy = port.ui.registry_wire.mouse_policy_of(s.registry)
+    s.mouse_policy = policy
+    port.ui.registry_wire.apply_mouse_policy_to_session(s.session, policy)
     s.metrics = measured_metrics(sh, s.face, s.appearance.font_size, s.appearance.pad_left + s.inset_l, s.appearance.pad_top + s.inset_t, s.appearance.pad_right, s.appearance.pad_bottom)
     resize_grid(mut sh, mut s, s.win_w, s.win_h)
 }
@@ -1183,7 +1190,12 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                     send_key(s.session, core_key)
                 }
                 if routed.appearance is .Some(ap) {
-                    s.appearance = ap
+                    s.appearance = ap.clone()
+                    // Legacy scene route: no Window handle here, so re-derive the
+                    // analytic metrics (same fallback as load) and resize the grid
+                    // from the last known window size.
+                    s.metrics = port.ui.registry_wire.applied_metrics(s.appearance.font_size, s.appearance.pad_left, s.appearance.pad_top, s.appearance.pad_right, s.appearance.pad_bottom)
+                    apply_grid_metrics(mut s, s.win_w, s.win_h)
                 }
             }
             s.frame = refresh_frame(s.session)
@@ -1198,7 +1210,9 @@ priv fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                         send_key(s.session, core_key)
                     }
                     if routed.appearance is .Some(ap) {
-                        s.appearance = ap
+                        s.appearance = ap.clone()
+                        s.metrics = port.ui.registry_wire.applied_metrics(s.appearance.font_size, s.appearance.pad_left, s.appearance.pad_top, s.appearance.pad_right, s.appearance.pad_bottom)
+                        apply_grid_metrics(mut s, s.win_w, s.win_h)
                     }
                 }
             }
@@ -1576,6 +1590,14 @@ priv fn measured_metrics(sh: ui.Window, face: u8, font_size: f32, pad_left: f32,
 /// size to the graphics store (used to convert pixel-sized placements to
 /// cells without an explicit `c`/`r`).
 priv fn resize_grid(mut sh: ui.Window, mut s: AppState, width: f32, height: f32) needs { pty.PtySys, std.os.Libc, ui.WindowHost } {
+    let _ = sh
+    apply_grid_metrics(mut s, width, height)
+}
+
+/// Window-independent half of `resize_grid`: applies the current `s.metrics`
+/// to the session grid and publishes the cell size. Callable from the legacy
+/// scene `on()` route, which has no `ui.Window`/`WindowHost` handle.
+priv fn apply_grid_metrics(mut s: AppState, width: f32, height: f32) needs { pty.PtySys, std.os.Libc } {
     s.win_w = width
     s.win_h = height
     let grid = s.metrics.grid_for(width, height)
