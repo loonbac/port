@@ -9,6 +9,7 @@ import android.text.Spanned;
 import android.text.style.LocaleSpan;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewParent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -417,6 +418,48 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             out.add(id);
             Node n = nodes.get(id);
             if (n != null && !n.children.isEmpty()) collectOrder(n.children, out);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static AccessibilityEvent newEvent(int type) {
+        return Build.VERSION.SDK_INT >= 30
+                ? new AccessibilityEvent(type)
+                : AccessibilityEvent.obtain(type);
+    }
+
+    /** Dispatches packed [polite: u8][len: u32 LE][utf8] announcements on the UI thread. */
+    void announceBatch(byte[] packed) {
+        if (packed == null || packed.length == 0) return;
+        if (!enabled || manager == null || !manager.isEnabled()) return;
+        ByteBuffer data = ByteBuffer.wrap(packed).order(ByteOrder.LITTLE_ENDIAN);
+        while (data.remaining() >= 5) {
+            boolean polite = data.get() != 0;
+            int count = data.getInt();
+            if (count <= 0 || count > data.remaining()) break;
+            String text = new String(packed, data.position(), count, StandardCharsets.UTF_8);
+            data.position(data.position() + count);
+            announce(text, polite);
+        }
+    }
+
+    boolean announce(String text, boolean polite) {
+        // Android's TYPE_ANNOUNCEMENT has no separate polite/assertive priority flag;
+        // avoid AccessibilityManager.interrupt() because it can race and drop the event.
+        if (!enabled || manager == null || !manager.isEnabled()) return false;
+        if (text == null || text.isEmpty() || !host.isAttachedToWindow()) return false;
+        ViewParent parent = host.getParent();
+        if (parent == null) return false;
+        AccessibilityEvent e = newEvent(AccessibilityEvent.TYPE_ANNOUNCEMENT);
+        host.onInitializeAccessibilityEvent(e);
+        e.getText().add(text);
+        e.setContentDescription(null);
+        try {
+            return parent.requestSendAccessibilityEvent(host, e);
+        } catch (IllegalStateException ex) {
+            // AccessibilityManager can flip disabled on a Binder thread after isEnabled().
+            if (manager.isEnabled()) throw ex;
+            return false;
         }
     }
 

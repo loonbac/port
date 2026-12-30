@@ -162,7 +162,7 @@
 // height = b / 16.0).
 // EV_SCROLL (kind == 6) carries 1/16 pt content-motion deltas in a/b (+a content right / viewport
 // left, +b content down / viewport up, matching AppKit scrollingDelta{X,Y}) and also packs
-// UI_WHEEL_* in bits 16..22; bits 0..3 stay unchanged.
+// UI_WHEEL_* in bits 16..24; bits 0..3 stay unchanged.
 #define UI_MOD_CMD   1u
 #define UI_MOD_SHIFT 2u
 #define UI_MOD_OPT   4u
@@ -189,7 +189,7 @@
 // serialized.
 #define UI_CLOSE_WRONG_THREAD 1uLL
 
-// EV_SCROLL (kind == 6) high-bit packing inside HostEvent.mods (bits 16..22; 0 leaves legacy
+// EV_SCROLL (kind == 6) high-bit packing inside HostEvent.mods (bits 16..24; 0 leaves legacy
 // discrete/unphased wheel events identical across all platforms). Matches ui.engine.WHEEL_* in
 // pkg/ui/shell_core.blood.
 #define UI_WHEEL_PHASE_NONE       0u
@@ -204,6 +204,8 @@
 #define UI_WHEEL_PHASE_MASK       (0x7u << UI_WHEEL_PHASE_SHIFT)
 #define UI_WHEEL_MOMENTUM_MASK    (0x7u << UI_WHEEL_MOMENTUM_SHIFT)
 #define UI_WHEEL_PRECISE          (1u << 22)
+#define UI_WHEEL_NOTCH            (1u << 23)
+#define UI_WHEEL_PAGE             (1u << 24)
 
 // IconRun.kind values (pkg/ui/gpu_abi.blood's ICON_*); bit 7 puts an icon on the overlay layer.
 #define UI_ICON_SYMBOL     0u

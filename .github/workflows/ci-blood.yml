@@ -8,7 +8,7 @@
 #  - `persist-credentials: false` en checkout
 #  - nunca `pull_request_target`
 #
-# Instala clang/lld y el release oficial de Blood 0.0.27 (verificado por
+# Instala clang/lld y el release oficial de Blood 0.0.28 (verificado por
 # sha256), valida el workspace `blood/`, compila el binario de humo y
 # empaqueta el tarball portable Linux (con prueba de extracción en limpio).
 # ─────────────────────────────────────────────────────────────────────────────
@@ -76,19 +76,19 @@ jobs:
           sudo ln -sf "$(command -v clang-20)" /usr/local/bin/clang
           sudo ln -sf "$(command -v ld.lld-20)" /usr/local/bin/ld.lld
 
-      - name: Instalar Blood 0.0.27
+      - name: Instalar Blood 0.0.28
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/blood"
-          curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/blood-0.0.27.tar.gz \
-            https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz
-          expected="$(printf '%s' 'z47YQkt6a/KEJcNGS6n01MAFvQo8QkoU32Euzg4oh4o=' | base64 -d | od -An -tx1 | tr -d ' \n')"
-          actual="$(sha256sum /tmp/blood-0.0.27.tar.gz | cut -d' ' -f1)"
+          curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/blood-0.0.28.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
+          expected="$(printf '%s' 'ZyL0jsBAcBdZXAU5aCB3EyOFYHcQ8WV+N2aISmSDNls=' | base64 -d | od -An -tx1 | tr -d ' \n')"
+          actual="$(sha256sum /tmp/blood-0.0.28.tar.gz | cut -d' ' -f1)"
           if [ "$actual" != "$expected" ]; then
             echo "::error::sha256 de Blood no coincide: $actual != $expected"
             exit 1
           fi
-          tar -xzf /tmp/blood-0.0.27.tar.gz -C "$HOME/.local/blood"
+          tar -xzf /tmp/blood-0.0.28.tar.gz -C "$HOME/.local/blood"
           chmod +x "$HOME/.local/blood/blood" "$HOME/.local/blood/blood-dev"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
           "$HOME/.local/blood/blood" --version || true
@@ -101,9 +101,9 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/blood
-          key: ${{ runner.os }}-blood-0.0.27-${{ hashFiles('blood/package.lock', 'blood/workspace.blood', 'blood/**/package.blood') }}
+          key: ${{ runner.os }}-blood-0.0.28-${{ hashFiles('blood/package.lock', 'blood/workspace.blood', 'blood/**/package.blood') }}
           restore-keys: |
-            ${{ runner.os }}-blood-0.0.27-
+            ${{ runner.os }}-blood-0.0.28-
 
       - name: Validar workspace Blood
         run: |

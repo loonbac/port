@@ -235,7 +235,7 @@ normal system style for NULL. The host owns the reference across surface changes
 
 An Android `NativeActivity` APK loads one shared library. Compile the C host into the same `cdylib` as the Blood app. `ui.android` calls the `ui.WindowHost` functions implemented by `native_activity.c`, so linking the host separately fails with undefined `blood_ui_*` symbols.
 
-Manifest native paths cannot leave the app package. Copy `pkg/ui/android/AndroidApp.h` and `pkg/ui/android/host/` into an `android/` directory, copy `pkg/ui/ui_host_abi.h`, `pkg/ui/ui_host_abi_gen.h`, `pkg/ui/ui_clips.h`, and `pkg/ui/ui_icons.h` into the package root, and copy `pkg/ui/mac/ui_types.h` into `mac/`:
+Manifest native paths cannot leave the app package. Copy `pkg/ui/android/AndroidApp.h` and `pkg/ui/android/host/` into an `android/` directory, copy `pkg/ui/ui_host_abi.h`, `pkg/ui/ui_host_abi_gen.h`, `pkg/ui/ui_clips.h`, `pkg/ui/ui_icons.h`, and `pkg/ui/ui_ime.h` into the package root, and copy `pkg/ui/mac/ui_types.h` into `mac/`:
 
 ```text
 myapp/
@@ -245,12 +245,16 @@ myapp/
 ├── ui_host_abi_gen.h
 ├── ui_clips.h
 ├── ui_icons.h
+├── ui_ime.h
 ├── mac/
 │   └── ui_types.h
 └── android/
     ├── AndroidApp.h
     └── host/
 ```
+
+Embedders copying `host/` for `BloodView` must include `ui_ime.h` and update
+`BloodView.java` and `BloodAccessibility.java` together with `host/view_jni.inc`.
 
 The app's `package.blood` lists all six host sources and grants the `ui` callback used for live relayout. `include_dirs` lets additional C or JNI sources include `AndroidApp.h` directly:
 
@@ -425,3 +429,8 @@ Route `EV_A11Y_ACTION` normally for press and focus. For `EV_ACCESS_ACTION`,
 Check that the action is still allowed in the current screen before applying
 it. Use a blocking overlay container for a modal sheet so only its contents
 are reachable while it is open.
+
+Announcements (`blood_ui_a11y_announce`) are accepted only during an active
+event with a configured surface and accessibility enabled (`ANativeActivity`
+returns 0); returning 1 means queued on the render thread, not yet posted on
+the UI thread.

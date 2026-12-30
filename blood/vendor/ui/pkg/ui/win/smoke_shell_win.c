@@ -1991,8 +1991,8 @@ static bool test_pointer_leave_and_wheel(void) {
 
     UINT sys_lines = 3u;
     if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0u, &sys_lines, 0u)) sys_lines = 3u;
-    UINT sys_chars = 3u;
-    if (!SystemParametersInfoW(0x006Cu /* SPI_GETWHEELSCROLLCHARS */, 0u, &sys_chars, 0u)) sys_chars = 3u;
+    UINT sys_chars = 1u;
+    if (!SystemParametersInfoW(0x006Cu /* SPI_GETWHEELSCROLLCHARS */, 0u, &sys_chars, 0u)) sys_chars = 1u;
     RECT cr_wh = { 0 };
     (void)GetClientRect(hw, &cr_wh);
     uint32_t page_h_pt = (uint32_t)lroundf((float)(cr_wh.bottom - cr_wh.top) / (float)dpi_scale);
@@ -3072,20 +3072,20 @@ static bool test_shell_polish(void) {
     // 1. Wheel scaling helper (lines/chars, clamp, WHEEL_PAGESCROLL, sub-WHEEL_DELTA) + live sub-notch & Shift+Wheel.
     bool wheel_ok = (fabs(ui_win_wheel_delta_pt(0, 3u, 200u)) < 1e-9)
                  && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 0u, 200u)) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 1u, 200u) - 8.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 3u, 200u) - 24.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(-WHEEL_DELTA, 3u, 200u) + 24.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 6u, 200u) - 48.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 100u, 200u) - 800.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 500u, 200u) - 800.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, UINT32_MAX, 200u) - 200.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(-WHEEL_DELTA, UINT32_MAX, 200u) + 200.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, UINT32_MAX, 0u) - 24.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, UINT32_MAX, 30000u) - 16384.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(30, 3u, 200u) - 6.0) < 1e-9)
-                 && (fabs(ui_win_wheel_delta_pt(-15, 3u, 200u) + 3.0) < 1e-9)
-                 && (llround(ui_win_wheel_delta_pt(1, 1u, 200u) * 16.0) == 1LL)
-                 && (llround(ui_win_wheel_delta_pt(-1, 1u, 200u) * 16.0) == -1LL);
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 1u, 200u) - (100.0 / 3.0)) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 3u, 200u) - 100.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(-WHEEL_DELTA, 3u, 200u) + 100.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 6u, 200u) - 200.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 100u, 200u) - (10000.0 / 3.0)) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, 500u, 200u) - (10000.0 / 3.0)) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, UINT32_MAX, 200u) - 175.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(-WHEEL_DELTA, UINT32_MAX, 200u) + 175.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, UINT32_MAX, 0u) - 1.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(WHEEL_DELTA, UINT32_MAX, 30000u) - 14336.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(30, 3u, 200u) - 25.0) < 1e-9)
+                 && (fabs(ui_win_wheel_delta_pt(-15, 3u, 200u) + 12.5) < 1e-9)
+                 && (llround(ui_win_wheel_delta_pt(1, 1u, 200u) * 16.0) == 4LL)
+                 && (llround(ui_win_wheel_delta_pt(-1, 1u, 200u) * 16.0) == -4LL);
 
     static const uint8_t t_pol[] = "Blood Shell Polish";
     uint64_t h = blood_ui_open(240uLL, 160uLL, t_pol, sizeof(t_pol) - 1u,
@@ -3109,13 +3109,17 @@ static bool test_shell_polish(void) {
         drain_smoke_events(h);
         (void)SendMessageW(hw, WM_MOUSEWHEEL, MAKEWPARAM(0, 30), MAKELPARAM(pt.x, pt.y));
         uint64_t nq = blood_ui_poll(h, 0uLL, ev, 16uLL);
+        uint32_t exp_page = (sys_lines == (UINT)WHEEL_PAGESCROLL) ? UI_WHEEL_PAGE : 0u;
+        uint32_t wheel_bits = UI_WHEEL_PRECISE | UI_WHEEL_NOTCH | UI_WHEEL_PAGE;
         bool sub_pos = (exp_q == 0) ? (nq == 1uLL)
-                     : (nq >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0 && ev[1].b == exp_q);
+                     : (nq >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0 && ev[1].b == exp_q
+                        && (ev[1].mods & wheel_bits) == (UI_WHEEL_PRECISE | exp_page));
         drain_smoke_events(h);
         (void)SendMessageW(hw, WM_MOUSEWHEEL, MAKEWPARAM(0, -30), MAKELPARAM(pt.x, pt.y));
         uint64_t nn = blood_ui_poll(h, 0uLL, ev, 16uLL);
         bool sub_neg = (exp_q == 0) ? (nn == 1uLL)
-                     : (nn >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0 && ev[1].b == -exp_q);
+                     : (nn >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0 && ev[1].b == -exp_q
+                        && (ev[1].mods & wheel_bits) == (UI_WHEEL_PRECISE | exp_page));
         kbd[VK_SHIFT] = 0x80u;
         kbd[VK_LSHIFT] = 0x80u;
         (void)SetKeyboardState(kbd);
@@ -3125,7 +3129,8 @@ static bool test_shell_polish(void) {
         uint64_t ns = blood_ui_poll(h, 0uLL, ev, 16uLL);
         bool shift_vert = (exp_f == 0) ? (ns == 1uLL)
                         : (ns >= 2uLL && ev[1].kind == UI_INBOX_EV_SCROLL && ev[1].a == 0
-                           && ev[1].b == exp_f && (ev[1].mods & UI_MOD_SHIFT) != 0u);
+                           && ev[1].b == exp_f && (ev[1].mods & UI_MOD_SHIFT) != 0u
+                           && (ev[1].mods & wheel_bits) == (UI_WHEEL_NOTCH | exp_page));
         memset(kbd, 0, sizeof(kbd));
         (void)SetKeyboardState(kbd);
         wheel_ok &= sub_pos && sub_neg && shift_vert;
@@ -3152,7 +3157,13 @@ static bool test_shell_polish(void) {
         uint64_t n_dwm = blood_ui_poll(h, 0uLL, ev, 16uLL);
         bool dwm_tick = false;
         for (uint64_t i = 0uLL; i < n_dwm; i++) if (ev[i].kind == UI_INBOX_EV_TICK) dwm_tick = true;
-        wake_ok = !env_posted && !env_tick && imm_posted && imm_tick && dwm_posted && dwm_tick;
+        drain_smoke_events(h);
+        (void)SendMessageW(hw, WM_SETTINGCHANGE, 0x1043u /* SPI_SETCLIENTAREAANIMATION */, 0);
+        bool anim_posted = PeekMessageW(&wmsg, hw, WM_APP + 1u, WM_APP + 1u, PM_NOREMOVE) != 0;
+        uint64_t n_anim = blood_ui_poll(h, 0uLL, ev, 16uLL);
+        bool anim_tick = false;
+        for (uint64_t i = 0uLL; i < n_anim; i++) if (ev[i].kind == UI_INBOX_EV_TICK) anim_tick = true;
+        wake_ok = !env_posted && !env_tick && imm_posted && imm_tick && dwm_posted && dwm_tick && anim_posted && anim_tick;
 
         // 3. Off-thread blood_ui_set_ime_cursor preserves active edge for the owner thread.
         UiImeCursor ic_on = { .x = 8.0f, .y = 8.0f, .w = 2.0f, .h = 16.0f, .active = 1u };

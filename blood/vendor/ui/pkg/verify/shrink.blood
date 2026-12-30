@@ -268,6 +268,7 @@ priv fn step_count_of(frames: Vec<StepFrame>, hit_at: u64) -> u64 {
 priv fn shrink_tape_fn(
     suite: str,
     lock: FailureId,
+    trial_seed: u64,
     budget: u64,
     move draws: Vec<u64>,
     body: |mut std.Tape, mut ReachTracker| -> Check from {},
@@ -277,6 +278,7 @@ priv fn shrink_tape_fn(
         // Never inherit the candidate's read cursor or marks, even on a drift retry.
         let tape = strict_replay_bounded(xs, max_draws)
         let rt = ReachTracker.new()
+        std.tasks.fiber_seed(trial_seed)
         let chk = body(mut tape, mut rt)
         if !tape.rejected && !tape.draw_limit_triggered && tape.at <= max_draws {
             if resolve_check_hit(suite, chk, rt) is .Some((id, detail)) {

@@ -165,7 +165,11 @@ test runner replays only tests whose signature takes `(seed: u64)` (plus optiona
 `replay:` or `regress:` in `TrialOptions`, `LinearOptions.replay`, `verify.replay_simulate`, or
 `Spec.replay_trace`. Empty-suite and drifted tokens are omitted; `trial_seed` and `campaign_seed`
 are printed separately on fresh runs, and `campaign_seed` is `.None` (omitted when printed) on
-strict `bt1_` replays because the token encodes only `trial_seed`.
+strict `bt1_` replays because the token encodes only `trial_seed`. `simulate`, `simulate_with`
+(including each shrink replay), and `replay_simulate` call `std.tasks.fiber_seed` with `trial_seed`
+before invoking `body` (a no-op natively and during `const` evaluation; under the BIR VM this
+reproduces scheduler choices given the same runnable fibers, without adding a tape draw,
+reconstructing unrelated live fibers, or rewinding `std.tasks.fiber_now()`).
 
 ## Allocation contract & caching
 
