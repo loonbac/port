@@ -1713,7 +1713,8 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             // RUN_TRIM_CAP is single-line non-field text only: multiline editors keep wrapping, and
             // single-line fields keep advance-width centering so caret/selection/IME stay aligned.
             let trim_bit: u8 = if !has_field && !is_ml_field && !was_field && shown.style[i].text_trim is ui.TextTrim.Cap { ui.engine.RUN_TRIM_CAP } else { 0u8 }
-            let align: u8 = base_align | trim_bit | pol_bit | (if overlay { 128u8 } else { 0u8 })
+            let overlay_bit: u8 = if overlay { ui.engine.RUN_OVERLAY } else { 0u8 }
+            let align: u8 = base_align | trim_bit | pol_bit | overlay_bit
             let run_at: u32 = if live {
                 if has_preedit { decl.bytes.len().to_u32() } else { decl.text_at[i] }
             } else {

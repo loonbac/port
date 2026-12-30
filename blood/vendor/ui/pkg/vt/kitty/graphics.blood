@@ -522,6 +522,11 @@ priv fn kg_chunk_limit(max_bytes: u64) -> u64 {
 }
 
 @inline(always)
+priv fn payload_byte_limit(max_bytes: u64, is_query: bool) -> u64 {
+    if is_query { kg_chunk_limit(max_bytes) } else { max_bytes }
+}
+
+@inline(always)
 priv fn kg_quiet_from_u32(v: u32) -> KittyQuiet {
     match v {
         0u32 => .All,
@@ -1025,6 +1030,7 @@ priv fn kg_decode_raw_payload(
     // External uncompressed raw transfers without an explicit `S=` may include trailing bytes
     // (for example macOS `shm_open` `fstat` rounding up to the VM page size).
     let allow_trailing: bool = !(cmd.medium is .Direct) && !cmd.zlib && cmd.data_size == 0u64
+    let limit: u64 = payload_byte_limit(max_bytes, is_query)
     match cmd.format {
         .Rgb24 | .Rgba32 => {
             if cmd.width == 0 || cmd.height == 0 { fail .MissingDims }
@@ -1032,7 +1038,7 @@ priv fn kg_decode_raw_payload(
             if pixels > KITTY_MAX_PIXELS { fail .DimsTooLarge }
             let is_rgb = cmd.format is .Rgb24
             let expected = pixels * (if is_rgb { 3 } else { 4 })
-            if !is_query && expected > max_bytes { fail .NoSpace }
+            if expected > limit { fail .NoSpace }
             if cmd.zlib {
                 let inflated = kg_inflate_zlib(decoded.view_of(), expected, false)?
                 decoded = move inflated
@@ -1047,9 +1053,8 @@ priv fn kg_decode_raw_payload(
         },
         .Png => {
             if cmd.zlib {
-                let cap: u64 = if is_query { KITTY_MAX_CHUNK_BYTES } else { max_bytes }
-                let oom_nospc: bool = !is_query && max_bytes < KITTY_MAX_CHUNK_BYTES
-                let inflated: Vec<u8> = kg_inflate_zlib(decoded.view_of(), cap, oom_nospc)?
+                let oom_nospc: bool = max_bytes < KITTY_MAX_CHUNK_BYTES
+                let inflated: Vec<u8> = kg_inflate_zlib(decoded.view_of(), limit, oom_nospc)?
                 decoded = move inflated
             }
             let (pw, ph): (u32, u32) = match kitty_parse_png_dims(decoded.view_of()) {
@@ -1058,7 +1063,7 @@ priv fn kg_decode_raw_payload(
             }
             if pw.to_u64() * ph.to_u64() > KITTY_MAX_PIXELS { fail .DimsTooLarge }
             let byte_size: u64 = kg_png_charged_bytes(pw, ph, decoded.len())
-            if !is_query && byte_size > max_bytes { fail .NoSpace }
+            if decoded.len() > limit || byte_size > max_bytes { fail .NoSpace }
             let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move decoded)
             KgDecoded {
                 width: pw,
@@ -2955,7 +2960,7 @@ priv fn kg_try_prepare_external(
         err => return .Immediate(kg_make_err_result(cmd, err)),
     }
     let is_query: bool = cmd.action is .Query
-    let max_bytes: u64 = if is_query { KITTY_MAX_CHUNK_BYTES } else { st.max_bytes }
+    let max_bytes: u64 = payload_byte_limit(st.max_bytes, is_query)
     let request: KittyTransferRequest = KittyTransferRequest {
         medium: cmd.medium,
         path: move path,

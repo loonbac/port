@@ -153,6 +153,37 @@ pub fn Primaries.conversion(src: Primaries, dst: Primaries) -> ColorMatrix {
     PRIM_CONV[src.index() * 5 + dst.index()]
 }
 
+priv fn vec3_is_finite(v: [f64; 3]) -> bool {
+    std.f64.is_finite(v[0]) && std.f64.is_finite(v[1]) && std.f64.is_finite(v[2])
+}
+
+priv fn matrix_is_finite(m: ColorMatrix) -> bool {
+    vec3_is_finite(m.x) && vec3_is_finite(m.y) && vec3_is_finite(m.z)
+}
+
+/// Builds a matrix converting linear source RGB to linear D65 sRGB using Bradford chromatic
+/// adaptation to D65 (skipped when `white` equals D65). `to_xyz` maps linear source RGB to XYZ,
+/// and `white` is the source reference white XYZ tristimulus (`Y = 1`). Returns `.None` if any
+/// entry of `to_xyz`, `white`, or the result matrix is non-finite, `white[1] <= 0.0`, or any
+/// source Bradford cone response is non-finite or `<= 1.0e-6`.
+pub fn ColorMatrix.to_linear_srgb(to_xyz: ColorMatrix, white: [f64; 3]) -> Option<ColorMatrix> {
+    if !matrix_is_finite(to_xyz) || !vec3_is_finite(white) || !(white[1] > 0.0) {
+        return .None
+    }
+    let adapt = if white[0] == D65_X && white[1] == 1.0 && white[2] == D65_Z {
+        IDENTITY
+    } else {
+        let s = CONES.mul(white)
+        if !vec3_is_finite(s) || s[0] <= 1.0e-6 || s[1] <= 1.0e-6 || s[2] <= 1.0e-6 {
+            return .None
+        }
+        let gain = [CONES_D65[0] / s[0], CONES_D65[1] / s[1], CONES_D65[2] / s[2]]
+        CONES_INV.scale_cols(gain).times(CONES)
+    }
+    let out = REC709_FROM_XYZ.times(adapt).times(to_xyz)
+    if matrix_is_finite(out) { .Some(out) } else { .None }
+}
+
 // Kang et al. Planckian-locus fit, 1667..25000 K. u is inverse temperature in 1000/K.
 priv fn planckian(k: f64) -> (f64, f64) {
     let u = 1000.0 / k

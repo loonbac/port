@@ -263,6 +263,8 @@ pub fn encode_key_into(ev: KeyEvent, config: KeyEncodeConfig, mut out: std.bytes
 }
 
 /// Append encoded mouse report bytes for `ev` into `out` according to `modes`.
+/// `SgrPixel` (DEC mode 1016) ignores `col`/`row` and emits 1-based pixel coordinates
+/// (`px_x + 1`, `px_y + 1`).
 pub fn encode_mouse_into(ev: MouseEvent, modes: Modes, mut out: std.bytes.Bytes) {
     if modes.mouse_tracking is .None {
         if (modes.screen is .Alternate) && modes.alt_scroll && (ev.action is .Press) {
@@ -349,9 +351,9 @@ pub fn encode_mouse_into(ev: MouseEvent, modes: Modes, mut out: std.bytes.Bytes)
             out.push_str("\x1b[<")
             out.push_u64(raw)
             out.push_byte(';')
-            out.push_u64(ev.px_x.to_u64())
+            out.push_u64(ev.px_x.to_u64() + 1)
             out.push_byte(';')
-            out.push_u64(ev.px_y.to_u64())
+            out.push_u64(ev.px_y.to_u64() + 1)
             if release { out.push_byte('m') } else { out.push_byte('M') }
         },
     }

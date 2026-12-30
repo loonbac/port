@@ -10,6 +10,8 @@ enum { Select = 256 };
 // Bit 3 (8) is reserved for host key-handled replies.
 enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16 };
 
+@class BloodElement;
+
 @interface BloodSurface : UIView <UITextFieldDelegate>
 @property(nonatomic) uint64_t handle;
 @property(nonatomic) uint64_t field, mirrored;
@@ -21,16 +23,21 @@ enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16 };
 @property(nonatomic) UITextField *input;
 @property(nonatomic) NSUInteger editorBytes;
 @property(nonatomic) NSDictionary<NSNumber *, UIAccessibilityElement *> *elements;
+@property(nonatomic, weak) BloodElement *inputElement;
 @property(nonatomic, weak) UITouch *finger;
 @property(nonatomic) CGPoint origin, previous;
 @property(nonatomic) BOOL dragging, controlDrag, wantsKeyboard, mirroring, suspended, retry, inFlight;
 @property(nonatomic) CGSize size;
 @property(nonatomic) CGFloat scale;
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text;
+- (void)clearActiveTextInputResponder;
+- (void)syncActiveTextInputResponder;
 @end
 
 @interface BloodElement : UIAccessibilityElement
 @property(nonatomic) uint64_t node;
+@property(nonatomic) uint8_t role;
+@property(nonatomic) BOOL readOnly;
 @end
 
 static UIAccessibilityTraits a11yTraitsForNode(const UiA11yNode *node) {
@@ -42,19 +49,42 @@ static UIAccessibilityTraits a11yTraitsForNode(const UiA11yNode *node) {
                 traits |= UIAccessibilityTraitToggleButton;
             }
         }
+    } else if (node->role == UI_A11Y_ROLE_TEXT_FIELD && !(node->flags & UI_A11Y_FLAG_READ_ONLY)) {
+        // Public UIKit defines no text-field trait; clear StaticText (leaving 0,
+        // matching UIAccessibilityTraitNone) for editable fields only.
+        traits &= ~UIAccessibilityTraitStaticText;
     }
     if (node->flags & UI_A11Y_FLAG_DISABLED) traits |= UIAccessibilityTraitNotEnabled;
     if (node->flags & (UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_CHECKED)) traits |= UIAccessibilityTraitSelected;
     return traits;
 }
 
+static void setTextInputResponder(BloodElement *e, UITextField *input) {
+#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180100
+    if (@available(iOS 18.1, *)) {
+        e.accessibilityTextInputResponder = input;
+    }
+#else
+    (void)e;
+    (void)input;
+#endif
+}
+
 @implementation BloodElement
 - (BOOL)accessibilityActivate {
-    if (!(self.accessibilityTraits & UIAccessibilityTraitButton) ||
-        (self.accessibilityTraits & UIAccessibilityTraitNotEnabled)) return NO;
+    if (self.accessibilityTraits & UIAccessibilityTraitNotEnabled) return NO;
+    uint32_t action = 0;
+    if (self.accessibilityTraits & UIAccessibilityTraitButton) {
+        action = UI_A11Y_ACT_PRESS;
+    } else if (_role == UI_A11Y_ROLE_TEXT_FIELD && !_readOnly) {
+        action = UI_A11Y_ACT_FOCUS;
+    } else {
+        return NO;
+    }
     BloodSurface *surface = self.accessibilityContainer;
     if (surface.elements[@(_node)] != self) return NO;
-    return [surface send:UI_EV_A11Y_ACTION mods:UI_A11Y_ACT_PRESS a:(int32_t)_node b:(int32_t)(_node >> 32) text:nil];
+    return [surface send:UI_EV_A11Y_ACTION mods:action
+                       a:(int32_t)_node b:(int32_t)(_node >> 32) text:nil];
 }
 @end
 
@@ -87,6 +117,15 @@ uint64_t blood_ui_font_metrics(uint64_t h, float size_pt, uint64_t face, float *
     if (!ui_metal_font_metrics(s.renderer, size_pt, (uint32_t)face, m)) return 0;
     memcpy(out, m, sizeof m);
     return 4;
+}
+
+// Return 0 so pkg/ui/field/offsets.blood falls back to bidi_offsets over blood_ui_measure_text.
+uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text_ptr, uint64_t text_len,
+                                float size_pt, uint64_t face, const uint64_t *bytes_ptr,
+                                uint64_t bytes_len, float *out_ptr, uint64_t out_len) {
+    (void)host; (void)text_ptr; (void)text_len; (void)size_pt; (void)face;
+    (void)bytes_ptr; (void)bytes_len; (void)out_ptr; (void)out_len;
+    return 0;
 }
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h; return 0; }
@@ -159,6 +198,8 @@ uint64_t blood_ui_a11y_update(uint64_t h, const UiA11yNode *nodes, uint64_t coun
             layoutChanged = YES;
         }
         e.node = node->id;
+        e.role = node->role;
+        e.readOnly = (node->flags & UI_A11Y_FLAG_READ_ONLY) != 0;
         e.accessibilityLabel = span(p, n, node->label_at, node->label_len);
         e.accessibilityValue = span(p, n, node->value_at, node->value_len);
         e.accessibilityTraits = a11yTraitsForNode(node);
@@ -225,7 +266,11 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     [super didMoveToWindow];
     [_link invalidate];
     _link = nil;
-    if (!self.window) { [self suspend:nil]; return; }
+    if (!self.window) {
+        [self clearActiveTextInputResponder];
+        [self suspend:nil];
+        return;
+    }
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     _link.paused = YES;
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -233,6 +278,7 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 }
 
 - (void)dealloc {
+    [self clearActiveTextInputResponder];
     if (_handle) blood_ios_close(_handle);
     if (_renderer) ui_metal_destroy(_renderer);
 }
@@ -324,6 +370,31 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     if (a && b) _input.selectedTextRange = [_input textRangeFromPosition:a toPosition:b];
 }
 
+- (void)clearActiveTextInputResponder {
+    BloodElement *prev = _inputElement;
+    if (!prev) return;
+    setTextInputResponder(prev, nil);
+    _inputElement = nil;
+}
+
+// Connects the hidden UITextField solely to the currently focused, mirrored,
+// enabled, editable text-field element so inactive fields never share it.
+- (void)syncActiveTextInputResponder {
+    BloodElement *target = nil;
+    if (self.window && _wantsKeyboard && _input.isFirstResponder && _field && _mirrored == _field) {
+        BloodElement *candidate = (BloodElement *)_elements[@(_field)];
+        if (candidate && candidate.role == UI_A11Y_ROLE_TEXT_FIELD && !candidate.readOnly &&
+            !(candidate.accessibilityTraits & UIAccessibilityTraitNotEnabled)) {
+            target = candidate;
+        }
+    }
+    BloodElement *prev = _inputElement;
+    if (prev == target) return;
+    if (prev) setTextInputResponder(prev, nil);
+    if (target) setTextInputResponder(target, _input);
+    _inputElement = target;
+}
+
 // Defers opening/closing the software keyboard while a touch is active so
 // keyboardLayoutGuide resizes never cancel an in-flight button press or drag.
 - (void)syncKeyboard:(BOOL)edited {
@@ -343,6 +414,7 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
         _mirrored = 0;
         _mirroring = NO;
     }
+    [self syncActiveTextInputResponder];
 }
 
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text {
@@ -357,7 +429,12 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
                                         UIAccessibilityIsReduceMotionEnabled(), text.bytes, text.length);
     if ([active objectForKey:key] == self) [active removeObjectForKey:key];
     _inFlight = NO;
-    if (blood_last_trap_code()) { NSLog(@"Blood frame failed: %s", blood_last_trap_msg()); _link.paused = YES; return NO; }
+    if (blood_last_trap_code()) {
+        NSLog(@"Blood frame failed: %s", blood_last_trap_msg());
+        [self clearActiveTextInputResponder];
+        _link.paused = YES;
+        return NO;
+    }
     _link.paused = !_retry && !(requests & WantsFrame);
     if (kind == Down && _finger) _controlDrag = (requests & Dragging) != 0;
     else if (!_finger) _controlDrag = NO;
@@ -472,6 +549,12 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 - (BOOL)textFieldShouldReturn:(UITextField *)field {
     if (!field.markedTextRange) [self send:Key mods:0 a:UI_KEY_ENTER b:0 text:nil];
     return NO;
+}
+- (void)textFieldDidBeginEditing:(UITextField *)field {
+    if (field == _input) [self syncActiveTextInputResponder];
+}
+- (void)textFieldDidEndEditing:(UITextField *)field {
+    if (field == _input) [self clearActiveTextInputResponder];
 }
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     UIKey *key = presses.anyObject.key;

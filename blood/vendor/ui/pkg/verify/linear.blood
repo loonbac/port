@@ -241,9 +241,9 @@ impl std.Eq for TupleKey {
 impl std.Hash for TupleKey {
     @overflow(wrap)
     fn hash(v: TupleKey) -> u64 {
-        let h: u64 = 0xcbf2_9ce4_8422_2325u64 ^ v.ids.len()
+        let h: u64 = std.hash.FNV_BASIS ^ v.ids.len()
         for i: u64 in 0..v.ids.len() {
-            h = (h ^ v.ids[i]) * 0x0000_0100_0000_01b3u64
+            h = (h ^ v.ids[i]) * std.hash.FNV_PRIME
         }
         h
     }
@@ -1045,22 +1045,9 @@ priv fn replay_linearizable_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash,
                 return Proof.Unknown { reason: UnknownReason.DriftedReplay, detail: "${suite}: ${why}" }
             }
             let used: Vec<u64> = tape.used_draws()
-            let draws_len: u64 = used.len()
             let token: Option<str> = replay_token_opt(suite, rp.seed, used)
-            let witness: TapeWitness = make_tape_witness(
-                WitnessOrigin.Trial {
-                    attempt: 0u64,
-                    trial_seed: rp.seed,
-                    campaign_seed: rp.seed,
-                    rejected_before: 0u64,
-                    draws: used,
-                    token,
-                    steps: Option.Some(planned),
-                },
-                ShrinkReport { draws_before: draws_len, draws_after: draws_len, replays: 0u64, stopped: false },
-                0u64,
-                Option.None,
-                TapeProtocol.History,
+            let witness: TapeWitness = make_replay_tape_witness(
+                0, rp.seed, move used, move token, .Some(planned), .None, .History,
             )
             Proof.Violated { id: hit.id, detail: hit.detail, witness: Witness.Tape { witness }, secondary: [] }
         },
@@ -1144,7 +1131,10 @@ priv fn try_linearizable_in<M: Model<S, A> + Named<A>, S: std.Clone + std.Eq + s
             let token: Option<str> = replay_token_opt(name, key, found.draws)
             let draws_after: u64 = found.draws.len()
             let witness: TapeWitness = make_tape_witness(
-                WitnessOrigin.Trial { attempt: 0u64, trial_seed: key, campaign_seed: key, rejected_before: 0u64, draws: found.draws, token, steps: Option.Some(conflict_calls) },
+                .Trial {
+                    attempt: 0, trial_seed: key, campaign_seed: .Some(key),
+                    rejected_before: 0, draws: found.draws, token, steps: .Some(conflict_calls),
+                },
                 ShrinkReport { draws_before: picks.len() + 1u64, draws_after, replays: found.replays, stopped: found.stopped },
                 0u64,
                 Option.None,

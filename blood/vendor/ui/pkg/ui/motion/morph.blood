@@ -124,13 +124,14 @@ namespace ui.engine
 
 /// Forget every moving value, handoff and pending sample, keeping only the
 /// preference: the motion a freshly opened window starts with. The FLIP
-/// indexes are refilled from the declarations on every frame.
+/// indexes and duplicate list are scratch refilled on demand before use.
 @budget(max_heap_allocs: 0)
 pub fn Tracks.clear(mut t: Tracks) {
     t.items.clear()
     for slot in mut t.keyed.slots { slot = NO_SLOT }
     t.handoffs.clear()
     t.dups.clear()
+    t.now_indexed = false
     clear_track_flags(mut t)
     t.morph.pending = false
     t.morph.samples.clear()

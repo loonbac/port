@@ -588,15 +588,14 @@ priv fn ox_trim_space_tab(raw: [u8]) -> [u8] {
     raw[lo..hi]
 }
 
-priv fn ox_cmp_ascii_lower(bs: [u8], lower: str) -> i32 {
+priv fn ox_cmp_ascii_lower(bs: [u8], lower: [u8]) -> i32 {
     let n1: u64 = bs.len()
     let n2: u64 = lower.len()
-    let lb: [u8] = lower[0u64..n2]
     let m: u64 = if n1 < n2 { n1 } else { n2 }
     let i: u64 = 0u64
     while i < m {
         let lc: u8 = ox_ascii_lower(bs[i])
-        let rc: u8 = lb[i]
+        let rc: u8 = lower[i]
         if lc < rc { return -1i32 }
         if lc > rc { return 1i32 }
         i += 1u64
@@ -606,18 +605,17 @@ priv fn ox_cmp_ascii_lower(bs: [u8], lower: str) -> i32 {
 
 priv fn ox_lookup_x11_color(raw: [u8]) -> Option<Rgb> {
     if raw.is_empty() || raw.len() > X11_MAX_NAME_LEN { return .None }
+    let names: [u8] = X11_NAMES
     let lo: u64 = 0
-    let hi = X11_COLORS.len()
+    let hi: u64 = X11_COLOR_COUNT
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1)
-        let cmp = ox_cmp_ascii_lower(raw, X11_COLORS[mid].name)
+        let start: u64 = X11_NAME_OFFSETS[mid].to_u64()
+        let stop: u64 = X11_NAME_OFFSETS[mid + 1u64].to_u64()
+        let cmp = ox_cmp_ascii_lower(raw, names[start..stop])
         if cmp == 0 {
-            let hex = X11_COLORS[mid].rgb
-            return .Some(Rgb.new(
-                ((hex >> 16u32) & 0xFFu32).to_u8(),
-                ((hex >> 8u32) & 0xFFu32).to_u8(),
-                (hex & 0xFFu32).to_u8(),
-            ))
+            let base: u64 = mid * 3u64
+            return .Some(Rgb.new(X11_RGB[base], X11_RGB[base + 1u64], X11_RGB[base + 2u64]))
         } else if cmp < 0i32 {
             hi = mid
         } else {
@@ -2162,3 +2160,36 @@ priv const X11_COLORS: [X11Color; 782] = [
     X11Color { name: "yellow2", rgb: 0xEEEE00 }, X11Color { name: "yellow3", rgb: 0xCDCD00 },
     X11Color { name: "yellow4", rgb: 0x8B8B00 }, X11Color { name: "yellowgreen", rgb: 0x9ACD32 },
 ]
+
+priv const X11_COLOR_COUNT: u64 = 782u64
+
+/// Compile-time-packed view of [[X11_COLORS]] replacing 782 24-byte `str` headers and `u32`
+/// padding with one flat name string, `u16` byte offsets, and 3-byte RGB triples.
+priv struct PackedX11Colors {
+    priv names: str,
+    priv offsets: [u16; 783],
+    priv rgb: [u8; 2346],
+}
+
+priv fn pack_x11_colors() -> PackedX11Colors {
+    assert X11_COLORS.len() == X11_COLOR_COUNT
+    let names: str = ""
+    let offsets: [u16; 783] = [0u16; 783]
+    let rgb: [u8; 2346] = [0u8; 2346]
+    for i in 0u64..X11_COLOR_COUNT {
+        let entry = X11_COLORS[i]
+        names.push(entry.name)
+        assert names.len() <= 65_535u64
+        offsets[i + 1u64] = names.len().to_u16()
+        let base: u64 = i * 3u64
+        rgb[base] = ((entry.rgb >> 16u32) & 0xFFu32).to_u8()
+        rgb[base + 1u64] = ((entry.rgb >> 8u32) & 0xFFu32).to_u8()
+        rgb[base + 2u64] = (entry.rgb & 0xFFu32).to_u8()
+    }
+    PackedX11Colors { names, offsets, rgb }
+}
+
+priv const PACKED_X11: PackedX11Colors = pack_x11_colors()
+priv const X11_NAMES: str = PACKED_X11.names
+priv const X11_NAME_OFFSETS: [u16; 783] = PACKED_X11.offsets
+priv const X11_RGB: [u8; 2346] = PACKED_X11.rgb

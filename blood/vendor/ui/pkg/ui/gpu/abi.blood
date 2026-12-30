@@ -103,6 +103,11 @@ pub const RUN_BANDED: u8 = 8u8
 /// `RUN_BANDED`, `NO_CLIP` marks an unclipped run).
 pub const RUN_CLIP_INDEX: u8 = 64u8
 pub const ICON_CLIP_INDEX: u8 = 64u8
+/// Bit 7 in `TextRun.align`: run is drawn in the overlay layer
+/// (matches `UI_RUN_OVERLAY` in the Linux, Windows, and Android hosts).
+pub const RUN_OVERLAY: u8 = 128u8
+/// Fixed-point units per point in `TextRun.size_milli` and `IconRun.size_milli` (1/64 pt).
+pub const RUN_SIZE_UNITS_PER_PT: f32 = 64.0
 
 /// One frosted backdrop as `mac/metal_mac.m` hands `vs_frosted` and `fs_frosted`: 48 bytes.
 @repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
@@ -233,11 +238,14 @@ pub struct TextRun {
     /// The run's UTF-8 bytes in the frame's text.
     byte_off: u32
     byte_len: u32
-    /// The size in points times 64.
+    /// The size in points times 64 (`RUN_SIZE_UNITS_PER_PT`, max `1023.984375` pt); `0` marks a
+    /// non-positive or `NaN` size, or a transparent locale marker. Prefer `TextRun.size_pt`.
+    /// (Changed from 1/16 pt to 1/64 pt in v0.0.26; kept named `size_milli` for ABI stability.)
     size_milli: u16
     /// The face slot (`ui.FACE_*`): a built-in system face, or one the app registered.
     face: u8
-    /// Bits 0..1 align (0..2); bit 2 RUN_TRIM_CAP; bit 3 RUN_BANDED; bits 4..5 RUN_ON_LIGHT / RUN_ON_DARK; bit 6 RUN_CLIP_INDEX; bit 7 overlay.
+    /// Bits 0..1 align (0..2); bit 2 `RUN_TRIM_CAP`; bit 3 `RUN_BANDED`;
+    /// bits 4..5 `RUN_ON_LIGHT` / `RUN_ON_DARK`; bit 6 `RUN_CLIP_INDEX`; bit 7 `RUN_OVERLAY`.
     align: u8
     /// sRGB rgba, 0..255.
     rgba: [u8; 4]
@@ -272,7 +280,8 @@ pub struct IconRun {
     /// The symbol name, file/bundle path, extension or emoji UTF-8 bytes in the frame's text.
     byte_off: u32
     byte_len: u32
-    /// The symbol size in points times 64, or 0 to size from `rect`.
+    /// The symbol size in points times 64 (`RUN_SIZE_UNITS_PER_PT`, max `1023.984375` pt), or `0`
+    /// to size from `rect`. Prefer `IconRun.size_pt`. (Changed from 1/16 pt to 1/64 pt in v0.0.26.)
     size_milli: u16
     /// Bits 0..1 `ICON_*` kind (`ICON_KIND_MASK`); bits 2..5 draw band low nibble (`ICON_BAND_LO_MASK`); bit 6 `ICON_CLIP_INDEX`; bit 7 `ICON_OVERLAY`.
     kind: u8
@@ -731,7 +740,7 @@ priv fn size_pt_to_milli(size_pt: f32) -> u16 {
     if !(size_pt > 0.0) { 0u16 }
     else if size_pt >= 1023.984375 { 65535u16 }
     else {
-        let q: f32 = std.f32.floor(size_pt * 64.0 + 0.5)
+        let q: f32 = std.f32.floor(size_pt * RUN_SIZE_UNITS_PER_PT + 0.5)
         if q < 1.0 { 1u16 } else if q >= 65535.0 { 65535u16 } else { q.to_u16() }
     }
 }
@@ -746,7 +755,7 @@ priv fn single_line_field_text_band(tr: ui.Rect, size_pt: f32, zoom: f32, zoom_y
     if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) || !std.f32.is_finite(tr.h) { return tr }
     let sx = if zoom > 0.0 && std.f32.is_finite(zoom) { zoom } else { 1.0 }
     let sy = if zoom_y > 0.0 && std.f32.is_finite(zoom_y) { zoom_y } else { sx }
-    let decoded_pt = size_pt_to_milli(size_pt).to_f32() / 64.0
+    let decoded_pt = size_pt_to_milli(size_pt).to_f32() / RUN_SIZE_UNITS_PER_PT
     let max_h = std.num.min<f32>(size_pt, decoded_pt) * 2.0 * sy
     if !(max_h > 0.0) || !std.f32.is_finite(max_h) || tr.h <= max_h { return tr }
     ui.Rect { y: tr.y + (tr.h - max_h) * 0.5, h: max_h, ..tr }
@@ -765,6 +774,13 @@ pub fn text_run(rect: ui.Rect, clip: ui.Rect, byte_off: u32, byte_len: u32, size
 @budget(max_heap_allocs: 0)
 pub fn TextRun.shifted(r: ui.engine.TextRun, dx: f32, dy: f32, loose: f32) -> ui.engine.TextRun {
     ui.engine.TextRun { shift: std.simd.f32x2.from_array([dx, dy]), loose: ui.clamp01(loose), ..r }
+}
+
+/// Decoded font size in points (exact 1/64 pt, max `1023.984375`). Returns `0.0` when
+/// `size_milli == 0` (non-positive or `NaN` input, or a transparent locale-marker run).
+@inline
+pub fn TextRun.size_pt(r: ui.engine.TextRun) -> f32 {
+    r.size_milli.to_f32() / RUN_SIZE_UNITS_PER_PT
 }
 
 /// One 48-byte native icon run (`ICON_SYMBOL`, `ICON_FILE`, `ICON_EMOJI`, or `ICON_PREWARM`).
@@ -807,6 +823,13 @@ pub fn IconRun.with_band(ir: ui.engine.IconRun, band: u32) -> ui.engine.IconRun 
     let kind: u8 = (ir.kind & (0xFFu8 ^ ui.engine.ICON_BAND_LO_MASK)) | ((b & 0x0Fu8) << ui.engine.ICON_BAND_LO_SHIFT)
     let weight: u8 = (ir.weight & (0xFFu8 ^ ui.engine.ICON_BAND_HI_MASK)) | (b & ui.engine.ICON_BAND_HI_MASK)
     ui.engine.IconRun { kind, weight, ..ir }
+}
+
+/// Decoded symbol size in points (exact 1/64 pt, max `1023.984375`). Returns `0.0` when
+/// `size_milli == 0` (size from `rect`, or non-positive/`NaN` input).
+@inline
+pub fn IconRun.size_pt(ir: ui.engine.IconRun) -> f32 {
+    ir.size_milli.to_f32() / RUN_SIZE_UNITS_PER_PT
 }
 
 /// The whole of image `image` stretched over `rect`, at opacity `alpha`.

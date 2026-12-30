@@ -57,8 +57,7 @@ pub fn dialog<Msg: std.Clone>(
         overlay_backdrop(mut v, .Some(on_close.clone()))
         v.col("center", ui.Box.fill(), |mut v| {
             v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
-            v.row("middle", ui.Box { h: .Hug }, |mut v| {
-                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+            v.row("middle", ui.Box { h: .Hug, justify: .Center }) { mut v =>
                 let panel_st = v.style(ui.Style {
                     overlay: true
                     blocks_input: true
@@ -68,12 +67,14 @@ pub fn dialog<Msg: std.Clone>(
                     radius: DIALOG_RADIUS
                     pad: ui.Insets.all(20.0)
                 })
-                v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: DIALOG_WIDTH }, h: .Hug, gap: 14.0 }, |mut v| {
+                let panel_box = ui.Box {
+                    style: panel_st, w: .Fill, max_w: DIALOG_WIDTH, h: .Hug, gap: 14.0,
+                }
+                v.col("panel", panel_box) { mut v =>
                     dialog_panel_header(mut v, title, t.text, .Some(on_close.clone()))
                     body(mut v)
-                })
-                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
-            })
+                }
+            }
             v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
         })
     })

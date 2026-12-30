@@ -17,6 +17,99 @@ pub const EV_REOPEN: u32 = 19u32
 /// `layer_closed`). `mods` and `a` are `0`.
 pub const EV_HIDDEN: u32 = 20u32
 
+/// Native window-attached alert sheet completion (`UI_EV_ALERT` in `ui_host_abi.h`).
+/// `a` is `AlertId.raw()` for the sheet returned by `Window.show_alert` (`1..=0x7FFF_FFFF`).
+/// `b` is `ALERT_CONFIRM` (`1`) when the primary button was chosen, or `ALERT_CANCEL` (`0`)
+/// when cancelled or dismissed (callers should check `ev.b == ui.ALERT_CONFIRM`). `mods` is `0`.
+pub const EV_ALERT: u32 = 21u32
+/// `EV_ALERT` `b` value when the alert sheet was cancelled or dismissed.
+pub const ALERT_CANCEL: i32 = 0i32
+/// `EV_ALERT` `b` value when the alert sheet's primary button was chosen.
+pub const ALERT_CONFIRM: i32 = 1i32
+
+priv const ALERT_STYLE_WARNING: u64 = 0u64
+priv const ALERT_STYLE_INFORMATIONAL: u64 = 1u64
+priv const ALERT_STYLE_CRITICAL: u64 = 2u64
+priv const ALERT_FLAG_DESTRUCTIVE: u64 = 4u64
+priv const ALERT_FLAG_REPLACE: u64 = 8u64
+
+/// Non-zero identifier for an active native alert sheet (`1..=0x7FFF_FFFF`).
+@derive(Eq, Ord, Hash, Show, Copy)
+pub struct AlertId {
+    priv raw: std.NonZeroU32,
+}
+
+/// Wraps a positive `EV_ALERT` `HostEvent.a` token, or returns `.None` when `raw <= 0`.
+@inline
+pub fn AlertId.from_raw(raw: i32) -> Option<ui.AlertId> {
+    if raw <= 0i32 { return .None }
+    match std.NonZeroU32.new(raw.to_u32()) {
+        .Some(nz) => .Some(ui.AlertId { raw: nz }),
+        .None => .None,
+    }
+}
+
+/// Returns the positive `i32` token matching `HostEvent.a` on `EV_ALERT`.
+@inline
+pub fn AlertId.raw(id: ui.AlertId) -> i32 {
+    let v: u32 = id.raw
+    v.to_i32()
+}
+
+/// Severity style of a native window-attached `Alert`.
+@derive(Eq, Show, Copy)
+pub enum Alert.Style {
+    /// Standard warning alert (app icon on macOS).
+    Warning
+    /// Informational alert.
+    Informational
+    /// Critical alert (caution badge on macOS).
+    Critical
+}
+
+/// Primary button role of a native window-attached `Alert`.
+@derive(Eq, Show, Copy)
+pub enum Alert.Action {
+    /// Standard default button (activated by Return on macOS).
+    Default
+    /// Destructive action (sets `hasDestructiveAction` on macOS, disabling Return activation).
+    Destructive
+}
+
+/// Native window-attached alert sheet presented by `Window.show_alert`.
+@derive(Eq, Show)
+pub struct Alert {
+    /// Bold primary headline (required, non-empty, at most 4096 UTF-8 bytes, no embedded NUL).
+    pub title: str,
+    /// Secondary explanatory text (at most 4096 UTF-8 bytes, no embedded NUL).
+    pub message: str = "",
+    /// Primary button label (required, non-empty, at most 256 UTF-8 bytes, no embedded NUL).
+    pub confirm: str = "OK",
+    /// Optional cancel button label bound to Escape (non-empty valid UTF-8 with no embedded NUL
+    /// when `.Some`, at most 256 bytes).
+    pub cancel: Option<str> = .None,
+    /// Visual severity style of the alert.
+    pub style: ui.Alert.Style = .Warning,
+    /// Role of the primary button.
+    pub action: ui.Alert.Action = .Default,
+    /// Replaces only an active host-owned alert sheet on the same window (suppressing its
+    /// `EV_ALERT` completion event) instead of returning `.None`. An already-completed
+    /// undrained completion is never discarded; if a foreign sheet blocks the replacement
+    /// after dismissal, `ALERT_CANCEL` is delivered for the dismissed sheet.
+    pub replace: bool = false,
+}
+
+priv fn alert_flags(alert: ui.Alert) -> u64 {
+    let bits: u64 = match alert.style {
+        .Warning => ALERT_STYLE_WARNING,
+        .Informational => ALERT_STYLE_INFORMATIONAL,
+        .Critical => ALERT_STYLE_CRITICAL,
+    }
+    if alert.action is .Destructive { bits = bits | ALERT_FLAG_DESTRUCTIVE }
+    if alert.replace { bits = bits | ALERT_FLAG_REPLACE }
+    bits
+}
+
 /// Generic haptic patterns (`UI_HAPTIC_*` in `ui_host_abi.h`).
 pub const HAPTIC_ALIGNMENT: u32 = 0u32
 pub const HAPTIC_LEVEL_CHANGE: u32 = 1u32
@@ -526,6 +619,21 @@ pub extern service WindowHost {
     /// values in `0..=65535`. Returns `1` on success, or `0` on an invalid/closed host, rejected
     /// slot/syntax/limit, or when unsupported (e.g. Linux/Windows).
     fn font_features(host: u64, face: u64, features: [u8]) -> u64 = "blood_ui_font_features"
+
+    // --- Native window-attached alert sheet (returns 0 when unsupported) ---
+    /// Presents a non-blocking native alert sheet attached to `host` (macOS `NSAlert`).
+    /// All four strings (`title`, `message`, `confirm`, `cancel`) must be valid UTF-8 with no
+    /// embedded NUL, with `title` and `confirm` non-empty; `title` and `message` accept up to
+    /// `4096` bytes and `confirm` and `cancel` up to `256` bytes (empty `cancel` omits the cancel
+    /// button). `flags` packs style in bits `0..=1` (`0` warning, `1` informational, `2` critical;
+    /// `3` and bits outside `0..=3` are rejected), bit `2` destructive, and bit `3` replace.
+    /// Miniaturized windows are accepted and deminiaturized. Returns a non-zero token in
+    /// `1..=0x7FFF_FFFF` (delivered in `EV_ALERT`'s `a` field with `b` set to `ALERT_CONFIRM` or
+    /// `ALERT_CANCEL`), or `0` when unsupported (Linux/Windows), headless, closed, hidden (not
+    /// miniaturized), non-keyable, off the main thread, inside a live-poll callback, busy with an
+    /// undrained latched `EV_ALERT` completion (even when replace is set) or an active sheet
+    /// (unless replace is set and the sheet is host-owned), or given invalid arguments or flags.
+    fn show_alert(host: u64, title: [u8], message: [u8], confirm: [u8], cancel: [u8], flags: u64) -> u64 = "blood_ui_show_alert"
 }
 
 /// Raw native-pointer binding for `Window.bind_external`. Kept separate from `WindowHost`
@@ -536,7 +644,7 @@ pub extern service MacUnsafeHost {
 }
 
 /// Optional `BloodView` side-channel for delayed timer wakeups and refresh-rate hints.
-/// Kept separate from `WindowHost` so the pinned 59-symbol cross-platform header stays unchanged.
+/// Kept separate from `WindowHost` so the pinned 60-symbol cross-platform header stays unchanged.
 pub extern service AndroidViewHost {
     fn set_wake_delay(host: u64, delay_ns: i64) = "blood_android_set_wake_delay"
     fn set_frame_rate(host: u64, kind: u32, hz_milli: u32) = "blood_android_set_frame_rate"
@@ -565,7 +673,7 @@ priv fn host_abi_c_protos() -> str {
 }
 
 /// `ui_host_abi_gen.h`: the C declarations for `DisplayMetrics`, `A11yNode`, `ImeCursor`, and
-/// the 59 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
+/// the 60 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
 /// `window_host_tests.blood` verifies the checked-in header matches this output byte-for-byte.
 pub fn host_abi_c_header() -> str {
     let dm: Option<ui.DisplayMetrics> = .None

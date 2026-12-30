@@ -185,10 +185,17 @@ pub fn Curve.sample(curve: Curve, value: f32) -> f32 {
         secant_at(ax, ay, bx, by, a.slope, x64)
     } else {
         let h = bx - ax
-        let t = (x64 - ax) / h
-        let u = 1.0 - t
-        u * u * ((1.0 + 2.0 * t) * ay + h * t * a.slope)
-            + t * t * ((1.0 + 2.0 * u) * by - h * u * b.slope)
+        let dx_a = x64 - ax
+        let dx_b = bx - x64
+        let (t, u) = if dx_a <= dx_b {
+            let s = dx_a / h
+            (s, 1.0 - s)
+        } else {
+            let s = dx_b / h
+            (1.0 - s, s)
+        }
+        u * u * ((1.0 + 2.0 * t) * ay + dx_a * a.slope)
+            + t * t * ((1.0 + 2.0 * u) * by - dx_b * b.slope)
     }
     let yf = y.to_f32()
     let lo_y = if a.y < b.y { a.y } else { b.y }

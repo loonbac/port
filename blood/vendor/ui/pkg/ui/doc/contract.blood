@@ -54,11 +54,19 @@ pub struct Document {
     priv rev: u64
     priv history: History
     priv last_delta: Option<EditDelta>
+    priv last_caret: Option<u64>
 }
 
 pub fn Document.new(move text: str, limit: HistoryLimit) -> Document {
     let newlines: u64 = std.bytes.count_byte(text, 10u8)
-    Document { text: move text, newlines, rev: 0, history: History.new(limit), last_delta: .None }
+    Document {
+        text: move text,
+        newlines,
+        rev: 0,
+        history: History.new(limit),
+        last_delta: .None,
+        last_caret: .None,
+    }
 }
 
 /// Current document revision (0 for the initial text, incremented on every applied edit).
@@ -72,6 +80,15 @@ pub fn Document.undo_len(doc: Document) -> u64 { doc.history.undo_len() }
 /// Number of redo entries currently retained after edit-count and byte-cap trimming.
 @inline
 pub fn Document.redo_len(doc: Document) -> u64 { doc.history.redo_len() }
+
+/// Caret UTF-8 byte offset for the latest committed edit. Returns `.None` after `Document.new`
+/// (revision 0), `.Some` of the post-edit caret (end of the inserted span, snapped to `.After`)
+/// after `Edit.Replace` or `Edit.Redo`, and `.Some` of the cluster-snapped pre-edit
+/// `Edit.Replace.selection.caret` after `Edit.Undo`. A rejected `Document.apply` (returning
+/// `.None`, such as a stale revision, out-of-bounds selection, no-op, or empty history) leaves
+/// it unchanged.
+@inline
+pub fn Document.last_caret(doc: Document) -> Option<u64> { doc.last_caret }
 
 /// Current UTF-8 byte length of the document.
 @inline

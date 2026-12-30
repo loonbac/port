@@ -27,7 +27,7 @@
 
 // Events that may evict a droppable queued slot when the inbox is saturated.
 // UI_INBOX_EV_QUIT latches in quit_pending without evicting; UI_INBOX_EV_UP,
-// UI_EV_KEY_UP, UI_EV_COMMIT, UI_EV_REOPEN, and UI_EV_HIDDEN evict a droppable slot when saturated.
+// UI_EV_KEY_UP, UI_EV_COMMIT, UI_EV_REOPEN, UI_EV_HIDDEN, and UI_EV_ALERT evict a droppable slot when saturated.
 static inline bool ui_inbox_is_never_drop(uint32_t kind) {
     switch (kind) {
         case UI_INBOX_EV_UP:
@@ -35,6 +35,7 @@ static inline bool ui_inbox_is_never_drop(uint32_t kind) {
         case UI_EV_COMMIT:
         case UI_EV_REOPEN:
         case UI_EV_HIDDEN:
+        case UI_EV_ALERT:
         case UI_INBOX_EV_QUIT:
             return true;
         default:
@@ -53,6 +54,7 @@ static inline uint32_t ui_inbox_evict_rank(HostEvent ev) {
         case UI_INBOX_EV_RESIZE:
         case UI_EV_REOPEN:
         case UI_EV_HIDDEN:
+        case UI_EV_ALERT:
             return 0u;
         case UI_EV_PREEDIT:
             return ev.mods == 0u ? 0u : 1u;

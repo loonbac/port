@@ -154,7 +154,7 @@ priv fn record_op_binding(op_name: str, mut binding: Option<OpBinding>, written:
 }
 
 /// Extract an `extern service` op's C symbol strictly from recognized binding attributes,
-/// ignoring unrelated string attributes (such as `@doc("...")` or `@deprecated("...")`), // kaizen:allow-compat
+/// ignoring unrelated string attributes (such as `@doc("...")` or `@note("...")`),
 /// rejecting `@objc*` and `@indirect`, and recognizing `@c_symbol("name")` address bindings.
 priv fn op_binding(s: std.meta.Schema, op: std.meta.OpSig) -> OpBinding fails { std.meta.Refused } {
     let binding: Option<OpBinding> = Option.None

@@ -109,20 +109,40 @@ priv fn Space.new<S, A, C>(slots: u64, move mode: C) -> Space<S, A, C> {
     }
 }
 
-/// The shortest prefix that reaches `id`: the actions from an initial state, in order.
-pub fn Space.trace<S, A: std.Clone, C>(g: Space<S, A, C>, id: StateId) -> Vec<A> {
-    let back: Vec<A> = [];
-    loop (cur: StateId = id) {
-        match (g.arrivals.at(cur)) {
-            Arrival.Root => break (),
-            Arrival.Edge { from, act } => {
-                back.push(act);
+/// Walks `g.arrivals` back from `id` to its `Arrival.Root`, returning `(root_id, steps)`.
+priv fn Space.trace_with_root<S, A: std.Clone, C>(
+    g: Space<S, A, C>,
+    id: StateId,
+) -> (StateId, Vec<A>) {
+    let back: Vec<A> = []
+    let root_id: StateId = loop (cur: StateId = id) {
+        match g.arrivals.at(cur) {
+            .Root => break cur,
+            .Edge { from, act } => {
+                back.push(act)
                 continue(from)
             },
         }
     }
-    back.reverse();
-    back
+    back.reverse()
+    return (root_id, back)
+}
+
+/// Reconstructs the shortest `Witness.Trace` to `id` with its `Model.init` root index.
+priv fn space_witness<M: Model<S, A>, S: std.Clone + std.Eq, A: std.Clone, C>(
+    m: M,
+    g: Space<S, A, C>,
+    id: StateId,
+) -> Witness<A> {
+    let (root_id, steps) = g.trace_with_root(id)
+    let root = init_index_of<M, S, A>(m, g.states.at(root_id))
+    Witness.Trace { steps, root }
+}
+
+/// The shortest prefix that reaches `id`: the actions from an initial state, in order.
+pub fn Space.trace<S, A: std.Clone, C>(g: Space<S, A, C>, id: StateId) -> Vec<A> {
+    let (_root_id, steps) = g.trace_with_root(id)
+    steps
 }
 
 /// The id of the class `key_opt` (or `raw` when unfolded) names, adding `raw` as `arrival` at
@@ -204,21 +224,26 @@ pub fn Spec.explore<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clo
     found.space
 }
 
-priv fn safety_violated<A>(name: str, raw_bug: FailureId, depth: u64, move trace: Vec<A>) -> Proof<A> {
+priv fn safety_violated<A>(
+    name: str,
+    raw_bug: FailureId,
+    depth: u64,
+    move witness: Witness<A>,
+) -> Proof<A> {
     let bug: FailureId = stamp(raw_bug, name);
     let detail: str = "${name} breaks ${bug.op} ${bug.kind.text()} after ${depth} steps";
     Proof.Violated {
         id: bug,
-        witness: Witness.Trace { steps: trace },
+        witness,
         secondary: [],
         detail,
     }
 }
 
-priv fn deadlock_violated<A>(name: str, depth: u64, move trace: Vec<A>) -> Proof<A> {
+priv fn deadlock_violated<A>(name: str, depth: u64, move witness: Witness<A>) -> Proof<A> {
     Proof.Violated {
         id: FailureId.in_suite(name, "state", FailureKind.Deadlock),
-        witness: Witness.Trace { steps: trace },
+        witness,
         secondary: [],
         detail: "${name} has no legal action after ${depth} steps",
     }
@@ -233,10 +258,15 @@ priv fn init_none_violated<A>(name: str) -> Proof<A> {
     }
 }
 
-priv fn symmetry_violated<A>(name: str, move kind: FailureKind, move detail: str, move trace: Vec<A>) -> Proof<A> {
+priv fn symmetry_violated<A>(
+    name: str,
+    move kind: FailureKind,
+    move detail: str,
+    move witness: Witness<A>,
+) -> Proof<A> {
     Proof.Violated {
         id: FailureId.in_suite(name, "symmetry", move kind),
-        witness: Witness.Trace { steps: trace },
+        witness,
         secondary: [],
         detail,
     }
@@ -333,20 +363,28 @@ priv fn has_legal_action<M: Model<S, A>, S, A>(m: M, s: S, mut acts: Vec<A>) -> 
     false
 }
 
-priv fn bfs_trace<A: std.Clone>(parents: Vec<u64>, via: Vec<Option<A>>, node: u64) -> Vec<A> {
-    let tail: Vec<A> = [];
-    loop (cur: u64 = node) {
-        match (via[cur]) {
-            Option.None => break (),
-            Option.Some { value } => {
+/// Reconstructs the shortest concrete `Witness.Trace` to `node` with its `Model.init` root index.
+priv fn bfs_witness<M: Model<S, A>, S: std.Eq, A: std.Clone>(
+    m: M,
+    nodes: Vec<S>,
+    parents: Vec<u64>,
+    via: Vec<Option<A>>,
+    node: u64,
+) -> Witness<A> {
+    let tail: Vec<A> = []
+    let root_node = loop (cur: u64 = node) {
+        match via[cur] {
+            .None => break cur,
+            .Some(value) => {
                 // Reconstructs an owned trace from borrowed `via`.
-                tail.push(value.clone());
+                tail.push(value.clone())
                 continue(parents[cur])
             },
         }
     }
-    tail.reverse();
-    tail
+    tail.reverse()
+    let root = init_index_of<M, S, A>(m, nodes[root_node])
+    Witness.Trace { steps: tail, root }
 }
 
 priv fn record_pending_sym<A>(mut pending: Vec<Proof<A>>, mut pending_d: u64, d: u64, move err: Proof<A>) {
@@ -457,21 +495,21 @@ priv fn explore_folded_in<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + 
         broken.clear();
         Model.check(m, cur, mut broken);
         if broken.len() > 0u64 {
-            let tr: Vec<A> = bfs_trace(parents, via, head);
+            let tr = bfs_witness<M, S, A>(m, nodes, parents, via, head)
             return Explored { space: g, verdict: safety_violated(name, broken[0], cdu, tr) }
         }
         let key_opt: Option<S> = SymmetryMode.key(c, m, cur);
         if key_opt is Option.Some(key) {
             if SymmetryMode.key(c, m, key) is Option.Some(key2) && !std.Eq.eq(key2, key) {
                 if cdu < pending_sym_d {
-                    let tr: Vec<A> = bfs_trace(parents, via, head);
+                    let tr = bfs_witness<M, S, A>(m, nodes, parents, via, head)
                     record_pending_sym(mut pending_sym, mut pending_sym_d, cdu, symmetry_violated(name, FailureKind.SymmetryNonIdempotent, "${name}: Symmetric.canonical is not idempotent after ${cd} steps", tr));
                 }
             }
         }
         if past(cfg.max_depth, cdu) {
             if cfg.deadlock && !has_legal_action<M, S, A>(m, cur, mut acts) {
-                let tr: Vec<A> = bfs_trace(parents, via, head);
+                let tr = bfs_witness<M, S, A>(m, nodes, parents, via, head)
                 return Explored { space: g, verdict: deadlock_violated(name, cdu, tr) }
             }
             hit_depth = true;
@@ -480,7 +518,7 @@ priv fn explore_folded_in<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + 
         }
         if hit_states || hit_limit {
             if cfg.deadlock && !has_legal_action<M, S, A>(m, cur, mut acts) {
-                let tr: Vec<A> = bfs_trace(parents, via, head);
+                let tr = bfs_witness<M, S, A>(m, nodes, parents, via, head)
                 return Explored { space: g, verdict: deadlock_violated(name, cdu, tr) }
             }
             head = head + 1u64;
@@ -554,7 +592,7 @@ priv fn explore_folded_in<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + 
             }
         }
         if cfg.deadlock && legal == 0u64 {
-            let tr: Vec<A> = bfs_trace(parents, via, head);
+            let tr = bfs_witness<M, S, A>(m, nodes, parents, via, head)
             return Explored { space: g, verdict: deadlock_violated(name, cdu, tr) }
         }
         if !has_pending && !hit_states && !hit_limit {
@@ -573,13 +611,13 @@ priv fn explore_folded_in<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + 
                         if ei < rep_sig_done.len() && rep_sig_done[ei] {
                             raw_ids.sort_u64();
                             if !sig_matches_sorted(raw_ids, rep_sigs[ei]) && cdu < pending_sym_d {
-                                let tr: Vec<A> = bfs_trace(parents, via, head);
+                                let tr = bfs_witness<M, S, A>(m, nodes, parents, via, head)
                                 record_pending_sym(mut pending_sym, mut pending_sym_d, cdu, symmetry_violated(name, FailureKind.SymmetryUnsound, "${name}: Symmetric.canonical collapsed states with different transitions after ${cd} steps", tr));
                             }
                         }
                     },
                     Option.None => if cdu < pending_sym_d {
-                        let tr: Vec<A> = bfs_trace(parents, via, head);
+                        let tr = bfs_witness<M, S, A>(m, nodes, parents, via, head)
                         record_pending_sym(mut pending_sym, mut pending_sym_d, cdu, symmetry_violated(name, FailureKind.SymmetryUnsound, "${name}: Symmetric.canonical hid a reachable class after ${cd} steps", tr));
                     },
                 }
@@ -615,12 +653,12 @@ priv fn explore_folded_in<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + 
         broken.clear();
         Model.check(m, key, mut broken);
         if broken.len() > 0u64 {
-            let tr: Vec<A> = bfs_trace(parents, via, qi);
+            let tr = bfs_witness<M, S, A>(m, nodes, parents, via, qi)
             return Explored { space: g, verdict: symmetry_violated(name, FailureKind.SymmetryUnsound, "${name}: Symmetric.canonical maps a safe state to one breaking ${broken[0].op} ${broken[0].kind.text()}", tr) }
         }
         if !canon_sig_matches<M, C, S, A>(m, c, key, sig_ix, mut acts, mut raw_ids, rep_sigs[ei]) {
             let rd: u32 = depths[qi];
-            let tr: Vec<A> = bfs_trace(parents, via, qi);
+            let tr = bfs_witness<M, S, A>(m, nodes, parents, via, qi)
             return Explored { space: g, verdict: symmetry_violated(name, FailureKind.SymmetryUnsound, "${name}: Symmetric.canonical changed enabled transitions after ${rd} steps", tr) }
         }
     }
@@ -676,16 +714,16 @@ priv fn explore_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clon
         broken.clear();
         Model.check(m, s, mut broken);
         if broken.len() > 0 {
-            break safety_violated(name, broken[0], d.to_u64(), g.trace(id))
+            break safety_violated(name, broken[0], d.to_u64(), space_witness<M, S, A, C>(m, g, id))
         };
         if past(cfg.max_depth, d.to_u64()) {
             if cfg.deadlock && !has_legal_action<M, S, A>(m, s, mut out) {
-                break deadlock_violated(name, d.to_u64(), g.trace(id))
+                break deadlock_violated(name, d.to_u64(), space_witness<M, S, A, C>(m, g, id))
             };
             trunc = true;
         } else if hit_states {
             if cfg.deadlock && !has_legal_action<M, S, A>(m, s, mut out) {
-                break deadlock_violated(name, d.to_u64(), g.trace(id))
+                break deadlock_violated(name, d.to_u64(), space_witness<M, S, A, C>(m, g, id))
             };
         } else {
             let legal: u64 = 0;
@@ -717,7 +755,7 @@ priv fn explore_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clon
                 }
             };
             if cfg.deadlock && legal == 0 {
-                break deadlock_violated(name, d.to_u64(), g.trace(id))
+                break deadlock_violated(name, d.to_u64(), space_witness<M, S, A, C>(m, g, id))
             };
         };
         continue(head + 1)

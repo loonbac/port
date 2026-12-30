@@ -111,7 +111,8 @@ pub fn breaks<A>(mutant: str, proof: Proof<A>, options: BreakOptions) -> BreakVe
 
 /// Folds a batch of fail-first checks: `Ok(count)` only when at least one mutant was checked and
 /// every single one was `Caught`; `Err(why)` on an empty list or at the first surviving or
-/// wrong-failure mutant.
+/// wrong-failure mutant (appending a `replay token:` line when a wrong-failure verdict carries a
+/// valid, non-empty-suite `bt1_` token).
 pub fn all_break(checks: Vec<BreakVerdict>) -> Result<u64, str> {
     if checks.len() == 0u64 {
         return .Err("no mutants checked: a check you have never seen fail proves nothing")
@@ -120,7 +121,8 @@ pub fn all_break(checks: Vec<BreakVerdict>) -> Result<u64, str> {
         match checks[i] {
             BreakVerdict.Caught { .. } => (),
             // Public API borrows `checks`; returned `Err` owns its message.
-            BreakVerdict.WrongFailure { why, .. } | BreakVerdict.Survived { why, .. } => return .Err(why.clone()),
+            .WrongFailure { why, token, .. } => return .Err(with_replay_line(why.clone(), token)),
+            .Survived { why, .. } => return .Err(why.clone()),
         }
     }
     Result.Ok(checks.len())
@@ -167,11 +169,16 @@ priv fn replay_token_line(prefix: str, token: str) -> Option<str> {
     }
 }
 
-/// Appends a `replay token:` line when `token` is a valid, non-empty-suite `bt1_` token.
+/// Appends a `replay token:` line when `token` is a valid, non-empty-suite `bt1_` token,
+/// inserting a separating newline when `line` does not already end with one.
 priv fn with_replay_line(move line: str, token: Option<str>) -> str {
     match token {
         .Some(tok) => match replay_token_line("  ", tok) {
-            .Some(rline) => "${line}${rline}",
+            .Some(rline) => if line.ends_with("\n") {
+                "${line}${rline}"
+            } else {
+                "${line}\n${rline}"
+            },
             .None => line,
         },
         .None => line,

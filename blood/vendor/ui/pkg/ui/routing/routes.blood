@@ -162,6 +162,7 @@ pub struct FrameData {
     /// displayed route (`Scene.control` stays `.None`) while typing and IME commits still route.
     focused_field: Option<ui.authority.FieldRoute> = .None
     priv focused_field_layer: Option<DisplayedKey> = .None
+    priv prepared_stops: u64 = 0
     focused_input: Option<FocusedInputRoute> = .None
     top_modal: Option<u32> = .None
     tabs: Vec<ui.authority.Target>
@@ -192,6 +193,7 @@ priv fn FrameData.clear(mut f: FrameData) {
     f.focus = .None
     f.focused_field = .None
     f.focused_field_layer = .None
+    f.prepared_stops = 0
     f.focused_input = .None
     f.top_modal = .None
     f.tabs.clear()
@@ -285,9 +287,24 @@ fn push_field(mut r: Routing, target: ui.authority.Target, decl: Decl, laid: Lai
     for f in fields {
         if f.id.bits != target.owner.key { continue }
         if f.read_only { return }
-        let first_stop = r.scratch.stops.len().to_u32()
-        let first = f.first_stop.to_u64()
-        for k in first..first + f.stop_count.to_u64() { r.scratch.stops.push(stops[k]) }
+        let reused = Option<u32>.None
+        if f.stop_count > 0 {
+            for prev in r.scratch.fields {
+                if prev.target.owner.key == target.owner.key && prev.stop_count == f.stop_count {
+                    reused = .Some(prev.first_stop)
+                    break
+                }
+            }
+        }
+        let first_stop = match reused {
+            .Some(at) => at
+            .None => {
+                let at = if f.stop_count == 0 { 0u32 } else { r.scratch.stops.len().to_u32() }
+                let first = f.first_stop.to_u64()
+                for k in first..first + f.stop_count.to_u64() { r.scratch.stops.push(stops[k]) }
+                at
+            }
+        }
         r.scratch.fields.push(ui.authority.FieldRoute {
             target, kind: f.kind, text_rev: f.text_rev, first_stop, stop_count: f.stop_count
         })
@@ -610,6 +627,7 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
     } else {
         .None
     }
+    let prepared_stops = r.scratch.stops.len()
     if !latch.prepare(mut r.scratch) {
         r.scratch.rows.clear()
         r.scratch.fields.clear()
@@ -619,6 +637,7 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
         return .None
     }
     r.prepared = .Some(stamp)
+    r.staged.prepared_stops = prepared_stops
     hover
 }
 

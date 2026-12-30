@@ -1941,7 +1941,11 @@ pub fn InputMask.difference(m: ui.InputMask, other: ui.InputMask) -> ui.InputMas
 /// keyboard focus to the node. Non-left presses never click or drag a control and go to the
 /// nearest node with `on_input` covering `InputMask.Flag.Down` (right-button presses continue past
 /// `.Pass` to same-node `on_right_click` or lower `.Down` / `on_right_click` handlers,
-/// stopping at modal blockers and revoked or stale-frozen controls). Key order is `on_key`, then
+/// stopping at modal blockers and revoked or stale-frozen controls). `Wheel` and `Pan` events
+/// returning `.Pass` continue to enclosing `on_input` handlers covering `InputMask.Flag.Wheel`
+/// (skipping non-ancestor siblings and, during momentum, out-of-lineage handlers, and stopping at
+/// modal blockers and revoked or stale-frozen controls) before falling through to scrolling. Key
+/// order is `on_key`, then
 /// non-`Hotkey` `on_input` (unless it returns `.Pass`), then eligible focused editable single-line
 /// field keys (see `View.key`), then `key`, then remaining toolkit defaults; named keys (including
 /// `KeyIn.Space` for a plain space bar press) and shortcut chords arrive as `InputKind.Key`, while

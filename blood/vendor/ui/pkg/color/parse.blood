@@ -7,6 +7,13 @@ namespace color
 
 priv const DEG_TO_RAD: f64 = 0.017453292519943295
 
+/// Reduce a finite hue angle in degrees modulo 360 into `[0, TAU)` radians.
+@inline
+priv fn hue_deg_to_rad(deg: f64) -> f64 {
+    let r = std.f64.rem_euclid(deg, 360.0)
+    if r == 0.0 || r == 360.0 { 0.0 } else { r * DEG_TO_RAD }
+}
+
 @inline
 priv fn is_ws(b: u8) -> bool {
     b <= ' ' && (b == ' ' || b == '\t' || b == '\n' || b == '\r')
@@ -201,23 +208,34 @@ pub fn parse_hex(bytes: [u8]) -> Option<u32> {
 }
 
 /// Parse a CSS `rgb(...)` or `rgba(...)` function (ASCII case-insensitive) into packed
-/// gamma-encoded sRGB `0xRRGGBBAA`. Accepts comma- or ASCII-whitespace-separated (` `, `\t`,
-/// `\n`, `\r`) finite numeric or percentage RGB channels (clamped to `0..=255`) and an optional
-/// fourth alpha channel after `,` or `/` as a finite number or percentage (clamped to `0..=1`),
-/// rounding each non-negative channel in `f64` (`+ 0.5`). Rejects surrounding whitespace.
+/// gamma-encoded sRGB `0xRRGGBBAA`. Accepts either legacy comma-separated channels (with an
+/// optional fourth alpha channel after `,`) or modern ASCII-whitespace-separated (` `, `\t`,
+/// `\n`, `\r`) channels (with an optional fourth alpha channel after `/`), rejecting mixed
+/// separators. RGB channels are finite numbers or percentages (clamped to `0..=255`); alpha is
+/// a finite number or percentage (clamped to `0..=1`), rounding each non-negative channel in
+/// `f64` (`+ 0.5`). Rejects surrounding whitespace.
 pub fn parse_rgb(bytes: [u8]) -> Option<u32> {
     let .Some((_, start, close)) = strip_rgb_func(bytes) else { return .None }
     let .Some((r, i1)) = parse_rgb_channel(bytes, start, close) else { return .None }
-    let s1 = skip_ws_comma(bytes, i1, close)
-    if s1 == i1 { return .None }
+    let w1 = skip_ws(bytes, i1, close)
+    let legacy = w1 < close && bytes[w1] == ','
+    let s1 = if legacy { w1 + 1 } else if w1 > i1 { w1 } else { return .None }
     let .Some((g, i2)) = parse_rgb_channel(bytes, s1, close) else { return .None }
-    let s2 = skip_ws_comma(bytes, i2, close)
-    if s2 == i2 { return .None }
+    let w2 = skip_ws(bytes, i2, close)
+    let s2 = if legacy {
+        if w2 >= close || bytes[w2] != ',' { return .None }
+        w2 + 1
+    } else if w2 > i2 {
+        w2
+    } else {
+        return .None
+    }
     let .Some((b, i3)) = parse_rgb_channel(bytes, s2, close) else { return .None }
     let i = skip_ws(bytes, i3, close)
     let a: u8 = 255
     if i < close {
-        if bytes[i] != ',' && bytes[i] != '/' { return .None }
+        let alpha_sep: u8 = if legacy { ',' } else { '/' }
+        if bytes[i] != alpha_sep { return .None }
         let .Some((av, j0)) = scan_float_prefix(bytes, skip_ws(bytes, i + 1, close), close) else { return .None }
         let j = j0
         let scaled = if j < close && bytes[j] == '%' {
@@ -314,7 +332,7 @@ pub fn parse_oklch(bytes: [u8]) -> Option<u32> {
     let l = clamp_range(parse_css_pct(bytes[l0..l1], 1.0)?, 0.0, 1.0)
     let c_raw = parse_css_pct(bytes[c0..c1], 0.4)?
     let c = if c_raw < 0.0 { 0.0 } else { c_raw }
-    let h = parse_css_deg(bytes[h0..h1])? * DEG_TO_RAD
+    let h = hue_deg_to_rad(parse_css_deg(bytes[h0..h1])?)
     let (rf, gf, bf) = oklab_to_linear_srgb_f64(l, c * std.f64.cos(h), c * std.f64.sin(h))
     let r = to_srgb_u8_f64(rf).to_u32()
     let g = to_srgb_u8_f64(gf).to_u32()

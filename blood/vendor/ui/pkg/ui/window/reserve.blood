@@ -386,7 +386,10 @@ pub fn reserve_tracks(mut t: ui.engine.Tracks, cap: u64) {
     grow_vec(mut t.handoffs, reserve_floor(cap, 16u64, cap * 2u64))
     let was_cap = std.u64.saturating_mul(cap, 2u64)
     if table_size(was_cap) > t.was.slots.len() { t.was = ui.engine.IdIndex.new(was_cap) }
-    if table_size(cap) > t.now.slots.len() { t.now = ui.engine.IdIndex.new(cap) }
+    if table_size(cap) > t.now.slots.len() {
+        t.now = ui.engine.IdIndex.new(cap)
+        t.now_indexed = false
+    }
     grow_vec(mut t.dups, cap)
     grow_vec(mut t.morph.samples, cap)
     grow_vec(mut t.morph.rows, cap)
@@ -424,15 +427,7 @@ pub fn ensure_track_capacity(
             if prev.tags.len() > 0u64 && d.shares.len() > 0u64 {
                 add = std.u64.saturating_add(add, d.shares.len())
             }
-            let any_style_motion = false
-            for si in 0u64..d.styles.len() {
-                let st = d.styles[si]
-                if !(st.transition is .Snap) && (st.animate || st.transition is .Curve(_) || st.fade_enter || st.enter_dy != 0.0) {
-                    any_style_motion = true
-                    break
-                }
-            }
-            if any_style_motion {
+            if has_any_style_motion(d.styles) {
                 for i in 0u64..d.len() {
                     let st = d.styles[d.style[i].to_u64()]
                     if !(st.transition is .Snap) {
@@ -446,6 +441,7 @@ pub fn ensure_track_capacity(
                 }
             }
             if prev_has_ghosts {
+                t.now_indexed = false
                 t.now.fill(d.id)
                 for j in prev_live..prev.id.len() {
                     let id = prev.id[j]

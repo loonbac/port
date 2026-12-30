@@ -201,8 +201,9 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
     Only `Extra(0..=1)` are encoded (codes `128..=129`); higher `Extra` indices are rejected without aliasing.
   - Encode per `modes.mouse_encoding` (`X10`, `Utf8`, `Sgr`, `Urxvt`, `SgrPixel`). Coordinates in `MouseEvent`
     are 0-based; cell wire formats validate before `+1`/`+32` (omitting `X10` coords `>= 223`, `Utf8` coords `>= 2015`,
-    and `Sgr`/`Urxvt` coords `== u64::MAX`), while `SgrPixel` ignores cell coords and emits 0-based pixel
-    coordinates matching `libghostty-vt`.
+    and `Sgr`/`Urxvt` coords `== u64::MAX`), while `SgrPixel` ignores cell coords and emits 1-based
+    pixel coordinates (`px_x + 1`, `px_y + 1`) matching xterm mode 1016 and `pkg/terminal`
+    (`kitty` and `libghostty-vt` 1.1.0 emit 0-based).
 - `encode_paste_into(text, bracketed, mut out)`:
   - Replaces unsafe termios/C0 control bytes (including `NUL`, `ESC`, `DEL`) and UTF-8 C1 controls
     (`U+0080..=U+009F`, `0xC2 0x80..0x9F`) with spaces, normalizes `\r\n` and `\n` to `\r` when

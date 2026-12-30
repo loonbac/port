@@ -1172,7 +1172,7 @@ pub fn expand_frame_runs_with(
             if expanded { out.push(tr) }
             continue
         }
-        let size_pt = tr.size_milli.to_f32() / 64.0
+        let size_pt = tr.size_pt()
         let flags = RUN_CLIP_INDEX | RUN_BANDED
         let style = if (tr.align & flags) == flags { std.simd.f32x4.to_array(tr.clip)[1u64].to_bits() } else { 0u32 }
         let pitch = ((style >> 19u32) & 4095u32).to_f32() / 16.0

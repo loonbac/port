@@ -2,6 +2,11 @@
 /// Existing `poll_window`, `poll_inputs`, `step_host`, `flush`, and `flush_offscreen` APIs stay intact.
 namespace ui
 
+priv fn present_needs_sync<Msg>(sh: ui.Window, w: ui.Scene<Msg>, kind: ui.engine.FrameKind) -> bool {
+    (!(kind is ui.engine.FrameKind.Idle) && w.surfaces_changed())
+        || (sh.core.pending_onscreen.pending && sh.core.pending_onscreen.sync_surfaces)
+}
+
 /// Submits `sh`'s encoded frame for `w`, forwarding `w.slab.v.decl.bytes` and automatically
 /// setting `ui.PRESENT_SYNC_TX` whenever any `View.surface` slot appeared, disappeared, or moved
 /// by more than `ui.engine.SURFACE_DELTA_EPS` (`0.001` pt). Stays async when surfaces are unchanged.
@@ -12,9 +17,8 @@ priv fn present_with_anim<Msg>(
     active: bool,
     animating: bool,
 ) -> u64 needs { ui.WindowHost } {
+    let sync = present_needs_sync(sh, w, kind)
     let bytes = w.slab.v.decl.bytes.view_of()
-    let sync = (!(kind is ui.engine.FrameKind.Idle) && w.surfaces_changed())
-        || (sh.core.pending_onscreen.pending && sh.core.pending_onscreen.sync_surfaces)
     sh.flush_with_anim(bytes, kind, active, animating, if sync { ui.PRESENT_SYNC_TX } else { 0u64 })
 }
 
@@ -24,7 +28,13 @@ pub fn Window.present<Msg>(
     kind: ui.engine.FrameKind,
     active: bool,
 ) -> u64 needs { ui.WindowHost } {
-    present_with_anim(mut sh, mut w, kind, active, active)
+    let sync = present_needs_sync(sh, w, kind)
+    let bytes = w.slab.v.decl.bytes.view_of()
+    if sync {
+        sh.flush_sync(bytes, kind, active)
+    } else {
+        sh.flush(bytes, kind, active)
+    }
 }
 
 /// Submits `sh`'s encoded frame for `w` offscreen (`ui.PRESENT_OFFSCREEN`) without acquiring a

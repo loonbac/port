@@ -13,13 +13,24 @@ blood test pkg/ui/slab_tests.blood pkg/ui/slab_layout_tests.blood pkg/ui/slab_mo
 - **Motion, theme, text:** retarget mid-flight springs from current `(x, v)` (`motion` /
   `ui.motion`), read colors from `ui.Theme`. Text on a spring is a run at its rest,
   `TextRun.shifted` by what is left: a run rect moved every frame steps a whole pixel at a time.
+- **Run size units, markers & overlay bit:** `TextRun.size_milli` and `IconRun.size_milli` encode
+  1/64 pt (`ui.engine.RUN_SIZE_UNITS_PER_PT = 64.0`, max `1023.984375` pt; changed from 1/16 pt in
+  v0.0.26, while `EV_MOVE`/`EV_DOWN`/`EV_UP`/`EV_RESIZE`/`EV_SCROLL` stay 1/16 pt). Decode with
+  `TextRun.size_pt()` and `IconRun.size_pt()` (never divide by `16.0`). `size_milli == 0` marks a
+  non-positive/`NaN` size (note `+Inf` saturates to `65535` in `text_run`/`icon_run`) or a
+  transparent locale-marker `TextRun` (`rgba[3] == 0`, `clip` lane 0 `"LOC\0"`); on `IconRun` it
+  means size from `rect`. Mask overlay text runs with `ui.engine.RUN_OVERLAY` (`128u8`). Under
+  presentation scale `!= 1.0`, `TextRun.shift` holds only the scaled slide offset (`loose == 1.0`)
+  unless `Shown.snap_scaled_text_origin` is true on a uniformly scaled live run (which stores the
+  unscaled resting origin in `rect.xy`, folds scale displacement into `shift`, and keeps
+  `loose == 0.0`).
 
 ## Pointers
 - `pkg/ui/slab/slab.blood`, `slab/layout.blood`, `slab/motion.blood`, `step.blood`, `a11y.blood`, `slab/fenwick.blood` — the 4-phase engine, its layout kernel, motion tracks, window step, accessibility tree, and the virtual list index.
 - `pkg/motion/{motion,spring,motion_tokens}.blood` - the canonical `motion` namespace
   (`Spring`/`Token`/`Value`/`Pose`/`Form`/`Segment`) every widget samples; `ui.motion` owns
   `Track`/`Curve`/`Pair`/`Clock`/`bounded_spring` (`pkg/ui/motion/track.blood`).
-- `pkg/ui/gpu/abi.blood` + `pkg/ui/host/abi.blood` + `pkg/ui/window/shell.blood` + `pkg/ui/window/display.blood` — the `@repr(C, nopad)` GPU ABI structs, single `encode_gpu` encoder (`IconRun` via `View.icon`/`View.system_symbol`, custom `GlassRim`/`CornerShape`/`Gradient`/`QUAD_FROST` optics, full `FACE_*` typography including `FACE_LIGHT` & `FACE_TABULAR_MONO`), and in-process `Window.open` (`SurfaceMode.{Standard,FloatingPanel,OverlayHud,Headless}`, `screenshot`, external textures via `ImageId.external`).
+- `pkg/ui/abi.blood` + `pkg/ui/gpu/abi.blood` + `pkg/ui/host/abi.blood` + `pkg/ui/window/shell.blood` + `pkg/ui/window/display.blood` - the `@repr(C, nopad)` GPU ABI structs, single `encode_gpu` encoder (`IconRun` via `View.icon`/`View.system_symbol`, custom `GlassRim`/`CornerShape`/`Gradient`/`QUAD_FROST` optics, full `FACE_*` typography including `FACE_LIGHT` & `FACE_TABULAR_MONO`), and in-process `Window.open` (`SurfaceMode.{Standard,FloatingPanel,OverlayHud,Headless}`, `screenshot`, external textures via `ImageId.external`).
 - `pkg/ui/inspect/audit.blood` — pure-Blood post-encode layout auditor (`audit_frame_panes`).
 - `pkg/ui/canvas.blood` — strokes and their `Drift`, which phase 3 (`paint_live`) moves to each frame's time.
 - `pkg/ui/mac/` & `pkg/ui/win/` — after any change, run `blood test pkg/ui/mac_smoke_tests.blood` on macOS (clang `-fobjc-arc -Werror`, ARC refusal, then `smoke_mac.m` headless through real Metal) and `blood test pkg/ui/win_shell_tests.blood` on Windows (clang `-std=c23 -Wall -Wextra -Wshadow -Werror`, `smoke_win.c`, `smoke_shell_win.c`); `blood build ui.smoke.main -o ui-smoke` builds the cross-platform showcase (`ui.smoke.main` -> `ui.smoke.run()` in `pkg/ui/examples/smoke.blood`) against the active OS host through `package.blood`'s `ffi`. The derived `ui_types.h`/`ui_types.metal.inc` must equal what `gpu_abi_tests.blood` derives. C23 `#embed` joins the Metal types and shaders; their `.inc` suffix keeps both in the native object cache key.
@@ -33,13 +44,13 @@ Retained UI toolkit layered over `abi`, `color`, `gpu`, `motion`, `ui.authority`
 
 ### Key files
 
-- `ui.blood`, `app.blood`, `step.blood`, `view.blood`, `slab/slab.blood`, `slab/layout.blood` — core geometry and identity, `Effect`/`Cmds`, frame phases, and retained slab layout
-- `gpu/abi.blood`, `gpu/encode.blood`, `gpu/render_queue.blood`, `canvas.blood` — GPU ABI structs, frame encoder, resource ledger, and 2D vector canvas
+- `ui.blood`, `style.blood`, `memo.blood`, `app.blood`, `step.blood`, `view.blood`, `slab/slab.blood`, `slab/layout.blood` - core geometry and identity, `Effect`/`Cmds`, frame phases, and retained slab layout
+- `abi.blood`, `gpu/abi.blood`, `gpu/encode.blood`, `gpu/render_queue.blood`, `canvas.blood` - GPU ABI structs, frame encoder, resource ledger, and 2D vector canvas
 - `motion/track.blood`, `motion/book.blood`, `motion/morph.blood`, `slab/motion.blood`,
   `motion/style.blood`, `motion/size.blood` - motion tracks, spring books, and commit-phase
   transitions (closed-form springs and tokens live in `pkg/motion`)
 - `text/edit_core.blood`, `field/field.blood`, `text/metrics.blood`, `host/text.blood` — shared editing core, single-line `TextField`, and font/text metrics
-- `a11y.blood`, `interaction.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` -
+- `sem.blood`, `a11y.blood`, `interaction.blood`, `inspect/audit.blood`, `inspect/layout_lint.blood` -
   accessibility diffing, key chords, and layout auditing
 - `host/abi.blood`, `window/core.blood`, `window/shell.blood`, `window/run.blood`, `ios/surface.blood` — `WindowHost` ABI, in-process `Window` shell, event-loop helpers, and UIKit host bridge
 - `inspect/tape.blood`, `inspect/test.blood` — headless host (`FakeShell`, `OutlineText`, `Tape`) and deterministic text metrics

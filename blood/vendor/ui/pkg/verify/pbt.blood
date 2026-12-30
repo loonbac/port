@@ -7,7 +7,8 @@
 /// `shrink_replays`.
 ///
 /// Saved `bt1_` tokens replay strictly via `TrialOptions.replay` (single-token mode, ignoring
-/// `trials` and `regress`) or `TrialOptions.regress` (replayed strictly before fresh `trials`).
+/// `seed`, `trials`, and `regress`) or `TrialOptions.regress` (replayed strictly before fresh
+/// `trials`).
 /// Both `verify.check` / `verify.property` and `verify.check_compare` / `verify.compare` share
 /// the single closure-free `PbtRunner` / `PbtTrials` state machine.
 namespace verify
@@ -19,7 +20,8 @@ namespace verify
 ///   (call-site `file:line` derivation awaits `std.Site` / `@caller` in `std`).
 /// - `name == ""` defaults to `"property"` (or `"compare"` for differential checks) so emitted
 ///   `bt1_` replay tokens carry a non-empty suite and round-trip via `replay:`.
-/// - Non-empty `replay` runs only that `bt1_` token strictly, ignoring `trials` and `regress`.
+/// - Non-empty `replay` runs only that `bt1_` token strictly, ignoring `seed`, `trials`, and
+///   `regress`.
 /// - Empty `replay` runs every token in `regress` strictly first, then `trials` fresh trials.
 pub struct TrialOptions {
     pub seed: u64 = 0u64,
@@ -33,7 +35,7 @@ pub struct TrialOptions {
 /// Pure property-test driver: runs `body` according to `options` and returns `Proof<()>`.
 ///
 /// - When `options.replay` is non-empty, replays only that `bt1_` token strictly (ignoring
-///   `trials` and `regress`): `.Sampled { accepted: 1, rejected: 0, masked: 0 }` on pass,
+///   `seed`, `trials`, and `regress`): `.Sampled { accepted: 1, rejected: 0, masked: 0 }` on pass,
 ///   `.Violated` on failure, or `.Unknown` (`.InvalidSpec`, `.DriftedReplay`, or `.AllRejected`).
 /// - Otherwise replays every token in `options.regress` strictly first (stopping on the first
 ///   `.Violated` or `.Unknown`), then runs `options.trials` fresh trials and shrinks the first
@@ -42,7 +44,8 @@ pub struct TrialOptions {
 ///
 /// `std.Tape.show` notes are captured on a single final strict replay of a failing witness
 /// (with `t.tracing == false` during normal trials and shrinking) and appended to
-/// `Proof.Violated.detail` before `; seed`; empty or drifting replays leave `detail` unchanged.
+/// `Proof.Violated.detail` before `; seed`; empty reproducing replays leave `detail` unchanged,
+/// and non-reproducing replays append `; trace: did not reproduce (<reason>)` instead of notes.
 ///
 /// Marked `@inline` with no `from {}` ceiling so trailing blocks can capture caller locals cleanly
 /// under `block_expand` without duplicating the trial/shrink driver.
@@ -65,7 +68,8 @@ pub fn check(
 /// Fail-by-default property-test shell: runs `body` according to `options` (capturing
 /// `std.Tape.show` notes on a single final strict replay of a failing witness, with
 /// `t.tracing == false` during normal trials and shrinking, appended to `Proof.Violated.detail`
-/// before `; seed`) and calls `Proof.assert_ok` on the resulting `Proof<()>`.
+/// before `; seed`, or `; trace: did not reproduce (<reason>)` when that replay does not
+/// reproduce) and calls `Proof.assert_ok` on the resulting `Proof<()>`.
 @inline
 pub fn property(
     options: TrialOptions,
@@ -133,29 +137,13 @@ priv fn pbt_failure_witness(
     let origin = WitnessOrigin.Trial {
         attempt: failure.trial,
         trial_seed: failure.trial_seed,
-        campaign_seed,
+        campaign_seed: .Some(campaign_seed),
         rejected_before: failure.rejected,
         draws: failure.draws,
         token,
         steps: .None,
     }
     make_tape_witness(move origin, shrink, 0u64, move rendered, protocol)
-}
-
-priv fn pbt_replay_witness(
-    index: u64,
-    seed: u64,
-    move draws: Vec<u64>,
-    move token: Option<str>,
-    move rendered: Option<RenderedInput>,
-    protocol: TapeProtocol,
-) -> TapeWitness {
-    let found: u64 = draws.len()
-    let failure = PbtFailure {
-        trial: index, trial_seed: seed, rejected: 0u64, found,
-        draws, replays: 0u64, stopped: false,
-    }
-    pbt_failure_witness(move failure, seed, move token, move rendered, protocol)
 }
 
 @derive(Copy)
@@ -198,7 +186,7 @@ priv fn pbt_check_next(mut d: PbtCheckDriver, options: TrialOptions) -> Option<s
 
 priv fn pbt_check_record(mut d: PbtCheckDriver, t: std.Tape, held: bool) {
     match d.phase {
-        PbtCheckPhase.Running => pbt_runner_record(mut d.runner, t, held),
+        PbtCheckPhase.Running => { let _ = pbt_runner_record(mut d.runner, t, held) },
         PbtCheckPhase.Tracing => {
             d.trace_suffix = pbt_format_trace_notes(t, d.trace_limit, held)
             d.phase = PbtCheckPhase.Done
@@ -235,11 +223,13 @@ priv fn pbt_trace_tape_for_runner(r: PbtRunner) -> Option<(std.Tape, u64)> {
 }
 
 /// Formats captured `std.Tape.show` notes from the final strict replay as `"; trace: k=v, ..."`,
-/// returning `""` when the replay passed, rejected, drifted, hit its draw limit, or recorded none.
+/// an explicit `"; trace: did not reproduce (<reason>)"` suffix when the replay hit its draw
+/// limit, drifted, rejected, or passed, or `""` when it reproduced with no recorded notes.
 priv fn pbt_format_trace_notes(t: std.Tape, limit: u64, held: bool) -> str {
-    if held || t.rejected || t.draw_limit_triggered || strict_replay_drift(t, limit) is .Some {
-        return ""
-    }
+    if t.draw_limit_triggered { return "; trace: did not reproduce (draw limit)" }
+    if strict_replay_drift(t, limit) is .Some { return "; trace: did not reproduce (drifted)" }
+    if t.rejected { return "; trace: did not reproduce (rejected)" }
+    if held { return "; trace: did not reproduce (passed)" }
     let notes: [std.tape.Note] = t.trace()
     if notes.len == 0u64 { return "" }
     let out: str = "; trace: "
@@ -277,8 +267,8 @@ priv fn pbt_outcome_to_proof(suite: str, resolved_seed: u64, configured_trials: 
             let tail: str = format_seed_tail(rp_seed, token)
             let detail: str = "property: ${prefix}failed on ${label}: draws ${draws} (${draws_len} draws)${trace_suffix}${tail}"
             let id: FailureId = FailureId.in_suite(rp_suite, "property", FailureKind.Custom("falsified"))
-            let witness: TapeWitness = pbt_replay_witness(
-                index, rp_seed, move draws, move token, .None, TapeProtocol.Custom,
+            let witness: TapeWitness = make_replay_tape_witness(
+                index, rp_seed, move draws, move token, .None, .None, .Custom,
             )
             Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
         },
@@ -375,11 +365,14 @@ priv fn pbt_trials_next(mut c: PbtTrials) -> Option<std.Tape> {
     }
 }
 
-priv fn pbt_trials_record(mut c: PbtTrials, t: std.Tape, held: bool) {
+/// Records one trial or shrink-candidate outcome. Returns `true` when this run set or replaced the
+/// accepted failing witness.
+priv fn pbt_trials_record(mut c: PbtTrials, t: std.Tape, held: bool) -> bool {
     match c.phase {
         PbtPhase.Trials => {
             if t.rejected {
                 c.rejected = c.rejected + 1u64
+                false
             } else {
                 c.ran = c.ran + 1u64
                 if !held {
@@ -390,6 +383,9 @@ priv fn pbt_trials_record(mut c: PbtTrials, t: std.Tape, held: bool) {
                     initial.spans = t.spans.clone()
                     c.cursor = std.tape.ShrinkCursor.new(initial, c.shrink_replays)
                     c.phase = PbtPhase.Shrink
+                    true
+                } else {
+                    false
                 }
             }
         },
@@ -397,21 +393,23 @@ priv fn pbt_trials_record(mut c: PbtTrials, t: std.Tape, held: bool) {
             let best_len = std.tape.ShrinkCursor.best(c.cursor).draws.len()
             if t.rejected || t.draw_limit_triggered || held || t.at > best_len {
                 std.tape.ShrinkCursor.record_reject(mut c.cursor)
+                false
             } else if t.bad is .Some(drift) {
                 if std.tape.ShrinkCursor.repair_drift(mut c.cursor, drift, mut c.cand, t.draws.view_of()) {
                     c.retry = true
                 } else {
                     std.tape.ShrinkCursor.record_reject(mut c.cursor)
                 }
+                false
             } else {
                 let acc: std.Tape = std.Tape.replaying_strict(t.used_draws())
                 acc.at = acc.draws.len()
                 // `record_tape` takes ownership of `acc` while `t` is borrowed from the caller.
                 acc.spans = t.spans.clone()
-                let _kept = std.tape.ShrinkCursor.record_tape(mut c.cursor, acc)
+                std.tape.ShrinkCursor.record_tape(mut c.cursor, acc)
             }
         },
-        PbtPhase.Done => (),
+        PbtPhase.Done => false,
     }
 }
 
@@ -507,14 +505,17 @@ priv fn pbt_runner_next(mut r: PbtRunner, options: TrialOptions) -> Option<std.T
     }
 }
 
-priv fn pbt_record_replay(mut r: PbtRunner, t: std.Tape, held: bool, from_regress: bool) {
+/// Records one strict `replay` or `regress` outcome. Returns `true` when it set `ReplayedFail`.
+priv fn pbt_record_replay(mut r: PbtRunner, t: std.Tape, held: bool, from_regress: bool) -> bool {
     let label: str = if from_regress { "regress[${r.active_index}]" } else { "replay" }
     if strict_replay_drift(t, r.active_limit) is .Some(why) {
         r.outcome = .Some(PbtOutcome.Undecided { reason: UnknownReason.DriftedReplay, detail: "${label}: ${why}" })
         r.stage = PbtRunnerStage.Done
+        false
     } else if t.rejected {
         r.outcome = .Some(PbtOutcome.Undecided { reason: UnknownReason.AllRejected, detail: "${label}: the tape rejects its own witness" })
         r.stage = PbtRunnerStage.Done
+        false
     } else if held {
         if from_regress {
             r.regress_ok = r.regress_ok + 1u64
@@ -522,6 +523,7 @@ priv fn pbt_record_replay(mut r: PbtRunner, t: std.Tape, held: bool, from_regres
             r.outcome = .Some(PbtOutcome.Held { accepted: 1u64, rejected: 0u64 })
             r.stage = PbtRunnerStage.Done
         }
+        false
     } else {
         let suite: str = std.mem.replace<str>(mut r.active_suite, "")
         r.outcome = .Some(PbtOutcome.ReplayedFail {
@@ -532,6 +534,7 @@ priv fn pbt_record_replay(mut r: PbtRunner, t: std.Tape, held: bool, from_regres
             from_regress,
         })
         r.stage = PbtRunnerStage.Done
+        true
     }
 }
 
@@ -550,12 +553,14 @@ priv fn pbt_runner_skip_judge(r: PbtRunner, t: std.Tape) -> bool {
     }
 }
 
-priv fn pbt_runner_record(mut r: PbtRunner, t: std.Tape, held: bool) {
+/// Records the outcome of the tape returned by `pbt_runner_next`. Returns `true` when this run set
+/// or replaced the accepted failing witness (initial failure, accepted shrink, or `ReplayedFail`).
+priv fn pbt_runner_record(mut r: PbtRunner, t: std.Tape, held: bool) -> bool {
     match r.stage {
         PbtRunnerStage.SingleReplay => pbt_record_replay(mut r, t, held, false),
         PbtRunnerStage.Regress => pbt_record_replay(mut r, t, held, true),
         PbtRunnerStage.Fresh => pbt_trials_record(mut r.trials, t, held),
-        PbtRunnerStage.Done => (),
+        PbtRunnerStage.Done => false,
     }
 }
 

@@ -203,6 +203,8 @@ pub struct Tracks {
     priv sizing_count: u64 = 0u64
     priv styling_count: u64 = 0u64
     priv stretching_count: u64 = 0u64
+    /// Whether `start_tracks` already indexed the current frame's `decl.id` into `now`.
+    priv now_indexed: bool = false
     morph: Morph
 }
 
@@ -431,6 +433,7 @@ fn id_duplicated(t: ui.engine.Tracks, id: ui.Id) -> bool {
 
 /// Indexes `ids` into `t.now`, records each repeated id in `t.dups`, and drops its tracks.
 fn refresh_dups(mut t: ui.engine.Tracks, ids: Vec<ui.Id>) {
+    t.now_indexed = false
     t.now.fill(ids)
     t.dups.clear()
     if t.now.duplicates {
@@ -745,17 +748,110 @@ priv fn ancestor_alpha_pose(decl: ui.engine.Decl, t: ui.engine.Tracks, node: u32
     }
 }
 
+priv const ACTIVE_FILTER_MASK: u64 = 1023
+
+/// Whether `styles[si]` can start an automatic track in `start_tracks`, without copying `ui.Style`.
+@inline(always)
+priv fn style_slot_has_motion(styles: [ui.Style], si: u64) -> bool {
+    let tr = styles[si].transition
+    !(tr is .Snap)
+        && (styles[si].animate || tr is .Curve || styles[si].fade_enter
+            || styles[si].enter_dy != 0.0)
+}
+
+/// Whether any style in `styles` can start an automatic track in `start_tracks`.
+priv fn has_any_style_motion(styles: [ui.Style]) -> bool {
+    for si in 0..styles.len() {
+        if style_slot_has_motion(styles, si) { return true }
+    }
+    false
+}
+
+@inline(always)
+priv fn active_filter_bits(id: ui.Id) -> (u64, u64) {
+    let h = std.hash.mix64(id.bits)
+    (h & ACTIVE_FILTER_MASK, (h >> 10) & ACTIVE_FILTER_MASK)
+}
+
+@inline(always)
+priv fn active_filter_insert(mut words: [u64], id: ui.Id) {
+    let (b0, b1) = active_filter_bits(id)
+    words[b0 >> 6] = words[b0 >> 6] | (1u64 << (b0 & 63))
+    words[b1 >> 6] = words[b1 >> 6] | (1u64 << (b1 & 63))
+}
+
+/// Fills a 1024-bit stack Bloom filter with every id that owns a track or sits in `prev`'s ghost
+/// tail; false positives fall through to the exact path and false negatives cannot occur.
+priv fn fill_active_filter(
+    mut words: [u64],
+    t: ui.engine.Tracks,
+    prev: ui.engine.Shown,
+    ghosts: u64,
+) {
+    for it in t.items { active_filter_insert(mut words, it.id) }
+    for j in ghosts..prev.id.len() { active_filter_insert(mut words, prev.id[j]) }
+}
+
+@inline(always)
+priv fn active_filter_may_contain(words: [u64], id: ui.Id) -> bool {
+    let (b0, b1) = active_filter_bits(id)
+    ((words[b0 >> 6] >> (b0 & 63)) & 1) != 0 && ((words[b1 >> 6] >> (b1 & 63)) & 1) != 0
+}
+
 /// The tracks a message's new layout starts at `t_ns`. FLIP: a node whose target moved leaves
 /// from where `prev` showed it with its velocity kept, translating only; a ghost that came back
 /// fades back in; a new node fades in, or grows out of its shared tag's last holder.
 pub fn start_tracks(decl: ui.engine.Decl, laid: ui.engine.Laid, prev: ui.engine.Shown, mut t: ui.engine.Tracks, t_ns: u64) {
-    t.was.fill(prev.id)
-    refresh_dups(mut t, decl.id)
-    if t.morph.pending { return }
+    t.now_indexed = false
+    if t.morph.pending {
+        refresh_dups(mut t, decl.id)
+        t.now_indexed = true
+        return
+    }
     let ghosts = prev.exiting_from.to_u64()
+    let prev_has_ghosts = ghosts < prev.id.len()
+    let can_handoff = !decl.shares.is_empty() && !prev.tags.is_empty()
+    let any_style_motion = has_any_style_motion(decl.styles)
+    if !any_style_motion && t.items.is_empty() && !prev_has_ghosts && !can_handoff {
+        // `dups` and `now` are scratch; `keep_ghosts` fills `now` lazily if an exit row needs it.
+        t.dups.clear()
+        return
+    }
+    refresh_dups(mut t, decl.id)
+    t.now_indexed = true
+    let has_active = !t.items.is_empty() || prev_has_ghosts
+    if !any_style_motion && !has_active && !can_handoff { return }
+    let was_ready = false
+    let filter_ready = false
+    let active_filter: [u64; 16] = [0; 16]
     for i in 0..decl.len() {
         let id = decl.id[i]
+        let si = decl.style[i].to_u64()
+        if !(any_style_motion && style_slot_has_motion(decl.styles, si)) {
+            let may_be_active = false
+            if has_active {
+                if !filter_ready {
+                    fill_active_filter(mut active_filter, t, prev, ghosts)
+                    filter_ready = true
+                }
+                may_be_active = active_filter_may_contain(active_filter, id)
+            }
+            if !may_be_active {
+                if !can_handoff || decl.styles[si].transition is .Snap { continue }
+                // Only newly mounted ids can take a shared-element handoff; check `was` in O(1)
+                // instead of scanning `decl.shares` for every unchanged node.
+                if !was_ready {
+                    t.was.fill(prev.id)
+                    was_ready = true
+                }
+                if t.was.find(prev.id, id) is .Some { continue }
+            }
+        }
         if t.dups.len() > 0 && id_duplicated(t, id) { continue }
+        if !was_ready {
+            t.was.fill(prev.id)
+            was_ready = true
+        }
         let l = laid.target[i]
         let p_node = decl.parent[i]
         let style = decl.style_of(i)
@@ -1094,6 +1190,7 @@ priv fn ghost(
 /// Purges exit `Alpha -> 0` tracks for nodes that returned on a non-animating rebuild
 /// (`Viewport` / `Relayout`), so a stale ghost fade never holds a live row invisible.
 pub fn Tracks.revive_returning(mut t: ui.engine.Tracks, decl: ui.engine.Decl, prev: ui.engine.Shown) {
+    t.now_indexed = false
     let prev_live = prev.exiting_from.to_u64()
     if prev_live >= prev.id.len() { return }
     let indexed = prev.id.len() - prev_live > 1u64
@@ -1168,12 +1265,17 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
     shown.ghost_icons_from = shown.fade_icons.len().to_u32()
     shown.ghost_images_from = shown.fade_images.len().to_u32()
     shown.ghost_bytes_from = shown.fade_bytes.len().to_u32()
+    let now_ready = animate && t.now_indexed
+    t.now_indexed = false
     if t.pref is .Instant {
         if t.items.len() > 0 { t.now.fill(decl.id); prune_dead_tracks(decl, shown, live_now, mut t) }
         return
     }
     let prev_live = prev.exiting_from.to_u64()
-    if !animate && (prev_live < prev.id.len() || t.items.len() > 0) { t.now.fill(decl.id) }
+    if !now_ready && (prev_live < prev.id.len() || t.items.len() > 0) {
+        t.now.fill(decl.id)
+        now_ready = true
+    }
     let ghost_limit = std.num.max<u64>(shown.ghost_cap, live_now)
     let has_prev_ghost_payload = prev.ghost_texts_from.to_u64() < prev.fade_texts.len()
         || prev.ghost_icons_from.to_u64() < prev.fade_icons.len()
@@ -1221,6 +1323,10 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
             }
             if !is_ghostable_kind(k) && src_img == ui.NO_NODE { continue }
             let id = prev.id[j]
+            if !now_ready {
+                t.now.fill(decl.id)
+                now_ready = true
+            }
             if t.now.find(decl.id, id) is .Some(_) { continue }
             if ghost_alive(shown, live_now, id) { continue }
             let is_text_like = k is .Text | .Button

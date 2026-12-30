@@ -3,13 +3,16 @@
 Package {
     name: "ui.android"
     caps: []
+    test_caps: [.Env, .Fs, .Process, .Stdio]
     deps: [
         Dep { name: "ui", allow_ffi: true },
         Dep { name: "ui.doc" },
         Dep { name: "ui.tokens" },
     ]
     test_deps: [
+        Dep { name: "image" },
         Dep { name: "motion" },
         Dep { name: "ui.authority" },
+        Dep { name: "xml" },
     ]
 }

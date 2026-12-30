@@ -24,7 +24,7 @@
 //   before returning.
 // - `destroy` may be called with a pending JNI exception; it releases cached global
 //   references via `DeleteGlobalRef` and preserves the caller's exception.
-// - `face` matches the `ui` face slots in `pkg/ui/gpu/abi.blood`:
+// - `face` matches the `ui` face slots in `pkg/ui/abi.blood`:
 //     0 = regular (400), 1 = medium (500), 2 = semibold (600), 3 = bold (700),
 //     4 = mono (400), 5 = light (300), 6 = tabular mono (400, OpenType `tnum`).
 //   Unknown face indices fall back to slot 0.
