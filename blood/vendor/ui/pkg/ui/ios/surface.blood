@@ -16,6 +16,18 @@ pub const REQ_DRAGGING: u32 = 16u32
 /// selection (`a` = start UTF-16 offset, `b` = end UTF-16 offset).
 pub const EV_SELECT: u32 = 256u32
 
+/// Internal `EV_RESIZE` `mods` bit set by `BloodViewController.m` while a touch is active so a
+/// live resize or dropped-frame retry preserves the active press or capture. Disjoint from
+/// modifier keys (0..4), `BUTTON_MASK` (16..17), `WHEEL_*` (16..22), and Android's non-finger bit
+/// (23). `mods == 0` still cancels on `EV_RESIZE` to preserve `ui.android.route` callers.
+priv const RESIZE_KEEP_TOUCH: u32 = 0x0100_0000
+
+/// True when `ev` cancels an active press, held field tap, or pointer capture before dispatch.
+priv fn cancels_touch(ev: ui.engine.HostEvent) -> bool {
+    ev.kind == ui.engine.EV_SCROLL
+        || (ev.kind == ui.engine.EV_RESIZE && (ev.mods & RESIZE_KEEP_TOUCH) == 0)
+}
+
 pub struct Surface<Msg> {
     window: ui.Scene<Msg>
     shell: ui.Window
@@ -167,7 +179,7 @@ pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, e
     if ev.kind == ui.engine.EV_BLUR {
         clear_held_touch(mut w)
     }
-    if ev.kind == ui.engine.EV_RESIZE || ev.kind == ui.engine.EV_SCROLL {
+    if cancels_touch(ev) {
         clear_held_touch(mut w)
         if w.has_pointer_capture() {
             w.input(mut app, .Cancel)
@@ -212,7 +224,7 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
     if ev.kind == ui.engine.EV_BLUR {
         clear_held_touch(mut w)
     }
-    if ev.kind == ui.engine.EV_RESIZE || ev.kind == ui.engine.EV_SCROLL {
+    if cancels_touch(ev) {
         clear_held_touch(mut w)
         if w.has_pointer_capture() {
             w.input_with(mut app, .Cancel, draw, on)

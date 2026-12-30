@@ -39,6 +39,12 @@ pub struct ScrollAt {
     pub stretch: ui.engine.StretchPair = ui.engine.StretchPair {}
     /// Horizontal edge stretch (`top` = left edge, `bottom` = right edge).
     pub stretch_x: ui.engine.StretchPair = ui.engine.StretchPair {}
+    /// Active discrete-wheel ease, or `.None` when at rest or directly driven.
+    pub wheel: Option<motion.WheelEase> = .None
+    /// Last `t_ns` at which `wheel` started or stepped.
+    pub wheel_last_ns: u64 = 0u64
+    /// Most recent scroll limit (`most`) used to clamp and snap `wheel`.
+    pub wheel_most: f32 = 0.0
     /// True when `y` holds a `Kind.List` paint-only residual from `Ephemera.set_list_scroll`.
     list_residual: bool = false
 }
@@ -213,6 +219,8 @@ pub struct Ephemera {
     /// Backing display pixel scale (px per logical point/dp) used by `Overscroll.Stretch`
     /// thresholds and, when `rotation_supported` is enabled, offscreen card-claim sizing.
     pub pixel_scale: f32 = 1.0
+    /// Classifies the active wheel-delta run as notched or precise (0.5 s idle reset).
+    pub wheel_kind: motion.WheelDeltaKind = motion.WheelDeltaKind.Idle
     /// Active per-node non-uniform presentation scales (fixed-capacity, zero heap allocs).
     priv scale_xy: [ui.engine.ScaleXy; 16] = [ui.engine.ScaleXy {}; 16]
     priv scale_xy_len: u64 = 0u64
@@ -507,7 +515,7 @@ priv fn scroll_victim(scroll: Vec<ui.engine.ScrollAt>, t_ns: u64) -> u64 {
     for i in 0..scroll.len() {
         let s = scroll[i]
         if s.touched < any_ts { any_ts = s.touched; any_ix = i }
-        if !s.y.busy(t_ns) && !s.stretch.is_active() && !s.stretch_x.is_active() && (!has_idle || s.touched < idle_ts) {
+        if !s.y.busy(t_ns) && s.wheel is .None && !s.stretch.is_active() && !s.stretch_x.is_active() && (!has_idle || s.touched < idle_ts) {
             has_idle = true
             idle_ts = s.touched
             idle_ix = i
@@ -520,7 +528,11 @@ priv fn scroll_victim(scroll: Vec<ui.engine.ScrollAt>, t_ns: u64) -> u64 {
 @budget(max_heap_allocs: 0)
 pub fn Ephemera.scroll_of(e: ui.engine.Ephemera, id: ui.Id) -> f32 {
     let i = scroll_slot(e, id)
-    if i < e.scroll.len() { e.scroll[i].y.seg.target } else { 0.0 }
+    if i < e.scroll.len() {
+        if e.scroll[i].wheel is .Some(c) { c.target().to_f32() } else { e.scroll[i].y.seg.target }
+    } else {
+        0.0
+    }
 }
 
 /// `id`'s scroll as shown at `t_ns`.
@@ -535,7 +547,10 @@ pub fn Ephemera.scroll_at(e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> motion
 pub fn Ephemera.scroll_busy(e: ui.engine.Ephemera, t_ns: u64) -> bool {
     let busy = false
     for s in e.scroll {
-        if s.y.busy(t_ns) || s.stretch.is_busy() || s.stretch_x.is_busy() { busy = true; break }
+        if s.y.busy(t_ns) || s.wheel is .Some(_) || s.stretch.is_busy() || s.stretch_x.is_busy() {
+            busy = true
+            break
+        }
     }
     busy
 }
@@ -552,7 +567,7 @@ priv fn scroll_set(mut e: ui.engine.Ephemera, id: ui.Id, y: ui.engine.Sprung, ki
     let n = e.scroll.len()
     let i = scroll_slot(e, id)
     let was = if i < n { e.scroll[i].y.at(t_ns).x } else { 0.0 }
-    let was_busy = i < n && e.scroll[i].y.busy(t_ns)
+    let was_busy = i < n && (e.scroll[i].y.busy(t_ns) || e.scroll[i].wheel is .Some(_))
     let keep_stretch = if i < n { e.scroll[i].stretch } else { ui.engine.StretchPair {} }
     let keep_stretch_x = if i < n { e.scroll[i].stretch_x } else { ui.engine.StretchPair {} }
     let now_x = y.at(t_ns).x
@@ -605,6 +620,162 @@ pub fn Ephemera.scroll_by(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f
     scroll_set(mut e, id, ui.engine.Sprung.rest(to), .Scroll, t_ns)
 }
 
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wheel_pixel_scale(scale: f32) -> f64 {
+    if std.f32.is_finite(scale) && scale > 0.0 { scale.to_f64() } else { 1.0 }
+}
+
+/// Starts or retargets a discrete mouse-wheel ease on `id` by `dy` logical points (positive
+/// scrolls down toward `most`), clamped to `0..=most`. Preserves velocity when retargeting
+/// mid-flight; a flick back to the current offset lands immediately and clears the ease.
+/// Returns `true` when the ease started, retargeted, or landed an active ease.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.scroll_wheel_notch(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f32, t_ns: u64) -> bool {
+    if id.is_none() || !std.f32.is_finite(dy) || dy == 0.0 { return false }
+    let top = ui.nonneg_f32(most)
+    let top64 = top.to_f64()
+    let scale = wheel_pixel_scale(e.pixel_scale)
+    let n = e.scroll.len()
+    let i = scroll_slot(e, id)
+    let cur_x = if i < n { e.scroll[i].y.at(t_ns).x } else { 0.0 }
+    let cur64 = cur_x.to_f64()
+    let easing = i < n && e.scroll[i].wheel is .Some(_)
+    let curve = if i < n {
+        match e.scroll[i].wheel {
+            .Some(c) => c
+            .None => motion.WheelEase.still(cur64, .Chromium)
+        }
+    } else {
+        motion.WheelEase.still(cur64, .Chromium)
+    }
+    curve.follow(cur64)
+    let raw_to = curve.target() + dy.to_f64()
+    let to = if raw_to < 0.0 { 0.0 } else if raw_to > top64 { top64 } else { raw_to }
+    let moving = curve.retarget_with(to, scale, .Chromium)
+    curve.aimed_at_end(to >= top64)
+    if moving {
+        if i < n {
+            e.scroll[i].y = ui.engine.Sprung.rest(cur_x)
+            e.scroll[i].wheel = .Some(curve)
+            if !easing { e.scroll[i].wheel_last_ns = t_ns }
+            e.scroll[i].wheel_most = top
+            e.scroll[i].list_residual = false
+            e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+            e.scroll[i].touched = e.scroll_clock
+            return true
+        }
+        if n == 0u64 && e.scroll_cap == 0u64 { return false }
+        e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+        let entry = ui.engine.ScrollAt {
+            id
+            y: ui.engine.Sprung.rest(0.0)
+            touched: e.scroll_clock
+            wheel: .Some(curve)
+            wheel_last_ns: t_ns
+            wheel_most: top
+        }
+        if n < e.scroll_cap {
+            e.scroll.push(entry)
+        } else {
+            let victim = scroll_victim(e.scroll, t_ns)
+            e.scroll[victim] = entry
+        }
+        return true
+    }
+    if easing {
+        let landed = motion.on_grid_or_end(to, top64, scale).to_f32()
+        let _ = scroll_set(mut e, id, ui.engine.Sprung.rest(landed), .Scroll, t_ns)
+        return true
+    }
+    false
+}
+
+/// Cancels any active discrete-wheel ease on `id`, leaving its offset where it currently sits.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.cancel_wheel_ease(mut e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> bool {
+    if id.is_none() { return false }
+    let i = scroll_slot(e, id)
+    let n = e.scroll.len()
+    if i >= n || e.scroll[i].wheel is .None { return false }
+    e.scroll[i].wheel = .None
+    e.scroll[i].wheel_last_ns = 0u64
+    e.scroll[i].wheel_most = 0.0
+    e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+    e.scroll[i].touched = e.scroll_clock
+    if !e.scroll[i].stretch.is_active() && !e.scroll[i].stretch_x.is_active()
+        && !e.scroll[i].y.busy(t_ns) && e.scroll[i].y.seg.target == 0.0
+    {
+        let last = n - 1u64
+        if i < last { e.scroll[i] = e.scroll[last] }
+        e.scroll.truncate(last)
+    }
+    true
+}
+
+/// Lands every active discrete-wheel ease at its target immediately (used when reduced motion
+/// turns on mid-ease). Returns `true` when any ease was active.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.finish_wheel_eases(mut e: ui.engine.Ephemera, t_ns: u64) -> bool {
+    e.advance_wheel_eases(t_ns, true)
+}
+
+/// Advances every active discrete-wheel ease to `t_ns`, snapping each offset to whole device
+/// pixels via `motion.on_grid_or_end` (leaving `TextRun.shift` untouched so ClearType stays active).
+/// When `land` is true, every ease finishes immediately at its target.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.advance_wheel_eases(mut e: ui.engine.Ephemera, t_ns: u64, land: bool) -> bool {
+    let scale = wheel_pixel_scale(e.pixel_scale)
+    let changed = false
+    let i: u64 = 0u64
+    while i < e.scroll.len() {
+        let .Some(curve) = e.scroll[i].wheel else {
+            i = i + 1u64
+            continue
+        }
+        let max64 = ui.nonneg_f32(e.scroll[i].wheel_most).to_f64()
+        let before = e.scroll[i].y.at(t_ns).x
+        let c = curve
+        c.follow(before.to_f64())
+        if c.target() > max64 {
+            let _ = c.retarget(max64, scale)
+        }
+        let last_ns = e.scroll[i].wheel_last_ns
+        let dt_s = if t_ns > last_ns { (t_ns - last_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+        if land {
+            c.advance(std.f64.INFINITY, false)
+        } else {
+            c.advance(dt_s, false)
+        }
+        if t_ns > last_ns {
+            e.scroll[i].wheel_last_ns = t_ns
+        }
+        let next_x = motion.on_grid_or_end(c.value(), max64, scale).to_f32()
+        c.applied(next_x.to_f64())
+        let done = c.done()
+        if next_x != before || done {
+            changed = true
+        }
+        e.scroll[i].y = ui.engine.Sprung.rest(next_x)
+        if done {
+            e.scroll[i].wheel = .None
+            e.scroll[i].wheel_last_ns = 0u64
+            e.scroll[i].wheel_most = 0.0
+            if !e.scroll[i].stretch.is_active() && !e.scroll[i].stretch_x.is_active() && next_x == 0.0 {
+                let last = e.scroll.len() - 1u64
+                if i < last { e.scroll[i] = e.scroll[last] }
+                e.scroll.truncate(last)
+                continue
+            }
+        } else {
+            e.scroll[i].wheel = .Some(c)
+        }
+        i = i + 1u64
+    }
+    if changed { e.scroll_clock = e.scroll_clock.wrapping_add(1u64) }
+    changed
+}
+
 /// A trackpad pan by `dy` over a view `view` tall: past either end of `0..most` the content
 /// follows the hand less and less (the 0.55 rubber band) and springs back to the end on
 /// `spring`; with no spring it stops at the end. Momentum is the OS's: it sends more pans.
@@ -640,7 +811,7 @@ priv fn compact_idle_scrolls(mut e: ui.engine.Ephemera, t_ns: u64) {
     let s = 0u64
     while s < e.scroll.len() {
         if !e.scroll[s].stretch.is_active() && !e.scroll[s].stretch_x.is_active()
-            && !e.scroll[s].y.busy(t_ns) && e.scroll[s].y.seg.target == 0.0
+            && !e.scroll[s].y.busy(t_ns) && e.scroll[s].wheel is .None && e.scroll[s].y.seg.target == 0.0
         {
             let last = e.scroll.len() - 1u64
             if s < last { e.scroll[s] = e.scroll[last] }
@@ -734,8 +905,11 @@ priv fn prune_non_scroll_stretches(mut e: ui.engine.Ephemera, decl: ui.engine.De
 }
 
 priv fn clear_scroll_y(mut e: ui.engine.Ephemera, s: u64, t_ns: u64) -> bool {
-    let moved = scroll_y_active(e.scroll[s].y, t_ns)
+    let moved = scroll_y_active(e.scroll[s].y, t_ns) || e.scroll[s].wheel is .Some(_)
     e.scroll[s].y = ui.engine.Sprung.rest(0.0)
+    e.scroll[s].wheel = .None
+    e.scroll[s].wheel_last_ns = 0u64
+    e.scroll[s].wheel_most = 0.0
     e.scroll[s].list_residual = false
     if moved {
         e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
@@ -793,6 +967,22 @@ pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, lai
             // A spring can be passing `most` right now, so its old target decides, not what it shows.
             let _ = scroll_set(mut e, id, ui.engine.Sprung.rest(range.most), .Scroll, t_ns)
             changed = true
+        } else if range.height > 0.0 && e.scroll[slot].wheel is .Some(curve) {
+            e.scroll[slot].wheel_most = range.most
+            let max64 = range.most.to_f64()
+            if curve.target() > max64 {
+                let sc = wheel_pixel_scale(e.pixel_scale)
+                let c = curve
+                c.follow(e.scroll[slot].y.at(t_ns).x.to_f64())
+                if c.retarget(max64, sc) {
+                    e.scroll[slot].wheel = .Some(c)
+                    e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+                } else {
+                    let landed = motion.on_grid_or_end(c.value(), max64, sc).to_f32()
+                    let _ = scroll_set(mut e, id, ui.engine.Sprung.rest(landed), .Scroll, t_ns)
+                }
+                changed = true
+            }
         }
         if range.overscroll is ui.Overscroll.None {
             if e.stretch_x_finish(id, t_ns) { changed = true }

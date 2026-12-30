@@ -3154,7 +3154,7 @@ static uint32_t pack_wheel_mods(
     return translate_mods(flags)
         | (p << UI_WHEEL_PHASE_SHIFT)
         | (m << UI_WHEEL_MOMENTUM_SHIFT)
-        | (precise ? UI_WHEEL_PRECISE : 0u);
+        | (precise ? UI_WHEEL_PRECISE : UI_WHEEL_NOTCH);
 }
 
 // The HostEvent key code of a named key (pkg/ui/shell_core.blood's mac_key reads the same table):

@@ -4760,7 +4760,7 @@ static bool verify_scroll_phase_encoding(void) {
         NSEventModifierFlagOption, NSEventModifierFlagControl,
     };
     const uint32_t all_used = UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL
-        | UI_WHEEL_PHASE_MASK | UI_WHEEL_MOMENTUM_MASK | UI_WHEEL_PRECISE;
+        | UI_WHEEL_PHASE_MASK | UI_WHEEL_MOMENTUM_MASK | UI_WHEEL_PRECISE | UI_WHEEL_NOTCH;
     for (int pi = 0; pi < 7 && ok; pi++) {
         for (int mi = 0; mi < 7 && ok; mi++) {
             for (int pr = 0; pr < 2 && ok; pr++) {
@@ -4775,14 +4775,14 @@ static bool verify_scroll_phase_encoding(void) {
                     uint32_t want = mb
                         | (wire_phases[pi] << UI_WHEEL_PHASE_SHIFT)
                         | (wire_phases[mi] << UI_WHEEL_MOMENTUM_SHIFT)
-                        | (pr != 0 ? UI_WHEEL_PRECISE : 0u);
+                        | (pr != 0 ? UI_WHEEL_PRECISE : UI_WHEEL_NOTCH);
                     ok = ok && packed == want && (packed & ~all_used) == 0u;
                 }
             }
         }
     }
     // Unknown future phase bit maps to None; multi-bit NS_OPTIONS masks prefer terminal phases.
-    ok = ok && ui_shell_test_pack_wheel_mods(0uLL, (1uLL << 12), (1uLL << 15), false) == 0u;
+    ok = ok && ui_shell_test_pack_wheel_mods(0uLL, (1uLL << 12), (1uLL << 15), false) == UI_WHEEL_NOTCH;
     ok = ok && ((ui_shell_test_pack_wheel_mods(0uLL, NSEventPhaseEnded | NSEventPhaseChanged, 0uLL, false)
         & UI_WHEEL_PHASE_MASK) >> UI_WHEEL_PHASE_SHIFT) == UI_WHEEL_PHASE_ENDED;
     ok = ok && ((ui_shell_test_pack_wheel_mods(0uLL, NSEventPhaseCancelled | NSEventPhaseEnded, 0uLL, false)

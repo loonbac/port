@@ -6,7 +6,7 @@ A terminal emulator written in Rust on [GPUI](https://github.com/zed-industries/
 
 ## Blood rewrite
 
-PORT is being rewritten in Blood (0.0.27). The implementation lives in the
+PORT is being rewritten in Blood (0.0.28). The implementation lives in the
 `blood/` workspace: `term-core`, `plugin-api`, `plugin-sdk`, `app`, `ui` and
 `hot-plugins` (dylib code-patch plugins), plus vendored `pkg/ui` and `pty`.
 

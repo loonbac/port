@@ -1581,8 +1581,8 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                     ui_linux_push(s, (HostEvent){ .kind = EV_MOVE, .mods = mods,
                                                   .a = clamp_fp16(bp->event_x / es),
                                                   .b = clamp_fp16(bp->event_y / es), .t_ns = ts });
-                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods,
-                                                  .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = ts });
+                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods | UI_WHEEL_NOTCH,
+                                                  .b = (bp->detail == 4 ? 120 : -120) * 16, .t_ns = ts });
                 }
             }
         } else if (type == XCB_SELECTION_CLEAR) {

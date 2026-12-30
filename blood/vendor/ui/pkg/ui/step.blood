@@ -97,6 +97,8 @@ pub enum Input {
         phase: ui.ScrollPhase = ui.ScrollPhase.None
         momentum_phase: ui.ScrollPhase = ui.ScrollPhase.None
         precise: bool = false
+        notch: bool = false
+        page: bool = false
     }
     /// A trackpad scroll: precise, rubber-banded past the ends, springing back.
     Pan { x: f32, y: f32, dy: f32 }
@@ -329,6 +331,10 @@ pub fn Scene.prefer<Msg>(mut w: ui.Scene<Msg>, pref: ui.MotionPref) {
         for i in 0..w.eph.scroll.len() {
             w.eph.scroll[i].y = ui.engine.Sprung.rest(w.eph.scroll[i].y.seg.target)
         }
+        w.pending = w.pending.join(.Paint)
+    }
+    if !(pref is .Full) && w.eph.finish_wheel_eases(w.now_ns) {
+        w.scroll_moved = true
         w.pending = w.pending.join(.Paint)
     }
     if !(pref is .Full) && w.eph.stretch_finish_all(w.now_ns) {
@@ -1549,6 +1555,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
     }
     w.surfaces_dirty = false
     if paint {
+        if w.eph.advance_wheel_eases(w.now_ns, !(w.motion.pref is .Full)) { w.scroll_moved = true }
         if w.eph.advance_stretches(w.now_ns) { w.scroll_moved = true }
         let projects_paint = S.projects_paint()
         let stop_phase: FieldStopPhase = if build { .Rebuild }
@@ -2359,7 +2366,7 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Move { x, y } => ui.Input.Move { x, y }
         ui.Input.Down { x, y } => ui.Input.Down { x, y }
         ui.Input.Up { x, y } => ui.Input.Up { x, y }
-        ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise } => ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise }
+        ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise, notch, page } => ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise, notch, page }
         ui.Input.Pan { x, y, dy } => ui.Input.Pan { x, y, dy }
         ui.Input.Key { key, mods } => ui.Input.Key { key, mods }
         ui.Input.Preedit { text, cursor_start, cursor_end } => ui.Input.Preedit { text: text.clone(), cursor_start, cursor_end }
@@ -4441,6 +4448,9 @@ pub fn Scene.rebase_clock<Msg>(mut w: ui.Scene<Msg>, now_ns: u64) {
         if sc.stretch_x.bottom.is_active() && sc.stretch_x.bottom.last_ns == 0u64 {
             sc.stretch_x.bottom.last_ns = now_ns
         }
+        if sc.wheel is .Some(_) && sc.wheel_last_ns == 0u64 {
+            sc.wheel_last_ns = now_ns
+        }
     }
     w.now_ns = now_ns
     let was_paused = w.clock.is_paused()
@@ -4721,6 +4731,18 @@ priv fn step_momentum<Msg>(
     false
 }
 
+/// Scales a window-sized `UI_WHEEL_PAGE` delta (`ticks * window_h * 0.875`) down to
+/// `min(scroller_h, window_h) * 0.875` when the scroller is shorter than the window.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn scale_page_wheel_dy(dy: f32, scroller_h: f32, window_h: f32) -> f32 {
+    if !(scroller_h > 0.0) || !(window_h > 0.0) || scroller_h >= window_h { return dy }
+    let scaled = dy * (scroller_h / window_h)
+    if scaled > 0.0 && scaled < 1.0 { 1.0 }
+    else if scaled < 0.0 && scaled > -1.0 { -1.0 }
+    else { scaled }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn on_wheel<Msg>(
     mut w: Scene<Msg>,
@@ -4731,6 +4753,8 @@ priv fn on_wheel<Msg>(
     phase: ui.ScrollPhase,
     momentum_phase: ui.ScrollPhase,
     precise: bool,
+    notch: bool,
+    page: bool,
 ) -> ui.engine.FrameKind {
     w.hover_only_paint = false
     w.eph.pointer_x = x
@@ -4740,6 +4764,14 @@ priv fn on_wheel<Msg>(
     let is_fling = !(momentum_phase is .None)
     let allow_stretch = w.motion.pref is .Full
     let has_dy = std.f32.is_finite(dy) && dy != 0.0
+    let wheel_ns = if w.wheel_time_ns != 0u64 { w.wheel_time_ns } else { w.now_ns }
+    let wheel_now_s = wheel_ns.to_f64() / 1_000_000_000.0
+    let is_notched = if has_dy {
+        w.eph.wheel_kind.step(wheel_now_s, notch && !precise && !is_fling)
+    } else {
+        false
+    }
+    let use_ease = is_notched && allow_stretch
     let can_scroll = if is_fling {
         step_momentum(mut w, x, y, momentum_phase)
     } else {
@@ -4767,6 +4799,9 @@ priv fn on_wheel<Msg>(
                 continue
             }
             let id = ui.Id { bits: s.key }
+            if !use_ease && (is_direct || is_fling || precise) {
+                if w.eph.cancel_wheel_ease(id, w.now_ns) { moved = true }
+            }
             let can_stretch = s.overscroll is ui.Overscroll.Stretch && s.height > 0.0
             if can_stretch && allow_stretch && is_direct && phase is .Began {
                 if w.eph.stretch_catch(id, s.height, w.now_ns) { moved = true }
@@ -4777,31 +4812,48 @@ priv fn on_wheel<Msg>(
                 rem = rem - used_relax
             }
             if rem != 0.0 && s.most > 0.0 {
-                let before = w.eph.scroll_at(id, w.now_ns).x
-                if w.eph.scroll_by(id, rem, s.most, w.now_ns) {
-                    moved = true
-                    if (is_direct || is_fling)
-                        && live_scroll_target(w.authority, s.key) is .Some(t) {
-                        w.fling = if is_fling { .Active(t) } else { .Direct(t) }
-                    }
-                    let after = w.eph.scroll_at(id, w.now_ns).x
-                    let used = after - before
-                    if can_stretch && w.eph.stretch_active(id) {
-                        // Content moved while an edge was stretched (e.g. new rows arrived); release it.
-                        let _ = w.eph.stretch_release(id, w.now_ns)
-                    }
-                    if !(s.overscroll is ui.Overscroll.Stretch) {
+                let step_dy = if page { scale_page_wheel_dy(rem, s.height, w.slab.v.vh) } else { rem }
+                if use_ease {
+                    let before_target = w.eph.scroll_of(id)
+                    let has_room = (step_dy > 0.0 && before_target < s.most)
+                        || (step_dy < 0.0 && before_target > 0.0)
+                    if has_room {
+                        if w.eph.scroll_wheel_notch(id, step_dy, s.most, w.now_ns) {
+                            moved = true
+                            if can_stretch && w.eph.stretch_active(id) {
+                                let _ = w.eph.stretch_release(id, w.now_ns)
+                            }
+                        }
                         rem = 0.0
                         break ()
                     }
-                    let left = rem - used
-                    let clamped = (rem > 0.0 && before + rem > s.most && after >= s.most
-                        && left > 0.0)
-                        || (rem < 0.0 && before + rem < 0.0 && after <= 0.0 && left < 0.0)
-                    rem = if clamped { left } else { 0.0 }
-                } else if (rem > 0.0 && before < s.most) || (rem < 0.0 && before > 0.0) {
-                    // Interior f32 rounding no-op; only bubble when at the edge in rem's direction.
-                    rem = 0.0
+                } else {
+                    let before = w.eph.scroll_at(id, w.now_ns).x
+                    if w.eph.scroll_by(id, step_dy, s.most, w.now_ns) {
+                        moved = true
+                        if (is_direct || is_fling)
+                            && live_scroll_target(w.authority, s.key) is .Some(t) {
+                            w.fling = if is_fling { .Active(t) } else { .Direct(t) }
+                        }
+                        let after = w.eph.scroll_at(id, w.now_ns).x
+                        let used = after - before
+                        if can_stretch && w.eph.stretch_active(id) {
+                            // Content moved while an edge was stretched (e.g. new rows arrived); release it.
+                            let _ = w.eph.stretch_release(id, w.now_ns)
+                        }
+                        if !(s.overscroll is ui.Overscroll.Stretch) {
+                            rem = 0.0
+                            break ()
+                        }
+                        let left = step_dy - used
+                        let clamped = (step_dy > 0.0 && before + step_dy > s.most && after >= s.most
+                            && left > 0.0)
+                            || (step_dy < 0.0 && before + step_dy < 0.0 && after <= 0.0 && left < 0.0)
+                        rem = if clamped { left } else { 0.0 }
+                    } else if (step_dy > 0.0 && before < s.most) || (step_dy < 0.0 && before > 0.0) {
+                        // Interior f32 rounding no-op; only bubble when at the edge in step_dy's direction.
+                        rem = 0.0
+                    }
                 }
             }
             if can_stretch && s.most > 0.0 && stretch_target is .None {
@@ -5009,8 +5061,8 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             }
             (need, .Done)
         }
-        ui.Input.Wheel { x, y, dx, dy, phase, momentum_phase, precise } => {
-            (on_wheel(mut w, x, y, dx, dy, phase, momentum_phase, precise), .Done)
+        ui.Input.Wheel { x, y, dx, dy, phase, momentum_phase, precise, notch, page } => {
+            (on_wheel(mut w, x, y, dx, dy, phase, momentum_phase, precise, notch, page), .Done)
         }
         ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
         ui.Input.Key { key, mods } => {

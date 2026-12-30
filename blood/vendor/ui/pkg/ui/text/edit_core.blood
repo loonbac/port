@@ -71,15 +71,34 @@ pub fn edit_key_on(key: ui.KeyIn, mods: ui.Mods, mac: bool) -> ui.EditKey {
 @derive(Eq, Copy)
 enum EditClass { Word, Space, Symbol }
 
+/// Whether the valid multi-byte scalar `bytes[at..at + step]` is UAX #29 `Prepend` (GB9b),
+/// queried via `std.text.next_grapheme_bytes` against a plain `Other` ASCII base.
+@budget(max_heap_allocs: 0)
+priv fn is_prepend_scalar(bytes: [u8], at: u64, step: u64) -> bool {
+    if step < 2u64 || step > 4u64 { return false }
+    let probe: [u8; 5] = [0u8; 5]
+    for i in 0u64..step { probe[i] = bytes[at + i] }
+    probe[step] = 'a'
+    std.text.next_grapheme_bytes(probe[0u64..step + 1u64], 0u64) > step
+}
+
 @budget(max_heap_allocs: 0)
 fn edit_unit(bytes: [u8], at: u64, limit: u64) -> EditClass {
-    let (c, _) = ui.utf8_scalar(bytes, at, limit)
-    // `utf8_scalar` yields a valid scalar or U+FFFD, so the `Char` rule always holds.
-    if std.text.is_whitespace(std.text.Char(c)) { return .Space }
-    if c < 128u32 { return if std.text.is_ascii_alnum(c.to_u8()) || c == '_' { .Word } else { .Symbol } }
-    if (c >= 0x2000u32 && c <= 0x206fu32) || (c >= 0x2190u32 && c <= 0x2bffu32)
-        || (c >= 0x3000u32 && c <= 0x303fu32) || (c >= 0x1f000u32 && c <= 0x1faffu32) { return .Symbol }
-    .Word
+    let lim = if limit <= bytes.len { limit } else { bytes.len }
+    let p = at
+    let end: u64 = 0u64
+    loop {
+        let (c, step) = ui.utf8_scalar(bytes, p, lim)
+        // `utf8_scalar` yields a valid scalar or U+FFFD, so the `Char` rule always holds.
+        let ch = std.text.Char(c)
+        if std.text.is_whitespace(ch) { return if p == at { .Space } else { .Symbol } }
+        if c == '_' || std.text.is_alphanumeric(ch) { return .Word }
+        let next = p + step
+        if next >= lim || !is_prepend_scalar(bytes, p, step) { return .Symbol }
+        if end == 0u64 { end = ui.next_utf8_cluster(bytes, at, lim) }
+        if next >= end { return .Symbol }
+        p = next
+    }
 }
 
 /// An apostrophe between letters belongs to the word. Punctuation beside a word does not, so
