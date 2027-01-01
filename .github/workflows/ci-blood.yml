@@ -113,9 +113,13 @@ jobs:
           export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/blood/vendor/ui/pkg/ui/linux/third_party/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # Blood 0.0.29 ya no propaga LD_LIBRARY_PATH a los binarios nativos
           # de `blood test` (el cohort no encuentra libwgpu_native.so);
-          # se registra el dir vendorizado en la caché del loader, que no
-          # depende del entorno del proceso de test.
-          echo "$GITHUB_WORKSPACE/blood/vendor/ui/pkg/ui/linux/third_party/libs" | sudo tee /etc/ld.so.conf.d/port-blood-vendor.conf >/dev/null
+          # se registra una copia FUERA del workspace en la caché del loader,
+          # que no depende del entorno del proceso de test. Fuera del repo:
+          # ldconfig crea symlinks soname en el dir registrado y `blood check`
+          # rechaza symlinks dentro del árbol del paquete.
+          mkdir -p "$RUNNER_TEMP/port-libs"
+          cp -a "$GITHUB_WORKSPACE/blood/vendor/ui/pkg/ui/linux/third_party/libs/." "$RUNNER_TEMP/port-libs/"
+          echo "$RUNNER_TEMP/port-libs" | sudo tee /etc/ld.so.conf.d/port-blood-vendor.conf >/dev/null
           sudo ldconfig
           cd blood
           blood pkg lock
