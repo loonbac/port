@@ -986,18 +986,33 @@ static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, in
         }
     }
 }
-// As sharp as the sharpest output the window is on; on none, it keeps the scale it has.
-static void follow_output_scale(LinuxShell *s) {
-    if (s->wl_comp_ver < 3u) return;
-    int32_t sc = 0;
-    for (uint32_t i = 0; i < s->out_n; i++) if (s->out_shows[i] && s->out_scale[i] > sc) sc = s->out_scale[i];
-    if (sc > 4) sc = 4;
-    if (sc < 1 || (float)sc == s->scale) return;
-    s->scale = (float)sc;
+// Precedence: wp_fractional_scale_v1.preferred_scale (with wp_viewport), then
+// wl_surface.preferred_buffer_scale (v6), then the sharpest entered wl_output.scale.
+// On no output and with no preferred scale, the window keeps the scale it has.
+static void apply_wayland_scale(LinuxShell *s, bool force) {
+    float next = 0.0f;
+    if (s->wl_viewport && s->wl_frac_scale_120 > 0u) {
+        next = (float)s->wl_frac_scale_120 / 120.0f;
+    } else if (s->wl_comp_ver >= 3u && s->wl_pref_buf_scale >= 1) {
+        next = (float)s->wl_pref_buf_scale;
+    } else if (s->wl_comp_ver >= 3u) {
+        int32_t sc = 0;
+        for (uint32_t i = 0; i < s->out_n; i++) {
+            if (s->out_shows[i] && s->out_scale[i] > sc) sc = s->out_scale[i];
+        }
+        if (sc > 4) sc = 4;
+        if (sc < 1) return;
+        next = (float)sc;
+    } else {
+        return;
+    }
+    if (!force && next == s->scale) return;
+    s->scale = next;
     if (!s->gpu) return;
     resize_gpu_for_shell(s);
-    ui_linux_request_repaint(s);
+    if (!s->wl_exact_oversize) ui_linux_request_repaint(s);
 }
+static void follow_output_scale(LinuxShell *s) { apply_wayland_scale(s, false); }
 static void out_done(void *d, struct wl_output *o) { (void)o; follow_output_scale(d); }
 static void out_scale(void *d, struct wl_output *o, int32_t factor) {
     LinuxShell *s = d;
@@ -1038,10 +1053,88 @@ static void wl_surf_leave(void *d, struct wl_surface *surf, struct wl_output *o)
         if (s->wl_out[i] == o) { output_left(s, i); break; }
     }
 }
-static const struct wl_surface_listener wl_surf_l = { .enter = wl_surf_enter, .leave = wl_surf_leave };
+#ifdef WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
+static void wl_surf_preferred_buffer_scale(void *d, struct wl_surface *surf, int32_t factor) {
+    (void)surf;
+    LinuxShell *s = d;
+    if (factor < 1) return;
+    int32_t clamped = factor > 4 ? 4 : factor;
+    if (clamped == s->wl_pref_buf_scale) return;
+    s->wl_pref_buf_scale = clamped;
+    apply_wayland_scale(s, false);
+}
+static void wl_surf_preferred_buffer_transform(void *d, struct wl_surface *surf, uint32_t transform) {
+    (void)d; (void)surf; (void)transform;
+}
+#endif
+static const struct wl_surface_listener wl_surf_l = {
+    .enter = wl_surf_enter,
+    .leave = wl_surf_leave,
+#ifdef WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
+    .preferred_buffer_scale = wl_surf_preferred_buffer_scale,
+    .preferred_buffer_transform = wl_surf_preferred_buffer_transform,
+#endif
+};
+
+// fractional-scale-v1 sends scale in 1/120ths; ignore 0 and clamp to [120, 480] ([1.0, 4.0])
+// to match integer output-scale and X11 DPI bounds.
+static void frac_preferred_scale(void *d, struct wp_fractional_scale_v1 *fs, uint32_t scale) {
+    (void)fs;
+    LinuxShell *s = d;
+    if (scale == 0u || !s->wl_viewport) return;
+    uint32_t clamped = scale < 120u ? 120u : (scale > 480u ? 480u : scale);
+    if (clamped == s->wl_frac_scale_120) return;
+    s->wl_frac_scale_120 = clamped;
+    apply_wayland_scale(s, true);
+}
+static const struct wp_fractional_scale_v1_listener frac_l = {
+    .preferred_scale = frac_preferred_scale,
+};
+
+static void reset_wayland_viewport(LinuxShell *s) {
+    if (s->wl_viewport && (s->wl_vp_w != 0 || s->wl_vp_h != 0)) {
+        wp_viewport_set_destination(s->wl_viewport, -1, -1);
+    }
+    s->wl_vp_w = 0;
+    s->wl_vp_h = 0;
+}
+
+// Both globals are required: without wp_viewporter a client cannot safely present fractional buffers.
+static void attach_wayland_fractional_scale(LinuxShell *s) {
+    if (!s->wl_surf || !s->wl_viewporter || !s->wl_frac_mgr) return;
+    if (s->wl_viewport || s->wl_frac_scale) return;
+    struct wp_viewport *vp = wp_viewporter_get_viewport(s->wl_viewporter, s->wl_surf);
+    if (!vp) return;
+    struct wp_fractional_scale_v1 *fs =
+        wp_fractional_scale_manager_v1_get_fractional_scale(s->wl_frac_mgr, s->wl_surf);
+    if (!fs || wp_fractional_scale_v1_add_listener(fs, &frac_l, s) < 0) {
+        if (fs) wp_fractional_scale_v1_destroy(fs);
+        wp_viewport_destroy(vp);
+        return;
+    }
+    s->wl_viewport = vp;
+    s->wl_frac_scale = fs;
+    s->wl_vp_w = 0;
+    s->wl_vp_h = 0;
+}
 
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t ser) { (void)d; xdg_wm_base_pong(b, ser); }
 static const struct xdg_wm_base_listener wm_l = { .ping = wm_ping };
+
+static bool xdg_state_bounds_size(uint32_t st) {
+    switch (st) {
+        case XDG_TOPLEVEL_STATE_MAXIMIZED:
+        case XDG_TOPLEVEL_STATE_FULLSCREEN:
+        case XDG_TOPLEVEL_STATE_RESIZING:
+        case XDG_TOPLEVEL_STATE_TILED_LEFT:
+        case XDG_TOPLEVEL_STATE_TILED_RIGHT:
+        case XDG_TOPLEVEL_STATE_TILED_TOP:
+        case XDG_TOPLEVEL_STATE_TILED_BOTTOM:
+            return true;
+        default:
+            return false;
+    }
+}
 
 // A configure names the size and states the compositor wants; they take effect when it is acked.
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states) {
@@ -1050,9 +1143,13 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
     s->pending_w = w;
     s->pending_h = h;
     s->pending_full = false;
+    s->pending_fixed = false;
+    s->pending_exact = false;
     const uint32_t *st;
     wl_array_for_each(st, states) {
         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
+        if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) s->pending_exact = true;
+        if (xdg_state_bounds_size(*st)) s->pending_fixed = true;
     }
 }
 static void top_close(void *d, struct xdg_toplevel *t) {
@@ -1061,9 +1158,61 @@ static void top_close(void *d, struct xdg_toplevel *t) {
 }
 static const struct xdg_toplevel_listener top_l = { .configure = top_configure, .close = top_close };
 
-static uint32_t wayland_points(const LinuxShell *s, uint32_t size) {
-    long pt = lroundf((float)size / ui_scale_of(s));
-    return pt < 1L ? 1u : (pt > 16384L ? 16384u : (uint32_t)pt);
+UI_LINUX_INTERNAL uint32_t wayland_points_for(const LinuxShell *s, uint32_t size, bool bounded) {
+    double ui_sc = (double)ui_scale_of(s);
+    long long raw = llround((double)size / ui_sc);
+    uint32_t pt = raw < 1LL ? 1u : (raw > 16384LL ? 16384u : (uint32_t)raw);
+    if (bounded) {
+        // Keep reported logical points inside actual_px / scale while tolerating float rounding
+        // on exact quotients (for example 960 / 1.2f == 800).
+        while (pt > 1u && (double)pt * ui_sc > (double)size + (double)pt * 1e-6) pt--;
+    }
+    return pt;
+}
+
+// Constrains a requested logical size against the last acked bounded Wayland configure so shell
+// dimensions, resize notifications, and GPU targets agree. Exact configures (maximized and
+// opposite-anchored layer axes) pin the axis; other bounded configures cap it from above.
+UI_LINUX_INTERNAL void clamp_wayland_logical_size(const LinuxShell *s, uint32_t *w_pt, uint32_t *h_pt) {
+    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->configured || !s->acked_fixed) return;
+    if (w_pt && s->acked_w > 0) {
+        uint32_t bound = wayland_points_for(s, (uint32_t)s->acked_w, true);
+        if (s->acked_exact || *w_pt > bound) *w_pt = bound;
+    }
+    if (h_pt && s->acked_h > 0) {
+        uint32_t bound = wayland_points_for(s, (uint32_t)s->acked_h, true);
+        if (s->acked_exact || *h_pt > bound) *h_pt = bound;
+    }
+}
+
+static void apply_wayland_configure(
+    LinuxShell *s, int32_t aw, int32_t ah, bool fixed, bool exact,
+    uint32_t cfg_w, uint32_t cfg_h, bool bound_w, bool bound_h
+) {
+    bool was_configured = s->configured;
+    bool cap_changed = (fixed != s->acked_fixed)
+        || (exact != s->acked_exact)
+        || (fixed && (aw != s->acked_w || ah != s->acked_h));
+    s->acked_w = aw;
+    s->acked_h = ah;
+    s->acked_fixed = fixed;
+    s->acked_exact = exact;
+    s->configured = true;
+    // Defer bare min-size commits until a presented frame attaches a buffer matching the newly
+    // acked bounded/exact geometry, even when wl_buffer_scale stays unchanged.
+    if (fixed && (cap_changed || !was_configured)) s->wl_scale_pending = true;
+    uint32_t old_w = s->w_pt, old_h = s->h_pt;
+    if (cfg_w > 0u || cfg_h > 0u) {
+        uint32_t nw = cfg_w > 0u ? wayland_points_for(s, cfg_w, bound_w) : s->w_pt;
+        uint32_t nh = cfg_h > 0u ? wayland_points_for(s, cfg_h, bound_h) : s->h_pt;
+        set_size(s, nw, nh);
+    }
+    // Re-size and wake an idle window when the surface-size bound changes (or a remap finishes)
+    // without altering integer logical points (for example 1365 -> 1366 at 1.75x).
+    if (s->w_pt == old_w && s->h_pt == old_h && (cap_changed || !was_configured) && s->gpu) {
+        resize_gpu_for_shell(s);
+        if (!s->wl_exact_oversize) ui_linux_request_repaint(s);
+    }
 }
 
 static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
@@ -1071,12 +1220,26 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     xdg_surface_ack_configure(xs, ser);
     // Only a change is news: a configure sent before a fullscreen request repeats the old state.
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
-    s->configured = true;
-    if (s->pending_w > 0 && s->pending_h > 0) {
-        set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
-    }
+    int32_t aw = s->pending_w > 0 ? s->pending_w : 0;
+    int32_t ah = s->pending_h > 0 ? s->pending_h : 0;
+    apply_wayland_configure(
+        s, aw, ah, s->pending_fixed, s->pending_exact,
+        (uint32_t)aw, (uint32_t)ah, s->pending_fixed, s->pending_fixed
+    );
 }
 static const struct xdg_surface_listener surf_l = { .configure = surf_configure };
+
+// Recomputes logical size from the last acked bounded configure (tiled, maximized, fullscreen,
+// resizing, or opposite-anchored layer axis) so set_ui_scale zooms in place instead of attaching
+// a buffer larger than the configured surface. Returns true when set_size already resized the GPU.
+UI_LINUX_INTERNAL bool sync_wayland_ui_scale(LinuxShell *s) {
+    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->configured || !s->acked_fixed) return false;
+    uint32_t nw = s->acked_w > 0 ? wayland_points_for(s, (uint32_t)s->acked_w, true) : s->w_pt;
+    uint32_t nh = s->acked_h > 0 ? wayland_points_for(s, (uint32_t)s->acked_h, true) : s->h_pt;
+    uint32_t old_w = s->w_pt, old_h = s->h_pt;
+    set_size(s, nw, nh);
+    return s->w_pt != old_w || s->h_pt != old_h;
+}
 
 #if UI_LINUX_HAS_TEXT_INPUT
 static bool ti_copy_str(UiImeBuf *dst, const char *src) {
@@ -1202,10 +1365,17 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
                             uint32_t serial, uint32_t width, uint32_t height) {
     LinuxShell *s = data;
     zwlr_layer_surface_v1_ack_configure(surface, serial);
-    s->configured = true;
+    WaylandRegistry *reg = wayland_registry(s);
+    uint32_t edges = reg ? reg->request.anchors : 0u;
+    uint32_t horiz = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    uint32_t vert = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+    bool fix_w = (edges & horiz) == horiz && width > 0u;
+    bool fix_h = (edges & vert) == vert && height > 0u;
+    int32_t aw = fix_w ? (int32_t)(width > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : width) : 0;
+    int32_t ah = fix_h ? (int32_t)(height > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : height) : 0;
+    bool fixed = fix_w || fix_h;
     // Each zero dimension independently leaves the size up to the client.
-    set_size(s, width ? wayland_points(s, width) : s->w_pt,
-                height ? wayland_points(s, height) : s->h_pt);
+    apply_wayland_configure(s, aw, ah, fixed, fixed, width, height, fix_w, fix_h);
 }
 
 static void destroy_layer(WaylandRegistry *reg) {
@@ -1224,6 +1394,11 @@ static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
     bool was_configured = s->configured;
     reg->closed = true;
     destroy_layer(reg);
+    s->acked_w = 0;
+    s->acked_h = 0;
+    s->acked_fixed = false;
+    s->acked_exact = false;
+    s->wl_exact_oversize = false;
     s->configured = false;
     if (!s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire)) return;
     // Keep the shell alive across output unplug/DPMS so a later show recreates the layer surface.
@@ -1235,6 +1410,7 @@ static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
         set_focus(s, false);
     }
     if (s->wl_surf) {
+        reset_wayland_viewport(s);
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
     }
@@ -1311,7 +1487,13 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     if (s->is_panel && !s->wl_surf && !state->manager && strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         state->manager = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4u ? ver : 4u);
     } else if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
-        uint32_t bind_ver = ver < 4u ? ver : 4u;
+#ifdef WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
+        uint32_t max_ver =
+            (wl_compositor_interface.version >= 6 && wl_surface_interface.version >= 6) ? 6u : 4u;
+#else
+        uint32_t max_ver = 4u;
+#endif
+        uint32_t bind_ver = ver < max_ver ? ver : max_ver;
         s->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, bind_ver);
         if (s->wl_comp) s->wl_comp_ver = bind_ver;
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0 && !s->xdg_base) {
@@ -1321,6 +1503,12 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
     } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cur_mgr) {
         s->cur_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
+    } else if (strcmp(iface, wp_viewporter_interface.name) == 0 && !s->wl_viewporter && ver >= 1u) {
+        s->wl_viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1u);
+        attach_wayland_fractional_scale(s);
+    } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0 && !s->wl_frac_mgr && ver >= 1u) {
+        s->wl_frac_mgr = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1u);
+        attach_wayland_fractional_scale(s);
 #if UI_LINUX_HAS_TEXT_INPUT
     } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
         s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
@@ -1403,8 +1591,15 @@ static void destroy_toplevel(LinuxShell *s) {
     if (s->xdg_surf) { xdg_surface_destroy(s->xdg_surf); s->xdg_surf = NULL; }
     s->pending_w = 0;
     s->pending_h = 0;
+    s->acked_w = 0;
+    s->acked_h = 0;
     s->pending_full = false;
     s->acked_full = false;
+    s->pending_fixed = false;
+    s->acked_fixed = false;
+    s->pending_exact = false;
+    s->acked_exact = false;
+    s->wl_exact_oversize = false;
 }
 
 // Gives the surface its xdg-shell window; the caller commits. On false, destroy_toplevel cleans up.
@@ -1448,6 +1643,10 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     }
     destroy_toplevel(s);
     wayland_drop_frame(s);
+    if (s->wl_frac_scale) { wp_fractional_scale_v1_destroy(s->wl_frac_scale); s->wl_frac_scale = NULL; }
+    if (s->wl_viewport) { wp_viewport_destroy(s->wl_viewport); s->wl_viewport = NULL; }
+    s->wl_vp_w = 0;
+    s->wl_vp_h = 0;
     if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
     release_wl_keyboard(s);
     release_wl_pointer(s);
@@ -1464,12 +1663,18 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     s->out_n = 0;
     s->active_out = 0;
     s->has_active_out = false;
+    if (s->wl_frac_mgr) { wp_fractional_scale_manager_v1_destroy(s->wl_frac_mgr); s->wl_frac_mgr = NULL; }
+    if (s->wl_viewporter) { wp_viewporter_destroy(s->wl_viewporter); s->wl_viewporter = NULL; }
     if (s->deco_mgr) { zxdg_decoration_manager_v1_destroy(s->deco_mgr); s->deco_mgr = NULL; }
     if (s->xdg_base) { xdg_wm_base_destroy(s->xdg_base); s->xdg_base = NULL; }
     if (s->wl_comp) { wl_compositor_destroy(s->wl_comp); s->wl_comp = NULL; }
     s->wl_comp_ver = 0u;
     s->wl_buffer_scale = 0;
+    s->wl_pref_buf_scale = 0;
+    s->wl_frac_scale_120 = 0u;
+    s->wl_render_scale = 0.0f;
     s->wl_scale_pending = false;
+    s->wl_exact_oversize = false;
     if (s->wl_reg) { wl_registry_destroy(s->wl_reg); s->wl_reg = NULL; }
     free(reg);
     if (s->wl_dpy) { wl_display_disconnect(s->wl_dpy); s->wl_dpy = NULL; }
@@ -1504,6 +1709,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     s->wl_surf = wl_compositor_create_surface(s->wl_comp);
     if (!s->wl_surf) goto fail;
     wl_surface_add_listener(s->wl_surf, &wl_surf_l, s);
+    attach_wayland_fractional_scale(s);
     if (s->wl_comp_ver >= 3u) {
         wl_surface_set_buffer_scale(s->wl_surf, sc);
         s->wl_buffer_scale = sc;
@@ -1531,21 +1737,13 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
         if (wl_display_roundtrip(s->wl_dpy) < 0 || reg->closed) goto fail;
     }
     if (!s->configured) goto fail;
-    float es = effective_scale(s);
-    uint32_t gw = s->w_pt, gh = s->h_pt;
-    ui_linux_wayland_gpu_dims(s, es, &gw, &gh, &es);
     UiSurface sd = { .kind = UI_SURFACE_WAYLAND, .display = s->wl_dpy, .wl_surface = s->wl_surf };
-    s->gpu = ui_gpu_create(&sd, gw, gh, es);
+    s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, effective_scale(s));
     if (!s->gpu) goto fail;
     s->kind = UI_SURFACE_WAYLAND;
-    // The size above assumed the largest limit; a smaller one can break its fit to buffer_scale.
-    // Re-check without eagerly configuring the swapchain when (gw, gh, es) did not change.
-    if (ui_gpu_max_dim(s->gpu) < UI_MAX_IMAGE_DIM) {
-        float es2 = effective_scale(s);
-        uint32_t gw2 = s->w_pt, gh2 = s->h_pt;
-        ui_linux_wayland_gpu_dims(s, es2, &gw2, &gh2, &es2);
-        if (gw2 != gw || gh2 != gh || es2 != es) ui_gpu_resize(s->gpu, gw2, gh2, es2);
-    }
+    // Record the exact buffer_scale-aligned pixel extent against the real GPU max_dim; windowed
+    // ui_gpu_resize_px is lazy and configures the swapchain once on the first rendered frame.
+    resize_gpu_for_shell(s);
     return true;
 fail:
     teardown_wayland(s);
@@ -1682,6 +1880,7 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         // would be a fatal error, so drop the object it is addressed to. Showing makes a new one.
         destroy_layer(reg);
         destroy_toplevel(s);
+        reset_wayland_viewport(s);
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
         if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
@@ -1774,15 +1973,24 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
         w_px = h_px;
         h_px = tmp;
     }
-    float sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
-    float w_pt = (float)w_px / sc;
-    float h_pt = (float)h_px / sc;
+    float geom_sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
+    float back_sc = geom_sc;
+    if (s->wl_viewport && s->wl_frac_scale_120 > 0u) {
+        geom_sc = (float)s->wl_frac_scale_120 / 120.0f;
+        back_sc = s->wl_render_scale > 0.0f ? s->wl_render_scale : geom_sc;
+    } else if (s->wl_comp_ver >= 3u && s->wl_pref_buf_scale >= 1) {
+        back_sc = (s->gpu && s->wl_buffer_scale >= 1)
+            ? (float)s->wl_buffer_scale
+            : (float)s->wl_pref_buf_scale;
+    }
+    float w_pt = (float)w_px / geom_sc;
+    float h_pt = (float)h_px / geom_sc;
     memset(out, 0, sizeof(*out));
     blood_f32x4 fr = { (float)s->out_x[idx], (float)s->out_y[idx], w_pt, h_pt };
     out->frame = fr;
     out->visible = fr;
     out->safe_insets = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
-    out->scale = sc;
+    out->scale = back_sc;
     out->flags = UI_DISPLAY_TOP_LEFT_ORIGIN | (idx == 0u ? UI_DISPLAY_IS_PRIMARY : 0u);
     return 1u;
 }

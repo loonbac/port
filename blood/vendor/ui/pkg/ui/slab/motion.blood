@@ -13,7 +13,7 @@ priv const COMPOSE_VEL_FACTOR: f32 = 62.5
 /// 420 dpi and 3.75 px/dp QHD+), corner radius uses 0.1 pt (Compose `Dp.VisibilityThreshold`), and
 /// node opacity uses 0.01 (Compose `Float` default). Scale, shared progress, premultiplied linear
 /// fill channels, rotation, hairline border width, and scroll stay tight.
-fn eps_of(p: ui.Prop) -> f32 {
+pub fn eps_of(p: ui.Prop) -> f32 {
     match p {
         .X | .Y | .Width | .Height | .OffsetW | .OffsetH => 0.25
         .Radius => 0.1
@@ -44,11 +44,11 @@ priv fn sprung_for_prop(spring: Option<motion.Spring>, from: motion.Pose, to: f3
 pub const NS_PER_S: f32 = 1000000000.0
 priv const MAX_TABLE_CAP: u64 = 1u64 << 61
 priv const MAX_TABLE_SIZE: u64 = 1u64 << 62
-const TRACKS_PER_NODE: u64 = 17u64
+pub const TRACKS_PER_NODE: u64 = 17u64
 /// Initial reserved track slot count, decoupled from node capacity.
 pub const INITIAL_TRACK_CAP: u64 = 64u64
 /// Props cleared by an explicit `Transition.Snap` (all but `Scroll`, which belongs to `Ephemera`).
-const SNAP_PROPS: [ui.Prop; 16] = [
+pub const SNAP_PROPS: [ui.Prop; 16] = [
     ui.Prop.X, ui.Prop.Y, ui.Prop.Alpha, ui.Prop.Shared,
     ui.Prop.Width, ui.Prop.Height, ui.Prop.Radius, ui.Prop.Border,
     ui.Prop.Red, ui.Prop.Green, ui.Prop.Blue, ui.Prop.FillAlpha,
@@ -57,7 +57,7 @@ const SNAP_PROPS: [ui.Prop; 16] = [
 
 /// One sprung value: `seg` left at `start_ns` and sits exactly on its target from `end_ns`.
 @derive(Copy)
-pub struct Sprung { seg: motion.Segment, start_ns: u64, end_ns: u64 }
+pub struct Sprung { pub seg: motion.Segment, pub start_ns: u64, pub end_ns: u64 }
 
 pub fn Sprung.rest(x: f32) -> ui.engine.Sprung {
     let rx: f32 = if std.f32.is_finite(x) { x } else { 0.0 }
@@ -105,22 +105,22 @@ pub enum TrackPin {
 }
 
 @inline(always)
-fn TrackPin.is_settled(p: ui.engine.TrackPin) -> bool {
+pub fn TrackPin.is_settled(p: ui.engine.TrackPin) -> bool {
     p is .Pinned { settled: true } | .AutoHold { settled: true }
 }
 
 /// One moving `(Id, Prop)`.
 @derive(Copy)
 pub struct Moving {
-    id: ui.Id
-    prop: ui.Prop
-    s: ui.engine.Sprung
-    pin: ui.engine.TrackPin = ui.engine.TrackPin.Auto
+    pub id: ui.Id
+    pub prop: ui.Prop
+    pub s: ui.engine.Sprung
+    pub pin: ui.engine.TrackPin = ui.engine.TrackPin.Auto
 }
 
 /// The rect a shared tag's last holder was shown at, which node `id` grows out of.
 @derive(Eq, Copy)
-pub struct Handoff { id: ui.Id, from: ui.Rect }
+pub struct Handoff { pub id: ui.Id, pub from: ui.Rect }
 
 pub const NO_SLOT: u32 = 4294967295u32
 
@@ -128,9 +128,9 @@ pub const NO_SLOT: u32 = 4294967295u32
 /// reserved at window open: an O(1) lookup that allocates nothing on a warm frame. `duplicates`
 /// records that the indexed column contained a repeated id, so callers can treat that key as
 /// ambiguous instead of correlating two nodes through one track or semantic id.
-pub struct IdIndex { slots: Vec<u32>, mask: u64, duplicates: bool = false }
+pub struct IdIndex { pub slots: Vec<u32>, pub mask: u64, pub duplicates: bool = false }
 
-fn table_size(n: u64) -> u64 {
+pub fn table_size(n: u64) -> u64 {
     if n >= MAX_TABLE_CAP { return MAX_TABLE_SIZE }
     let need = n * 2u64
     loop (s: u64 = 16u64) { if s >= need { break s } else { continue(s * 2u64) } }
@@ -185,19 +185,19 @@ pub fn IdIndex.find(ix: ui.engine.IdIndex, ids: Vec<ui.Id>, id: ui.Id) -> Option
 /// handoffs in flight, and the indexes FLIP matches one frame's nodes to the last's by.
 /// `keyed` holds each item's index by open addressing on its `(Id, Prop)`.
 pub struct Tracks {
-    pref: ui.MotionPref
-    items: Vec<ui.engine.Moving>
+    pub pref: ui.MotionPref
+    pub items: Vec<ui.engine.Moving>
     /// Sound lower bound (guaranteed minimum reservation / high-water length) on `items`
     /// backing capacity; `std.Vec` exposes no allocator `capacity()`.
-    items_cap: u64 = 0u64
-    keyed: ui.engine.IdIndex
-    handoffs: Vec<ui.engine.Handoff>
-    was: ui.engine.IdIndex
-    now: ui.engine.IdIndex
-    dups: Vec<ui.Id>
-    sizing: bool = false
-    styling: bool = false
-    stretching: bool = false
+    pub items_cap: u64 = 0u64
+    pub keyed: ui.engine.IdIndex
+    pub handoffs: Vec<ui.engine.Handoff>
+    pub was: ui.engine.IdIndex
+    pub now: ui.engine.IdIndex
+    pub dups: Vec<ui.Id>
+    pub sizing: bool = false
+    pub styling: bool = false
+    pub stretching: bool = false
     /// Exact counts of `items` per non-`Plain` `Tracks.Kind`, kept in lockstep with the three flags
     /// above so `Tracks.drop` updates them in O(1) without rescanning `items`.
     priv sizing_count: u64 = 0u64
@@ -205,7 +205,7 @@ pub struct Tracks {
     priv stretching_count: u64 = 0u64
     /// Whether `start_tracks` already indexed the current frame's `decl.id` into `now`.
     priv now_indexed: bool = false
-    morph: Morph
+    pub morph: Morph
 }
 
 /// Starts with `INITIAL_TRACK_CAP` track slots independent of `cap` (0 when `cap == 0`);
@@ -274,7 +274,7 @@ priv fn prop_bits(p: ui.Prop) -> u64 {
 }
 
 /// Where `(id, prop)` would sit with no collisions in `keyed`.
-fn home(id: ui.Id, prop: ui.Prop, mask: u64) -> u64 { (id.bits ^ prop_bits(prop).wrapping_mul(11400714819323198485)) & mask }
+pub fn home(id: ui.Id, prop: ui.Prop, mask: u64) -> u64 { (id.bits ^ prop_bits(prop).wrapping_mul(11400714819323198485)) & mask }
 
 /// Where `(id, prop)` sits in `keyed`, or the empty place it would take.
 priv fn track_probe(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) -> u64 {
@@ -287,13 +287,13 @@ priv fn track_probe(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) -> u64 {
 }
 
 /// The index of `(id, prop)`'s track in `items`, or `items.len()` when nothing moves it.
-fn slot(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) -> u64 {
+pub fn slot(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) -> u64 {
     let at = t.keyed.slots[track_probe(t, id, prop)]
     if at == NO_SLOT { t.items.len() } else { at.to_u64() }
 }
 
 /// Rebuilds `keyed` in place without allocating (caller guarantees `items.len() * 2 <= slots.len()`).
-fn reindex_in_place(mut t: ui.engine.Tracks) {
+pub fn reindex_in_place(mut t: ui.engine.Tracks) {
     for k in 0..t.keyed.slots.len() { t.keyed.slots[k] = NO_SLOT }
     for i in 0..t.items.len() {
         let k = track_probe(t, t.items[i].id, t.items[i].prop)
@@ -357,7 +357,7 @@ pub fn Tracks.to(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: motion
     t.transition(id, prop, from, to, t_ns, .Inherit)
 }
 
-fn Tracks.put_track(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: motion.Pose, to: f32, t_ns: u64, custom: ui.Transition, pin: ui.engine.TrackPin) {
+pub fn Tracks.put_track(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: motion.Pose, to: f32, t_ns: u64, custom: ui.Transition, pin: ui.engine.TrackPin) {
     if custom is .Snap && !(pin is .Pinned { .. }) {
         if !t.is_pinned(id, prop) { t.drop(id, prop) }
         return
@@ -376,7 +376,7 @@ fn Tracks.put_track(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: mot
     }
 }
 
-fn Tracks.transition(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: motion.Pose, to: f32, t_ns: u64, custom: ui.Transition) {
+pub fn Tracks.transition(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: motion.Pose, to: f32, t_ns: u64, custom: ui.Transition) {
     t.put_track(id, prop, from, to, t_ns, custom, .Auto)
 }
 
@@ -426,13 +426,13 @@ priv fn drop_id(mut t: ui.engine.Tracks, id: ui.Id) {
     }
 }
 
-fn id_duplicated(t: ui.engine.Tracks, id: ui.Id) -> bool {
+pub fn id_duplicated(t: ui.engine.Tracks, id: ui.Id) -> bool {
     for d in t.dups { if d == id { return true } }
     false
 }
 
 /// Indexes `ids` into `t.now`, records each repeated id in `t.dups`, and drops its tracks.
-fn refresh_dups(mut t: ui.engine.Tracks, ids: Vec<ui.Id>) {
+pub fn refresh_dups(mut t: ui.engine.Tracks, ids: Vec<ui.Id>) {
     t.now_indexed = false
     t.now.fill(ids)
     t.dups.clear()
@@ -1367,7 +1367,7 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
 
 /// One value's path over presented frames: each frame's present time, and the value and its
 /// velocity (units a second) then.
-pub struct MotionTrace { t_ns: Vec<u64>, x: Vec<f32>, v: Vec<f32> }
+pub struct MotionTrace { pub t_ns: Vec<u64>, pub x: Vec<f32>, pub v: Vec<f32> }
 
 pub fn MotionTrace.new(cap: u64) -> ui.engine.MotionTrace {
     ui.engine.MotionTrace {
@@ -1387,7 +1387,7 @@ pub fn MotionTrace.push(mut tr: ui.engine.MotionTrace, t_ns: u64, p: motion.Pose
 /// non-finite samples: `pops`), steps away from the target (`reversals`), two direction flips in
 /// three consecutive steps (`jiggles`), and whether the last frame sits on the target, still.
 @derive(Eq, Show, Copy)
-pub struct Clean { frames: u64, pops: u64, reversals: u64, landed: bool, jiggles: u64 = 0u64 }
+pub struct Clean { pub frames: u64, pub pops: u64, pub reversals: u64, pub landed: bool, pub jiggles: u64 = 0u64 }
 
 pub fn Clean.ok(c: ui.engine.Clean) -> bool { c.pops == 0 && c.reversals == 0 && c.jiggles == 0 && c.landed }
 

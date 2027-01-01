@@ -5630,8 +5630,13 @@ static id<MTLLibrary> source_library(id<MTLDevice> dev, const char *msl_src, siz
     // and running OS support them.
 #if (TARGET_OS_IOS && defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) \
     || (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000)
-    if (@available(macOS 15.0, iOS 18.0, *)) {
+    // Test the setter itself. A runtime @available check on iOS 17 links
+    // compiler-rt's dynamic symbol lookup into every app using the renderer.
+    if ([opts respondsToSelector:@selector(setMathMode:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
         opts.mathMode = MTLMathModeSafe;
+#pragma clang diagnostic pop
     } else
 #endif
     {

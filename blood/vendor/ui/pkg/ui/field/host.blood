@@ -111,7 +111,7 @@ pub fn TextField.pointer_event(mut f: TextField, viewport: ui.Rect, ev: ui.engin
         let extend = ui.engine.mac_mods(ev.mods).shift
         // A single click takes the nearest insertion point. A double click
         // selects the word under the pointer, including a glyph's right half.
-        if !extend && f.pointer.clicks == 1 && f.pointer.repeated(x, ev.t_ns)
+        if field_next_clicks(f.pointer, x, extend, ev.t_ns) == 2
             && at > 0 && f.line.ordered && !f.line.dirty && f.marked_line.len == 0
             && f.line.offset(at) > local + f.line.scroll {
             at = f.value.prev_grapheme(at)

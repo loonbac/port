@@ -1137,8 +1137,12 @@ final class BloodEditor extends EditText {
         }
         if (kind == 2) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
         if (kind == 3) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI;
-        if (kind == 4) type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL;
+        if (kind == 4) type = InputType.TYPE_CLASS_NUMBER;
         if (kind == 5) type = InputType.TYPE_CLASS_TEXT;
+        if (kind == 6) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS;
+        if (kind == 7) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_FILTER;
+        if (kind == 8) type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL;
+        if (kind == 9) type = InputType.TYPE_CLASS_PHONE;
         setSingleLine(kind != 1);
         setInputType(type);
         int[] actions = { EditorInfo.IME_ACTION_DONE, EditorInfo.IME_ACTION_NEXT,

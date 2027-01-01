@@ -1,16 +1,16 @@
 namespace ui.checklist
 
-const ITEMS: [str; 4] = [
+pub const ITEMS: [str; 4] = [
     "Tests pass", "Changelog written", "Version updated", "Docs reviewed",
 ]
 
-@derive(Copy, Eq) enum Msg { Toggle(u64), Publish }
-@derive(Copy) struct State {
-    done: [bool; 4] = [true, true, true, false]
-    published: bool = false
+@derive(Copy, Eq) pub enum Msg { Toggle(u64), Publish }
+@derive(Copy) pub struct State {
+    pub done: [bool; 4] = [true, true, true, false]
+    pub published: bool = false
 }
 
-fn draw(s: State, mut v: ui.View<Msg>) {
+pub fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let done: u64 = 0
     for ok in s.done { if ok { done += 1 } }
@@ -46,7 +46,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
         .Toggle(i) => { s.done[i] = !s.done[i]; s.published = false }
         .Publish => s.published = true

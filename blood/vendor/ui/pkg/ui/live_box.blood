@@ -3,7 +3,7 @@ namespace ui
 
 /// Local paint belongs to the group currently open, before its first
 /// child. Opening and closing an empty child must not redirect a call.
-fn View.paint_group<Msg>(v: View<Msg>) -> Option<u32> {
+pub fn View.paint_group<Msg>(v: View<Msg>) -> Option<u32> {
     let depth = v.open.len()
     if depth == 0 { return .None }
     let node = v.open[depth - 1]
@@ -26,8 +26,8 @@ pub fn View.live_box<Msg>(mut v: View<Msg>, slot: u32) -> bool {
 
 @derive(Copy)
 pub struct LiveBox {
-    fill: Color
+    pub fill: Color
     /// Local points inside the original group. None restores its full
     /// rectangle; a zero extent hides the surface, including its shadow.
-    rect: Option<Rect> = .None
+    pub rect: Option<Rect> = .None
 }

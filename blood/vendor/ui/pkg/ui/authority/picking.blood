@@ -1,18 +1,18 @@
 namespace ui.authority
 
 /// A rectangle a caller may only use when it has a finite origin and a positive extent.
-fn rect_ok(r: Region) -> bool {
+pub fn rect_ok(r: Region) -> bool {
     std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h) && r.w > 0.0 && r.h > 0.0
 }
 
-fn corner_radius(v: f32) -> f32 {
+pub fn corner_radius(v: f32) -> f32 {
     if std.f32.is_finite(v) && v > 0.01 && v < 1.0e9 { v } else { 0.0 }
 }
 
 /// Exact half-open AABB containment intersected with each active corner-local circle.
 /// Mirrors `clip_coverage` in Metal/WGSL/HLSL: radii are never shrunk to `(cw, ch)` so
 /// inherited arcs stay tight on small children and have zero midline discontinuity.
-fn rect_holds(r: Region, px: f32, py: f32) -> bool {
+pub fn rect_holds(r: Region, px: f32, py: f32) -> bool {
     let x = px
     let y = py
     if r.degrees != 0.0 {

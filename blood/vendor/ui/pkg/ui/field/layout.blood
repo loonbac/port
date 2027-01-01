@@ -4,26 +4,26 @@ namespace ui
 
 @derive(Copy)
 pub struct FieldFont {
-    size: f32 = 13.0
-    face: u8 = 0
-    letter_spacing: f32 = 0.0
-    tabular_digits: bool = false
+    pub size: f32 = 13.0
+    pub face: u8 = 0
+    pub letter_spacing: f32 = 0.0
+    pub tabular_digits: bool = false
 }
 
-fn FieldFont.text_font(font: FieldFont) -> ui.Font {
+pub fn FieldFont.text_font(font: FieldFont) -> ui.Font {
     ui.Font { tabular_digits: font.tabular_digits, letter_spacing: font.letter_spacing, ..ui.Font.sized(font.size, font.face) }
 }
 
-struct FieldLine {
-    dirty: bool = true
-    host: u64 = 0
-    font: FieldFont = FieldFont {}
-    bytes: Vec<u64> = []
-    x: Vec<f32> = []
-    width: f32 = 0.0
+pub struct FieldLine {
+    pub dirty: bool = true
+    pub host: u64 = 0
+    pub font: FieldFont = FieldFont {}
+    pub bytes: Vec<u64> = []
+    pub x: Vec<f32> = []
+    pub width: f32 = 0.0
     priv line_h: f32 = 0.0
-    scroll: f32 = 0.0
-    ordered: bool = true
+    pub scroll: f32 = 0.0
+    pub ordered: bool = true
 }
 
 priv fn field_line_height(line: FieldLine) -> f32 {
@@ -36,7 +36,7 @@ priv fn field_line_height(line: FieldLine) -> f32 {
     }
 }
 
-fn FieldLine.shape(mut line: FieldLine, text: str, host: u64, font: FieldFont) needs { ui.WindowHost } {
+pub fn FieldLine.shape(mut line: FieldLine, text: str, host: u64, font: FieldFont) needs { ui.WindowHost } {
     // Ignore non-finite spacing (and normalize -0.0) like Font.feature_bits, while keeping valid
     // negative tracking.
     let letter_spacing = clean_letter_spacing(font.letter_spacing)
@@ -93,7 +93,7 @@ fn FieldLine.shape(mut line: FieldLine, text: str, host: u64, font: FieldFont) n
 }
 
 @budget(max_heap_allocs: 0)
-fn FieldLine.offset(line: FieldLine, byte: u64) -> f32 {
+pub fn FieldLine.offset(line: FieldLine, byte: u64) -> f32 {
     let lo: u64 = 0
     let hi = line.bytes.len()
     if hi == 0 { return 0.0 }
@@ -104,7 +104,7 @@ fn FieldLine.offset(line: FieldLine, byte: u64) -> f32 {
     line.x[lo]
 }
 
-fn FieldLine.nearest(line: FieldLine, target: f32) -> u64 {
+pub fn FieldLine.nearest(line: FieldLine, target: f32) -> u64 {
     let count = line.x.len()
     let lo: u64 = 0
     let hi = count - 1
@@ -131,11 +131,11 @@ pub fn TextField.hit(f: TextField, x: f32) -> u64 {
     f.selection.end() + (byte - f.marked.end())
 }
 
-fn field_limit(x: f32, lo: f32, hi: f32) -> f32 {
+pub fn field_limit(x: f32, lo: f32, hi: f32) -> f32 {
     if x < lo { lo } else if x > hi { hi } else { x }
 }
 
-fn field_range(f: TextField) -> ui.doc.Selection {
+pub fn field_range(f: TextField) -> ui.doc.Selection {
     if f.marked_line.len > 0 { f.clause } else { f.selection }
 }
 
@@ -182,14 +182,14 @@ pub enum FieldFocus { Inactive, Visible, BlinkingOff }
 
 @derive(Copy)
 pub struct FieldInk {
-    text: ui.Color
-    placeholder: ui.Color
-    selection: ui.Color
-    caret: ui.Color
-    caret_width: f32 = 1.5
+    pub text: ui.Color
+    pub placeholder: ui.Color
+    pub selection: ui.Color
+    pub caret: ui.Color
+    pub caret_width: f32 = 1.5
 }
 
-fn field_bar(mut fb: ui.engine.FrameBuffers, clip: ui.Rect, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+pub fn field_bar(mut fb: ui.engine.FrameBuffers, clip: ui.Rect, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
     let left = field_limit(x, clip.x, clip.x + clip.w)
     let right = field_limit(x + w, clip.x, clip.x + clip.w)
     if right > left {
@@ -198,14 +198,14 @@ fn field_bar(mut fb: ui.engine.FrameBuffers, clip: ui.Rect, x: f32, y: f32, w: f
     }
 }
 
-fn field_span(mut fb: ui.engine.FrameBuffers, line: FieldLine, clip: ui.Rect, span: ui.doc.Selection, y: f32, h: f32, color: ui.Color) {
+pub fn field_span(mut fb: ui.engine.FrameBuffers, line: FieldLine, clip: ui.Rect, span: ui.doc.Selection, y: f32, h: f32, color: ui.Color) {
     let a = line.offset(span.anchor)
     let b = line.offset(span.caret)
     let x = if a < b { a } else { b }
     field_bar(mut fb, clip, clip.x + x - line.scroll, y, std.f32.abs(a - b), h, color)
 }
 
-fn field_run_text(mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>, text: str, r: ui.Rect, clip: ui.Rect, font: FieldFont, ink: ui.Color) {
+pub fn field_run_text(mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>, text: str, r: ui.Rect, clip: ui.Rect, font: FieldFont, ink: ui.Color) {
     if text.len == 0 { return }
     let at = bytes.len()
     bytes.push_str(text)
@@ -220,7 +220,7 @@ fn field_run_text(mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>, text: str,
 /// Bound draw-time work and glyph-atlas usage even if a pasted line is
 /// longer than the entire frame's glyph budget. Context on both sides keeps
 /// shaping at the clip edge stable. Mixed-direction lines stay intact.
-fn field_paint_line(mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>, text: str, line: FieldLine, clip: ui.Rect, ink: ui.Color) {
+pub fn field_paint_line(mut fb: ui.engine.FrameBuffers, mut bytes: Vec<u8>, text: str, line: FieldLine, clip: ui.Rect, ink: ui.Color) {
     let count = line.bytes.len()
     let start: u64 = 0
     let end = text.len

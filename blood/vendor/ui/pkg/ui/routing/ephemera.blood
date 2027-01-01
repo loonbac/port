@@ -2,40 +2,40 @@
 /// Changing it costs a `Paint` frame, never a `draw`; the app moves it only through `Cmds`.
 namespace ui.engine
 
-const PREEDIT_RESERVE: u64 = 512u64
-const SCROLL_RESERVE: u64 = 64u64
+pub const PREEDIT_RESERVE: u64 = 512u64
+pub const SCROLL_RESERVE: u64 = 64u64
 
 /// The insertion point in the text field `field`, as a byte offset.
 @derive(Eq, Show, Copy)
-pub struct Caret { field: ui.Id, at: u32 }
+pub struct Caret { pub field: ui.Id, pub at: u32 }
 
 /// Last model-declared selection acknowledged for the focused field.
 @derive(Eq, Copy)
-pub struct DeclaredSelection { owner: ui.authority.Owner, text_rev: u64, anchor: u64, caret: u64 }
+pub struct DeclaredSelection { pub owner: ui.authority.Owner, pub text_rev: u64, pub anchor: u64, pub caret: u64 }
 
 /// A selected byte range in `field`; `anchor` stays where the selection began.
 @derive(Eq, Show, Copy)
-pub struct Selection { field: ui.Id, anchor: u32, head: u32 }
+pub struct Selection { pub field: ui.Id, pub anchor: u32, pub head: u32 }
 
 /// Active IME preedit/marked composition range in `field`; the UTF-8 text lives in
 /// `Ephemera.preedit_bytes` so warm updates make zero heap allocations.
 @derive(Eq, Show, Copy)
 pub struct Preedit {
-    field: ui.Id
-    len: u32
-    cursor_start: u32
-    cursor_end: u32
-    doc_rev: u64 = 0
-    start: u64 = 0
-    end: u64 = 0
+    pub field: ui.Id
+    pub len: u32
+    pub cursor_start: u32
+    pub cursor_end: u32
+    pub doc_rev: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
 }
 
 /// How far the scroll view `id` has moved its content up: sprung, so a pan past an end springs back.
 @derive(Copy)
 pub struct ScrollAt {
-    id: ui.Id
-    y: ui.engine.Sprung
-    touched: u64 = 0u64
+    pub id: ui.Id
+    pub y: ui.engine.Sprung
+    pub touched: u64 = 0u64
     pub stretch: ui.engine.StretchPair = ui.engine.StretchPair {}
     /// Horizontal edge stretch (`top` = left edge, `bottom` = right edge).
     pub stretch_x: ui.engine.StretchPair = ui.engine.StretchPair {}
@@ -46,26 +46,29 @@ pub struct ScrollAt {
     /// Most recent scroll limit (`most`) used to clamp and snap `wheel`.
     pub wheel_most: f32 = 0.0
     /// True when `y` holds a `Kind.List` paint-only residual from `Ephemera.set_list_scroll`.
-    list_residual: bool = false
+    pub list_residual: bool = false
+    /// True while a native host scroll view actively drives `y` (`ui.HostScroll.Active`), so
+    /// `Ephemera.fit_scrolls` preserves finite overscroll outside `0..=most`.
+    pub host_driven: bool = false
 }
 
 @derive(Copy, Eq)
-priv enum ScrollKind { Scroll, ListResidual }
+priv enum ScrollKind { Scroll, ListResidual, HostDriven }
 
 /// Active pointer-drag gesture latched on `Input.Down`, capturing the owner and start geometry.
 @derive(Copy, Eq)
 pub struct DragGrip {
-    owner: ui.authority.Owner
-    window: u64
-    epoch: u64
-    rect: ui.Rect
-    start_x: f32
-    start_y: f32
+    pub owner: ui.authority.Owner
+    pub window: u64
+    pub epoch: u64
+    pub rect: ui.Rect
+    pub start_x: f32
+    pub start_y: f32
 }
 
 /// Whether something sliding under the pointer's last place would be under a pointer at all.
 @derive(Copy, Eq)
-enum Pointer {
+pub enum Pointer {
     /// It left the window, or a finger let go.
     Away
     Hovers
@@ -73,40 +76,40 @@ enum Pointer {
     Touches { serial: u64 }
 }
 
-const INPUT_CLICK_WINDOW_NS: u64 = 400_000_000u64
-const INPUT_CLICK_RADIUS_SQ: f32 = 16.0
+pub const INPUT_CLICK_WINDOW_NS: u64 = 400_000_000u64
+pub const INPUT_CLICK_RADIUS_SQ: f32 = 16.0
 
 /// Window- and epoch-qualified owner identity for `View.on_input` hover, focus, and leave tracking.
 @derive(Copy, Eq)
 pub struct InputTarget {
-    owner: ui.authority.Owner
-    window: u64
-    epoch: u64
+    pub owner: ui.authority.Owner
+    pub window: u64
+    pub epoch: u64
 }
 
 /// Active `View.on_input` pointer capture latched when a `Down` returns `.Send` or `.Take`.
 @derive(Copy, Eq)
 pub struct InputGrip {
-    owner: ui.authority.Owner
-    window: u64
-    epoch: u64
-    button: ui.Button
-    started_on_top: bool = true
-    serial: u64
-    rect: ui.Rect
+    pub owner: ui.authority.Owner
+    pub window: u64
+    pub epoch: u64
+    pub button: ui.Button
+    pub started_on_top: bool = true
+    pub serial: u64
+    pub rect: ui.Rect
 }
 
 /// Multi-click counter for `View.on_input` presses (same node and button within 400 ms and 4 pt).
 @derive(Copy, Eq)
 pub struct InputClickTracker {
-    has_last: bool = false
-    last_owner: ui.authority.Owner = ui.authority.Owner { key: 0u64, gen: 0u64 }
-    last_epoch: u64 = 0u64
-    last_button: ui.Button = ui.Button.Left
-    last_x: f32 = 0.0
-    last_y: f32 = 0.0
-    last_ns: u64 = 0u64
-    count: u32 = 0u32
+    pub has_last: bool = false
+    pub last_owner: ui.authority.Owner = ui.authority.Owner { key: 0u64, gen: 0u64 }
+    pub last_epoch: u64 = 0u64
+    pub last_button: ui.Button = ui.Button.Left
+    pub last_x: f32 = 0.0
+    pub last_y: f32 = 0.0
+    pub last_ns: u64 = 0u64
+    pub count: u32 = 0u32
 }
 
 @budget(max_heap_allocs: 0)
@@ -175,42 +178,42 @@ pub struct StretchOutset {
 }
 
 pub struct Ephemera {
-    hover: ui.Id
+    pub hover: ui.Id
     /// The button a press landed on, until it is released.
-    press: ui.Id
-    grip: Option<ui.authority.Pick> = .None
-    grip_serial: u64 = 0
+    pub press: ui.Id
+    pub grip: Option<ui.authority.Pick> = .None
+    pub grip_serial: u64 = 0
     /// Deferred touch-down target on a plain text field held until tap release.
-    held_field_tap: Option<ui.authority.Pick> = .None
-    drag: Option<ui.engine.DragGrip> = .None
-    input_grip: Option<ui.engine.InputGrip> = .None
-    input_hover: Option<ui.engine.InputTarget> = .None
-    input_ancestors: Vec<ui.engine.InputTarget> = []
-    input_focused: Option<ui.engine.InputTarget> = .None
-    input_focused_rect: ui.Rect = ui.Rect.zero()
-    input_clicks: ui.engine.InputClickTracker = ui.engine.InputClickTracker {}
-    focus: ui.Id
+    pub held_field_tap: Option<ui.authority.Pick> = .None
+    pub drag: Option<ui.engine.DragGrip> = .None
+    pub input_grip: Option<ui.engine.InputGrip> = .None
+    pub input_hover: Option<ui.engine.InputTarget> = .None
+    pub input_ancestors: Vec<ui.engine.InputTarget> = []
+    pub input_focused: Option<ui.engine.InputTarget> = .None
+    pub input_focused_rect: ui.Rect = ui.Rect.zero()
+    pub input_clicks: ui.engine.InputClickTracker = ui.engine.InputClickTracker {}
+    pub focus: ui.Id
     /// The live incarnation `focus` was last confirmed against, so a retired
     /// and reattached key cannot inherit focus while it is offscreen.
-    focus_owner: Option<ui.authority.Owner> = .None
-    pointer_focus: bool = false
+    pub focus_owner: Option<ui.authority.Owner> = .None
+    pub pointer_focus: bool = false
     /// The node the VoiceOver cursor is on: the a11y tree keeps it after it scrolls away.
-    voice: ui.Id
-    pointer_x: f32
-    pointer_y: f32
-    pointer: ui.engine.Pointer = .Away
-    caret: Option<ui.engine.Caret>
-    selection: Option<ui.engine.Selection>
-    declared_selection: Option<ui.engine.DeclaredSelection> = .None
-    deferred_selection: Option<ui.engine.DeclaredSelection> = .None
-    preedit: Option<ui.engine.Preedit>
-    preedit_bytes: Vec<u8>
+    pub voice: ui.Id
+    pub pointer_x: f32
+    pub pointer_y: f32
+    pub pointer: ui.engine.Pointer = .Away
+    pub caret: Option<ui.engine.Caret>
+    pub selection: Option<ui.engine.Selection>
+    pub declared_selection: Option<ui.engine.DeclaredSelection> = .None
+    pub deferred_selection: Option<ui.engine.DeclaredSelection> = .None
+    pub preedit: Option<ui.engine.Preedit>
+    pub preedit_bytes: Vec<u8>
     /// Bound at composition start; later frames can clip the pane out.
-    preedit_document: Option<ui.authority.Owner> = .None
-    cancel_ime: bool = false
-    scroll: Vec<ui.engine.ScrollAt>
-    scroll_cap: u64
-    scroll_clock: u64
+    pub preedit_document: Option<ui.authority.Owner> = .None
+    pub cancel_ime: bool = false
+    pub scroll: Vec<ui.engine.ScrollAt>
+    pub scroll_cap: u64
+    pub scroll_clock: u64
     /// Preallocated scratch index for multi-stretch `fit_scrolls` (sized to
     /// `table_size(scroll_cap)`, or empty with 0 slots when `scroll_cap == 0`). Holds
     /// `VISITED_SCROLL_SLOT` scratch tombstones after `fit_scrolls`; never pass to `IdIndex.find`
@@ -227,6 +230,12 @@ pub struct Ephemera {
     /// Active per-node vertical `Overscroll.Stretch` anchor outsets (fixed-capacity, zero heap allocs).
     priv stretch_outset: [ui.engine.StretchOutset; 4] = [ui.engine.StretchOutset {}; 4]
     priv stretch_outset_len: u64 = 0u64
+    /// Active pointer-selection drag and multi-click state for the focused scene-owned field.
+    priv field_select: FieldSelect = FieldSelect {}
+    /// Sticky unscaled `text_rect`-local horizontal goal for vertical `View.editor` caret motion.
+    priv caret_goal_x: Option<(ui.Id, u64, f32)> = .None
+    /// Single-flight ephemeral state preserved across an in-progress `View.editor` `.Select`.
+    priv pending_edit_keep: Option<EditKeep> = .None
 }
 
 pub fn Ephemera.with_capacity(cap: u64) -> ui.engine.Ephemera {
@@ -260,7 +269,7 @@ pub fn Ephemera.new() -> ui.engine.Ephemera {
 
 /// Follows what `ev` says about the pointer; true when it lifts the finger that `serial` put down.
 @budget(max_heap_allocs: 0)
-fn Ephemera.follow_pointer(mut e: ui.engine.Ephemera, ev: ui.Input, serial: u64) -> bool {
+pub fn Ephemera.follow_pointer(mut e: ui.engine.Ephemera, ev: ui.Input, serial: u64) -> bool {
     match ev {
         // The macOS, Android and web hosts report a pointer that left as a move to a negative place.
         .Move { x, y } => if !(e.pointer is .Touches { serial: _ }) && std.f32.is_finite(x) && std.f32.is_finite(y) {
@@ -309,18 +318,19 @@ pub fn Ephemera.press_to(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
             if e.pointer is .Touches { .. } { e.pointer = .Away }
         }
         e.drag = .None
+        e.field_select.pointer.down = false
     }
     moved
 }
 
 /// Keep a single primary handler for capture and remember enclosing handlers
 /// independently so moving between siblings doesn't leave their common path.
-fn Ephemera.track_ancestor(mut e: Ephemera, target: InputTarget) {
+pub fn Ephemera.track_ancestor(mut e: Ephemera, target: InputTarget) {
     if !e.input_ancestors.contains(target) { e.input_ancestors.push(target) }
 }
 
 @budget(max_heap_allocs: 0)
-fn Ephemera.forget_ancestor(mut e: Ephemera, target: InputTarget) -> bool {
+pub fn Ephemera.forget_ancestor(mut e: Ephemera, target: InputTarget) -> bool {
     for i in 0..e.input_ancestors.len() {
         if e.input_ancestors[i] == target {
             let _ = e.input_ancestors.try_remove(i)
@@ -331,7 +341,7 @@ fn Ephemera.forget_ancestor(mut e: Ephemera, target: InputTarget) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-fn Ephemera.tracks_input(e: Ephemera, target: InputTarget) -> bool {
+pub fn Ephemera.tracks_input(e: Ephemera, target: InputTarget) -> bool {
     e.input_hover == .Some(target) || e.input_ancestors.contains(target)
 }
 
@@ -344,6 +354,9 @@ pub fn Ephemera.clear_input_state(mut e: ui.engine.Ephemera) {
     e.input_focused = .None
     e.input_focused_rect = ui.Rect.zero()
     e.input_clicks.reset()
+    reset_field_select(mut e)
+    e.caret_goal_x = .None
+    e.pending_edit_keep = .None
     if e.held_field_tap is .Some(_) {
         e.held_field_tap = .None
         if e.pointer is .Touches { .. } { e.pointer = .Away }
@@ -357,6 +370,8 @@ pub fn Ephemera.focus_to(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
         e.focus_owner = .None
         e.declared_selection = .None
         e.deferred_selection = .None
+        reset_field_select(mut e)
+        e.caret_goal_x = .None
     }
     e.pointer_focus = false
     e.focus = id
@@ -373,17 +388,21 @@ pub fn Ephemera.voice_to(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
     moved
 }
 
-/// Puts the caret at `at` in `field` and drops any selection; true when anything moved.
+/// Puts the caret at `at` in `field`, drops any selection, and ends any active field pointer
+/// selection drag and multi-click chain; true when the caret or selection moved.
 @budget(max_heap_allocs: 0)
 pub fn Ephemera.caret_to(mut e: ui.engine.Ephemera, field: ui.Id, at: u32) -> bool {
     let next = ui.engine.Caret { field, at }
     let moved = !(e.caret is .Some(value) && value == next) || e.selection is .Some(_)
     e.caret = Option<ui.engine.Caret>.Some { value: next }
     e.selection = Option<ui.engine.Selection>.None
+    reset_field_select(mut e)
+    e.caret_goal_x = .None
     moved
 }
 
-/// Selects `anchor..head` in `field` with the caret at `head`.
+/// Selects `anchor..head` in `field` with the caret at `head`, ending any active field pointer
+/// selection drag and multi-click chain; true when the caret or selection moved.
 @budget(max_heap_allocs: 0)
 pub fn Ephemera.select(mut e: ui.engine.Ephemera, field: ui.Id, anchor: u32, head: u32) -> bool {
     let next = ui.engine.Selection { field, anchor, head }
@@ -392,6 +411,8 @@ pub fn Ephemera.select(mut e: ui.engine.Ephemera, field: ui.Id, anchor: u32, hea
         || !(e.caret is .Some(value) && value == next_caret)
     e.selection = Option<ui.engine.Selection>.Some { value: next }
     e.caret = Option<ui.engine.Caret>.Some { value: next_caret }
+    reset_field_select(mut e)
+    e.caret_goal_x = .None
     moved
 }
 
@@ -402,6 +423,7 @@ pub fn Ephemera.clear_preedit(mut e: ui.engine.Ephemera) -> bool {
     e.preedit = Option<ui.engine.Preedit>.None
     e.preedit_document = .None
     e.preedit_bytes.clear()
+    if had { e.caret_goal_x = .None }
     had
 }
 
@@ -420,9 +442,11 @@ pub fn Ephemera.set_preedit(mut e: ui.engine.Ephemera, field: ui.Id, utf8: [u8],
     set_marked(mut e, field, utf8, cursor_start, cursor_end, 0, 0, 0)
 }
 
-fn set_marked(mut e: Ephemera, field: ui.Id, utf8: [u8], cursor_start: u32, cursor_end: u32,
+pub fn set_marked(mut e: Ephemera, field: ui.Id, utf8: [u8], cursor_start: u32, cursor_end: u32,
     doc_rev: u64, start: u64, end: u64) -> bool {
     if utf8.len == 0u64 { return e.clear_preedit() }
+    reset_field_select(mut e)
+    e.caret_goal_x = .None
     let len: u32 = if utf8.len > 4294967295u64 { 4294967295u32 } else { utf8.len.to_u32() }
     let s0 = if cursor_start > len { len } else { cursor_start }
     let e0 = if cursor_end > len { len } else { cursor_end }
@@ -584,10 +608,15 @@ priv fn scroll_set(mut e: ui.engine.Ephemera, id: ui.Id, y: ui.engine.Sprung, ki
     }
     if changed { e.scroll_clock = e.scroll_clock.wrapping_add(1u64) }
     let list_residual = kind is .ListResidual && (busy || y.seg.target != 0.0)
-    let entry = ui.engine.ScrollAt { id, y, touched: e.scroll_clock, stretch: keep_stretch, stretch_x: keep_stretch_x, list_residual }
+    let host_driven = kind is .HostDriven && (busy || y.seg.target != 0.0)
+    let entry = ui.engine.ScrollAt { id, y, touched: e.scroll_clock, stretch: keep_stretch, stretch_x: keep_stretch_x, list_residual, host_driven }
     if i < n {
-        if changed { e.scroll[i] = entry }
-        else { e.scroll[i].list_residual = list_residual }
+        if changed {
+            e.scroll[i] = entry
+        } else {
+            e.scroll[i].list_residual = list_residual
+            e.scroll[i].host_driven = host_driven
+        }
     } else if n < e.scroll_cap {
         e.scroll.push(entry)
     } else if n > 0u64 {
@@ -608,6 +637,37 @@ pub fn Ephemera.set_list_scroll(mut e: ui.engine.Ephemera, id: ui.Id, y: f32, t_
     let val = if y == 0.0 { 0.0 } else { y }
     if val != 0.0 && e.scroll_cap == 0u64 && e.scroll.len() == 0u64 { return false }
     let _ = scroll_set(mut e, id, ui.engine.Sprung.rest(val), .ListResidual, t_ns)
+    e.scroll_of(id) == val
+}
+
+/// Stores a finite, resting vertical scroll offset driven by a native host scroll view (such as
+/// `UIScrollView`) for a `View.scroll` (`Kind.Scroll`) node, preserving any active overscroll
+/// stretch. While `state` is `.Active`, [[Ephemera.fit_scrolls]] skips clamping finite `y` to
+/// `0..=most` so rubber-band overscroll stays intact; passing `.Settled` (or any subsequent
+/// non-host scroll or wheel write) restores clamping for `Kind.Scroll` nodes. Hosts must send
+/// `.Settled` when tearing down an active scroll view so a remounted node with the same `Id`
+/// does not keep an unclamped offset; non-`Kind.Scroll` ids (such as `View.list`) are never
+/// clamped by `fit_scrolls`.
+///
+/// Normalizes `-0.0` to `0.0`. Returns `true` when the offset is stored (matching
+/// [[Ephemera.set_list_scroll]]), or `false` when `id` is `Id.none()`, `y` is non-finite, or a
+/// non-zero offset cannot be stored in a zero-capacity LRU table.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.set_host_scroll(
+    mut e: ui.engine.Ephemera,
+    id: ui.Id,
+    y: f32,
+    state: ui.HostScroll,
+    t_ns: u64,
+) -> bool {
+    if id.is_none() || !std.f32.is_finite(y) { return false }
+    let val = if y == 0.0 { 0.0 } else { y }
+    if val != 0.0 && e.scroll_cap == 0u64 && e.scroll.len() == 0u64 { return false }
+    let kind: ScrollKind = match state {
+        .Active => .HostDriven,
+        .Settled => .Scroll,
+    }
+    let _ = scroll_set(mut e, id, ui.engine.Sprung.rest(val), kind, t_ns)
     e.scroll_of(id) == val
 }
 
@@ -661,6 +721,7 @@ pub fn Ephemera.scroll_wheel_notch(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32
             if !easing { e.scroll[i].wheel_last_ns = t_ns }
             e.scroll[i].wheel_most = top
             e.scroll[i].list_residual = false
+            e.scroll[i].host_driven = false
             e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
             e.scroll[i].touched = e.scroll_clock
             return true
@@ -911,6 +972,7 @@ priv fn clear_scroll_y(mut e: ui.engine.Ephemera, s: u64, t_ns: u64) -> bool {
     e.scroll[s].wheel_last_ns = 0u64
     e.scroll[s].wheel_most = 0.0
     e.scroll[s].list_residual = false
+    e.scroll[s].host_driven = false
     if moved {
         e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
         e.scroll[s].touched = e.scroll_clock
@@ -945,8 +1007,10 @@ pub fn Ephemera.clear_list_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.De
 }
 
 /// After a layout, clamps every `Kind.Scroll` resting target to `0.0..=most` and clears any
-/// leftover `Kind.List` residual on the same `Id`. A viewport with no inner height has no end to
-/// measure and keeps a non-negative offset. True when any scroll changed.
+/// leftover `Kind.List` residual on the same `Id`. Non-finite targets (including `+inf`) reset to
+/// `0.0`; finite targets with `host_driven` set stay unclamped so active native rubber-band
+/// overscroll is preserved. A viewport with no inner height has no end to measure and keeps a
+/// non-negative offset. True when any scroll changed.
 @budget(max_heap_allocs: 0)
 pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, laid: ui.engine.Laid, t_ns: u64) -> bool {
     if e.scroll.len() == 0u64 { return false }
@@ -959,11 +1023,12 @@ pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, lai
         if slot == e.scroll.len() { continue }
         let range = laid_scroll_range(decl, laid, i, id)
         let target = e.scroll[slot].y.seg.target
-        if e.scroll[slot].list_residual || !(target >= 0.0) {
+        let host_driven = e.scroll[slot].host_driven
+        if e.scroll[slot].list_residual || !std.f32.is_finite(target) || (!host_driven && !(target >= 0.0)) {
             let was_active = scroll_y_active(e.scroll[slot].y, t_ns)
             let _ = scroll_set(mut e, id, ui.engine.Sprung.rest(0.0), .Scroll, t_ns)
             if was_active { changed = true }
-        } else if range.height > 0.0 && target > range.most {
+        } else if !host_driven && range.height > 0.0 && target > range.most {
             // A spring can be passing `most` right now, so its old target decides, not what it shows.
             let _ = scroll_set(mut e, id, ui.engine.Sprung.rest(range.most), .Scroll, t_ns)
             changed = true

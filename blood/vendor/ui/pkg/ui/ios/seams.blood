@@ -1,0 +1,1077 @@
+/// Pure-Blood `SeamFrame` little-endian wire codec, inbound event decoders, and
+/// `SeamState` buffer and editor-revision tracker for `pkg/ui/ios`.
+///
+/// Mirrors `pkg/ui/ios/BloodIosAbi.h` (verified by `pkg/ui/ios/seams_tests.blood`).
+/// Menus reuse `ui.Menu`'s v1 wire format (`pkg/ui/menu.blood`), and alerts reuse
+/// `ui.Alert` / `ui.AlertId` with core `ui.EV_ALERT`.
+namespace ui.ios
+
+// --- Blood -> Host request bit ---
+
+/// Request bit asking the host to keep active pointer movement captured by the
+/// current control instead of scrolling (matches `ui.android.REQ_CAPTURE`).
+/// `Surface.requests` keeps bits `8..31` for `editor_bytes << 8`; seam and
+/// effect flags travel in `SeamFrame.flags` instead.
+pub const REQ_CAPTURE: u32 = 64u32
+
+// --- Host -> Blood event kinds ---
+// Range table (disjoint across core, iOS, and Android):
+//   1..=21    core HostEvent kinds (alerts use core `ui.EV_ALERT` = 21)
+//   22..=25   reserved for file-drop events
+//   256..=272 existing iOS / Android mobile events (shared only on exact match)
+//   273..=319 reserved for shared mobile events
+//   320..=383 iOS-only events
+//   384..=447 Android-only events
+
+/// Native editor painted its first visible frame for the field id packed in
+/// `(a, b)` (low/high 32-bit halves), or `0` when hidden, held, or clipped out.
+/// `mods = 0`, no payload. Matches `ui.android.EV_EDITOR_READY`.
+pub const EV_EDITOR_READY: u32 = 269u32
+
+/// Native editor requested focus dismissal for the field id packed in `(a, b)`
+/// (low/high 32-bit halves). `mods = 0`, no payload. Matches
+/// `ui.android.EV_EDITOR_DISMISS`.
+pub const EV_EDITOR_DISMISS: u32 = 270u32
+
+/// Native editor changed text, selection, or IME marked range.
+/// `a = 0`, `b = 0`, `mods = 0`; `data` is an `EditorEdit` payload
+/// (`EDITOR_EDIT_HEADER_BYTES` + UTF-8 text).
+pub const EV_EDITOR_CHANGE: u32 = 320u32
+
+/// Native editor triggered its return key. `(a, b)` holds the field id
+/// (low/high 32-bit halves), `mods` holds the `ReturnKey` wire tag, no payload.
+pub const EV_EDITOR_SUBMIT: u32 = 321u32
+
+/// Native multiline editor reported its measured content height. `(a, b)` holds
+/// the field id (low/high 32-bit halves), `mods` holds height in 1/16 pt, no payload.
+pub const EV_EDITOR_HEIGHT: u32 = 322u32
+
+/// Native editor accessory bar triggered an action. `(a, b)` holds the field id
+/// (low/high 32-bit halves), `mods` holds the `EditorAction` wire tag, no payload.
+pub const EV_EDITOR_ACTION: u32 = 323u32
+
+/// Native scroll proxy updated its offset or phase.
+/// `a = 0`, `b = 0`, `mods = 0`; `data` is a 20-byte `ScrollSync` payload.
+pub const EV_SCROLL_SYNC: u32 = 324u32
+
+/// Safe-area or keyboard insets changed.
+/// `a = 0`, `b = 0`, `mods = 0`; `data` is a 20-byte `ViewportInsets` payload.
+pub const EV_INSETS: u32 = 325u32
+
+/// Interactive edge-swipe back navigation updated. `mods` holds the `NavPhase`
+/// wire tag, `a` holds progress in ten-thousandths (`0..=10000`), `b = 0`, no payload.
+pub const EV_NAV_BACK: u32 = 326u32
+
+/// Presented native sheet was dismissed. `(a, b)` holds the sheet id (low/high
+/// 32-bit halves), `mods = 0`, no payload.
+pub const EV_SHEET_DISMISS: u32 = 327u32
+
+/// Presented native sheet changed its selected detent. `(a, b)` holds the sheet
+/// id (low/high 32-bit halves), `mods` holds the detent tag (`1` Medium,
+/// `2` Large, `3` Custom), no payload.
+pub const EV_SHEET_DETENT: u32 = 328u32
+
+/// User selected an item from a native menu anchor.
+/// `a = 0`, `b = 0`, `mods = 0`; `data` is a 12-byte `MenuAction` payload.
+pub const EV_MENU_ACTION: u32 = 329u32
+
+/// Live accessibility or appearance environment changed. `mods` holds
+/// `std.Flags8<EnvFlag>` bits, `a` holds Dynamic Type text scale in thousandths
+/// (e.g. `1000` = 1.0x), `b = 0`, no payload.
+pub const EV_ENV: u32 = 330u32
+
+/// Asynchronous background-to-main wake. `a = 0`, `b = 0`, `mods = 0`, no payload.
+pub const EV_WAKE: u32 = 331u32
+
+/// Scene foreground transition. `a = 1` when entering foreground, `0` when
+/// entering background; `b = 0`, `mods = 0`, no payload.
+pub const EV_FOREGROUND: u32 = 332u32
+
+// --- SeamFrame wire constants ---
+
+/// Little-endian magic tag `"BISM"` at byte offset 0 of every `SeamFrame`.
+pub const SEAM_MAGIC: u32 = 0x4D53_4942u32
+/// Wire format version at byte offset 4 of every `SeamFrame`.
+pub const SEAM_VERSION: u16 = 1u16
+
+/// Byte length of the fixed `EV_EDITOR_CHANGE` header preceding UTF-8 text.
+pub const EDITOR_EDIT_HEADER_BYTES: u64 = 40u64
+
+priv const SEAM_HEADER_BYTES: u64 = 24u64
+priv const SCROLL_SLOT_BYTES: u64 = 48u64
+priv const GLASS_SLOT_BYTES: u64 = 56u64
+priv const MENU_ANCHOR_HEADER_BYTES: u64 = 56u64
+priv const EDITOR_SYNC_HEADER_BYTES: u64 = 92u64
+priv const SHEET_SPEC_BYTES: u64 = 16u64
+priv const ALERT_SLOT_HEADER_BYTES: u64 = 20u64
+
+priv const SCROLL_SYNC_BYTES: u64 = 20u64
+priv const VIEWPORT_INSETS_BYTES: u64 = 20u64
+priv const MENU_ACTION_BYTES: u64 = 12u64
+
+priv const SEAM_WIRE_HAS_EDITOR: u16 = 256u16   // 1 << 8
+priv const SEAM_WIRE_HAS_SHEET: u16 = 512u16    // 1 << 9
+priv const SEAM_WIRE_HAS_ALERT: u16 = 1024u16   // 1 << 10
+
+priv const GLASS_WIRE_HAS_GROUP: u8 = 32u8      // 1 << 5
+priv const GLASS_WIRE_HAS_CLIP: u8 = 64u8       // 1 << 6
+priv const GLASS_WIRE_HAS_TINT: u8 = 128u8      // 1 << 7
+
+priv const MENU_WIRE_HAS_CLIP: u8 = 128u8       // 1 << 7
+
+priv const EDITOR_WIRE_HAS_CONTENT_TYPE: u16 = 16384u16 // 1 << 14
+priv const EDITOR_WIRE_HAS_CLIP: u16 = 32768u16         // 1 << 15
+
+priv const EDITOR_EDIT_HAS_MARKED: u32 = 1u32
+
+priv const SHEET_WIRE_HAS_CUSTOM_HEIGHT: u8 = 128u8 // 1 << 7
+
+priv const MAX_SLOT_COUNT: u64 = 65535u64
+priv const MAX_U32_U64: u64 = 0xFFFF_FFFFu64
+
+// --- Enums & bitflags ---
+
+/// Phase of a host-driven `UIScrollView` proxy reported by `EV_SCROLL_SYNC`.
+@derive(Copy, Eq, Show)
+pub enum ScrollSync.Phase {
+    Idle,
+    Dragging,
+    Decelerating,
+    Programmatic,
+}
+
+/// Phase of an interactive edge-swipe back gesture reported by `EV_NAV_BACK`.
+@derive(Copy, Eq, Show)
+pub enum NavPhase {
+    Began,
+    Changed,
+    Committed,
+    Cancelled,
+}
+
+/// Action emitted by a native editor accessory bar via `EV_EDITOR_ACTION`.
+@derive(Copy, Eq, Show)
+pub enum EditorAction {
+    Done,
+    Cancel,
+    StepMinus,
+    StepPlus,
+    ToggleSign,
+}
+
+/// Whether an editor value is secret and must be zeroized when replaced or cleared.
+@derive(Copy, Eq, Show)
+pub enum EditorPrivacy {
+    Plain,
+    Secret,
+}
+
+/// Frame-level flags carried in the `SeamFrame` header (bits `0..4`).
+/// Presence bits for `editor`, `sheet`, and `alert` are derived automatically on the wire.
+@derive(Copy, Eq, Hash, Show, std.BitFlags)
+pub enum SeamFrame.Flag {
+    SyncTransaction,
+    WakeParent,
+    WakeSheet,
+    IsSheet,
+    HasEffects,
+}
+
+/// Independent behavior flags for a native scroll proxy slot.
+@derive(Copy, Eq, Hash, Show, std.BitFlags)
+pub enum ScrollSlot.Flag {
+    AlwaysBounceVertical,
+    ScrollsToTop,
+    ShowIndicator,
+    Overlay,
+}
+
+/// How scrolling a `ScrollSlot` dismisses the software keyboard.
+@derive(Copy, Eq, Show)
+pub enum ScrollSlot.KeyboardDismiss {
+    Keep,
+    OnDrag,
+    Interactive,
+}
+
+/// Behavior flags for a native glass slot.
+@derive(Copy, Eq, Hash, Show, std.BitFlags)
+pub enum GlassSlot.Flag {
+    Interactive,
+    Capsule,
+    BlocksScroll,
+    Prominent,
+}
+
+/// Trigger and layering flags for a native menu anchor.
+@derive(Copy, Eq, Hash, Show, std.BitFlags)
+pub enum MenuAnchor.Flag {
+    PrimaryTap,
+    ContextLongPress,
+    Overlay,
+}
+
+/// Behavior and accessory flags for a positioned native text editor.
+@derive(Copy, Eq, Hash, Show, std.BitFlags)
+pub enum EditorSync.Flag {
+    Secret,
+    Multiline,
+    Autocorrect,
+    Dark,
+    Overlay,
+    SelectAll,
+    AccessoryBar,
+    AccessoryStep,
+    AccessorySign,
+    AccessoryNegative,
+    ClearButton,
+}
+
+/// Supported presentation detents for a native sheet.
+@derive(Copy, Eq, Hash, Show, std.BitFlags)
+pub enum SheetSpec.Detent {
+    Medium,
+    Large,
+    Custom,
+}
+
+/// Presentation flags for a native sheet.
+@derive(Copy, Eq, Hash, Show, std.BitFlags)
+pub enum SheetSpec.Flag {
+    Grabber,
+    UndimmedMedium,
+    ScrollExpands,
+    GlassBackground,
+}
+
+/// Live accessibility and appearance flags carried in `EV_ENV.mods`.
+@derive(Copy, Eq, Hash, Show, std.BitFlags)
+pub enum EnvFlag {
+    ReduceMotion,
+    ReduceTransparency,
+    IncreaseContrast,
+    Dark,
+}
+
+/// Validation failure returned by `SeamFrame.encode` and `SeamState.encode`.
+@derive(Copy, Eq, Show)
+pub enum SeamError {
+    /// A slot list (`scrolls`, `glass`, or `menus`) exceeded `65535` entries.
+    TooManySlots,
+    /// A required `ui.Id` (or `MenuAnchor.scroll_slot: .Some(id)`) was `ui.Id.none()`.
+    InvalidId,
+    /// A coordinate, size, inset, radius, or font size was non-finite or out of range.
+    InvalidGeometry,
+    /// `MenuAnchor.menu_wire` exceeded `ui.MAX_MENU_WIRE_BYTES`.
+    MenuTooLarge,
+    /// `EditorSync.text` exceeded `max_bytes`, or an editor string exceeded `u32.MAX`.
+    EditorTooLarge,
+    /// `EditorSync.selection_utf16` had `from > to`.
+    InvalidSelection,
+    /// `SheetSpec` had empty `detents`, an unselected/absent `selected` detent,
+    /// `.Custom` without `custom_height`, or a non-positive `custom_height`.
+    InvalidSheet,
+    /// `AlertSlot.alert` violated `ui.Alert`'s non-empty, length, or no-NUL contract.
+    InvalidAlert,
+}
+
+// --- SeamFrame records ---
+
+/// Native `UIScrollView` proxy slot positioned in viewport points.
+@derive(Copy, Eq)
+pub struct ScrollSlot {
+    pub id: ui.Id
+    pub rect: ui.Rect
+    pub content_height: f32
+    pub offset_y: f32
+    pub offset_revision: u32 = 0u32
+    pub flags: std.Flags8<ScrollSlot.Flag> = std.Flags8.empty<ScrollSlot.Flag>()
+    pub keyboard_dismiss: ScrollSlot.KeyboardDismiss = .Keep
+    pub top_inset: f32 = 0.0
+    pub bottom_inset: f32 = 0.0
+}
+
+/// Native glass effect slot positioned in viewport points.
+@derive(Eq)
+pub struct GlassSlot {
+    pub id: ui.Id
+    /// Optional container group id; slots sharing a group merge into one glass container.
+    pub group: Option<u32> = .None
+    pub rect: ui.Rect
+    pub clip: Option<ui.Rect> = .None
+    pub corner_radius: f32 = 0.0
+    /// Optional linear sRGB tint converted to sRGB bytes during `encode`.
+    pub tint: Option<ui.Color> = .None
+    pub style: ui.GlassStyle = .Regular
+    pub appearance: ui.GlassAppearance = .Dark
+    pub flags: std.Flags8<GlassSlot.Flag> = std.Flags8.empty<GlassSlot.Flag>()
+}
+
+/// Native `UIMenu` / context-menu anchor carrying `ui.Menu` v1 wire bytes.
+@derive(Eq)
+pub struct MenuAnchor {
+    pub id: ui.Id
+    /// Optional owning `ScrollSlot.id` so the host attaches the anchor inside that scroll proxy.
+    pub scroll_slot: Option<ui.Id> = .None
+    pub rect: ui.Rect
+    pub clip: Option<ui.Rect> = .None
+    pub flags: std.Flags8<MenuAnchor.Flag> = std.Flags8.empty<MenuAnchor.Flag>()
+    /// Encoded with `ui.Menu.encode` / `ui.Menu.encode_bytes` (via `Bytes.into_vec`).
+    pub menu_wire: Vec<u8>
+}
+
+/// Revision-stamped snapshot for a positioned native `UITextField` or `UITextView`.
+/// `selection_utf16` is a half-open `(from, to)` UTF-16 code-unit range (`from <= to`).
+@derive(Eq)
+pub struct EditorSync {
+    pub id: ui.Id
+    pub revision: u64
+    pub rect: ui.Rect
+    pub clip: Option<ui.Rect> = .None
+    pub selection_utf16: (u32, u32)
+    pub max_bytes: u32 = 0x00FF_FFFFu32
+    pub font_pt: f32 = 17.0
+    pub text_color: ui.Color
+    pub tint_color: ui.Color
+    pub keyboard: ui.Keyboard = .Text
+    pub return_key: ui.ReturnKey = .Done
+    pub flags: std.Flags16<EditorSync.Flag> = std.Flags16.empty<EditorSync.Flag>()
+    pub text: str
+    pub placeholder: str = ""
+    pub content_type: Option<str> = .None
+    pub accessory_label: str = ""
+}
+
+/// Native modal sheet presentation descriptor.
+/// `id` is a monotonic non-zero token identifying the sheet instance across frames.
+@derive(Copy, Eq, Show)
+pub struct SheetSpec {
+    pub id: std.NonZeroU64
+    pub detents: std.Flags8<SheetSpec.Detent>
+    /// `.None` lets the system pick the default detent.
+    pub selected: Option<SheetSpec.Detent> = .None
+    /// Required (finite, `> 0.0`, excluding bottom safe area) when `detents` contains `.Custom`.
+    pub custom_height: Option<f32> = .None
+    pub flags: std.Flags8<SheetSpec.Flag> = std.Flags8.empty<SheetSpec.Flag>()
+}
+
+/// Native alert paired with the positive `ui.AlertId` echoed in `ui.EV_ALERT.a`.
+@derive(Eq, Show)
+pub struct AlertSlot {
+    pub id: ui.AlertId
+    pub alert: ui.Alert
+}
+
+/// Complete per-frame native UIKit seam snapshot.
+@derive(Eq)
+pub struct SeamFrame {
+    pub seq: u32
+    pub flags: std.Flags16<SeamFrame.Flag> = std.Flags16.empty<SeamFrame.Flag>()
+    pub nav_depth: u16 = 0u16
+    pub scrolls: Vec<ScrollSlot> = []
+    pub glass: Vec<GlassSlot> = []
+    pub menus: Vec<MenuAnchor> = []
+    pub editor: Option<EditorSync> = .None
+    pub sheet: Option<SheetSpec> = .None
+    pub alert: Option<AlertSlot> = .None
+}
+
+// --- Inbound event payloads ---
+
+/// Decoded `EV_EDITOR_CHANGE` payload. `selection_utf16` and `marked_utf16` are
+/// half-open `(from, to)` UTF-16 code-unit ranges (`from <= to`).
+/// Intentionally omits `Show` so logging an edit cannot print secret field text.
+@derive(Eq)
+pub struct EditorEdit {
+    pub field: ui.Id
+    pub revision: u64
+    pub selection_utf16: (u32, u32)
+    pub marked_utf16: Option<(u32, u32)>
+    pub text: str
+}
+
+/// Decoded `EV_SCROLL_SYNC` payload (20 bytes).
+@derive(Copy, Eq, Show)
+pub struct ScrollSync {
+    pub id: ui.Id
+    pub offset_y: f32
+    pub phase: ScrollSync.Phase
+    pub offset_revision: u32
+}
+
+/// Decoded `EV_INSETS` payload (20 bytes, points, matching `ui.Insets` field order).
+@derive(Copy, Eq, Show)
+pub struct ViewportInsets {
+    pub left: f32
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+    pub keyboard_height: f32
+}
+
+/// Decoded `EV_MENU_ACTION` payload (12 bytes).
+@derive(Copy, Eq, Show)
+pub struct MenuAction {
+    pub anchor: ui.Id
+    pub item_id: u32
+}
+
+/// Decodes an `EV_EDITOR_CHANGE` payload. Rejects truncated/trailing bytes, zero
+/// field ids, inverted ranges, non-zero reserved flags, non-zero marked offsets
+/// when the marked flag is clear, and invalid UTF-8.
+pub fn EditorEdit.decode(data: [u8]) -> Option<EditorEdit> {
+    if data.len() < EDITOR_EDIT_HEADER_BYTES { return .None }
+    let field_bits = std.bytes.load_u64_le(data, 0u64)
+    if field_bits == 0u64 { return .None }
+    let revision = std.bytes.load_u64_le(data, 8u64)
+    let sel_from = std.bytes.load_u32_le(data, 16u64)
+    let sel_to = std.bytes.load_u32_le(data, 20u64)
+    if sel_from > sel_to { return .None }
+    let marked_from = std.bytes.load_u32_le(data, 24u64)
+    let marked_to = std.bytes.load_u32_le(data, 28u64)
+    let flags = std.bytes.load_u32_le(data, 32u64)
+    if (flags & ~EDITOR_EDIT_HAS_MARKED) != 0u32 { return .None }
+    let has_marked = (flags & EDITOR_EDIT_HAS_MARKED) != 0u32
+    let marked_utf16: Option<(u32, u32)> = if has_marked {
+        if marked_from > marked_to { return .None }
+        .Some((marked_from, marked_to))
+    } else {
+        if marked_from != 0u32 || marked_to != 0u32 { return .None }
+        .None
+    }
+    let text_len = std.bytes.load_u32_le(data, 36u64).to_u64()
+    if data.len() - EDITOR_EDIT_HEADER_BYTES != text_len { return .None }
+    let text = try {
+        std.text.from_utf8_slice(data[EDITOR_EDIT_HEADER_BYTES..data.len()])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(EditorEdit {
+        field: ui.Id { bits: field_bits },
+        revision,
+        selection_utf16: (sel_from, sel_to),
+        marked_utf16,
+        text: move text,
+    })
+}
+
+/// Decodes a 20-byte `EV_SCROLL_SYNC` payload. Rejects wrong lengths, zero ids,
+/// non-finite offsets, and unknown phase tags.
+pub fn ScrollSync.decode(data: [u8]) -> Option<ScrollSync> {
+    if data.len() != SCROLL_SYNC_BYTES { return .None }
+    let id_bits = std.bytes.load_u64_le(data, 0u64)
+    if id_bits == 0u64 { return .None }
+    let offset_y = std.f32.from_bits(std.bytes.load_u32_le(data, 8u64))
+    if !std.f32.is_finite(offset_y) { return .None }
+    let phase_raw = std.bytes.load_u32_le(data, 12u64)
+    let .Some(phase) = scroll_phase_from_raw(phase_raw) else { return .None }
+    let offset_revision = std.bytes.load_u32_le(data, 16u64)
+    .Some(ScrollSync {
+        id: ui.Id { bits: id_bits },
+        offset_y,
+        phase,
+        offset_revision,
+    })
+}
+
+/// Decodes a 20-byte `EV_INSETS` payload (`left, top, right, bottom, keyboard_height`).
+/// Rejects wrong lengths, non-finite values, and negative insets.
+pub fn ViewportInsets.decode(data: [u8]) -> Option<ViewportInsets> {
+    if data.len() != VIEWPORT_INSETS_BYTES { return .None }
+    let left = std.f32.from_bits(std.bytes.load_u32_le(data, 0u64))
+    let top = std.f32.from_bits(std.bytes.load_u32_le(data, 4u64))
+    let right = std.f32.from_bits(std.bytes.load_u32_le(data, 8u64))
+    let bottom = std.f32.from_bits(std.bytes.load_u32_le(data, 12u64))
+    let keyboard_height = std.f32.from_bits(std.bytes.load_u32_le(data, 16u64))
+    if !is_nonneg_finite(left) || !is_nonneg_finite(top) || !is_nonneg_finite(right)
+        || !is_nonneg_finite(bottom) || !is_nonneg_finite(keyboard_height) {
+        return .None
+    }
+    .Some(ViewportInsets {
+        left: norm_zero(left),
+        top: norm_zero(top),
+        right: norm_zero(right),
+        bottom: norm_zero(bottom),
+        keyboard_height: norm_zero(keyboard_height),
+    })
+}
+
+/// Decodes a 12-byte `EV_MENU_ACTION` payload. Rejects wrong lengths and zero anchor ids.
+pub fn MenuAction.decode(data: [u8]) -> Option<MenuAction> {
+    if data.len() != MENU_ACTION_BYTES { return .None }
+    let anchor_bits = std.bytes.load_u64_le(data, 0u64)
+    if anchor_bits == 0u64 { return .None }
+    let item_id = std.bytes.load_u32_le(data, 8u64)
+    .Some(MenuAction {
+        anchor: ui.Id { bits: anchor_bits },
+        item_id,
+    })
+}
+
+// --- Encoding ---
+
+priv fn is_nonneg_finite(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0
+}
+
+priv fn norm_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn is_valid_rect(r: ui.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+        && is_nonneg_finite(r.w) && is_nonneg_finite(r.h)
+}
+
+priv fn is_valid_opt_rect(r: Option<ui.Rect>) -> bool {
+    match r {
+        .Some(v) => is_valid_rect(v),
+        .None => true,
+    }
+}
+
+/// Returns the `BLOOD_IOS_NAV_PHASE_*` wire tag for `p`.
+pub fn NavPhase.raw(p: NavPhase) -> u32 {
+    match p {
+        .Began => 0u32,
+        .Changed => 1u32,
+        .Committed => 2u32,
+        .Cancelled => 3u32,
+    }
+}
+
+/// Decodes a `BLOOD_IOS_NAV_PHASE_*` wire tag from `EV_NAV_BACK.mods`.
+pub fn NavPhase.from_raw(raw: u32) -> Option<NavPhase> {
+    match raw {
+        0u32 => .Some(.Began),
+        1u32 => .Some(.Changed),
+        2u32 => .Some(.Committed),
+        3u32 => .Some(.Cancelled),
+        _ => .None,
+    }
+}
+
+/// Returns the `BLOOD_IOS_EDITOR_ACTION_*` wire tag for `a`.
+pub fn EditorAction.raw(a: EditorAction) -> u32 {
+    match a {
+        .Done => 0u32,
+        .Cancel => 1u32,
+        .StepMinus => 2u32,
+        .StepPlus => 3u32,
+        .ToggleSign => 4u32,
+    }
+}
+
+/// Decodes a `BLOOD_IOS_EDITOR_ACTION_*` wire tag from `EV_EDITOR_ACTION.mods`.
+pub fn EditorAction.from_raw(raw: u32) -> Option<EditorAction> {
+    match raw {
+        0u32 => .Some(.Done),
+        1u32 => .Some(.Cancel),
+        2u32 => .Some(.StepMinus),
+        3u32 => .Some(.StepPlus),
+        4u32 => .Some(.ToggleSign),
+        _ => .None,
+    }
+}
+
+priv fn scroll_phase_tag(p: ScrollSync.Phase) -> u32 {
+    match p {
+        .Idle => 0u32,
+        .Dragging => 1u32,
+        .Decelerating => 2u32,
+        .Programmatic => 3u32,
+    }
+}
+
+priv fn scroll_phase_from_raw(raw: u32) -> Option<ScrollSync.Phase> {
+    match raw {
+        0u32 => .Some(.Idle),
+        1u32 => .Some(.Dragging),
+        2u32 => .Some(.Decelerating),
+        3u32 => .Some(.Programmatic),
+        _ => .None,
+    }
+}
+
+priv fn frame_has_secret(frame: SeamFrame) -> bool {
+    match frame.editor {
+        .Some(ed) => ed.flags.contains(.Secret),
+        .None => false,
+    }
+}
+
+/// Exact encoded byte length of a validated `SeamFrame`.
+/// Bounds checked by `validate_frame` keep the sum far below `u64.MAX`.
+priv fn encoded_len(frame: SeamFrame) -> u64 {
+    let total = SEAM_HEADER_BYTES
+        + frame.scrolls.len() * SCROLL_SLOT_BYTES
+        + frame.glass.len() * GLASS_SLOT_BYTES
+    for i in 0u64..frame.menus.len() {
+        total = total + MENU_ANCHOR_HEADER_BYTES + frame.menus[i].menu_wire.len()
+    }
+    if frame.editor is .Some(ed) {
+        let ct_len = match ed.content_type {
+            .Some(ct) => ct.len(),
+            .None => 0u64,
+        }
+        total = total + EDITOR_SYNC_HEADER_BYTES
+            + ed.text.len() + ed.placeholder.len() + ct_len + ed.accessory_label.len()
+    }
+    if frame.sheet is .Some(_) {
+        total = total + SHEET_SPEC_BYTES
+    }
+    if frame.alert is .Some(al) {
+        let cancel_len = match al.alert.cancel {
+            .Some(label) => label.len(),
+            .None => 0u64,
+        }
+        total = total + ALERT_SLOT_HEADER_BYTES
+            + al.alert.title.len() + al.alert.message.len()
+            + al.alert.confirm.len() + cancel_len
+    }
+    total
+}
+
+priv fn validate_frame(frame: SeamFrame) fails { SeamError } {
+    if frame.scrolls.len() > MAX_SLOT_COUNT
+        || frame.glass.len() > MAX_SLOT_COUNT
+        || frame.menus.len() > MAX_SLOT_COUNT {
+        fail SeamError.TooManySlots
+    }
+    for i in 0u64..frame.scrolls.len() {
+        let sc = frame.scrolls[i]
+        if sc.id.is_none() { fail SeamError.InvalidId }
+        if !is_valid_rect(sc.rect) || !is_nonneg_finite(sc.content_height)
+            || !std.f32.is_finite(sc.offset_y)
+            || !is_nonneg_finite(sc.top_inset) || !is_nonneg_finite(sc.bottom_inset) {
+            fail SeamError.InvalidGeometry
+        }
+    }
+    for i in 0u64..frame.glass.len() {
+        let gl = frame.glass[i]
+        if gl.id.is_none() { fail SeamError.InvalidId }
+        if !is_valid_rect(gl.rect) || !is_valid_opt_rect(gl.clip)
+            || !is_nonneg_finite(gl.corner_radius) {
+            fail SeamError.InvalidGeometry
+        }
+    }
+    for i in 0u64..frame.menus.len() {
+        let mn = frame.menus[i]
+        if mn.id.is_none() { fail SeamError.InvalidId }
+        if mn.scroll_slot is .Some(sid) && sid.is_none() { fail SeamError.InvalidId }
+        if !is_valid_rect(mn.rect) || !is_valid_opt_rect(mn.clip) {
+            fail SeamError.InvalidGeometry
+        }
+        if mn.menu_wire.len() > ui.MAX_MENU_WIRE_BYTES { fail SeamError.MenuTooLarge }
+    }
+    if frame.editor is .Some(ed) {
+        if ed.id.is_none() { fail SeamError.InvalidId }
+        if !is_valid_rect(ed.rect) || !is_valid_opt_rect(ed.clip)
+            || !std.f32.is_finite(ed.font_pt) || !(ed.font_pt > 0.0) {
+            fail SeamError.InvalidGeometry
+        }
+        let (sel_from, sel_to) = ed.selection_utf16
+        if sel_from > sel_to { fail SeamError.InvalidSelection }
+        let ct_len = match ed.content_type {
+            .Some(ct) => ct.len(),
+            .None => 0u64,
+        }
+        if ed.text.len() > ed.max_bytes.to_u64()
+            || ed.placeholder.len() > MAX_U32_U64
+            || ct_len > MAX_U32_U64
+            || ed.accessory_label.len() > MAX_U32_U64 {
+            fail SeamError.EditorTooLarge
+        }
+    }
+    if frame.sheet is .Some(sh) {
+        if sh.detents.is_empty() { fail SeamError.InvalidSheet }
+        if sh.selected is .Some(sel) && !sh.detents.contains(sel) {
+            fail SeamError.InvalidSheet
+        }
+        match sh.custom_height {
+            .Some(h) => {
+                if !std.f32.is_finite(h) || !(h > 0.0) { fail SeamError.InvalidSheet }
+            }
+            .None => {
+                if sh.detents.contains(.Custom) { fail SeamError.InvalidSheet }
+            }
+        }
+    }
+    if frame.alert is .Some(al) {
+        if !al.alert.is_valid() { fail SeamError.InvalidAlert }
+    }
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn push_rect(mut out: Vec<u8>, r: ui.Rect) {
+    push_f32_le(mut out, r.x)
+    push_f32_le(mut out, r.y)
+    push_f32_le(mut out, r.w)
+    push_f32_le(mut out, r.h)
+}
+
+priv fn push_opt_rect(mut out: Vec<u8>, r: Option<ui.Rect>) {
+    match r {
+        .Some(v) => push_rect(mut out, v),
+        .None => push_rect(mut out, ui.Rect.zero()),
+    }
+}
+
+priv fn push_srgba(mut out: Vec<u8>, c: ui.Color) {
+    out.push(ui.linear_to_srgb_u8(c.r))
+    out.push(ui.linear_to_srgb_u8(c.g))
+    out.push(ui.linear_to_srgb_u8(c.b))
+    out.push(ui.engine.alpha_u8(c.a))
+}
+
+priv fn keyboard_dismiss_tag(d: ScrollSlot.KeyboardDismiss) -> u8 {
+    match d {
+        .Keep => 0u8,
+        .OnDrag => 1u8,
+        .Interactive => 2u8,
+    }
+}
+
+priv fn glass_style_tag(s: ui.GlassStyle) -> u8 {
+    match s {
+        .Regular => 0u8,
+        .Clear => 1u8,
+    }
+}
+
+priv fn glass_appearance_tag(a: ui.GlassAppearance) -> u8 {
+    match a {
+        .Dark => 0u8,
+        .Light => 1u8,
+    }
+}
+
+priv fn keyboard_tag(k: ui.Keyboard) -> u8 {
+    match k {
+        .Text => 0u8,
+        .Message => 1u8,
+        .Password => 2u8,
+        .Link => 3u8,
+        .Email => 4u8,
+        .Search => 5u8,
+        .Number => 6u8,
+        .Decimal => 7u8,
+        .Phone => 8u8,
+        .Plain => 9u8,
+    }
+}
+
+priv fn return_key_tag(r: ui.ReturnKey) -> u8 {
+    match r {
+        .Done => 0u8,
+        .Next => 1u8,
+        .Send => 2u8,
+        .Newline => 3u8,
+        .Search => 4u8,
+        .Go => 5u8,
+    }
+}
+
+priv fn selected_detent_tag(d: Option<SheetSpec.Detent>) -> u8 {
+    match d {
+        .None => 0u8,
+        .Some(.Medium) => 1u8,
+        .Some(.Large) => 2u8,
+        .Some(.Custom) => 3u8,
+    }
+}
+
+/// Encodes `frame` in `BloodIosAbi.h`'s little-endian wire format into `out`.
+///
+/// Always clears `out` first (zeroizing it when `frame.editor` carries
+/// `EditorSync.Flag.Secret`). Direct callers reusing a buffer that previously
+/// held a secret frame for a subsequent plain frame must call `out.zeroize()`
+/// first (or use `SeamState.encode`, which tracks that automatically).
+/// Validates the entire frame and reserves the exact encoded byte length once
+/// while `out` is empty, so on failure `out` stays empty and secret bytes are
+/// never copied into a reallocated block that frees the old block unwiped.
+pub fn SeamFrame.encode(frame: SeamFrame, mut out: Vec<u8>) fails { SeamError } {
+    if frame_has_secret(frame) {
+        out.zeroize()
+    } else {
+        out.clear()
+    }
+    validate_frame(frame)?
+    out.reserve(encoded_len(frame))
+
+    let hdr_flags: u16 = frame.flags.bits()
+    if frame.editor is .Some(_) { hdr_flags = hdr_flags | SEAM_WIRE_HAS_EDITOR }
+    if frame.sheet is .Some(_) { hdr_flags = hdr_flags | SEAM_WIRE_HAS_SHEET }
+    if frame.alert is .Some(_) { hdr_flags = hdr_flags | SEAM_WIRE_HAS_ALERT }
+
+    // Header (24 B).
+    out.push_u32_le(SEAM_MAGIC)
+    out.push_u16_le(SEAM_VERSION)
+    out.push_u16_le(hdr_flags)
+    out.push_u32_le(frame.seq)
+    out.push_u16_le(frame.nav_depth)
+    out.push_u16_le(frame.scrolls.len().to_u16())
+    out.push_u16_le(frame.glass.len().to_u16())
+    out.push_u16_le(frame.menus.len().to_u16())
+    out.push_u32_le(0u32)
+
+    // ScrollSlot records (48 B each).
+    for i in 0u64..frame.scrolls.len() {
+        let sc = frame.scrolls[i]
+        out.push_u64_le(sc.id.bits)
+        push_rect(mut out, sc.rect)
+        push_f32_le(mut out, sc.content_height)
+        push_f32_le(mut out, sc.offset_y)
+        out.push_u32_le(sc.offset_revision)
+        push_f32_le(mut out, sc.top_inset)
+        push_f32_le(mut out, sc.bottom_inset)
+        out.push(sc.flags.bits())
+        out.push(keyboard_dismiss_tag(sc.keyboard_dismiss))
+        out.push_u16_le(0u16)
+    }
+
+    // GlassSlot records (56 B each).
+    for i in 0u64..frame.glass.len() {
+        let gl = frame.glass[i]
+        let gflags: u8 = gl.flags.bits()
+        let group_val: u32 = match gl.group {
+            .Some(g) => { gflags = gflags | GLASS_WIRE_HAS_GROUP; g }
+            .None => 0u32,
+        }
+        if gl.clip is .Some(_) { gflags = gflags | GLASS_WIRE_HAS_CLIP }
+        if gl.tint is .Some(_) { gflags = gflags | GLASS_WIRE_HAS_TINT }
+        out.push_u64_le(gl.id.bits)
+        out.push_u32_le(group_val)
+        push_rect(mut out, gl.rect)
+        push_opt_rect(mut out, gl.clip)
+        push_f32_le(mut out, gl.corner_radius)
+        match gl.tint {
+            .Some(c) => push_srgba(mut out, c),
+            .None => out.push_u32_le(0u32),
+        }
+        out.push(glass_style_tag(gl.style))
+        out.push(glass_appearance_tag(gl.appearance))
+        out.push(gflags)
+        out.push(0u8)
+    }
+
+    // MenuAnchor records (56 B header + menu_wire bytes).
+    for i in 0u64..frame.menus.len() {
+        let mn = frame.menus[i]
+        let mflags: u8 = mn.flags.bits()
+        if mn.clip is .Some(_) { mflags = mflags | MENU_WIRE_HAS_CLIP }
+        let scroll_bits: u64 = match mn.scroll_slot {
+            .Some(sid) => sid.bits,
+            .None => 0u64,
+        }
+        out.push_u64_le(mn.id.bits)
+        out.push_u64_le(scroll_bits)
+        push_rect(mut out, mn.rect)
+        push_opt_rect(mut out, mn.clip)
+        out.push_u32_le(mn.menu_wire.len().to_u32())
+        out.push(mflags)
+        out.push(0u8)
+        out.push_u16_le(0u16)
+        out.push_bytes(mn.menu_wire)
+    }
+
+    // Optional EditorSync (92 B header + UTF-8 strings).
+    if frame.editor is .Some(ed) {
+        let eflags: u16 = ed.flags.bits()
+        if ed.clip is .Some(_) { eflags = eflags | EDITOR_WIRE_HAS_CLIP }
+        let ct_len: u64 = match ed.content_type {
+            .Some(ct) => { eflags = eflags | EDITOR_WIRE_HAS_CONTENT_TYPE; ct.len() }
+            .None => 0u64,
+        }
+        let (sel_from, sel_to) = ed.selection_utf16
+        out.push_u64_le(ed.id.bits)
+        out.push_u64_le(ed.revision)
+        push_rect(mut out, ed.rect)
+        push_opt_rect(mut out, ed.clip)
+        out.push_u32_le(sel_from)
+        out.push_u32_le(sel_to)
+        out.push_u32_le(ed.max_bytes)
+        push_f32_le(mut out, ed.font_pt)
+        push_srgba(mut out, ed.text_color)
+        push_srgba(mut out, ed.tint_color)
+        out.push_u16_le(eflags)
+        out.push(keyboard_tag(ed.keyboard))
+        out.push(return_key_tag(ed.return_key))
+        out.push_u32_le(ed.text.len().to_u32())
+        out.push_u32_le(ed.placeholder.len().to_u32())
+        out.push_u32_le(ct_len.to_u32())
+        out.push_u32_le(ed.accessory_label.len().to_u32())
+        out.push_str(ed.text)
+        out.push_str(ed.placeholder)
+        if ed.content_type is .Some(ct) { out.push_str(ct) }
+        out.push_str(ed.accessory_label)
+    }
+
+    // Optional SheetSpec (16 B).
+    if frame.sheet is .Some(sh) {
+        let sflags: u8 = sh.flags.bits()
+        let custom_h: f32 = match sh.custom_height {
+            .Some(h) => { sflags = sflags | SHEET_WIRE_HAS_CUSTOM_HEIGHT; h }
+            .None => 0.0,
+        }
+        let id_raw: u64 = sh.id
+        out.push_u64_le(id_raw)
+        push_f32_le(mut out, custom_h)
+        out.push(sh.detents.bits())
+        out.push(selected_detent_tag(sh.selected))
+        out.push(sflags)
+        out.push(0u8)
+    }
+
+    // Optional AlertSlot (20 B header + UTF-8 strings).
+    if frame.alert is .Some(al) {
+        let cancel_len: u64 = match al.alert.cancel {
+            .Some(label) => label.len(),
+            .None => 0u64,
+        }
+        out.push_u32_le(al.id.raw().to_u32())
+        out.push_u32_le(al.alert.bits().to_u32())
+        out.push_u32_le(al.alert.title.len().to_u32())
+        out.push_u32_le(al.alert.message.len().to_u32())
+        out.push_u16_le(al.alert.confirm.len().to_u16())
+        out.push_u16_le(cancel_len.to_u16())
+        out.push_str(al.alert.title)
+        out.push_str(al.alert.message)
+        out.push_str(al.alert.confirm)
+        if al.alert.cancel is .Some(label) { out.push_str(label) }
+    }
+}
+
+// --- Stateful buffer & editor-revision tracker ---
+
+/// Holds the latest encoded `SeamFrame` grow-buffer and tracks native editor
+/// revisions so secret values are zeroized when replaced or cleared.
+/// Callers must call `SeamState.zeroize` before dropping a state that may hold
+/// a secret value.
+pub struct SeamState {
+    priv encoded: Vec<u8>
+    priv encoded_has_secret: bool
+    priv editor_id: ui.Id
+    priv editor_revision: u64
+    priv last_editor_text: str
+    priv last_editor_privacy: EditorPrivacy
+}
+
+/// Creates an empty `SeamState`.
+pub fn SeamState.new() -> SeamState {
+    SeamState {
+        encoded: [],
+        encoded_has_secret: false,
+        editor_id: ui.Id.none(),
+        editor_revision: 0u64,
+        last_editor_text: "",
+        last_editor_privacy: .Plain,
+    }
+}
+
+priv fn next_revision(cur: u64) -> u64 {
+    if cur == std.u64.MAX { 1u64 } else { cur + 1u64 }
+}
+
+priv fn clear_encoded_buf(mut s: SeamState, force_zeroize: bool) {
+    if s.encoded_has_secret || force_zeroize {
+        s.encoded.zeroize()
+    } else {
+        s.encoded.clear()
+    }
+    s.encoded_has_secret = false
+}
+
+/// Encodes `frame` into `s`'s reusable buffer and returns the encoded byte length.
+/// Zeroizes any prior secret-bearing payload first; on failure leaves `s`'s
+/// encoded buffer empty (and zeroized if either the prior or new frame was secret).
+pub fn SeamState.encode(mut s: SeamState, frame: SeamFrame) -> u64 fails { SeamError } {
+    let secret = frame_has_secret(frame)
+    clear_encoded_buf(mut s, secret)
+    SeamFrame.encode(frame, mut s.encoded)?
+    s.encoded_has_secret = secret
+    s.encoded.len()
+}
+
+/// Copies the latest encoded `SeamFrame` into `out` and returns its byte length.
+/// When `out.len()` is smaller than the encoded length, writes nothing and still
+/// returns the required byte length (never truncates).
+pub fn SeamState.copy_encoded(s: SeamState, mut out: [u8]) -> u64 {
+    let n = s.encoded.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, s.encoded)
+    }
+    n
+}
+
+/// Borrows the latest encoded `SeamFrame` bytes.
+pub fn SeamState.as_bytes(s: SeamState) -> [u8] {
+    s.encoded
+}
+
+/// Synchronizes the tracked editor revision with the app's current `value`,
+/// bumping the revision only when `id` changes or `value` differs from the last
+/// recorded snapshot (not when UIKit committed it via `note_editor_commit`).
+/// Passing `ui.Id.none()` clears editor tracking and returns `0`.
+pub fn SeamState.sync_editor_revision(
+    mut s: SeamState,
+    id: ui.Id,
+    value: str,
+    privacy: EditorPrivacy,
+) -> u64 {
+    if id.is_none() {
+        s.clear_editor()
+        return 0u64
+    }
+    if id != s.editor_id || value != s.last_editor_text {
+        if s.last_editor_privacy is .Secret {
+            std.text.zeroize(mut s.last_editor_text)
+        }
+        s.editor_id = id
+        s.editor_revision = next_revision(s.editor_revision)
+        s.last_editor_text = value.clone()
+        s.last_editor_privacy = privacy
+    } else if privacy is .Secret {
+        s.last_editor_privacy = .Secret
+    }
+    s.editor_revision
+}
+
+/// Records a host-originated committed editor snapshot for `id` without bumping
+/// the revision. Ignored when `id` is `ui.Id.none()` or does not match the
+/// currently tracked editor (preventing late commits from an earlier field from
+/// overwriting the active field). Zeroizes the previous snapshot if it was `.Secret`.
+pub fn SeamState.note_editor_commit(
+    mut s: SeamState,
+    id: ui.Id,
+    value: str,
+    privacy: EditorPrivacy,
+) {
+    if id.is_none() || id != s.editor_id { return }
+    if s.last_editor_privacy is .Secret {
+        std.text.zeroize(mut s.last_editor_text)
+    }
+    s.last_editor_text = value.clone()
+    s.last_editor_privacy = privacy
+}
+
+/// Clears active editor tracking and zeroizes the retained snapshot if it was `.Secret`.
+pub fn SeamState.clear_editor(mut s: SeamState) {
+    if s.last_editor_privacy is .Secret {
+        std.text.zeroize(mut s.last_editor_text)
+    } else {
+        std.text.clear(mut s.last_editor_text)
+    }
+    s.last_editor_privacy = .Plain
+    s.editor_id = ui.Id.none()
+}
+
+/// Zeroizes any retained secret editor snapshot and encoded `SeamFrame` bytes,
+/// leaving both empty.
+pub fn SeamState.zeroize(mut s: SeamState) {
+    s.clear_editor()
+    clear_encoded_buf(mut s, true)
+}

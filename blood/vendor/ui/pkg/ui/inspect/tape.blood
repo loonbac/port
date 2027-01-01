@@ -6,12 +6,12 @@ namespace ui
 /// Deterministic text metrics: at body size every UTF-8 scalar is `advance` wide, a line is
 /// `line` tall with its baseline `ascent` below its top and cap height `cap`; a `Font` scales all four.
 @derive(Copy)
-pub struct OutlineText { advance: f32 = 7.0, line: f32 = 16.0, ascent: f32 = 12.0, cap: f32 = 9.0 }
+pub struct OutlineText { pub advance: f32 = 7.0, pub line: f32 = 16.0, pub ascent: f32 = 12.0, pub cap: f32 = 9.0 }
 
 /// Greedy word wrap counted in scalars: `fit` scalars fill a line; a word longer than a line
 /// breaks inside itself.
 @derive(Copy)
-pub struct Breaker { fit: u64, cur: u64 = 0, lines: u64 = 1, widest: u64 = 0 }
+pub struct Breaker { pub fit: u64, pub cur: u64 = 0, pub lines: u64 = 1, pub widest: u64 = 0 }
 
 priv fn clamp_span(n: u64, at: u32, len: u32) -> (u64, u64) {
     let raw_from = at.to_u64()
@@ -128,21 +128,21 @@ impl ui.engine.TextSystem for ui.OutlineText {
 /// A shell with no window: it keeps counts of what it was handed, and allocates nothing.
 @derive(Copy)
 pub struct FakeShell {
-    presented: u64 = 0
-    quads: u64 = 0
-    runs: u64 = 0
-    hits: u64 = 0
+    pub presented: u64 = 0
+    pub quads: u64 = 0
+    pub runs: u64 = 0
+    pub hits: u64 = 0
     /// The canvas strokes of the last frame, painted at build and live.
-    strokes: u64 = 0
+    pub strokes: u64 = 0
     /// How many times the window asked to enter or leave full screen.
-    fullscreens: u64 = 0
+    pub fullscreens: u64 = 0
     /// Frames that handed the a11y adapter an update, and the nodes and removals they carried.
-    a11y_updates: u64 = 0
-    a11y_nodes: u64 = 0
-    a11y_removed: u64 = 0
+    pub a11y_updates: u64 = 0
+    pub a11y_nodes: u64 = 0
+    pub a11y_removed: u64 = 0
     /// Most recent pointer cursor recorded via `FakeShell.set_cursor`, and distinct-change count.
-    cursor: ui.PointerCursor = ui.PointerCursor.Default
-    cursor_changes: u64 = 0
+    pub cursor: ui.PointerCursor = ui.PointerCursor.Default
+    pub cursor_changes: u64 = 0
 }
 
 /// Records a pointer cursor shape, incrementing `cursor_changes` only when it differs.
@@ -172,11 +172,11 @@ impl ui.engine.Backend for ui.FakeShell {
 }
 
 /// Inputs replayed one per frame; `Input.Tick` with nothing due makes an idle frame.
-pub struct Tape { steps: Vec<ui.Input> }
+pub struct Tape { pub steps: Vec<ui.Input> }
 
 /// What a tape run saw: each frame's kind, the allocations its input and step made, and the
 /// size of its a11y update (`TreeUpdate.size`).
-pub struct TapeRun { kinds: Vec<ui.engine.FrameKind>, allocs: Vec<u64>, a11y: Vec<u64> }
+pub struct TapeRun { pub kinds: Vec<ui.engine.FrameKind>, pub allocs: Vec<u64>, pub a11y: Vec<u64> }
 
 /// Steps the window once for each input using `draw` and `on`, after routing that input.
 /// Both result buffers are filled before the first frame, so recording costs no allocation.

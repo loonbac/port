@@ -14,43 +14,43 @@ pub enum FieldAction {
 }
 
 @derive(Eq, Copy)
-enum FieldEdit { Separate, Typing, Backspace, Delete }
+pub enum FieldEdit { Separate, Typing, Backspace, Delete }
 
-struct FieldUndo {
-    value: str
-    selection: ui.doc.Selection
+pub struct FieldUndo {
+    pub value: str
+    pub selection: ui.doc.Selection
 }
 
-struct FieldStack {
-    entries: std.VecDeque<FieldUndo> = std.VecDeque.new<FieldUndo>()
-    bytes: u64 = 0
+pub struct FieldStack {
+    pub entries: std.VecDeque<FieldUndo> = std.VecDeque.new<FieldUndo>()
+    pub bytes: u64 = 0
 }
 
 pub struct TextField {
-    read_only: bool = false
+    pub read_only: bool = false
     // AppKit may send a preedit clear immediately before the commit.
-    ended_preedit: bool = false
-    value: str = ""
-    rev: u64 = 0
-    selection: ui.doc.Selection = ui.doc.Selection {}
+    pub ended_preedit: bool = false
+    pub value: str = ""
+    pub rev: u64 = 0
+    pub selection: ui.doc.Selection = ui.doc.Selection {}
     /// Display-only replacement for the selected range, with its own IME clause.
-    marked_line: str = ""
-    marked: ui.doc.Selection = ui.doc.Selection {}
-    clause: ui.doc.Selection = ui.doc.Selection {}
-    undo_stack: FieldStack = FieldStack {}
-    redo_stack: FieldStack = FieldStack {}
-    group: FieldEdit = FieldEdit.Separate
-    last_edit_ns: u64 = 0
-    pointer: FieldPointer = FieldPointer {}
-    line: FieldLine = FieldLine {}
+    pub marked_line: str = ""
+    pub marked: ui.doc.Selection = ui.doc.Selection {}
+    pub clause: ui.doc.Selection = ui.doc.Selection {}
+    pub undo_stack: FieldStack = FieldStack {}
+    pub redo_stack: FieldStack = FieldStack {}
+    pub group: FieldEdit = FieldEdit.Separate
+    pub last_edit_ns: u64 = 0
+    pub pointer: FieldPointer = FieldPointer {}
+    pub line: FieldLine = FieldLine {}
 }
 
 /// A single undo history cannot retain an unbounded number of large pastes.
 pub const FIELD_HISTORY_BYTES: u64 = 1_048_576
-const FIELD_HISTORY_COUNT: u64 = 64
-const FIELD_GROUP_NS: u64 = 750_000_000
+pub const FIELD_HISTORY_COUNT: u64 = 64
+pub const FIELD_GROUP_NS: u64 = 750_000_000
 
-fn FieldStack.remember(mut stack: FieldStack, value: str, selection: ui.doc.Selection) {
+pub fn FieldStack.remember(mut stack: FieldStack, value: str, selection: ui.doc.Selection) {
     if value.len > FIELD_HISTORY_BYTES {
         stack.entries.clear()
         stack.bytes = 0
@@ -64,31 +64,60 @@ fn FieldStack.remember(mut stack: FieldStack, value: str, selection: ui.doc.Sele
     stack.bytes += value.len
 }
 
-fn FieldStack.take(mut stack: FieldStack) -> Option<FieldUndo> {
+pub fn FieldStack.take(mut stack: FieldStack) -> Option<FieldUndo> {
     let .Some(item) = stack.entries.pop_back() else { return .None }
     stack.bytes -= item.value.len
     .Some(move item)
 }
 
-/// Newlines and tabs become spaces. CRLF is one break. Keep meaningful runs
-/// of spaces and Unicode format characters (notably ZWJ and variation selectors).
-pub fn field_single_line(text: str) -> str {
+@derive(Copy, Eq)
+priv enum FieldLineMode { Single, Multi }
+
+/// Shared input normalization for single-line and multiline fields. CRLF counts
+/// as one break; CR, LF, U+0085, U+2028, and U+2029 become a space (`.Single`)
+/// or `"\n"` (`.Multi`). Tabs become a space (`.Single`) or stay `"\t"`
+/// (`.Multi`). Other C0, DEL, and C1 controls are dropped; meaningful runs of
+/// spaces and Unicode format characters (notably ZWJ and variation selectors)
+/// are kept. Remaps UTF-8 byte offsets `cursor_start` and `cursor_end` into the
+/// cleaned text, snapping mid-scalar offsets down.
+priv fn normalize_field_text_with_cursors(
+    text: str, mode: FieldLineMode, cursor_start: u32, cursor_end: u32,
+) -> (str, u32, u32) {
     let out: str = ""
     std.text.reserve(mut out, text.len)
-    let at: u64 = 0
+    let raw_s = cursor_start.to_u64()
+    let raw_e = cursor_end.to_u64()
+    let map_s: u64 = 0u64
+    let map_e: u64 = 0u64
+    let at: u64 = 0u64
     let cr = false
     while at < text.len {
         let c = std.text.decode_char(text, at)
         at += c.len
         if c.c == '\n' && cr { cr = false; continue }
         cr = c.c == '\r'
-        if cr || c.c == '\n' || c.c == '\t' || c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 {
-            out.push(" ")
+        if cr || c.c == '\n' || c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 {
+            out.push(if mode is .Multi { "\n" } else { " " })
+        } else if c.c == '\t' {
+            out.push(if mode is .Multi { "\t" } else { " " })
         } else if c.c >= 32 && (c.c < 127 || c.c >= 160) {
             out.push_char(c.c)
         }
+        if at <= raw_s { map_s = out.len }
+        if at <= raw_e { map_e = out.len }
     }
+    (move out, ui.engine.field_u64_to_u32(map_s), ui.engine.field_u64_to_u32(map_e))
+}
+
+priv fn normalize_field_text(text: str, mode: FieldLineMode) -> str {
+    let (out, _, _) = normalize_field_text_with_cursors(text, mode, 0u32, 0u32)
     out
+}
+
+/// Newlines and tabs become spaces. CRLF is one break. Keep meaningful runs
+/// of spaces and Unicode format characters (notably ZWJ and variation selectors).
+pub fn field_single_line(text: str) -> str {
+    normalize_field_text(text, .Single)
 }
 
 /// Reset is a new document. The previous document cannot leak through Undo.
@@ -107,7 +136,7 @@ pub fn TextField.selected(f: TextField) -> str {
 }
 
 @budget(max_heap_allocs: 0)
-fn field_boundary(s: str, at: u64, forward: bool) -> u64 {
+pub fn field_boundary(s: str, at: u64, forward: bool) -> u64 {
     ui.doc.boundary(s, at, if forward { .After } else { .Before })
 }
 
@@ -126,7 +155,7 @@ pub fn TextField.blur(mut f: TextField) {
     f.pointer = FieldPointer {}
 }
 
-fn field_place(mut f: TextField, anchor: u64, caret: u64) {
+pub fn field_place(mut f: TextField, anchor: u64, caret: u64) {
     f.unmark()
     f.group = .Separate
     f.ended_preedit = false
@@ -146,7 +175,7 @@ pub fn TextField.select_all(mut f: TextField) {
     field_place(mut f, 0, end)
 }
 
-fn field_splice(s: str, lo: u64, hi: u64, text: str) -> str {
+pub fn field_splice(s: str, lo: u64, hi: u64, text: str) -> str {
     let out: str = ""
     std.text.reserve(mut out, s.len - (hi - lo) + text.len)
     out.push(s[0..lo])
@@ -157,11 +186,15 @@ fn field_splice(s: str, lo: u64, hi: u64, text: str) -> str {
 
 pub fn TextField.preedit(mut f: TextField, text: str, start: u64, end: u64) {
     if f.read_only { return }
-    f.ended_preedit = f.marked_line.len > 0
+    let was_marked = f.marked_line.len() > 0
     f.unmark()
     f.group = .Separate
     let clean = field_single_line(text)
-    if clean.len == 0 { return }
+    if clean.len() == 0 {
+        f.ended_preedit = f.ended_preedit || was_marked
+        return
+    }
+    f.ended_preedit = false
     let lo = f.selection.start()
     f.marked_line = field_splice(f.value, lo, f.selection.end(), clean)
     f.marked = ui.doc.Selection { anchor: lo, caret: lo + clean.len }
@@ -172,7 +205,7 @@ pub fn TextField.preedit(mut f: TextField, text: str, start: u64, end: u64) {
     f.line.dirty = true
 }
 
-fn field_edit(mut f: TextField, lo: u64, hi: u64, text: str, kind: FieldEdit, ns: u64) -> FieldAction {
+pub fn field_edit(mut f: TextField, lo: u64, hi: u64, text: str, kind: FieldEdit, ns: u64) -> FieldAction {
     if f.read_only { return .Handled }
     f.unmark()
     f.ended_preedit = false
@@ -239,7 +272,7 @@ pub fn TextField.commit_ime(mut f: TextField, text: str, ns: u64) -> FieldAction
     f.commit(text, ns)
 }
 
-fn field_history(mut f: TextField, redo: bool) -> FieldAction {
+pub fn field_history(mut f: TextField, redo: bool) -> FieldAction {
     if f.read_only { return .Handled }
     f.blur()
     let item = if redo { f.redo_stack.take() } else { f.undo_stack.take() }

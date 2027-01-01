@@ -68,8 +68,33 @@ pub fn edit_key_on(key: ui.KeyIn, mods: ui.Mods, mac: bool) -> ui.EditKey {
     }
 }
 
+/// Document-edge jump chords for multiline editors: `Cmd+Up`/`Cmd+Down` on macOS and
+/// `Ctrl+Home`/`Ctrl+End` (`Mods.cmd` via `mac_mods`) elsewhere. Returns `(to_end, extend)`.
+@budget(max_heap_allocs: 0)
+priv fn edit_doc_edge(key: ui.KeyIn, mods: ui.Mods) -> Option<(bool, bool)> {
+    edit_doc_edge_on(key, mods, std.os.macos())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn edit_doc_edge_on(key: ui.KeyIn, mods: ui.Mods, mac: bool) -> Option<(bool, bool)> {
+    if !mods.cmd || mods.ctrl || mods.opt { return .None }
+    if mac {
+        match key {
+            .Up => .Some((false, mods.shift))
+            .Down => .Some((true, mods.shift))
+            _ => .None
+        }
+    } else {
+        match key {
+            .Home => .Some((false, mods.shift))
+            .End => .Some((true, mods.shift))
+            _ => .None
+        }
+    }
+}
+
 @derive(Eq, Copy)
-enum EditClass { Word, Space, Symbol }
+pub enum EditClass { Word, Space, Symbol }
 
 /// Whether the valid multi-byte scalar `bytes[at..at + step]` is UAX #29 `Prepend` (GB9b),
 /// queried via `std.text.next_grapheme_bytes` against a plain `Other` ASCII base.
@@ -83,7 +108,7 @@ priv fn is_prepend_scalar(bytes: [u8], at: u64, step: u64) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-fn edit_unit(bytes: [u8], at: u64, limit: u64) -> EditClass {
+pub fn edit_unit(bytes: [u8], at: u64, limit: u64) -> EditClass {
     let lim = if limit <= bytes.len { limit } else { bytes.len }
     let p = at
     let end: u64 = 0u64
@@ -104,7 +129,7 @@ fn edit_unit(bytes: [u8], at: u64, limit: u64) -> EditClass {
 /// An apostrophe between letters belongs to the word. Punctuation beside a word does not, so
 /// double-clicking "don't," leaves the comma behind.
 @budget(max_heap_allocs: 0)
-fn edit_class(bytes: [u8], base: u64, limit: u64, at: u64) -> EditClass {
+pub fn edit_class(bytes: [u8], base: u64, limit: u64, at: u64) -> EditClass {
     let (cp, _) = ui.utf8_scalar(bytes, at, limit)
     if at > base && (cp == 39u32 || cp == 0x2019u32) {
         let next = ui.next_utf8_cluster(bytes, at, limit)
@@ -117,13 +142,13 @@ fn edit_class(bytes: [u8], base: u64, limit: u64, at: u64) -> EditClass {
 }
 
 @budget(max_heap_allocs: 0)
-fn edit_is_word(bytes: [u8], base: u64, limit: u64, at: u64) -> bool {
+pub fn edit_is_word(bytes: [u8], base: u64, limit: u64, at: u64) -> bool {
     edit_class(bytes, base, limit, at) is .Word
 }
 
 /// The span's length clamped to `bytes`.
 @budget(max_heap_allocs: 0)
-fn edit_len(bytes: [u8], base: u64, len: u64) -> u64 {
+pub fn edit_len(bytes: [u8], base: u64, len: u64) -> u64 {
     if base >= bytes.len { 0u64 } else if len > bytes.len - base { bytes.len - base } else { len }
 }
 
@@ -194,4 +219,23 @@ pub fn edit_utf16(bytes: [u8], base: u64, len: u64, upto: u64) -> u32 {
         p += step
     }
     units
+}
+
+namespace ui.engine
+
+/// Logical-line edge within `bytes[base..base+len]` for multiline editors, delimited by `'\n'`
+/// and stopping before `'\r'` in `"\r\n"` so the caret never splits a CRLF cluster.
+@budget(max_heap_allocs: 0)
+priv fn edit_line_edge(bytes: [u8], base: u64, len: u64, from: u64, right: bool) -> u64 {
+    let n = ui.edit_len(bytes, base, len)
+    if n == 0u64 { return 0u64 }
+    let limit = base + n
+    let p = base + ui.edit_snap(bytes, base, n, from)
+    if right {
+        while p < limit && bytes[p] != '\n' { p += 1u64 }
+        if p < limit && p > base && bytes[p - 1u64] == '\r' { p -= 1u64 }
+        return p - base
+    }
+    while p > base && bytes[p - 1u64] != '\n' { p -= 1u64 }
+    p - base
 }

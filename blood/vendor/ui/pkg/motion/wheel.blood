@@ -110,30 +110,24 @@ priv fn sanitize_wheel_spring(s: Spring) -> Spring {
     }
 }
 
-@inline
-@budget(max_heap_allocs: 0)
-priv fn wheel_bezier_slope(b: WheelBezier, t: f64) -> f32 {
-    let dx = bezier_rate(t, b.x1.to_f64(), b.x2.to_f64())
-    let dy = bezier_rate(t, b.y1.to_f64(), b.y2.to_f64())
-    if dx.abs() < 1.0e-6 {
-        if dy == 0.0 { 0.0 } else if dy < 0.0 { -1000.0 } else { 1000.0 }
-    } else {
-        (dy / dx).to_f32()
-    }
-}
-
-/// Evaluates a unit cubic Bezier returning `(y, dy/dx)` without `EASE_SLOPE_MAX` truncation.
+/// Evaluates a unit cubic Bezier returning `(y, dy/dx)` bounded by `WHEEL_SLOPE_MAX`.
 @budget(max_heap_allocs: 0)
 priv fn wheel_bezier_eval(b: WheelBezier, x: f32) -> (f32, f32) {
+    let x1 = clamp01(b.x1).to_f64()
+    let x2 = clamp01(b.x2).to_f64()
+    let y1 = b.y1.to_f64()
+    let y2 = b.y2.to_f64()
     if !(x > 0.0) {
-        return (0.0, wheel_bezier_slope(b, 0.0))
+        return (0.0, bezier_end_slope_capped(x1, y1, x2, y2, WHEEL_SLOPE_MAX))
     }
     if x >= 1.0 {
-        return (1.0, wheel_bezier_slope(b, 1.0))
+        let s = bezier_end_slope_capped(1.0 - x2, 1.0 - y2, 1.0 - x1, 1.0 - y1, WHEEL_SLOPE_MAX)
+        return (1.0, s)
     }
-    let t = bezier_solve(x.to_f64(), b.x1.to_f64(), b.x2.to_f64())
-    let y = bezier_coord(t, b.y1.to_f64(), b.y2.to_f64()).to_f32()
-    (y, wheel_bezier_slope(b, t))
+    let t = bezier_solve(x.to_f64(), x1, x2)
+    let y = bezier_coord(t, y1, y2).to_f32()
+    let s = bezier_rate_slope(bezier_rate(t, x1, x2), bezier_rate(t, y1, y2), WHEEL_SLOPE_MAX)
+    (y, s)
 }
 
 /// Velocity a running spring glide at `offset` keeps when retargeted to `to`, capped so a
@@ -501,13 +495,22 @@ pub fn device_pixel(offset: f64, scale: f64) -> f64 {
     if scale > 0.0 { (offset * scale).round() / scale } else { offset }
 }
 
-/// Snaps `offset` to the nearest whole device pixel, except within 1 device pixel of `max` where
-/// `max` wins so a viewport eased to its end lands strictly at `max` rather than a fraction short.
+/// Snaps `offset` (logical points) to the nearest whole device pixel in `[0.0, max]`. Non-finite
+/// or non-positive `max` returns `0.0`; `NaN` or non-positive `offset` (including `-0.0` and
+/// `-inf`) returns `0.0`, and `offset >= max` (including `+inf`) returns `max`. Non-finite or
+/// non-positive `scale` skips rounding and returns the clamped `offset`. Otherwise a positive
+/// `offset` strictly within 1 device pixel of `max` returns `max` (checked before rounding so a
+/// viewport eased to its end lands strictly at `max` rather than a fraction short), and an
+/// overflowing pixel rounding returns `offset`.
 @inline
 @budget(max_heap_allocs: 0)
 pub fn on_grid_or_end(offset: f64, max: f64, scale: f64) -> f64 {
+    if !std.f64.is_finite(max) || !(max > 0.0) || !(offset > 0.0) { return 0.0 }
+    if offset >= max { return max }
+    if !std.f64.is_finite(scale) || !(scale > 0.0) { return offset }
+    if (max - offset) * scale < 1.0 { return max }
     let v = device_pixel(offset, scale)
-    if (max - v) * scale < 1.0 { max } else { clamp_f64(v, 0.0, max) }
+    if std.f64.is_finite(v) { clamp_f64(v, 0.0, max) } else { offset }
 }
 
 /// Duration in seconds of a Bezier wheel ease spanning `delta` logical points at `scale` px/pt.

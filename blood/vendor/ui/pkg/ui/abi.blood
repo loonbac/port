@@ -4,10 +4,10 @@ namespace ui
 /// Linear sRGB RGBA color (straight alpha on input; premultiplied when encoded to GPU).
 @derive(Hash, Copy)
 pub struct Color {
-    r: f32
-    g: f32
-    b: f32
-    a: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
 }
 
 impl std.Eq for Color {
@@ -144,10 +144,10 @@ pub enum TextTrim { None, Cap }
 /// Two-stop linear gradient quad specification (`QUAD_GRADIENT`).
 @derive(Eq, Hash, Copy)
 pub struct Gradient {
-    from: ui.Color
-    to: ui.Color
-    vertical: bool = false
-    rim_alpha: f32 = 0.0
+    pub from: ui.Color
+    pub to: ui.Color
+    pub vertical: bool = false
+    pub rim_alpha: f32 = 0.0
 }
 
 /// The light a glass quad catches: its inner rim line's width in points, how far its Fresnel edge
@@ -158,13 +158,13 @@ pub struct Gradient {
 /// falloff e-fold caps at `6.0` pt so tall sheets are lit no deeper than buttons.
 @derive(Eq, Hash, Copy)
 pub struct GlassRim {
-    width: f32 = 0.5
-    glow_spread: f32 = 4.0
-    glow: f32 = 0.0
-    prism: f32 = 0.0
-    sheen: f32 = 0.6
-    corner: f32 = 0.5
-    wash: f32 = 0.0
+    pub width: f32 = 0.5
+    pub glow_spread: f32 = 4.0
+    pub glow: f32 = 0.0
+    pub prism: f32 = 0.0
+    pub sheen: f32 = 0.6
+    pub corner: f32 = 0.5
+    pub wash: f32 = 0.0
 }
 
 /// The two looks of the native glass behind a window (`NSGlassEffectView.style`).
@@ -187,17 +187,17 @@ pub enum GlassAppearance { Dark, Light }
 @repr(C, nopad) @derive(abi.C, Copy)
 pub struct GlassKnobs {
     /// The glass view's opacity, 0 none.
-    glass_opacity: f32
+    pub glass_opacity: f32
     /// The frost view's opacity, 0 none.
-    frost_opacity: f32
+    pub frost_opacity: f32
     /// How strongly `tint_rgb` tints the glass, 0 untinted.
-    tint_alpha: f32
+    pub tint_alpha: f32
     /// The corner radius of the window's content, its glass and its frost, in points.
-    corner_radius: f32
+    pub corner_radius: f32
     /// The tint as packed sRGB `0xRRGGBB`.
-    tint_rgb: u32
-    style: ui.GlassStyle
-    appearance: ui.GlassAppearance
+    pub tint_rgb: u32
+    pub style: ui.GlassStyle
+    pub appearance: ui.GlassAppearance
 }
 
 /// No glass and no frost: the window's opaque backing shows again.
@@ -223,10 +223,10 @@ pub fn has_clip_radii(r: [f32; 4]) -> bool {
 /// Per-corner radii `[tl, tr, br, bl]` in points.
 @derive(Eq, Hash, Copy)
 pub struct CornerRadii {
-    tl: f32 = 0.0
-    tr: f32 = 0.0
-    br: f32 = 0.0
-    bl: f32 = 0.0
+    pub tl: f32 = 0.0
+    pub tr: f32 = 0.0
+    pub br: f32 = 0.0
+    pub bl: f32 = 0.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -272,7 +272,7 @@ pub const FACE_USER: u8 = 16u8
 /// An image the renderer holds, uploaded with `MacShell.upload_image`, or an external texture slot
 /// (`ImageId.external`); `0` names none.
 @derive(Eq, Show, Copy)
-pub struct ImageId { raw: u32 }
+pub struct ImageId { pub raw: u32 }
 
 pub fn ImageId.none() -> ui.ImageId { ui.ImageId { raw: 0u32 } }
 
@@ -290,7 +290,7 @@ pub const MAX_EXTERNAL: u32 = 64u32
 /// `Window.bind_external` for an `id<MTLTexture>`, `CVPixelBufferRef` or `IOSurfaceRef`.
 /// Calling `blood_mac_set_external_texture` directly bypasses the window's render queue.
 @derive(Eq, Show, Copy)
-pub struct ExternalSlot { raw: u32 }
+pub struct ExternalSlot { pub raw: u32 }
 
 /// Slot `n` (1 through `MAX_EXTERNAL`), or none when `n` is out of range.
 pub fn ExternalSlot.new(n: u32) -> Option<ui.ExternalSlot> {

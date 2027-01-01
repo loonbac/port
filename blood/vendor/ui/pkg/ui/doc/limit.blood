@@ -46,36 +46,6 @@ priv fn ascii_cluster_take(bytes: [u8], from: u64, to: u64, rem: u64) -> u64 {
     std.num.min<u64>(safe - from, rem)
 }
 
-/// UTF-16 code-unit length of valid UTF-8 `bytes[from..to]` (`from <= to <= bytes.len()`, both on
-/// scalar boundaries), stopping early once the count reaches `cap`. Exact when `< cap`, else
-/// `>= cap` (always `<= to - from`).
-@inline
-@overflow(wrap)
-priv fn utf16_len_capped(bytes: [u8], from: u64, to: u64, cap: u64) -> u64 {
-    let units: u64 = 0
-    let i: u64 = from
-    if to - i >= 32 {
-        let mask = std.simd.u8x32.splat(0xc0)
-        let cont_tag = std.simd.u8x32.splat(0x80)
-        let four_tag = std.simd.u8x32.splat(0xf0)
-        let lim = to - 32
-        while i <= lim && units < cap {
-            let v = std.simd.u8x32.load(bytes, i)
-            let cont = ((v & mask) == cont_tag).bitmask().to_u64().popcount()
-            let four = (v >= four_tag).bitmask().to_u64().popcount()
-            units += (32 - cont) + four
-            i += 32
-        }
-    }
-    if units < cap {
-        for j in i..to {
-            let b = bytes[j]
-            if (b & 0xc0) != 0x80 { units += if b >= 0xf0 { 2 } else { 1 } }
-        }
-    }
-    units
-}
-
 /// Standalone grapheme count of grapheme-aligned `text[from..to]`, stopping at `cap` on long spans.
 priv fn grapheme_count_capped(text: str, from: u64, to: u64, cap: u64) -> u64 {
     if to - from <= cap || to - from < 64 { return std.text.grapheme_count(text[from..to]) }
@@ -101,7 +71,7 @@ priv fn measure_capped(text: str, from: u64, to: u64, unit: LengthLimit.Unit, ca
     if cap == 0 || from >= to { return 0 }
     match unit {
         .Bytes => std.num.min<u64>(to - from, cap),
-        .Utf16 => utf16_len_capped(text, from, to, cap),
+        .Utf16 => std.text.utf16_count(text[from..to], .Some(cap)),
         .Graphemes => grapheme_count_capped(text, from, to, cap),
     }
 }
@@ -140,7 +110,7 @@ pub fn LengthLimit.fit_prefix(limit: LengthLimit, text: str) -> u64 {
         }
         let next: u64 = std.text.next_grapheme(text, i)
         let rem: u64 = limit.max - used
-        let w = if limit.unit is .Utf16 { utf16_len_capped(bytes, i, next, rem + 1) } else { 1 }
+        let w = if limit.unit is .Utf16 { std.text.utf16_count(text[i..next], .Some(rem + 1)) } else { 1 }
         if w > rem { break }
         used += w
         i = next

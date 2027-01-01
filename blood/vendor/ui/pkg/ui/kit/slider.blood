@@ -69,7 +69,11 @@ pub fn slider_clamp(value: f32, spec: SliderSpec) -> f32 {
 
 /// Clamps `value` into `spec` and snaps it to the nearest multiple of `spec.step` from `spec.min`.
 ///
-/// When `spec.step <= 0` or is non-finite, returns `slider_clamp(value, spec)` unchanged.
+/// When the nearest `f32`-rounded tick exceeds `spec.max`, returns the upper bound if the overshoot
+/// stays within the `f32` input-rounding bound (when that bound is at most a quarter step), and
+/// otherwise returns the largest tick `<= spec.max` (falling back to the upper bound when the tick
+/// count exceeds `2^53`). When `spec.step <= 0` or is non-finite, returns
+/// `slider_clamp(value, spec)` unchanged.
 @budget(max_heap_allocs: 0)
 pub fn slider_snap(value: f32, spec: SliderSpec) -> f32 {
     let clamped = slider_clamp(value, spec)
@@ -79,9 +83,15 @@ pub fn slider_snap(value: f32, spec: SliderSpec) -> f32 {
     let lo64 = lo.to_f64()
     let step64 = spec.step.to_f64()
     let ticks = std.f64.round((clamped.to_f64() - lo64) / step64)
-    let snapped = lo64 + ticks * step64
-    if !std.f64.is_finite(snapped) { return clamped }
-    slider_clamp(snapped.to_f32(), spec)
+    if !std.f64.is_finite(ticks) { return clamped }
+    if slider_tick_f32(lo, step64, ticks) is .Some(v) && v <= hi { return v }
+    if slider_overshoot_is_rounding(lo, hi, spec.step, ticks) { return hi }
+    if ticks > 0.0 && ticks <= MAX_EXACT_F64_INT {
+        // Near 2^53, f64 rounding can leave ticks - 1 above hi when lo < 0 and |hi| << |lo|.
+        if slider_tick_f32(lo, step64, ticks - 1.0) is .Some(v) && v <= hi { return v }
+        if slider_tick_f32(lo, step64, ticks - 2.0) is .Some(v) && v <= hi { return v }
+    }
+    hi
 }
 
 /// Maps `value` into `[0.0, 1.0]` across `spec`'s range.
@@ -199,49 +209,540 @@ pub fn slider<Msg: std.Clone>(
                 let next = slider_from_ratio(if rtl { 1.0 - r } else { r }, spec)
                 if next == value { .None } else { .Some(on_change(next)) }
             })
-            v.on_key(if rtl { .Right } else { .Left }, ui.Mods {}, dec_msg.clone())
-            v.on_key(.Down, ui.Mods {}, move dec_msg)
-            v.on_key(if rtl { .Left } else { .Right }, ui.Mods {}, inc_msg.clone())
-            v.on_key(.Up, ui.Mods {}, move inc_msg)
-            v.on_key(.PageDown, ui.Mods {}, move page_dec)
-            v.on_key(.PageUp, ui.Mods {}, move page_inc)
-            v.on_key(.Home, ui.Mods {}, move min_msg)
-            v.on_key(.End, ui.Mods {}, move max_msg)
+            bind_slider_keys(
+                mut v, rtl, move dec_msg, move inc_msg, move page_dec, move page_inc,
+                move min_msg, move max_msg,
+            )
             owner
         }
-        v.stack("visual", ui.Box.fill(), |mut v| {
+        v.stack("visual", ui.Box.fill()) { mut v =>
             v.decorative()
-            v.row("track_row", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
-                let track_st = v.style(ui.Style {
-                    corners: .Capsule
-                    bg: .Some(track_color)
-                    clip_children: true
-                })
-                v.row("track", ui.Box { w: .Fill, h: .Fixed { pt: SLIDER_TRACK_H }, style: track_st }, |mut v| {
-                    let fill_st = v.style(ui.Style {
-                        corners: .Capsule
-                        bg: .Some(fill_color)
-                        opacity: if ratio > 0.0 { 1.0 } else { 0.0 }
-                    })
-                    v.col("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st }, |mut _v| {})
-                })
-            })
-            let thumb_row_st = v.style(ui.Style {
-                pad: ui.Insets { left: thumb_x, top: 0.0, right: travel - thumb_x, bottom: 0.0 }
-            })
-            v.row("thumb_row", ui.Box { w: .Fill, h: .Fill, align: .Center, style: thumb_row_st }, |mut v| {
-                let thumb_st = v.style(ui.Style {
-                    corners: .Circle
-                    bg: .Some(thumb_bg)
-                    border_w: 1.0
-                    border: .Some(thumb_border)
-                    shadow_blur: 2.0
-                    shadow_dy: 0.5
-                    shadow_alpha: 0.24
-                    focus_for: focus_owner
-                })
-                v.col("thumb", ui.Box { w: .Fixed { pt: SLIDER_THUMB_SIZE }, h: .Fixed { pt: SLIDER_THUMB_SIZE }, style: thumb_st }, |mut _v| {})
-            })
-        })
+            draw_slider_track(mut v, 0.0, fill_w, ratio > 0.0, track_color, fill_color)
+            draw_slider_thumb(
+                mut v, "thumb_row", "thumb", thumb_x, travel, thumb_bg, thumb_border, focus_owner,
+            )
+        }
     })
+}
+
+priv fn bind_slider_keys<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    rtl: bool,
+    move dec: Msg,
+    move inc: Msg,
+    move page_dec: Msg,
+    move page_inc: Msg,
+    move home: Msg,
+    move end: Msg,
+) {
+    v.on_key(if rtl { .Right } else { .Left }, ui.Mods {}, dec.clone())
+    v.on_key(.Down, ui.Mods {}, move dec)
+    v.on_key(if rtl { .Left } else { .Right }, ui.Mods {}, inc.clone())
+    v.on_key(.Up, ui.Mods {}, move inc)
+    v.on_key(.PageDown, ui.Mods {}, move page_dec)
+    v.on_key(.PageUp, ui.Mods {}, move page_inc)
+    v.on_key(.Home, ui.Mods {}, move home)
+    v.on_key(.End, ui.Mods {}, move end)
+}
+
+priv fn draw_slider_track<Msg>(
+    mut v: ui.View<Msg>,
+    fill_start: f32,
+    fill_w: f32,
+    show_fill: bool,
+    track_color: ui.Color,
+    fill_color: ui.Color,
+) {
+    v.row("track_row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        let track_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(track_color)
+            clip_children: true
+            pad: ui.Insets { left: fill_start, top: 0.0, right: 0.0, bottom: 0.0 }
+        })
+        let track_box = ui.Box { w: .Fill, h: .Fixed { pt: SLIDER_TRACK_H }, style: track_st }
+        v.row("track", track_box) { mut v =>
+            let fill_st = v.style(ui.Style {
+                corners: .Capsule
+                bg: .Some(fill_color)
+                opacity: if show_fill { 1.0 } else { 0.0 }
+            })
+            let fill_box = ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st }
+            v.col("fill", fill_box) { mut _v => () }
+        }
+    }
+}
+
+priv fn draw_slider_thumb<Msg>(
+    mut v: ui.View<Msg>,
+    row_key: str,
+    thumb_key: str,
+    thumb_x: f32,
+    travel: f32,
+    thumb_bg: ui.Color,
+    thumb_border: ui.Color,
+    focus_owner: ui.Id,
+) {
+    let row_st = v.style(ui.Style {
+        pad: ui.Insets { left: thumb_x, top: 0.0, right: travel - thumb_x, bottom: 0.0 }
+    })
+    v.row(row_key, ui.Box { w: .Fill, h: .Fill, align: .Center, style: row_st }) { mut v =>
+        let thumb_st = v.style(ui.Style {
+            corners: .Circle
+            bg: .Some(thumb_bg)
+            border_w: 1.0
+            border: .Some(thumb_border)
+            shadow_blur: 2.0
+            shadow_dy: 0.5
+            shadow_alpha: 0.24
+            focus_for: focus_owner
+        })
+        let sz = ui.Sizing.Fixed { pt: SLIDER_THUMB_SIZE }
+        v.col(thumb_key, ui.Box { w: sz, h: sz, style: thumb_st }) { mut _v => () }
+    }
+}
+
+/// Range, stepping, minimum gap, width, and enabled configuration for [[range_slider]].
+@derive(Eq, Show, Copy)
+pub struct RangeSliderSpec {
+    pub min: f32 = 0.0
+    pub max: f32 = 1.0
+    pub step: f32 = 0.0
+    pub min_gap: f32 = 0.0
+    pub width: f32 = 180.0
+    pub disabled: bool = false
+}
+
+/// Which handle of a [[range_slider]] an operation targets.
+@derive(Eq, Show, Copy)
+pub enum RangeThumb {
+    Low
+    High
+}
+
+priv fn range_base_spec(spec: RangeSliderSpec) -> SliderSpec {
+    SliderSpec {
+        min: spec.min
+        max: spec.max
+        step: spec.step
+        width: spec.width
+        disabled: spec.disabled
+    }
+}
+
+// Returns .None when min_gap exceeds the exact span [min_v, max_v] (so the only feasible pair is
+// (min_v, max_v)); otherwise returns .Some(g) with g an exact f64 in [0.0, max_v - min_v].
+priv fn range_gap(min_gap: f32, min_v: f32, max_v: f32) -> Option<f64> {
+    if !std.f32.is_finite(min_gap) {
+        return if min_gap > 0.0 { .None } else { .Some(0.0) }
+    }
+    if min_gap <= 0.0 { return .Some(0.0) }
+    let g = min_gap.to_f64()
+    if range_has_gap(min_v, max_v, g) { .Some(g) } else { .None }
+}
+
+priv const MAX_EXACT_F64_INT: f64 = 9007199254740992.0
+
+// Largest finite f32 in [lo, hi] that is <= target (or lo when target <= lo).
+priv fn f32_floor_in(target: f64, lo: f32, hi: f32) -> f32 {
+    if target <= lo.to_f64() { return lo }
+    if target >= hi.to_f64() { return hi }
+    let c = target.to_f32()
+    let v = if c.to_f64() > target && c > lo { std.f32.next_down(c) } else { c }
+    if v <= lo { lo } else { slider_norm_zero(v) }
+}
+
+// Smallest finite f32 in [lo, hi] that is >= target (or hi when target >= hi).
+priv fn f32_ceil_in(target: f64, lo: f32, hi: f32) -> f32 {
+    if target <= lo.to_f64() { return lo }
+    if target >= hi.to_f64() { return hi }
+    let c = target.to_f32()
+    let v = if c.to_f64() < target && c < hi { std.f32.next_up(c) } else { c }
+    if v >= hi { hi } else { slider_norm_zero(v) }
+}
+
+// Exact `hi - lo >= gap` for finite f32 values (including sub-f64-ULP positive gaps).
+priv fn range_has_gap(lo: f32, hi: f32, gap: f64) -> bool {
+    let l = lo.to_f64()
+    let h = hi.to_f64()
+    h - l >= gap && (gap == 0.0 || (h - gap >= l && l + gap <= h))
+}
+
+priv fn range_cap_low(hi: f32, gap: f64, min_v: f32) -> f32 {
+    let c = f32_floor_in(hi.to_f64() - gap, min_v, hi)
+    let c = if c > min_v && !range_has_gap(c, hi, gap) { std.f32.next_down(c) } else { c }
+    if c <= min_v { min_v } else { slider_norm_zero(c) }
+}
+
+priv fn range_floor_high(lo: f32, gap: f64, max_v: f32) -> f32 {
+    let c = f32_ceil_in(lo.to_f64() + gap, lo, max_v)
+    let c = if c < max_v && !range_has_gap(lo, c, gap) { std.f32.next_up(c) } else { c }
+    if c >= max_v { max_v } else { slider_norm_zero(c) }
+}
+
+// Unclamped f32-rounded tick matching slider_snap's `lo64 + k * step64` formula.
+@budget(max_heap_allocs: 0)
+priv fn slider_tick_f32(min_v: f32, step64: f64, k: f64) -> Option<f32> {
+    if !std.f64.is_finite(k) || k < 0.0 { return .None }
+    let raw = min_v.to_f64() + k * step64
+    if !std.f64.is_finite(raw) { return .None }
+    let v = raw.to_f32()
+    if !std.f32.is_finite(v) { return .None }
+    .Some(slider_norm_zero(v))
+}
+
+// Exact ULP spacing of a finite f32 as an f64 (handles 0, subnormals, and f32.MAX).
+@budget(max_heap_allocs: 0)
+priv fn f32_ulp_f64(x: f32) -> f64 {
+    let abs_bits = std.f32.to_bits(x) & 0x7fff_ffffu32
+    let mag = std.f32.from_bits(abs_bits).to_f64()
+    if abs_bits == 0x7f7f_ffffu32 {
+        return mag - std.f32.from_bits(abs_bits - 1u32).to_f64()
+    }
+    std.f32.from_bits(abs_bits + 1u32).to_f64() - mag
+}
+
+// True when `lo + ticks * step` exceeds `hi` by at most the half-ULP f32 rounding error of
+// `(lo, hi, step)` (e.g. `9 * f32(0.1)` vs `f32(0.9)`), gated to at most a quarter step so huge
+// tick counts and coarse or subnormal inputs still step back.
+@budget(max_heap_allocs: 0)
+priv fn slider_overshoot_is_rounding(lo: f32, hi: f32, step: f32, ticks: f64) -> bool {
+    let step64 = step.to_f64()
+    let raw = lo.to_f64() + ticks * step64
+    if !std.f64.is_finite(raw) { return false }
+    let tol = 0.5 * (f32_ulp_f64(lo) + ticks * f32_ulp_f64(step) + f32_ulp_f64(hi))
+    tol <= 0.25 * step64 && raw - hi.to_f64() <= tol
+}
+
+priv fn range_keep_dir(
+    cur: (f32, f32),
+    next: (f32, f32),
+    thumb: RangeThumb,
+    dir: i64,
+) -> (f32, f32) {
+    let (old_v, new_v) = match thumb {
+        .Low => (cur.0, next.0)
+        .High => (cur.1, next.1)
+    }
+    if (dir > 0 && new_v < old_v) || (dir < 0 && new_v > old_v) { cur } else { next }
+}
+
+/// Clamps and orders `(low, high)` within `spec` and enforces its effective `min_gap`.
+///
+/// Bounds and non-finite inputs follow [[slider_clamp]], `-0.0` normalizes to `+0.0`, and
+/// `min_gap` clamps to `[0.0, max - min]` (`NaN`/`-inf` -> `0.0`, `+inf` -> `max - min`).
+/// If `low > high` after clamping, the pair is swapped; if `high - low < gap`, `high` expands
+/// toward `max` first, then `low` moves toward `min`. Does not snap to `spec.step`.
+/// `min_gap` is enforced against the exact binary `f32` values (for example, `0.5 - 0.2` in `f32`
+/// is slightly below `0.3` in `f32`).
+pub fn range_slider_normalize(low: f32, high: f32, spec: RangeSliderSpec) -> (f32, f32) {
+    let base = range_base_spec(spec)
+    let (min_v, max_v) = slider_bounds(base)
+    if max_v <= min_v { return (min_v, min_v) }
+    let .Some(gap) = range_gap(spec.min_gap, min_v, max_v) else { return (min_v, max_v) }
+    let a = slider_clamp(low, base)
+    let b = slider_clamp(high, base)
+    let (lo, hi) = if a > b { (b, a) } else { (a, b) }
+    if range_has_gap(lo, hi, gap) { return (lo, hi) }
+    let hi2 = range_floor_high(lo, gap, max_v)
+    if range_has_gap(lo, hi2, gap) { return (lo, hi2) }
+    (range_cap_low(hi2, gap, min_v), hi2)
+}
+
+/// Updates the lower thumb to `next_low` (clamped and snapped) without crossing or pushing `high`.
+///
+/// `high` is clamped to `[min + gap, max]` so the gap invariant holds even for invalid input.
+/// When snapping `next_low` exceeds `high - gap`, snaps down to the largest step in
+/// `[min, high - gap]` (or `high - gap` when continuous).
+pub fn range_slider_set_low(next_low: f32, high: f32, spec: RangeSliderSpec) -> (f32, f32) {
+    let base = range_base_spec(spec)
+    let (min_v, max_v) = slider_bounds(base)
+    if max_v <= min_v { return (min_v, min_v) }
+    let .Some(gap) = range_gap(spec.min_gap, min_v, max_v) else { return (min_v, max_v) }
+    let raw_hi = slider_clamp(high, base)
+    let hi = if range_has_gap(min_v, raw_hi, gap) {
+        raw_hi
+    } else {
+        range_floor_high(min_v, gap, max_v)
+    }
+    let cap = range_cap_low(hi, gap, min_v)
+    let snapped = slider_snap(next_low, base)
+    if snapped <= cap { return (snapped, hi) }
+    if std.f32.is_finite(spec.step) && spec.step > 0.0 {
+        let step64 = spec.step.to_f64()
+        let k = std.f64.floor((cap.to_f64() - min_v.to_f64()) / step64)
+        if std.f64.is_finite(k) && k >= 0.0 && k <= MAX_EXACT_F64_INT {
+            // Check k + 1 first in case f32 rounding lands it at or below cap (e.g. 0.5 / 0.1).
+            for cand_k in [k + 1.0, k, k - 1.0] {
+                if slider_tick_f32(min_v, step64, cand_k) is .Some(v) && v >= min_v && v <= cap {
+                    return (v, hi)
+                }
+            }
+        }
+    }
+    (cap, hi)
+}
+
+/// Updates the upper thumb to `next_high` (clamped and snapped) without crossing or pushing `low`.
+///
+/// `low` is clamped to `[min, max - gap]` so the gap invariant holds even for invalid input.
+/// When snapping `next_high` falls below `low + gap`, snaps up to the smallest step in
+/// `[low + gap, max]`, or `low + gap` when continuous or when no step lies in that interval.
+pub fn range_slider_set_high(low: f32, next_high: f32, spec: RangeSliderSpec) -> (f32, f32) {
+    let base = range_base_spec(spec)
+    let (min_v, max_v) = slider_bounds(base)
+    if max_v <= min_v { return (min_v, min_v) }
+    let .Some(gap) = range_gap(spec.min_gap, min_v, max_v) else { return (min_v, max_v) }
+    let raw_lo = slider_clamp(low, base)
+    let lo = if range_has_gap(raw_lo, max_v, gap) {
+        raw_lo
+    } else {
+        range_cap_low(max_v, gap, min_v)
+    }
+    let floor_v = range_floor_high(lo, gap, max_v)
+    let snapped = slider_snap(next_high, base)
+    if snapped >= floor_v { return (lo, snapped) }
+    if std.f32.is_finite(spec.step) && spec.step > 0.0 {
+        let step64 = spec.step.to_f64()
+        let k = std.f64.ceil((floor_v.to_f64() - min_v.to_f64()) / step64)
+        if std.f64.is_finite(k) && k >= 0.0 && k <= MAX_EXACT_F64_INT {
+            // Check k - 1 first in case f32 rounding lands it at or above floor_v (e.g. 0.3 / 0.1).
+            for cand_k in [k - 1.0, k, k + 1.0] {
+                if slider_tick_f32(min_v, step64, cand_k) is .Some(v)
+                    && v >= floor_v && v <= max_v {
+                    return (lo, v)
+                }
+            }
+        }
+    }
+    (lo, floor_v)
+}
+
+/// Normalizes `(low, high)` and advances `thumb` by `delta` steps (matching [[slider_step_by]])
+/// without crossing, pushing the opposite thumb, or moving opposite to `delta`'s sign.
+/// When `delta == 0`, returns the normalized pair without snapping to `spec.step`.
+pub fn range_slider_step_by(
+    low: f32,
+    high: f32,
+    thumb: RangeThumb,
+    delta: i64,
+    spec: RangeSliderSpec,
+) -> (f32, f32) {
+    let (lo, hi) = range_slider_normalize(low, high, spec)
+    if delta == 0 { return (lo, hi) }
+    let base = range_base_spec(spec)
+    let next = match thumb {
+        .Low => range_slider_set_low(slider_step_by(lo, delta, base), hi, spec)
+        .High => range_slider_set_high(lo, slider_step_by(hi, delta, base), spec)
+    }
+    range_keep_dir((lo, hi), next, thumb, delta)
+}
+
+@derive(Copy)
+priv struct RangeZoneCtx {
+    raw_low: f32
+    raw_high: f32
+    lo: f32
+    hi: f32
+    width: f32
+    spec: RangeSliderSpec
+}
+
+priv fn range_set_thumb(ctx: RangeZoneCtx, thumb: RangeThumb, value: f32) -> (f32, f32) {
+    match thumb {
+        .Low => range_slider_set_low(value, ctx.hi, ctx.spec)
+        .High => range_slider_set_high(ctx.lo, value, ctx.spec)
+    }
+}
+
+priv fn draw_range_zone<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    ctx: RangeZoneCtx,
+    thumb: RangeThumb,
+    zone_w: f32,
+    zone_label: str,
+    range_bounds: (f32, f32),
+    action_st: ui.StyleId,
+    on_change: (f32, f32) -> Msg,
+) {
+    let base = range_base_spec(ctx.spec)
+    let zone_key = match thumb { .Low => "low", .High => "high" }
+    let cur = match thumb { .Low => ctx.lo, .High => ctx.hi }
+    let pct = std.f32.round(slider_ratio(cur, base) * 100.0).to_u64()
+    if ctx.spec.disabled {
+        v.col(zone_key, ui.Box { w: .Fixed { pt: zone_w }, h: .Fill, style: action_st }) { mut v =>
+            v.describe_label(zone_label)
+            v.describe_u64(ui.DISABLED, pct)
+            v.describe_range(cur, range_bounds.0, range_bounds.1, false, false)
+        }
+        return
+    }
+    let inc = range_slider_step_by(ctx.lo, ctx.hi, thumb, 1, ctx.spec)
+    let dec = range_slider_step_by(ctx.lo, ctx.hi, thumb, -1, ctx.spec)
+    let p_inc = range_slider_step_by(ctx.lo, ctx.hi, thumb, SLIDER_PAGE_STEPS, ctx.spec)
+    let p_dec = range_slider_step_by(ctx.lo, ctx.hi, thumb, -SLIDER_PAGE_STEPS, ctx.spec)
+    let cur_pair = (ctx.lo, ctx.hi)
+    let at_min = range_keep_dir(
+        cur_pair, range_set_thumb(ctx, thumb, slider_from_ratio(0.0, base)), thumb, -1,
+    )
+    let at_max = range_keep_dir(
+        cur_pair, range_set_thumb(ctx, thumb, slider_from_ratio(1.0, base)), thumb, 1,
+    )
+    let inc_msg = on_change(inc.0, inc.1)
+    let dec_msg = on_change(dec.0, dec.1)
+    let page_inc = on_change(p_inc.0, p_inc.1)
+    let page_dec = on_change(p_dec.0, p_dec.1)
+    let min_msg = on_change(at_min.0, at_min.1)
+    let max_msg = on_change(at_max.0, at_max.1)
+    v.button_box(zone_key, "", .Fixed { pt: zone_w }, .Fill, action_st, inc_msg.clone())
+    v.describe_label(zone_label)
+    v.describe_u64(0u8, pct)
+    v.describe_range(cur, range_bounds.0, range_bounds.1, true, true)
+    let rtl = v.rtl()
+    v.on_drag { ev: ui.DragEvent =>
+        if ev.kind is .Cancel {
+            Option<Msg>.None
+        } else {
+            // ev.rect is frozen at drag start while split_x shifts mid-drag; derive uniform
+            // presentation scale from the fixed zone height instead of zone_w.
+            let scale = if std.f32.is_finite(ev.rect.h) && ev.rect.h > 0.0 {
+                ev.rect.h / SLIDER_HEIGHT
+            } else {
+                1.0
+            }
+            let track_w = ctx.width * scale
+            let thumb_w = SLIDER_THUMB_SIZE * scale
+            let on_left = (thumb is .Low) != rtl
+            let track_x = if on_left { ev.rect.x } else { ev.rect.x + ev.rect.w - track_w }
+            let span = track_w - thumb_w
+            let r = if span > 0.0 && std.f32.is_finite(span) {
+                (ev.x - track_x - thumb_w * 0.5) / span
+            } else {
+                0.0
+            }
+            let raw = slider_from_ratio(if rtl { 1.0 - r } else { r }, base)
+            let next = range_set_thumb(ctx, thumb, raw)
+            if next.0 == ctx.raw_low && next.1 == ctx.raw_high {
+                .None
+            } else {
+                .Some(on_change(next.0, next.1))
+            }
+        }
+    }
+    bind_slider_keys(
+        mut v, rtl, move dec_msg, move inc_msg, move page_dec, move page_inc,
+        move min_msg, move max_msg,
+    )
+}
+
+/// Renders a themed dual-handle horizontal range slider with two focusable thumbs.
+///
+/// The caller owns `low` and `high`. Non-positive or non-finite `spec.width` defaults to
+/// `180.0` pt (minimum `16.0` pt). Two non-overlapping hit zones (`key/actions/low` and
+/// `key/actions/high`) split at the midpoint of the thumb centers, clamped to
+/// `[1.0, width - 1.0]`; overlapping thumbs at `min` favor `high`, and at `max` favor `low`.
+/// Accessible labels are `"${label} minimum"` and `"${label} maximum"`. Both thumbs support
+/// pointer drag and the same arrow, `PageUp`/`PageDown`, and `Home`/`End` keys as [[slider]]
+/// (with `Left`/`Right` swapped in RTL), without crossing or pushing the other thumb.
+/// Enabled thumbs call `View.describe_range` as adjustable sliders, so on Android the host
+/// advertises `ACTION_SET_PROGRESS` and scroll-step actions (`BloodAccessibility.java`); callers
+/// handle those actions themselves (e.g. via [[range_slider_set_low]], [[range_slider_set_high]],
+/// and [[range_slider_step_by]]) rather than through `on_change`.
+pub fn range_slider<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    low: f32,
+    high: f32,
+    spec: RangeSliderSpec,
+    theme: ui.tokens.Theme,
+    on_change: (f32, f32) -> Msg,
+) {
+    let t = kit_theme(theme)
+    let base = range_base_spec(spec)
+    let (min_v, max_v) = slider_bounds(base)
+    let (lo, hi) = range_slider_normalize(low, high, spec)
+    let width = slider_width(spec.width)
+    let travel = width - SLIDER_THUMB_SIZE
+    let half_thumb = SLIDER_THUMB_SIZE * 0.5
+    let low_x = travel * slider_ratio(lo, base)
+    let high_x = travel * slider_ratio(hi, base)
+    let low_cx = low_x + half_thumb
+    let high_cx = high_x + half_thumb
+    let max_split = width - 1.0
+    let split_x = if max_v <= min_v {
+        std.num.min<f32>(std.num.max<f32>(width * 0.5, 1.0), max_split)
+    } else if lo == hi && lo <= min_v {
+        1.0
+    } else if lo == hi && hi >= max_v {
+        max_split
+    } else {
+        std.num.min<f32>(std.num.max<f32>(0.5 * (low_cx + high_cx), 1.0), max_split)
+    }
+    let fill_w = std.num.max<f32>(high_cx - low_cx, 0.0)
+    let (low_max, high_min) = match range_gap(spec.min_gap, min_v, max_v) {
+        .Some(gap) => (range_cap_low(hi, gap, min_v), range_floor_high(lo, gap, max_v))
+        .None => (min_v, max_v)
+    }
+    let ctx = RangeZoneCtx { raw_low: low, raw_high: high, lo, hi, width, spec }
+    let track_color = t.subtle.with_alpha(0.32)
+    let fill_color = t.accent
+    let thumb_bg = if theme is .Dark { t.text } else { t.bg }
+    let thumb_border = t.subtle.with_alpha(0.40)
+    let root_st = v.style(ui.Style {
+        opacity: if spec.disabled { SLIDER_DISABLED_OPACITY } else { 1.0 }
+    })
+    let root_box = ui.Box {
+        w: .Fixed { pt: width }, h: .Fixed { pt: SLIDER_HEIGHT }, style: root_st
+    }
+    let low_label = "${label} minimum"
+    let high_label = "${label} maximum"
+    v.stack(key, root_box) { mut v =>
+        let action_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        let actions_id = v.scope_id().child("actions")
+        let low_owner = if spec.disabled { ui.NO_KEY } else { actions_id.child("low") }
+        let high_owner = if spec.disabled { ui.NO_KEY } else { actions_id.child("high") }
+        v.row("actions", ui.Box.fill()) { mut v =>
+            draw_range_zone(
+                mut v, ctx, .Low, split_x, low_label, (min_v, low_max), action_st, on_change,
+            )
+            draw_range_zone(
+                mut v, ctx, .High, width - split_x, high_label, (high_min, max_v), action_st,
+                on_change,
+            )
+        }
+        let at_end_tie = lo == hi && hi >= max_v && lo > min_v
+        let low_on_top = if spec.disabled {
+            at_end_tie
+        } else if v.is_hovered(low_owner) {
+            true
+        } else if v.is_hovered(high_owner) {
+            false
+        } else {
+            at_end_tie
+        }
+        v.stack("visual", ui.Box.fill()) { mut v =>
+            v.decorative()
+            draw_slider_track(mut v, low_cx, fill_w, fill_w > 0.0, track_color, fill_color)
+            if low_on_top {
+                draw_slider_thumb(
+                    mut v, "high_thumb_row", "high_thumb", high_x, travel, thumb_bg, thumb_border,
+                    high_owner,
+                )
+                draw_slider_thumb(
+                    mut v, "low_thumb_row", "low_thumb", low_x, travel, thumb_bg, thumb_border,
+                    low_owner,
+                )
+            } else {
+                draw_slider_thumb(
+                    mut v, "low_thumb_row", "low_thumb", low_x, travel, thumb_bg, thumb_border,
+                    low_owner,
+                )
+                draw_slider_thumb(
+                    mut v, "high_thumb_row", "high_thumb", high_x, travel, thumb_bg, thumb_border,
+                    high_owner,
+                )
+            }
+        }
+    }
 }

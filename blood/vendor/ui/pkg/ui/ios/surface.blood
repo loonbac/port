@@ -57,6 +57,7 @@ pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
 /// Prefer `route` / `route_with` (or dispatching `ui.Input.Cancel`) when an `app` is available
 /// so handlers receive `DragKind.Cancel` / `InputKind.Cancel`.
 pub fn cancel<Msg>(mut w: ui.Scene<Msg>) {
+    ui.ios_reset_field_select(mut w.eph)
     w.eph.held_field_tap = .None
     if w.eph.pointer is .Touches { .. } { w.eph.pointer = .Away }
     let cleared_press = w.eph.press_to(ui.Id.none())
@@ -73,6 +74,10 @@ namespace ui
 priv fn ios_is_fling_cancel_down<Msg>(w: Scene<Msg>, x: f32, y: f32, time_ns: u64) -> bool {
     is_fling_cancel_down(w, x, y, time_ns)
 }
+
+/// File-local bridge clearing `Scene` mouse-selection state on touch hosts without widening API.
+@budget(max_heap_allocs: 0)
+priv fn ios_reset_field_select(mut e: ui.engine.Ephemera) { field_select_reset(mut e) }
 
 namespace ui.ios
 
@@ -173,6 +178,9 @@ priv fn should_blur_on_tap_up<Msg>(w: ui.Scene<Msg>, ev: ui.engine.HostEvent) ->
 }
 
 pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
+    // Native editors own touch selection; keep Shift-click, suppress drag and multi-tap chaining.
+    ui.ios_reset_field_select(mut w.eph)
+    defer ui.ios_reset_field_select(mut w.eph)
     if !ui.engine.route_event_tick(ev, mut w, mut app) { return }
     if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
     // EV_BLUR decodes to Input.Cancel below; clear_held_touch preserves grip while captured/pressed.
@@ -218,6 +226,8 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) {
+    ui.ios_reset_field_select(mut w.eph)
+    defer ui.ios_reset_field_select(mut w.eph)
     if !ui.engine.route_event_tick_with(ev, mut w, mut app, draw, on) { return }
     if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
     // EV_BLUR decodes to Input.Cancel below; clear_held_touch preserves grip while captured/pressed.

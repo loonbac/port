@@ -4,50 +4,50 @@
 /// is undone when the next draw takes the book.
 namespace ui.engine
 
-struct NamedSpring {
-    id: ui.Id
-    track: ui.motion.Track
+pub struct NamedSpring {
+    pub id: ui.Id
+    pub track: ui.motion.Track
     /// `track` before the last draw that asked, or `.None` if that draw made the spring.
-    before: Option<ui.motion.Track> = .None
+    pub before: Option<ui.motion.Track> = .None
     /// The last draw that asked.
-    seen: u64 = 0
+    pub seen: u64 = 0
 }
 
 /// Saved `SpringBook` watermark taken when entering `View.scope`, so a caught unwind
 /// rolls back only that scope's spring additions and retargets.
 @derive(Copy)
 pub struct SpringScope {
-    len: u64
-    next: u64
-    rb_len: u64
+    pub len: u64
+    pub next: u64
+    pub rb_len: u64
 }
 
-struct SpringRollback {
-    idx: u64
-    track: ui.motion.Track
-    before: Option<ui.motion.Track>
-    seen: u64
+pub struct SpringRollback {
+    pub idx: u64
+    pub track: ui.motion.Track
+    pub before: Option<ui.motion.Track>
+    pub seen: u64
 }
 
 pub struct SpringBook {
-    items: Vec<ui.engine.NamedSpring> = []
-    pref: ui.MotionPref = ui.MotionPref.Full
+    pub items: Vec<ui.engine.NamedSpring> = []
+    pub pref: ui.MotionPref = ui.MotionPref.Full
     /// This draw only looks for who answers an input: it retargets nothing, and nothing it adds stays.
-    probing: bool = false
+    pub probing: bool = false
     /// Counts draws, so a spring the last one left out can be told apart, and the book in use from the others.
-    draw: u64 = 0
+    pub draw: u64 = 0
     /// Where the next spring asked for should be: a draw mostly asks in the order the last one did.
-    next: u64 = 0
+    pub next: u64 = 0
     /// Whether the last committed draw left a spring short of its target, so `draw` has to run again.
-    moving: bool = false
+    pub moving: bool = false
     /// Whether a spring moved since the last frame shown, and whether one moved in that frame.
-    moved: bool = false
-    slid: bool = false
-    scope_depth: u64 = 0u64
-    rollback: Vec<ui.engine.SpringRollback> = []
+    pub moved: bool = false
+    pub slid: bool = false
+    pub scope_depth: u64 = 0u64
+    pub rollback: Vec<ui.engine.SpringRollback> = []
 }
 
-fn SpringBook.begin(mut b: ui.engine.SpringBook) {
+pub fn SpringBook.begin(mut b: ui.engine.SpringBook) {
     b.draw = b.draw.wrapping_add(1u64)
     b.next = 0
     b.rollback.clear()
@@ -62,7 +62,7 @@ priv fn SpringBook.find(b: ui.engine.SpringBook, id: ui.Id) -> Option<u64> {
 
 /// The spring `id` at `now_ns`, on its way to `target`. A new one starts there. The first ask of
 /// a draw sets the target; a second one with the same name only reads it.
-fn SpringBook.at(mut b: ui.engine.SpringBook, id: ui.Id, target: f32, token: motion.Token, now_ns: u64) -> f32 {
+pub fn SpringBook.at(mut b: ui.engine.SpringBook, id: ui.Id, target: f32, token: motion.Token, now_ns: u64) -> f32 {
     let i = match b.find(id) {
         .Some(i) => i
         .None => {
@@ -88,7 +88,7 @@ fn SpringBook.at(mut b: ui.engine.SpringBook, id: ui.Id, target: f32, token: mot
 }
 
 /// Keeps what the draw at `now_ns` asked for and drops the springs it left out.
-fn SpringBook.commit(mut b: ui.engine.SpringBook, now_ns: u64) {
+pub fn SpringBook.commit(mut b: ui.engine.SpringBook, now_ns: u64) {
     let draw = b.draw
     b.items.retain { s => s.seen == draw }
     b.moved = b.moved || b.moving
@@ -106,17 +106,17 @@ fn SpringBook.commit(mut b: ui.engine.SpringBook, now_ns: u64) {
 }
 
 /// Tells whether the frame now being shown moved a spring.
-fn SpringBook.show(mut b: ui.engine.SpringBook) -> bool {
+pub fn SpringBook.show(mut b: ui.engine.SpringBook) -> bool {
     b.slid = b.moved
     b.moved = false
     b.slid
 }
 
 /// Whether a spring moved in the last frame shown, or has since.
-fn SpringBook.slides(b: ui.engine.SpringBook) -> bool { b.moved || b.slid }
+pub fn SpringBook.slides(b: ui.engine.SpringBook) -> bool { b.moved || b.slid }
 
 /// Puts the springs back as they were before a draw that was thrown away.
-fn SpringBook.undo(mut b: ui.engine.SpringBook) {
+pub fn SpringBook.undo(mut b: ui.engine.SpringBook) {
     b.rollback.clear()
     b.scope_depth = 0u64
     // Not the book in use, and counting a draw would make it look like it.
@@ -129,12 +129,12 @@ fn SpringBook.undo(mut b: ui.engine.SpringBook) {
 }
 
 /// Moves springs started before the host's clock was known onto it.
-fn SpringBook.rebase(mut b: ui.engine.SpringBook, now_ns: u64) {
+pub fn SpringBook.rebase(mut b: ui.engine.SpringBook, now_ns: u64) {
     for s in mut b.items { s.track.rebase(now_ns) }
 }
 
 /// Internal to `pkg/ui`: captures a rollback watermark before entering a `View.scope`.
-fn SpringBook.enter_scope(mut b: ui.engine.SpringBook) -> ui.engine.SpringScope {
+pub fn SpringBook.enter_scope(mut b: ui.engine.SpringBook) -> ui.engine.SpringScope {
     b.scope_depth += 1u64
     ui.engine.SpringScope {
         len: b.items.len()
@@ -144,13 +144,13 @@ fn SpringBook.enter_scope(mut b: ui.engine.SpringBook) -> ui.engine.SpringScope 
 }
 
 /// Internal to `pkg/ui`: commits a `View.scope` watermark, retaining rollback entries while an outer scope remains open.
-fn SpringBook.leave_scope(mut b: ui.engine.SpringBook) {
+pub fn SpringBook.leave_scope(mut b: ui.engine.SpringBook) {
     if b.scope_depth > 0u64 { b.scope_depth -= 1u64 }
     if b.scope_depth == 0u64 { b.rollback.clear() }
 }
 
 /// Internal to `pkg/ui`: restores springs added or retargeted since `snap` when a `View.scope` unwinds.
-fn SpringBook.rollback_scope(mut b: ui.engine.SpringBook, snap: ui.engine.SpringScope) {
+pub fn SpringBook.rollback_scope(mut b: ui.engine.SpringBook, snap: ui.engine.SpringScope) {
     if b.scope_depth > 0u64 { b.scope_depth -= 1u64 }
     let floor = snap.rb_len
     let k = b.rollback.len()

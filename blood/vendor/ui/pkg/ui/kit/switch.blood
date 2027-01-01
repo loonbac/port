@@ -3,7 +3,7 @@
 namespace ui.kit
 
 @derive(Copy)
-pub struct SwitchSize { w: f32, h: f32, thumb_w: f32 }
+pub struct SwitchSize { pub w: f32, pub h: f32, pub thumb_w: f32 }
 
 pub const REGULAR_SWITCH: SwitchSize = SwitchSize { w: 44.0, h: 20.0, thumb_w: 26.0 }
 pub const COMPACT_SWITCH: SwitchSize = SwitchSize { w: 36.0, h: 22.0, thumb_w: 18.0 }
@@ -22,7 +22,7 @@ pub fn SwitchSize.thumb(size: SwitchSize, position: f32, stretch: f32) -> ui.Rec
 }
 
 @derive(Copy)
-pub struct SwitchPose { x: f32 = 0.0, v: f32 = 0.0 }
+pub struct SwitchPose { pub x: f32 = 0.0, pub v: f32 = 0.0 }
 
 @budget(max_heap_allocs: 0)
 pub fn SwitchPose.rest(checked: bool) -> SwitchPose {
@@ -46,7 +46,7 @@ pub fn SwitchPose.step(mut p: SwitchPose, checked: bool, dt: f32) -> bool {
 /// Advance once per presented frame, including frames with no switches.
 /// Reducing motion starts a new sequence so every switch snaps on that frame.
 @derive(Copy)
-pub struct SwitchClock { previous_ns: u64 = 0, now_ns: u64 = 0 }
+pub struct SwitchClock { pub previous_ns: u64 = 0, pub now_ns: u64 = 0 }
 
 @budget(max_heap_allocs: 0)
 pub fn SwitchClock.advance(mut c: SwitchClock, now_ns: u64, snap: bool) {
@@ -59,8 +59,8 @@ pub fn SwitchClock.advance(mut c: SwitchClock, now_ns: u64, snap: bool) {
 /// before the first tap must not consume the first half of its animation.
 @derive(Copy)
 pub struct SwitchTrack {
-    pose: SwitchPose = SwitchPose {}
-    seen: u64 = 0
+    pub pose: SwitchPose = SwitchPose {}
+    pub seen: u64 = 0
 }
 
 @budget(max_heap_allocs: 0)

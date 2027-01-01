@@ -45,7 +45,7 @@ function parsePackedStruct(src, name) {
   for (const raw of m[1].split('\n')) {
     const line = raw.replace(/\/\/.*$/, '').trim()
     if (!line) continue
-    const fm = line.match(/^([a-z0-9_]+)\s*:\s*([a-z0-9_]+)/)
+    const fm = line.match(/^(?:pub\s+)?([a-z0-9_]+)\s*:\s*([a-z0-9_]+)/)
     assert.ok(fm, `Unrecognized field in ${name}: ${line}`)
     const spec = SCALAR_LAYOUT[fm[2]]
     assert.ok(spec, `Unsupported scalar type ${fm[2]} in ${name}.${fm[1]}`)

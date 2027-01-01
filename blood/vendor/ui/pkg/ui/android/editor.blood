@@ -73,11 +73,6 @@ pub fn EditorTap.decode(data: [u8]) -> Option<EditorTap> {
     })
 }
 
-@derive(Copy, Eq)
-pub enum Keyboard { Text, Message, Password, Link, Number, Plain }
-@derive(Copy, Eq)
-pub enum ReturnKey { Done, Next, Send, Newline, Search, Go }
-
 /// Quantization scale for `ImeFollow.Follow` on the editor wire (`0..=10000`).
 pub const IME_FOLLOW_SCALE: u32 = 10000u32
 
@@ -142,8 +137,8 @@ pub struct Editor {
     pub selection: ui.doc.Selection = ui.doc.Selection {}
     pub placeholder: str = ""
     pub hint_rgb: u32 = 0x888888u32
-    pub keyboard: Keyboard = .Text
-    pub action: ReturnKey = .Done
+    pub keyboard: ui.Keyboard = .Text
+    pub action: ui.ReturnKey = .Done
     pub height: f32 = 44.0
     pub max_height: f32 = 160.0
     pub line_height: f32 = 22.0
@@ -368,7 +363,10 @@ pub fn Editor.write<Msg>(e: Editor, s: Surface<Msg>, id: ui.Id, mut out: [u8]) -
     }
     std.bytes.store_u32_le_slice(mut out, 64u64, e.rgb)
     std.bytes.store_u32_le_slice(mut out, 68u64, e.face.to_u32())
-    let kind: u32 = match e.keyboard { .Text => 0, .Message => 1, .Password => 2, .Link => 3, .Number => 4, .Plain => 5 }
+    let kind: u32 = match e.keyboard {
+        .Text => 0, .Message => 1, .Password => 2, .Link => 3, .Number => 4,
+        .Plain => 5, .Email => 6, .Search => 7, .Decimal => 8, .Phone => 9,
+    }
     let action: u32 = match e.action { .Done => 0, .Next => 1, .Send => 2, .Newline => 3, .Search => 4, .Go => 5 }
     std.bytes.store_u32_le_slice(mut out, 72u64, kind)
     let action_word: u32 = action

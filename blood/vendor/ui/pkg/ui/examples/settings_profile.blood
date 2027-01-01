@@ -6,11 +6,11 @@
 /// Only counts, geometry and allocations are assertions, never elapsed time.
 namespace ui.settings_profile
 
-struct Setting { title: str, detail: str, status: str }
-struct Scene { rows: Vec<Setting>, headings: Vec<str>, memo: bool = false, checked: bool = false }
-const TOGGLE_ROW: u64 = 5
+pub struct Setting { pub title: str, pub detail: str, pub status: str }
+pub struct Scene { pub rows: Vec<Setting>, pub headings: Vec<str>, pub memo: bool = false, pub checked: bool = false }
+pub const TOGGLE_ROW: u64 = 5
 
-fn scene(n: u64) -> Scene {
+pub fn scene(n: u64) -> Scene {
     let rows = Vec.with_capacity<Setting>(n)
     for i in 0..n {
         rows.push(Setting { title: "Signal setting ${i}", detail: "Keep channel ${i} notifications in sync", status: "Room ${i}" })
@@ -20,7 +20,7 @@ fn scene(n: u64) -> Scene {
     Scene { rows: move rows, headings: move headings }
 }
 
-fn card(mut v: ui.View<u64>, radius: f32) -> ui.StyleId {
+pub fn card(mut v: ui.View<u64>, radius: f32) -> ui.StyleId {
     v.style(ui.Style { radius, bg: .Some(ui.Color { r: 0.3, g: 0.4, b: 0.8, a: 0.75 }) })
 }
 
@@ -56,7 +56,7 @@ priv fn scene_on(mut s: Scene, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmd
     cmds
 }
 
-fn settings_rows(s: Scene, first: u64, end: u64, mut v: ui.View<u64>) {
+pub fn settings_rows(s: Scene, first: u64, end: u64, mut v: ui.View<u64>) {
     for i in first..end {
         let row_st = card(mut v, 7.0)
         v.row_ix(i, ui.Box { style: row_st, h: .Fixed(48.0) }, |mut v| {
@@ -94,7 +94,7 @@ fn settings_rows(s: Scene, first: u64, end: u64, mut v: ui.View<u64>) {
     }
 }
 
-fn measure(n: u64, profile: bool) -> (u64, u64) needs { ui.WindowHost, std.sys.Stdio } {
+pub fn measure(n: u64, profile: bool) -> (u64, u64) needs { ui.WindowHost, std.sys.Stdio } {
     let app = scene(n)
     let count = n * 20 + 98
     let w = ui.Scene.open<u64>(count + 16, 1024.0, 624.0)
@@ -193,7 +193,7 @@ test "settings viewport emits the same GPU workload at 64 and 200 rows and match
 /// The header has 19 labels and 12 complete rows fit below it. The
 /// thirteenth title and status start at the clip edge. The glyph overhang
 /// pad keeps both, but not the detail 21 pt farther down.
-fn check_edge(runs: Vec<ui.engine.TextRun>, bytes: [u8], row: Setting) {
+pub fn check_edge(runs: Vec<ui.engine.TextRun>, bytes: [u8], row: Setting) {
     let visible: u64 = 19 + 12 * 3
     assert runs.len() == visible + 2
     for i in 0..visible { assert std.simd.f32x4.to_array(runs[i].rect)[1] < 624.0 }
@@ -206,7 +206,7 @@ fn check_edge(runs: Vec<ui.engine.TextRun>, bytes: [u8], row: Setting) {
     }
 }
 
-fn activate(mut w: ui.Scene<u64>, mut app: Scene, mut sh: ui.Window) needs { ui.WindowHost } {
+pub fn activate(mut w: ui.Scene<u64>, mut app: Scene, mut sh: ui.Window) needs { ui.WindowHost } {
     let old = app.checked
     let id = ui.key("root").child("feed").index(TOGGLE_ROW).child("toggle").child("hit")
     w.input_with(mut app, .Activate(id), scene_draw, scene_on)
@@ -215,7 +215,7 @@ fn activate(mut w: ui.Scene<u64>, mut app: Scene, mut sh: ui.Window) needs { ui.
 }
 
 @budget(max_heap_allocs: 0)
-fn timed_toggles(mut w: ui.Scene<u64>, mut app: Scene, mut sh: ui.Window,
+pub fn timed_toggles(mut w: ui.Scene<u64>, mut app: Scene, mut sh: ui.Window,
     samples: u64, mut times: Vec<u64>) needs { ui.WindowHost } {
     for _ in 0..samples {
         let start = std.perf.now_ns()
@@ -226,7 +226,7 @@ fn timed_toggles(mut w: ui.Scene<u64>, mut app: Scene, mut sh: ui.Window,
 
 /// One changed row, the other 63 split into two closed regions. Includes
 /// the input and host frame through encoding, without a GPU submission.
-fn sparse64(memo: bool, samples: u64) -> (u64, u64) needs { ui.WindowHost, std.sys.Stdio } {
+pub fn sparse64(memo: bool, samples: u64) -> (u64, u64) needs { ui.WindowHost, std.sys.Stdio } {
     let app = scene(64)
     app.memo = memo
     let w = ui.Scene.open<u64>(1400, 1024.0, 624.0)

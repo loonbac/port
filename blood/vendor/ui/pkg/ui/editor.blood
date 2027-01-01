@@ -2,17 +2,21 @@
 /// controls are window-local; jobs are keyed by durable document/pane owners.
 namespace ui
 
-const DOCUMENT: u32 = 4
-const PANE: u32 = 5
+pub const DOCUMENT: u32 = 4
+pub const PANE: u32 = 5
 priv const MAX_SHARED_PANES: u64 = (std.u32.MAX_U64 - 1u64) / 2u64
 
 pub struct SharedDocument {
     priv doc: ui.doc.Document
-    owner: ui.authority.Owner
+    pub owner: ui.authority.Owner
     priv panes: Vec<ui.doc.EditorSession<ui.authority.Owner>>
-    lifetimes: ui.authority.ControlRegistry
+    pub lifetimes: ui.authority.ControlRegistry
 }
 
+/// Creates a shared document with initial `text` kept as passed (not normalized).
+/// Pass distinct `id`s across independent `SharedDocument` lifetimes: each new
+/// `ControlRegistry` restarts generation and epoch counters, so reusing an `id`
+/// can produce identical `EditorTarget` values across unrelated documents.
 pub fn SharedDocument.new(id: ui.Id, move text: str, limit: ui.doc.HistoryLimit, cap: u64) -> Option<SharedDocument> {
     if cap > MAX_SHARED_PANES { return .None }
     let lifetimes = ui.authority.ControlRegistry.new(cap + 1, cap * 2 + 1)
@@ -24,6 +28,34 @@ pub fn SharedDocument.new(id: ui.Id, move text: str, limit: ui.doc.HistoryLimit,
         lifetimes: move lifetimes
     })
 }
+
+/// Borrows the document's committed UTF-8 text.
+@inline
+pub fn SharedDocument.text(s: SharedDocument) -> view str from { s } { s.doc.text() }
+
+/// Current document revision (0 for the initial text, incremented on every applied edit).
+@inline
+pub fn SharedDocument.rev(s: SharedDocument) -> u64 { s.doc.rev() }
+
+/// Current UTF-8 byte length of the committed text.
+@inline
+pub fn SharedDocument.len(s: SharedDocument) -> u64 { s.doc.len() }
+
+/// Returns `true` when the committed text has zero bytes.
+@inline
+pub fn SharedDocument.is_empty(s: SharedDocument) -> bool { s.doc.len() == 0u64 }
+
+/// Number of `\n`-delimited lines in the committed text (at least 1).
+@inline
+pub fn SharedDocument.line_count(s: SharedDocument) -> u64 { s.doc.line_count() }
+
+/// Number of undo entries currently retained after edit-count and byte-cap trimming.
+@inline
+pub fn SharedDocument.undo_len(s: SharedDocument) -> u64 { s.doc.undo_len() }
+
+/// Number of redo entries currently retained after edit-count and byte-cap trimming.
+@inline
+pub fn SharedDocument.redo_len(s: SharedDocument) -> u64 { s.doc.redo_len() }
 
 /// Only the exact live pane incarnation under a live document owner owns a
 /// session slot. A retired pane's slot is dead even if its key is mounted again.
@@ -74,48 +106,136 @@ pub fn SharedDocument.position(mut s: SharedDocument, owner: ui.authority.Owner,
     false
 }
 
+/// One pane-addressed edit request emitted by `View.editor`. Carries both the
+/// owning document and the full pane `Target` (including window and epoch) so
+/// `SharedDocument.apply_change` rejects cross-document and post-detach events.
+pub struct EditorChange {
+    pub document: ui.authority.Owner
+    pub target: ui.authority.Target
+    pub change: ui.FieldChange
+}
+
+/// Layout and styling options for `View.editor`. Defaults to `.Fill` width and
+/// `.Hug` multiline content height.
+@derive(Copy, Eq)
+pub struct EditorSpec {
+    pub w: ui.Sizing = .Fill
+    pub h: ui.Sizing = .Hug
+    /// Explicit font override; `.None` uses `style`'s font, or `Font.body()` when unset.
+    pub font: Option<ui.Font> = .None
+    pub style: ui.StyleId = ui.StyleId.none()
+}
+
 /// A rendered editor carries both the presentation identity and a second,
 /// portable identity. A late event from the window it left must pass both.
-/// Defaults to `.Fill` width and `.Hug` multiline content height.
-pub fn View.editor<Msg>(mut v: View<Msg>, key: str, label: str, s: SharedDocument,
-    owner: ui.authority.Owner) {
-    v.editor_in(key, label, .Fill, .Hug, Font.body(), s, owner)
+/// Defaults to `.Fill` width and `.Hug` multiline content height via `spec`.
+/// Accepts bare `fn` pointers as well as inline, trailing, and capturing
+/// closures; no function or message slot is retained in the field route.
+///
+/// Consumes a matching `.MultiLine` field probe request (from `Scene.input`
+/// or `Scene.edit_field` / `Scene.edit_field_with`) whose displayed
+/// `EditorTarget` matches this declaration's document and exact pane target and
+/// whose `basis == .Some(s.rev())` when the pane is enabled and current,
+/// passing the resulting `EditorChange` to `send` for
+/// `SharedDocument.apply_change`. Unstamped `basis: .None` is rejected.
+///
+/// While focused and editable, `Scene.input` routes typing, `Enter`/`Shift+Enter`
+/// (inserting `"\n"`; override with `v.on_key`), horizontal/word/logical-line
+/// caret and delete keys (line-delete at a line edge is a no-op and does not
+/// join lines), document-edge chords (`Cmd+Up`/`Down` on macOS, `Ctrl+Home`/`End`
+/// elsewhere), `Escape` selection collapse, clipboard, undo/redo, select-all,
+/// and injected `Input.Preedit`/`Input.Commit` events (`Tab` stays focus
+/// traversal). Caret/selection moves and `Escape` collapse dispatch `.Select`
+/// through `send` so `SharedDocument` remains the sole owner of pane selection.
+/// Focused editable panes paint 2D caret, selection, and wrapped IME preedit
+/// marks, publish an active `ImeCursor` for
+/// IME-capable native shells (macOS and Windows; default Linux and X11 return
+/// `0`), seed vertical scroll from `pane.scroll_y` on focus (later
+/// `pane.scroll_y` changes apply after blur; retained unfocused panes clamp it),
+/// and scroll vertically to keep the caret visible within the retained editor
+/// caps (over-cap preedit keeps `ImeCursor` active on a fallback rect when the
+/// inner rect is non-empty). Confirmed frame snapshots also drive 2D
+/// `Up`/`Down` (with `Shift` and sticky goal-`x` on all OSes, including focused
+/// offscreen panes) and 2D pointer hit-testing/selection (click, `Shift`-click,
+/// drag, logical-line-clamped double-click, and logical-line `[lo, hi)`
+/// triple-click excluding trailing `\n`/`\r\n`), dispatching revision-stamped
+/// `.Select` on selection-changing pointer presses and drag moves. At a
+/// zero-gap soft-wrap split (`tln.hi == next.lo`), `Up`/`Down` steps back one
+/// cluster to stay on the target line under downstream affinity; points at or
+/// below the last line's slot/band bottom map to end-of-document. Committed
+/// chrome paint and hit-testing/navigation share bounded cached monotonic LTR
+/// `GlyphStop`s (via `FieldStopHost.offsets` / 128 B-chunked
+/// `bidi_offsets_text`); RTL/bidi, over-cap, and unmeasured lines share the
+/// uniform grapheme-cluster fallback, while active preedit splices keep
+/// `text_line`. Stale, over-cap, zero-extent, or collapsed snapshots fail
+/// closed (`Up`/`Down` stays claimed ahead of `View.key` and no-ops). Per-line
+/// bidi/RTL stops,
+/// `PageUp`/`PageDown`, and internal wheel scrolling are not yet wired.
+@inline
+pub fn View.editor<Msg>(
+    mut v: View<Msg>,
+    key: str,
+    label: str,
+    s: SharedDocument,
+    owner: ui.authority.Owner,
+    spec: ui.EditorSpec = ui.EditorSpec {},
+    send: (move ui.EditorChange) -> Msg,
+) {
+    let emitted = declare_editor(mut v, key, label, s, owner, spec)
+    if emitted is .Some(change) { v.reply = .Some(send(move change)) }
 }
 
-/// Like `View.editor`, attaching `style` (and its `font`) upfront.
-pub fn View.editor_styled<Msg>(mut v: View<Msg>, key: str, label: str, s: SharedDocument,
-    owner: ui.authority.Owner, style: ui.StyleId) {
-    v.editor_in_styled(key, label, .Fill, .Hug, style, s, owner)
-}
-
-priv fn declare_editor_in<Msg>(mut v: View<Msg>, key: str, label: str, w: Sizing, h: Sizing,
-    font: Font, style_slot: u32, s: SharedDocument, owner: ui.authority.Owner) {
+priv fn declare_editor<Msg>(mut v: View<Msg>, key: str, label: str, s: SharedDocument,
+    owner: ui.authority.Owner, spec: ui.EditorSpec) -> Option<ui.EditorChange> {
     // Even an absent editor may become live without a change to app data.
     v.memo.recording = .None
     v.memo_poisoned = true
-    let .Some(right) = s.lifetimes.right(owner.key) else { return }
-    if right.target.owner != owner || right.target.window != v.window { return }
-    let .Some(pane) = s.session(owner) else { return }
-    declare_field_styled(mut v, key, label, w, h, font, style_slot, s.doc.text(), pane.selection, s.doc.rev(),
-        .MultiLine, !right.enabled || pane.rev != s.doc.rev())
+    let .Some(right) = s.lifetimes.right(owner.key) else { return .None }
+    if right.target.owner != owner || right.target.window != v.window { return .None }
+    let .Some(pane) = s.session(owner) else { return .None }
+    let (slot, font) = resolve_field_slot_font(
+        v.decl,
+        ui.FieldSpec { w: spec.w, h: spec.h, font: spec.font, style: spec.style },
+    )
+    let read_only = !right.enabled || pane.rev != s.doc.rev()
+    declare_field_styled(mut v, key, label, spec.w, spec.h, font, slot, s.doc.text(),
+        pane.selection, s.doc.rev(), .MultiLine, read_only)
+    mark_scene_editor(mut v.decl)
     if !right.enabled { v.describe(ui.DISABLED, "") }
     let link = ui.engine.EditorTarget { field: v.last_id(), document: s.owner, target: right.target }
-    v.fields[v.fields.len() - 1].editor = .Some(link)
+    let last = v.fields.len() - 1
+    v.fields[last].editor = .Some(link)
+    v.fields[last].scroll_y = pane.scroll_y
+    if v.request is .Some(_) {
+        return take_editor_change(mut v, s.doc.rev(), link, read_only)
+    }
+    .None
 }
 
-/// Multi-line shared-document editor with explicit box sizing (`.Hug`, `.Fill`, or `.Fixed`) and font.
-pub fn View.editor_in<Msg>(mut v: View<Msg>, key: str, label: str, w: Sizing, h: Sizing, font: Font,
-    s: SharedDocument, owner: ui.authority.Owner) {
-    declare_editor_in(mut v, key, label, w, h, font, 0u32, s, owner)
+priv fn take_editor_change<Msg>(mut v: View<Msg>, doc_rev: u64,
+    link: ui.engine.EditorTarget, read_only: bool) -> Option<ui.EditorChange> {
+    if v.request is .Some(request) {
+        if request.route.target.owner.key == link.field.bits {
+            v.probe_target_seen = true
+            if !read_only
+                && request.route.kind is .MultiLine
+                && request.editor == .Some(link)
+                && request.change.basis == .Some(doc_rev) {
+                let pending = move v.request
+                v.request = .None
+                if pending is .Some(item) {
+                    return .Some(ui.EditorChange {
+                        document: link.document
+                        target: link.target
+                        change: move item.change
+                    })
+                }
+            }
+        }
+    }
+    .None
 }
 
-/// Like `View.editor_in`, attaching `style` (and reading `font` from it) upfront.
-pub fn View.editor_in_styled<Msg>(mut v: View<Msg>, key: str, label: str, w: Sizing, h: Sizing,
-    style: ui.StyleId, s: SharedDocument, owner: ui.authority.Owner) {
-    let slot = resolve_style_slot(v.decl, style)
-    let font = v.decl.styles[slot.to_u64()].font
-    declare_editor_in(mut v, key, label, w, h, font, slot, s, owner)
-}
 
 priv fn Scene.editor_target<Msg>(w: Scene<Msg>, s: SharedDocument, field: ui.Id) -> Option<ui.engine.EditorTarget> {
     let picked = w.control(field)?
@@ -136,10 +256,7 @@ pub fn Scene.mark_document<Msg>(mut w: Scene<Msg>, s: SharedDocument, field: ui.
     if pane.rev != s.doc.rev() { return false }
     // A continuing composition keeps its own reconciled range: the pane's
     // right-biased selection may have grown over another pane's insertion.
-    let span = if w.eph.preedit_document == .Some(s.owner) && w.eph.preedit is .Some(mark)
-        && mark.field == field && mark.doc_rev == s.doc.rev() {
-        ui.doc.Selection { anchor: mark.start, caret: mark.end }
-    } else { pane.selection }
+    let span = editor_preedit_span(w.eph, s.owner, field, s.doc.rev()) ?? pane.selection
     if !w.eph.begin_preedit(field, s.doc, span, utf8, cursor_start, cursor_end) { return false }
     if w.eph.preedit is .Some(_) { w.eph.preedit_document = .Some(s.owner) }
     w.pending = w.pending.join(.Paint)
@@ -167,6 +284,94 @@ priv fn SharedDocument.commit(mut s: SharedDocument, writer: ui.authority.Owner,
         if s.pane_live(s.panes[i].owner) { let _ = s.panes[i].remap(s.doc, delta) }
     }
     .Some(delta)
+}
+
+priv fn SharedDocument.commit_for_writer(mut s: SharedDocument, writer: ui.authority.Owner,
+    base_rev: u64, scroll_y: f32, edit: ui.doc.Edit) -> Option<ui.doc.EditDelta> {
+    let delta = s.commit(writer, base_rev, edit)?
+    if s.doc.last_caret() is .Some(caret) {
+        let _ = s.position(writer, delta.rev, ui.doc.Selection { anchor: caret, caret }, scroll_y)
+    }
+    .Some(delta)
+}
+
+/// Applies an admitted, revision-stamped `EditorChange` to `s` and remaps all
+/// live panes, placing the writer pane's caret at the edit's resulting offset
+/// (including `Undo` and `Redo`).
+///
+/// Rejects cross-document, dead, disabled, wrong-window, or stale-epoch
+/// targets, missing or mismatched `change.basis` revisions, and out-of-bounds
+/// selections (except `.Undo` and `.Redo`, which ignore `change.selection`)
+/// without mutating `s`. For `.Type`, `.Commit`, and `.Paste`,
+/// normalizes CRLF (as one), CR, LF, U+0085, U+2028, and U+2029 to `"\n"`,
+/// keeps `"\t"`, and drops other C0, DEL, and C1 controls (`SharedDocument.new`
+/// leaves initial text as passed); an empty normalized string is a no-op that
+/// never clears the selection. Each committed edit is its own undo step (no
+/// typing coalescing). Returns `.Some(delta)` when committed text changed (pass
+/// to `Scene.reconcile_document` on each window showing `s`, including the
+/// originating window when it may hold an active IME preedit), or `.None` on rejection,
+/// `.Select`, empty/no-op edits, or a byte-identical replace (which collapses
+/// the writer pane's selection to the end of the matched span).
+pub fn SharedDocument.apply_change(mut s: SharedDocument, change: ui.EditorChange) -> Option<ui.doc.EditDelta> {
+    if change.document != s.owner { return .None }
+    let target = change.target
+    if !s.pane_live(target.owner) { return .None }
+    let right = s.lifetimes.right(target.owner.key)?
+    if !right.enabled || right.target != target { return .None }
+    let base_rev = change.change.basis?
+    if base_rev != s.doc.rev() { return .None }
+    let pane = s.session(target.owner)?
+    if pane.rev != base_rev { return .None }
+    let op = change.change.operation
+    if op is .Undo { return s.commit_for_writer(target.owner, base_rev, pane.scroll_y, .Undo) }
+    if op is .Redo { return s.commit_for_writer(target.owner, base_rev, pane.scroll_y, .Redo) }
+    let sel = change.change.selection
+    let n = s.doc.len()
+    if sel.anchor > n || sel.caret > n { return .None }
+    match op {
+        .Select => {
+            let _ = s.position(target.owner, base_rev, sel, pane.scroll_y)
+            .None
+        }
+        .Type | .Commit | .Paste => {
+            let clean = normalize_field_text(change.change.text, .Multi)
+            if clean.len() == 0u64 { return .None }
+            if s.commit_for_writer(target.owner, base_rev, pane.scroll_y,
+                .Replace { selection: sel, text: move clean }) is .Some(delta) {
+                return .Some(delta)
+            }
+            // Revision, pane liveness, and bounds are already checked above, so
+            // Document.apply returns .None here only for a byte-identical replace
+            // over a non-empty span (clean is non-empty).
+            if !sel.is_empty() {
+                let hi = ui.doc.boundary(s.doc.text(), sel.end(), .After)
+                let _ = s.position(target.owner, base_rev, ui.doc.Selection { anchor: hi, caret: hi }, pane.scroll_y)
+            }
+            .None
+        }
+        .Backspace | .ForwardDelete => {
+            let span = if !sel.is_empty() {
+                sel
+            } else {
+                let at = ui.doc.boundary(s.doc.text(), sel.caret, .Before)
+                let to = ui.edit_step(s.doc.text(), 0u64, n, at, op is .ForwardDelete, .Grapheme)
+                if to == at {
+                    let _ = s.position(target.owner, base_rev, ui.doc.Selection { anchor: at, caret: at }, pane.scroll_y)
+                    return .None
+                }
+                // Keep `caret: at` so Document records the pre-delete caret for Undo.
+                ui.doc.Selection { anchor: to, caret: at }
+            }
+            s.commit_for_writer(target.owner, base_rev, pane.scroll_y,
+                .Replace { selection: span, text: "" })
+        }
+        .Cut => {
+            if sel.is_empty() { return .None }
+            s.commit_for_writer(target.owner, base_rev, pane.scroll_y,
+                .Replace { selection: sel, text: "" })
+        }
+        .Undo | .Redo => .None
+    }
 }
 
 /// An addressed edit (also usable by a nonfocused pane) carries the revision

@@ -130,7 +130,7 @@ pub struct FocusedInputRoute { target: ui.authority.Target, rect: ui.Rect }
 @derive(Copy, Eq)
 pub struct EditorTarget { field: ui.Id, document: ui.authority.Owner, target: ui.authority.Target }
 
-/// Presented single-line field geometry captured alongside its `FieldRoute` stops,
+/// Presented routed field geometry (single-line or `View.editor`) captured alongside its `FieldRoute` stops,
 /// so deferred-presentation hit-testing never mixes confirmed stops with an
 /// unconfirmed or dropped frame's rect, alignment, or horizontal scroll.
 @derive(Copy)
@@ -157,7 +157,7 @@ pub struct DisplayedKey { node: u32, overlay: bool, occluded: bool = false }
 pub struct FrameData {
     block: Option<u64> = .None
     focus: Option<ui.authority.Target> = .None
-    /// Focused, enabled, non-occluded single-line field clipped out of the visible viewport.
+    /// Focused, enabled, non-occluded routed field (single-line or `View.editor`) clipped out of the visible viewport.
     /// Kept separate from `RouteTable.rows` so offscreen controls stay unpickable with no
     /// displayed route (`Scene.control` stays `.None`) while typing and IME commits still route.
     focused_field: Option<ui.authority.FieldRoute> = .None
@@ -169,6 +169,10 @@ pub struct FrameData {
     scrolls: Vec<ScrollRange>
     editors: Vec<EditorTarget>
     fields: Vec<DisplayedField>
+    priv editor_views: Vec<DisplayedEditor> = []
+    priv editor_lines: Vec<EditorLine> = []
+    priv editor_stop_spans: Vec<EditorStopSpan> = []
+    priv editor_stops: Vec<ui.authority.GlyphStop> = []
     drags: Vec<DisplayedRect>
     inputs: Vec<DisplayedRect> = []
     keys: Vec<DisplayedKey>
@@ -200,6 +204,10 @@ priv fn FrameData.clear(mut f: FrameData) {
     f.scrolls.clear()
     f.editors.clear()
     f.fields.clear()
+    f.editor_views.clear()
+    f.editor_lines.clear()
+    f.editor_stop_spans.clear()
+    f.editor_stops.clear()
     f.drags.clear()
     f.inputs.clear()
     f.keys.clear()
@@ -277,6 +285,10 @@ pub fn Routing.freeze_pointer(mut r: Routing, src: ui.authority.RouteTable) {
     r.pointer_frame.block = r.displayed.block
     copy_vec(mut r.pointer_frame.scrolls, r.displayed.scrolls)
     copy_vec(mut r.pointer_frame.fields, r.displayed.fields)
+    copy_displayed_editors(mut r.pointer_frame.editor_views, r.displayed.editor_views)
+    copy_vec(mut r.pointer_frame.editor_lines, r.displayed.editor_lines)
+    copy_vec(mut r.pointer_frame.editor_stop_spans, r.displayed.editor_stop_spans)
+    copy_vec(mut r.pointer_frame.editor_stops, r.displayed.editor_stops)
     copy_vec(mut r.pointer_frame.drags, r.displayed.drags)
     copy_vec(mut r.pointer_frame.inputs, r.displayed.inputs)
     r.pointer_frozen = true
@@ -308,23 +320,31 @@ fn push_field(mut r: Routing, target: ui.authority.Target, decl: Decl, laid: Lai
         r.scratch.fields.push(ui.authority.FieldRoute {
             target, kind: f.kind, text_rev: f.text_rev, first_stop, stop_count: f.stop_count
         })
-        if f.kind is .SingleLine {
+        if is_routed_field(f) {
             let i = f.node.to_u64()
             let at = if i < shown.presented.len() { shown.presented[i] } else { ui.Rect.zero() }
             let st = if i < shown.style.len() { shown.style[i] } else { decl.style_of(i) }
-            let text_rect = button_text_rect_in(at, st.pad, laid.is_cell_medium())
+            let single = f.kind is .SingleLine
+            let text_rect = if single {
+                button_text_rect_in(at, st.pad, laid.is_cell_medium())
+            } else {
+                editor_text_rect_in(at, st.pad, laid.is_cell_medium())
+            }
             let font = if i < decl.font.len() { decl.font[i] } else { ui.Font.body() }
-            let (slide_dx, slide_min_w) = field_slide_info(shown, i, mut slide)
+            let (slide_dx, slide_min_w) = if single { field_slide_info(shown, i, mut slide) } else { (0.0f32, 0.0f32) }
             r.staged.fields.push(DisplayedField {
                 target
                 text_rect
                 align: field_text_align(st, font)
                 slide_dx
-                wide_field: slide_min_w > text_rect.w
-                line_w: field_line_width(decl, laid, f, stops)
+                wide_field: single && slide_min_w > text_rect.w
+                line_w: if single { field_line_width(decl, laid, f, stops) } else { 0.0 }
                 value_len: f.value_len
                 layer: field_displayed_layer(shown, f)
             })
+            if is_scene_multiline(f) {
+                push_displayed_editor(mut r, target, decl, laid, shown, f)
+            }
         }
         if f.editor is .Some(link) { r.staged.editors.push(link) }
         return
@@ -420,10 +440,10 @@ priv fn node_in_disabled_subtree(d: Decl, node: u64) -> bool {
 
 @budget(max_heap_allocs: 0)
 priv fn focused_offscreen_field(window: u64, m: Membership, d: Decl, shown: Shown,
-    fields: [FieldBinding]) -> Option<(ui.authority.FieldRoute, DisplayedKey)> {
+    fields: [FieldBinding]) -> Option<(ui.authority.FieldRoute, DisplayedKey, Option<EditorTarget>)> {
     let n = std.num.min<u64>(d.len(), shown.live_row_len())
     for f in fields {
-        if !(f.kind is .SingleLine) || f.read_only { continue }
+        if !is_routed_field(f) || f.read_only { continue }
         let i = f.node.to_u64()
         if i >= n || i >= shown.state.len() || shown.id[i] != f.id { continue }
         if (shown.state[i] & FOCUS) == 0u8 { continue }
@@ -441,7 +461,7 @@ priv fn focused_offscreen_field(window: u64, m: Membership, d: Decl, shown: Show
             let route = ui.authority.FieldRoute {
                 target, kind: f.kind, text_rev: f.text_rev, first_stop: 0u32, stop_count: 0u32
             }
-            return .Some((route, field_displayed_layer(shown, f)))
+            return .Some((route, field_displayed_layer(shown, f), f.editor))
         }
         return .None
     }
@@ -554,9 +574,20 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
     r.published_path.clear()
     r.hover_path.reserve(r.staged.inputs.len())
     r.published_path.reserve(r.staged.inputs.len())
-    if focused_offscreen_field(r.window, m, d, shown, fields) is .Some((route, layer)) {
+    if focused_offscreen_field(r.window, m, d, shown, fields) is .Some((route, layer, editor)) {
         r.staged.focused_field = .Some(route)
         r.staged.focused_field_layer = .Some(layer)
+        // Scene.control remains .None for offscreen nodes, so Scene.editor_target stays
+        // onscreen-only while begin_edit_field can still verify the offscreen editor's identity.
+        if editor is .Some(link) {
+            r.staged.editors.push(link)
+            for f in fields {
+                if f.id == link.field && is_scene_multiline(f) {
+                    push_displayed_editor(mut r, route.target, d, laid, shown, f)
+                    break
+                }
+            }
+        }
     }
     r.staged.focused_input = focused_offscreen_input(r.window, m, d, shown, focus, use_m_index)
     if r.current is .Some(_) && d.keys.len() > 0 && aligned {
@@ -895,7 +926,7 @@ priv fn field_displayed_layer(shown: Shown, field: FieldBinding) -> DisplayedKey
     DisplayedKey { node: field.node, overlay: shown.style[index].overlay }
 }
 
-/// Returns the confirmed `(node, overlay)` layer of an onscreen or focused offscreen single-line
+/// Returns the confirmed `(node, overlay)` layer of an onscreen or focused offscreen routed
 /// field in `frame`, or `NO_NODE` when absent.
 priv fn displayed_field_layer(frame: FrameData, target: ui.authority.Target) -> DisplayedKey {
     if field_in_list(frame.fields, target) is .Some(displayed) { return displayed.layer }

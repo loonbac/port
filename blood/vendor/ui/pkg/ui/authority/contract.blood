@@ -2,24 +2,24 @@
 namespace ui.authority
 
 @derive(Copy, Eq)
-pub struct Owner { key: u64, gen: u64 }
+pub struct Owner { pub key: u64, pub gen: u64 }
 
 @derive(Copy, Eq)
-pub struct Mount { window: u64, parent: Option<Owner> = .None }
+pub struct Mount { pub window: u64, pub parent: Option<Owner> = .None }
 
 /// Action is a stable data tag. Neither a node index nor a code pointer is an address.
 @derive(Copy, Eq)
-pub struct Target { owner: Owner, window: u64, epoch: u64, action: u32 }
+pub struct Target { pub owner: Owner, pub window: u64, pub epoch: u64, pub action: u32 }
 
 @derive(Copy, Eq)
-pub struct Right { target: Target, enabled: bool }
+pub struct Right { pub target: Target, pub enabled: bool }
 
 /// Only one request is current per (owner, id), even across schema changes.
 @derive(Copy, Eq)
-pub struct Slot { id: u32, schema_ver: u32 }
+pub struct Slot { pub id: u32, pub schema_ver: u32 }
 
 @derive(Copy, Eq)
-pub struct Ticket { owner: Owner, slot: Slot, rev: u64 }
+pub struct Ticket { pub owner: Owner, pub slot: Slot, pub rev: u64 }
 
 /// One resident registry across windows. Mutate synchronously in the update turn,
 /// before the next input or reply, including between two draws.
@@ -73,10 +73,10 @@ pub fn ControlRegistry.start(mut a: ControlRegistry, owner: Owner, slot: Slot) -
 pub fn ControlRegistry.consume(mut a: ControlRegistry, ticket: Ticket) -> bool { a.state.consume(ticket) }
 
 @derive(Copy, Eq)
-pub struct Stamp { window: u64, rev: u64 }
+pub struct Stamp { pub window: u64, pub rev: u64 }
 
 @derive(Copy, Eq)
-pub struct Pick { stamp: Stamp, target: Target }
+pub struct Pick { pub stamp: Stamp, pub target: Target }
 
 @derive(Copy, Eq)
 pub enum Lane { Control, Scroll }
@@ -84,55 +84,55 @@ pub enum Lane { Control, Scroll }
 /// Already clipped, back to front. None is a blocker in both lanes.
 @derive(Copy)
 pub struct Region {
-    degrees: f32 = 0.0
-    pivot_x: f32 = 0.0
-    pivot_y: f32 = 0.0
-    x: f32
-    y: f32
-    w: f32
-    h: f32
-    lane: Lane = .Control
-    target: Option<Target>
+    pub degrees: f32 = 0.0
+    pub pivot_x: f32 = 0.0
+    pub pivot_y: f32 = 0.0
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub lane: Lane = .Control
+    pub target: Option<Target>
     /// Optional rounded ancestor clip box and per-corner radii `[tl, tr, br, bl]`.
     /// When `max(r_*) <= 0.01`, picking uses the exact half-open AABB `(x, y, w, h)`.
     /// When `clip_w > 0 && clip_h > 0`, radii are evaluated against `(clip_x, clip_y, clip_w, clip_h)`;
     /// otherwise against `(x, y, w, h)`.
-    clip_x: f32 = 0.0
-    clip_y: f32 = 0.0
-    clip_w: f32 = 0.0
-    clip_h: f32 = 0.0
-    r_tl: f32 = 0.0
-    r_tr: f32 = 0.0
-    r_br: f32 = 0.0
-    r_bl: f32 = 0.0
+    pub clip_x: f32 = 0.0
+    pub clip_y: f32 = 0.0
+    pub clip_w: f32 = 0.0
+    pub clip_h: f32 = 0.0
+    pub r_tl: f32 = 0.0
+    pub r_tr: f32 = 0.0
+    pub r_br: f32 = 0.0
+    pub r_bl: f32 = 0.0
 }
 
 @derive(Copy, Eq)
 pub enum FieldKind { SingleLine, MultiLine }
 
 @derive(Copy)
-pub struct GlyphStop { byte: u64, x: f32 }
+pub struct GlyphStop { pub byte: u64, pub x: f32 }
 
 /// The stop range belongs to this table only. Map offsets from text_rev
 /// through committed edits or ask for fresh selection; never replay draw.
 @derive(Copy, Eq)
 pub struct FieldRoute {
-    target: Target
-    kind: FieldKind
-    text_rev: u64
-    first_stop: u32 = 0
-    stop_count: u32 = 0
+    pub target: Target
+    pub kind: FieldKind
+    pub text_rev: u64
+    pub first_stop: u32 = 0
+    pub stop_count: u32 = 0
 }
 
 pub struct RouteTable {
-    stamp: Stamp
-    rows: Vec<Region> = []
-    fields: Vec<FieldRoute> = []
-    stops: Vec<GlyphStop> = []
+    pub stamp: Stamp
+    pub rows: Vec<Region> = []
+    pub fields: Vec<FieldRoute> = []
+    pub stops: Vec<GlyphStop> = []
 }
 
 @derive(Copy, Eq)
-pub struct Submission { stamp: Stamp, device_gen: u64, fence: u64 }
+pub struct Submission { pub stamp: Stamp, pub device_gen: u64, pub fence: u64 }
 
 @derive(Copy, Eq)
 pub enum Presentation { Displayed, Dropped }

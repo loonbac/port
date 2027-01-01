@@ -77,7 +77,7 @@ pub struct View<Msg> {
     edit_gen: u64 = 0u64
     /// Smallest node index passed to `View.memo_edit` during this scope (or `u64.MAX`).
     priv memo_edit_floor: u64 = std.u64.MAX
-    /// Set when `View.begin_memo` or `View.editor_in` runs so an enclosing scoped memo cancels recording.
+    /// Set when `View.begin_memo` or `View.editor` runs so an enclosing scoped memo cancels recording.
     priv memo_poisoned: bool = false
     /// Set on scoped child views whose `MemoBook` is discarded on exit, skipping memo claim/capture.
     priv memo_uncached: bool = false
@@ -1117,7 +1117,7 @@ namespace ui
 
 priv fn clone_field_request(req: Option<ui.engine.FieldRequest>) -> Option<ui.engine.FieldRequest> {
     match req {
-        .Some(r) => .Some(ui.engine.FieldRequest { route: r.route, change: r.change.clone() })
+        .Some(r) => .Some(ui.engine.FieldRequest { route: r.route, change: r.change.clone(), editor: r.editor })
         .None => .None
     }
 }
@@ -1946,8 +1946,9 @@ pub fn InputMask.difference(m: ui.InputMask, other: ui.InputMask) -> ui.InputMas
 /// (skipping non-ancestor siblings and, during momentum, out-of-lineage handlers, and stopping at
 /// modal blockers and revoked or stale-frozen controls) before falling through to scrolling. Key
 /// order is `on_key`, then
-/// non-`Hotkey` `on_input` (unless it returns `.Pass`), then eligible focused editable single-line
-/// field keys (see `View.key`), then `key`, then remaining toolkit defaults; named keys (including
+/// non-`Hotkey` `on_input` (unless it returns `.Pass`), then eligible focused editable
+/// scene-edited field keys (single-line or `View.editor`; see `View.key`), then `key`, then
+/// remaining toolkit defaults; named keys (including
 /// `KeyIn.Space` for a plain space bar press) and shortcut chords arrive as `InputKind.Key`, while
 /// printable characters and IME commits arrive as `InputKind.Text`. If called more than once on the
 /// same node, the first handler wins.
@@ -2056,6 +2057,7 @@ pub enum FieldBinding.InputOwner {
 pub struct FieldRequest {
     route: ui.authority.FieldRoute
     change: ui.FieldChange
+    pub editor: Option<ui.engine.EditorTarget> = .None
 }
 
 @derive(Copy, Eq)
@@ -2663,6 +2665,32 @@ priv fn declare_field_with_hint<Msg>(mut v: View<Msg>, key: str, label: str, hin
     })
 }
 
+/// Software keyboard layout requested for a native platform text editor.
+@derive(Copy, Eq, Show)
+pub enum Keyboard {
+    Text
+    Message
+    Password
+    Link
+    Email
+    Search
+    Number
+    Decimal
+    Phone
+    Plain
+}
+
+/// Return-key label and action requested for a native platform text editor.
+@derive(Copy, Eq, Show)
+pub enum ReturnKey {
+    Done
+    Next
+    Send
+    Newline
+    Search
+    Go
+}
+
 /// Flat `Copy` layout and styling descriptor passed to [[View.field]] and [[View.text_field]].
 ///
 /// Defaults match single-line field defaults (`Fill` x `Fixed(34.0)`, `StyleId.none()`,
@@ -2979,6 +3007,35 @@ pub fn View.spring_size<Msg>(mut v: View<Msg>) {
     v.memo_edit(node.to_u64())
 }
 
+/// Sets signed logical horizontal margins (`start`, `end`) in points on the target node in the
+/// current `View.scope` (first inside an open container before its children, right after a closed
+/// container including memo replays, or right after a leaf). No-op when no node has been declared
+/// in the current scope or during a scratch event probe.
+///
+/// Positive values inset the node from its parent or siblings; negative values pull it outward or
+/// overlap adjacent siblings (for example, full-bleed rows past parent padding or overlapping
+/// stacks in a `Row`). `start` and `end` follow the parent's `Style.direction` (left/right in
+/// LTR, right/left in RTL). In a `Row`, margins join intrinsic width, available space, and
+/// `Justify`; in a `Col`, `Stack`, `Scroll`, or `List`, they adjust the child's horizontal room
+/// and cross-axis alignment (keeping signed overflow for `Align.Center`/`Align.End` when
+/// `start + end` exceeds the room); in a `Grid`, they apply inside the assigned track cell and feed
+/// non-fixed track sizing. Margins are ignored on the root node (no parent container); nodes with
+/// `Style.overlay` stay in their parent's layout and receive margins like any other child.
+///
+/// Calling `margin_x` again on the same node replaces the previous pair (last call wins);
+/// `(0.0, 0.0)` clears it. `NaN`, `+-Inf`, and `-0.0` normalize to `0.0`, and finite values clamp
+/// to `[-ui.MAX_LAYOUT_F32, ui.MAX_LAYOUT_F32]`.
+pub fn View.margin_x<Msg>(mut v: ui.View<Msg>, start: f32, end: f32) {
+    if v.is_probe { return }
+    let .Some(node) = last_scoped_node(v) else { return }
+    let ix = node.to_u64()
+    if ui.engine.view_set_margin_x(mut v.decl, node, start, end) {
+        v.memo_edit(ix)
+    } else {
+        memo_cancel_before(mut v, ix)
+    }
+}
+
 pub fn View.spacer<Msg>(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing) {
     let _ = put(mut v, key, ui.engine.Kind.Spacer, w, h, 0.0, Option<u32>.None, "")
 }
@@ -3225,13 +3282,17 @@ pub fn View.system_symbol_styled<Msg>(mut v: ui.View<Msg>, key: str, symbol: str
 
 /// Sends `msg` when `key` is pressed with exactly `mods` held. Key order is matching `View.on_key`
 /// on the focused node, then non-`Hotkey` `View.on_input` (unless it returns `.Pass`), then an
-/// admitted, unoccluded, focused scene-edited single-line field's typing and editing keys (not
-/// behind a full-viewport modal, and excluding `View.platform_field`), then `View.key`, then the
-/// remaining toolkit defaults (`Tab` focus traversal, `Enter` or `Space` button activation,
-/// `Escape` selection collapse, and caret keys on non-editable text). Claimed field keys are
-/// unmodified or shifted `Space` and non-function-key `Char`, `ui.edit_key` move, delete,
-/// select-all, paste, undo, and redo, copy and cut when text is selected, and `Up`/`Down` on
-/// macOS; empty-selection copy and cut fall through to `View.key`. Window/scope shortcuts are
+/// admitted, unoccluded, focused scene-edited field's (single-line or `View.editor`) typing and
+/// editing keys (not behind a full-viewport modal, and excluding `View.platform_field`), then
+/// `View.key`, then the remaining toolkit defaults (`Tab` focus traversal, `Enter` or `Space`
+/// button activation, `Escape` selection collapse, and caret keys on non-editable text). Claimed
+/// field keys are unmodified or shifted `Space` and non-function-key `Char`, `ui.edit_key` move,
+/// delete, select-all, paste, undo, and redo, copy and cut when text is selected, unmodified or
+/// shifted `Up`/`Down` on all OSes for `View.editor` and on macOS for single-line fields, and on
+/// `View.editor` also
+/// `Enter`/`Shift+Enter` and document-edge chords (`Cmd+Up`/`Down` on macOS, `Ctrl+Home`/`End`
+/// elsewhere, with or without `Shift`); empty-selection copy and cut fall through to `View.key`.
+/// Window/scope shortcuts are
 /// gated by active modal barriers and prefer the topmost overlay over base bindings.
 /// Scoped shortcuts whose enclosing scope node is fully covered by a non-enclosing active modal
 /// backdrop in front of it (when the scope node has positive presented bounds) are gated by that
@@ -3287,6 +3348,12 @@ pub const MARK_FOCUS_REQ: u8 = 9u8
 pub const MARK_PANE_TITLE: u8 = 10u8
 pub const MARK_LOCALE: u8 = 11u8
 pub const MARK_LABEL: u8 = 12u8
+priv const MARK_CURSOR: u8 = 13u8
+
+@inline
+priv fn view_set_margin_x(mut d: Decl, node: u32, start: f32, end: f32) -> bool {
+    set_margin_x(mut d, node, start, end)
+}
 
 /// What `View.describe` said about node `node`: its flags, and a value of `value_len` bytes
 /// of `Decl.bytes` from `value_at`.

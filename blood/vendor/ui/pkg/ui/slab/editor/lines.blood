@@ -1,0 +1,797 @@
+/// Retained `WrapCursor`-backed visual-line cache for `Scene`-owned multiline `View.editor` nodes,
+/// shared as one source of truth between layout height and per-line `TextRun` emission.
+namespace ui.engine
+
+/// Stored in `Mark.aux0` on `View.editor`'s `multiline_field` mark (`extra == 0`) so layout tells
+/// `Scene`-owned editors apart from `View.platform_field` without widening `Mark`.
+priv const MARK_AUX_SCENE_EDITOR: u32 = 1u32
+
+/// Extra logical-point width added to near-full or overflowing editor line runs so host
+/// single-line renderers (`tw > rect.w + 1.0`) clip to the editor's text rect instead of
+/// replacing trailing glyphs with an ellipsis (matches single-line field `min_w` slack).
+priv const EDITOR_LINE_SLACK_PT: f32 = 4.0
+
+/// Maximum total displayed UTF-8 bytes retained across all `Scene`-owned multiline editors per frame.
+priv const EDITOR_LINE_MAX_BYTES: u64 = 1_048_576u64
+/// Maximum total visual lines retained across all `Scene`-owned multiline editors per frame
+/// (strictly below `2^24` so `f32` line indices remain exact).
+priv const EDITOR_MAX_LINES: u64 = 65_536u64
+/// Capacity above which sparse retained editor buffers release backing storage (`len < cap / 4`).
+priv const EDITOR_SHRINK_MIN: u64 = 256u64
+
+/// One wrapped visual line inside a `Scene`-owned multiline editor's displayed UTF-8 span.
+@derive(Copy)
+priv struct EditorLine {
+    /// Inclusive start byte offset within the displayed span.
+    priv lo: u32 = 0u32
+    /// Exclusive end byte offset of visible line bytes (before any break space or line ending).
+    priv hi: u32 = 0u32
+    /// Measured whole-line width in unscaled logical points.
+    priv width: f32 = 0.0
+}
+
+/// Per-node visual-line slice stored on `Shown` for a live `Scene`-owned multiline editor.
+@derive(Copy)
+priv struct EditorBlock {
+    priv node: u32 = ui.NO_NODE
+    priv first_line: u32 = 0u32
+    priv line_count: u32 = 0u32
+    /// Natural single-line height in unscaled logical points (with `Font.line_height` cleared).
+    priv line_h: f32 = 0.0
+    /// Vertical line-to-line advance in unscaled logical points (`Font.pitch()` or `line_h`).
+    priv step: f32 = 0.0
+    /// Top offset of line 0's natural box in unscaled logical points (`ui.line_inset` or `0.0`).
+    priv inset: f32 = 0.0
+}
+
+/// Whether `collect_wrap_lines_in` only counts lines (zero-alloc) or retains `EditorLine` spans.
+@derive(Copy)
+priv enum WrapCollect {
+    Count
+    Retain { max_lines: u64 }
+}
+
+/// Output of one `WrapCursor` editor wrap pass (natural metrics, line count, overflow, purity).
+@derive(Copy)
+priv struct EditorWrapResult {
+    priv line_h: f32 = 0.0
+    priv base: f32 = 0.0
+    priv line_count: u64 = 0u64
+    priv overflowed: bool = false
+    priv width_cacheable: bool = false
+    priv cacheable: bool = false
+}
+
+/// Height-measurement mode passed from `grow_w` to `layout_scene_editor`.
+@derive(Copy)
+priv enum EditorHeightMode {
+    Fixed
+    Keep
+    Retry
+    Wrap
+}
+
+/// Height outcome returned by `layout_scene_editor` to `grow_w`.
+@derive(Copy)
+priv enum EditorLayoutHeight {
+    Height(f32)
+    Keep
+    Fallback
+}
+
+/// Measurement backend identity in `EditorLineKey` so host, fontset, fallback, or path-break
+/// changes invalidate retained lines.
+@derive(Copy, Eq)
+priv enum EditorLineSource {
+    Pure
+    Host { handle: u64, fontset_rev: u64, fallback_adv_bits: u32, path_breaks: bool }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn editor_host_source(text: HostText) -> EditorLineSource {
+    .Host {
+        handle: text.handle,
+        fontset_rev: text.fontset_rev,
+        fallback_adv_bits: text.fallback_adv.to_bits(),
+        path_breaks: text.path_breaks,
+    }
+}
+
+priv layer PureEditorWrap: EditorWrapOps {
+    fn source() -> EditorLineSource { .Pure }
+    fn wrap_editor(
+        _font: ui.Font, _bytes: [u8], _width: f32, _mode: WrapCollect, mut _out: Vec<EditorLine>,
+    ) -> Option<EditorWrapResult> { .None }
+}
+
+priv layer LiveEditorWrap(text: HostText): EditorWrapOps needs { ui.WindowHost } {
+    fn source() -> EditorLineSource { editor_host_source(text) }
+    fn wrap_editor(
+        font: ui.Font, bytes: [u8], width: f32, mode: WrapCollect, mut out: Vec<EditorLine>,
+    ) -> Option<EditorWrapResult> {
+        .Some(provide { HostTextProbe.Live } {
+            wrap_editor_probe(text, font, bytes, width, mode, mut out)
+        })
+    }
+}
+
+@derive(Copy)
+priv struct EditorLineCaps {
+    priv max_bytes: u64 = EDITOR_LINE_MAX_BYTES
+    priv max_lines: u64 = EDITOR_MAX_LINES
+}
+
+/// Outcome of the last `fill_editor_line_entry` pass.
+@derive(Copy, Eq)
+priv enum EditorEntryState {
+    Invalid
+    Overflowed { max_lines: u64 }
+    Ready
+}
+
+priv struct EditorLineKey {
+    priv id: ui.Id
+    priv source: EditorLineSource
+    priv font: ui.Font
+    priv wrap_w_bits: u32
+}
+
+priv struct EditorLineEntry {
+    priv key: EditorLineKey
+    priv node: u32 = ui.NO_NODE
+    priv line_h: f32 = 0.0
+    priv step: f32 = 0.0
+    priv inset: f32 = 0.0
+    /// False when any live-host or `TextSystem` measurement fell back transiently; forces retry.
+    priv cacheable: bool = false
+    priv text: Vec<u8> = []
+    priv lines: Vec<EditorLine> = []
+    /// Cached per-line monotonic LTR `GlyphStop` slices (`count == 0` marks RTL/bidi sentinels).
+    priv stop_spans: Vec<EditorStopSpan> = []
+    priv stops: Vec<ui.authority.GlyphStop> = []
+    priv state: EditorEntryState = .Invalid
+}
+
+/// Phase of an in-progress ascending-`node` reconciliation pass on `EditorLineCache`.
+@derive(Copy, Eq)
+priv enum EditorPassMode {
+    Idle
+    Positional
+    Keyed
+    Indexed
+}
+
+/// Retained visual-line tables stored on `Laid` for `Scene`-owned multiline editors.
+priv struct EditorLineCache {
+    priv entries: Vec<EditorLineEntry> = []
+    /// Displaced prior-frame suffix and `IdIndex` used only when keyed reconciliation hits a mismatch.
+    priv prev_entries: Vec<Option<EditorLineEntry>> = []
+    priv prev_ids: Vec<ui.Id> = []
+    priv prev_index: IdIndex = IdIndex { slots: [], mask: 0u64 }
+    priv applied: bool = false
+    priv changed: bool = false
+    priv pass_mode: EditorPassMode = .Idle
+    priv pass_out: u64 = 0u64
+    priv pass_used_bytes: u64 = 0u64
+    priv pass_rem_lines: u64 = EDITOR_MAX_LINES
+    priv pass_caps: EditorLineCaps = EditorLineCaps {}
+    /// Cached wrapped lines for the single focused `View.editor`'s active IME preedit splice.
+    priv preedit: Option<EditorLineEntry> = .None
+}
+
+/// Tags the just-pushed `multiline_field` mark in `d` as a `Scene`-owned `View.editor`.
+@budget(max_heap_allocs: 0)
+priv fn mark_last_scene_editor(mut d: Decl) {
+    let n = d.marks.len()
+    if n == 0u64 { return }
+    d.marks[n - 1u64].aux0 = MARK_AUX_SCENE_EDITOR
+    d.has_scene_editors = true
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn is_scene_editor_mark(mk: Mark) -> bool {
+    mk.multiline_field && mk.extra == 0u8 && mk.aux0 == MARK_AUX_SCENE_EDITOR
+}
+
+/// Advances `cursor` through `blocks` (ascending `node` order) and returns the block for `node`.
+@budget(max_heap_allocs: 0)
+priv fn editor_block_at(blocks: [EditorBlock], node: u64, mut cursor: u64) -> Option<EditorBlock> {
+    let n = blocks.len()
+    if n == 0u64 { return .None }
+    if cursor > n || (cursor > 0u64 && blocks[cursor - 1u64].node.to_u64() >= node) {
+        cursor = 0u64
+    }
+    while cursor < n && blocks[cursor].node.to_u64() < node { cursor += 1u64 }
+    if cursor < n && blocks[cursor].node.to_u64() == node {
+        let b = blocks[cursor]
+        cursor += 1u64
+        return .Some(b)
+    }
+    .None
+}
+
+/// Returns `(offset_y, height)` in unscaled logical points for one visual line's `TextRun`,
+/// clamped via `single_line_field_text_band` so tall-leading fonts stay below `RUN_WRAP_HEIGHT_RATIO`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn editor_line_band_nat(line_h: f32, size_pt: f32) -> (f32, f32) {
+    let b = single_line_field_text_band(ui.Rect.new(0.0, 0.0, 0.0, line_h), size_pt, 1.0, 1.0)
+    (b.y, b.h)
+}
+
+/// Returns `(screen_run_w, align_bits)` for a visual line of unscaled width `line_w` inside a
+/// screen-space text rect of width `tr_w`. Left-aligned lines widen when within
+/// `EDITOR_LINE_SLACK_PT` of `tr_w / zoom`; centered and right-aligned lines keep `tr_w` until
+/// `line_w >= tr_w / zoom`, then widen and switch to left alignment so short lines never shift.
+@budget(max_heap_allocs: 0)
+priv fn editor_line_run_width(line_w: f32, tr_w: f32, zoom: f32, base_align: u8) -> (f32, u8) {
+    let al = base_align & 3u8
+    if !(zoom > 0.0) || !std.f32.is_finite(zoom) || !std.f32.is_finite(tr_w) { return (tr_w, al) }
+    let nat_w = tr_w / zoom
+    if !std.f32.is_finite(nat_w) { return (tr_w, al) }
+    let lw = if std.f32.is_finite(line_w) && line_w > 0.0 { line_w } else { 0.0 }
+    if !(lw > 0.0) { return (tr_w, al) }
+    let need_w = lw + EDITOR_LINE_SLACK_PT
+    let widen = if al == 0u8 { need_w > nat_w } else { lw >= nat_w }
+    if !widen { return (tr_w, al) }
+    let sw = need_w * zoom
+    if std.f32.is_finite(sw) && sw > tr_w { (sw, 0u8) } else { (tr_w, al) }
+}
+
+/// Conservative upper bound on the number of lines in `block` that can overlap a vertical clip of
+/// screen height `clip_h`, used by `FrameBuffers.ensure_for` before `@budget(max_heap_allocs: 0)`
+/// encoding.
+@budget(max_heap_allocs: 0)
+priv fn editor_visible_line_bound(
+    block: EditorBlock, clip_h: f32, size_pt: f32, zoom_y: f32,
+) -> u64 {
+    let count = block.line_count.to_u64()
+    if count == 0u64 { return 0u64 }
+    if !(zoom_y > 0.0) || !std.f32.is_finite(zoom_y)
+        || !(size_pt > 0.0) || !std.f32.is_finite(size_pt)
+    {
+        return 0u64
+    }
+    let (_, band_h_nat) = editor_line_band_nat(block.line_h, size_pt)
+    let screen_h = band_h_nat * zoom_y
+    let step_y = block.step * zoom_y
+    if !(screen_h > 0.0) || !std.f32.is_finite(screen_h)
+        || !(step_y > 0.0) || !std.f32.is_finite(step_y)
+    {
+        return 0u64
+    }
+    if !std.f32.is_finite(clip_h) { return count }
+    if !(clip_h > 0.0) { return 0u64 }
+    let raw = std.f32.ceil((clip_h + screen_h) / step_y) + 2.0
+    if !std.f32.is_finite(raw) || raw >= count.to_f32() { count } else { raw.to_u64() }
+}
+
+/// First candidate line index whose bottom edge can reach `clip_y0`, keeping a one-line cushion
+/// against `f32` rounding when skipping scrolled-off lines in O(1).
+@budget(max_heap_allocs: 0)
+priv fn editor_first_visible_line(
+    count: u64, base_y: f32, screen_h: f32, step_y: f32, clip_y0: f32,
+) -> u64 {
+    let first_bot = base_y + screen_h
+    if !std.f32.is_finite(first_bot) || !(clip_y0 > first_bot) { return 0u64 }
+    let skip = std.f32.floor((clip_y0 - first_bot) / step_y)
+    if !std.f32.is_finite(skip) || !(skip > 1.0) { return 0u64 }
+    let s = skip - 1.0
+    if s >= count.to_f32() { count } else { s.to_u64() }
+}
+
+priv fn shrink_copy_if_sparse<T: std.Copy>(mut v: Vec<T>) {
+    let cap = v.cap()
+    let len = v.len()
+    if cap > EDITOR_SHRINK_MIN && len < cap / 4u64 {
+        shrink_copy_vec(mut v, len)
+    }
+}
+
+priv fn clear_or_shrink_copy<T: std.Copy>(mut v: Vec<T>, want: u64) {
+    let cap = v.cap()
+    if cap > EDITOR_SHRINK_MIN && want < cap / 4u64 {
+        v = if want == 0u64 { [] } else { Vec.with_capacity<T>(want) }
+    } else {
+        v.clear()
+    }
+}
+
+priv fn shrink_editor_entries(mut entries: Vec<EditorLineEntry>) {
+    let cap = entries.cap()
+    let len = entries.len()
+    if cap <= EDITOR_SHRINK_MIN || len >= cap / 4u64 { return }
+    if len == 0u64 {
+        entries = []
+        return
+    }
+    let old = std.mem.replace(mut entries, Vec.with_capacity<EditorLineEntry>(len))
+    while (try old.pop()) is .Ok(entry) { entries.push(move entry) }
+    entries.reverse()
+}
+
+priv fn trim_editor_copy_pair<T: std.Copy>(mut shown_v: Vec<T>, mut prev_v: Vec<T>) {
+    let need = shown_v.len()
+    if need == 0u64 {
+        if shown_v.cap() > 0u64 { shown_v = [] }
+        if prev_v.cap() > 0u64 { prev_v = [] }
+        return
+    }
+    shrink_copy_if_sparse(mut shown_v)
+    if prev_v.cap() > EDITOR_SHRINK_MIN && need < prev_v.cap() / 4u64 {
+        prev_v = Vec.with_capacity<T>(need)
+    }
+}
+
+priv fn release_editor_prev_scratch(mut cache: EditorLineCache) {
+    if cache.prev_entries.cap() > 0u64 { cache.prev_entries = [] }
+    if cache.prev_ids.cap() > 0u64 { cache.prev_ids = [] }
+    if cache.prev_index.slots.cap() > 0u64 {
+        cache.prev_index = IdIndex { slots: [], mask: 0u64 }
+    }
+}
+
+priv fn clear_editor_line_cache(mut cache: EditorLineCache) {
+    if cache.entries.cap() > 0u64 { cache.entries = [] }
+    cache.preedit = .None
+    release_editor_prev_scratch(mut cache)
+}
+
+/// Clears retained entries when a frame has no `Scene`-owned multiline editors.
+priv fn clear_editor_lines_if_absent(mut cache: EditorLineCache) {
+    cache.changed = !cache.applied || !cache.entries.is_empty()
+    clear_editor_line_cache(mut cache)
+    cache.pass_mode = .Idle
+    cache.pass_out = 0u64
+    cache.applied = true
+}
+
+/// Shrinks oversized editor-line cache and `Shown` sidecar buffers while preserving active entries
+/// and enough `prev` headroom for an immediate warm `Paint` frame.
+priv fn trim_editor_lines(mut laid: Laid, mut shown: Shown, mut prev: Shown) {
+    shrink_editor_entries(mut laid.editor_lines.entries)
+    for k in 0u64..laid.editor_lines.entries.len() {
+        shrink_copy_if_sparse(mut laid.editor_lines.entries[k].text)
+        shrink_copy_if_sparse(mut laid.editor_lines.entries[k].lines)
+        shrink_copy_if_sparse(mut laid.editor_lines.entries[k].stop_spans)
+        shrink_copy_if_sparse(mut laid.editor_lines.entries[k].stops)
+    }
+    release_editor_prev_scratch(mut laid.editor_lines)
+    let pre = move laid.editor_lines.preedit
+    laid.editor_lines.preedit = .None
+    if pre is .Some(e) && e.state is .Ready {
+        shrink_copy_if_sparse(mut e.text)
+        shrink_copy_if_sparse(mut e.lines)
+        laid.editor_lines.preedit = .Some(move e)
+    }
+    trim_editor_copy_pair(mut shown.editor_blocks, mut prev.editor_blocks)
+    trim_editor_copy_pair(mut shown.editor_lines, mut prev.editor_lines)
+    trim_editor_copy_pair(mut shown.editor_preedit_lines, mut prev.editor_preedit_lines)
+}
+
+/// True when an editor with a non-fixed axis holds an uncacheable wrap, a non-`Cacheable` `fit_w`
+/// probe (`laid.probe_status`), or a different `EditorLineSource`, so the next painted frame must
+/// relayout to keep `fit_w` (`unnarrowed`), height, and emitted lines in sync.
+@budget(max_heap_allocs: 0)
+priv fn editor_lines_need_relayout(decl: Decl, laid: Laid, source: EditorLineSource) -> bool {
+    if !decl.has_scene_editors { return false }
+    let nw = decl.w.len()
+    let nh = decl.h.len()
+    let np = laid.probe_status.len()
+    for e in laid.editor_lines.entries {
+        let i = e.node.to_u64()
+        let probe_stale = i < np && !(laid.probe_status[i] is .Cacheable)
+        if !e.cacheable || probe_stale || e.key.source != source {
+            let flex_w = i < nw && !(decl.w[i] is ui.Sizing.Fixed { pt: _ })
+            let flex_h = i < nh && !(decl.h[i] is ui.Sizing.Fixed { pt: _ })
+            if flex_w || flex_h { return true }
+        }
+    }
+    false
+}
+
+/// Returns `(text_w, wrap_w)` for `Scene`-owned editor node `i`. Unnarrowed nodes with a valid
+/// `fit_w` width wrap at `ui.MAX_LAYOUT_F32` (hard breaks only) so `f32` rounding or cross-space
+/// kerning cannot push a content-sized editor onto an extra line. After a `WidthFallback`, `nat.w`
+/// cannot prove unbounded width, so wrap stays bounded by `more(text_w, laid.line[i])` (absorbing a
+/// 1-ULP padding-subtraction deficit, matching `Kind.Text`).
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn editor_node_wrap_width(decl: Decl, width: ui.Sizing, laid: Laid, i: u64) -> (f32, f32) {
+    let pad = decl.styles[decl.style[i].to_u64()].pad
+    let tr = editor_text_rect_in(laid.target[i], pad, laid.cell_medium)
+    let text_w = if tr.w > 0.0 && std.f32.is_finite(tr.w) { tr.w } else { 0.0 }
+    let (_, max_w) = effective_bounds_axis(decl, i, true)
+    let wrap_w = if unnarrowed_w(width, laid.target[i].w, laid.nat[i].w, max_w) {
+        if i < laid.probe_status.len() && (laid.probe_status[i] is .WidthFallback) {
+            let line_w = if i < laid.line.len() { laid.line[i] } else { 0.0 }
+            more(text_w, line_w)
+        } else {
+            ui.MAX_LAYOUT_F32
+        }
+    } else {
+        text_w
+    }
+    (text_w, wrap_w)
+}
+
+priv fn editor_entry_reusable(
+    entry: EditorLineEntry, key: EditorLineKey, span: [u8], remaining_lines: u64,
+) -> bool {
+    if !entry.cacheable
+        || entry.key.id != key.id
+        || entry.key.source != key.source
+        || entry.key.wrap_w_bits != key.wrap_w_bits
+        || !font_bits_eq(entry.key.font, key.font)
+        || !std.bytes.eq(entry.text.view_of(), span)
+    {
+        return false
+    }
+    match entry.state {
+        .Invalid => true
+        .Overflowed { max_lines } => remaining_lines <= max_lines
+        .Ready => entry.lines.len() <= remaining_lines
+    }
+}
+
+priv fn editor_node_span(decl: Decl, i: u64) -> Option<(u64, u64, ui.Font)> {
+    if i >= decl.len() || i >= decl.text_at.len() || i >= decl.text_len.len()
+        || i >= decl.font.len() || i >= decl.style.len()
+        || decl.style[i].to_u64() >= decl.styles.len()
+    {
+        return .None
+    }
+    let text_at = decl.text_at[i]
+    let raw_len = decl.text_len[i]
+    let avail = field_span_avail(decl.bytes.view_of(), text_at, raw_len).to_u64()
+    if raw_len > 0u32 && avail == 0u64 { return .None }
+    let base = if avail == 0u64 { 0u64 } else { text_at.to_u64() }
+    .Some((base, avail, layout_font(decl, i)))
+}
+
+priv fn run_editor_wrap<T: TextSystem>(
+    text_sys: T, font: ui.Font, buf: Vec<u8>, base: u64, len: u64,
+    wrap_w: f32, mode: WrapCollect, mut out: Vec<EditorLine>,
+) -> EditorWrapResult needs { HostTextOps, EditorWrapOps } {
+    let end = base + len
+    let slice = buf.view_of()[base..end]
+    match EditorWrapOps.wrap_editor(font, slice, wrap_w, mode, mut out) {
+        .Some(res) => res
+        .None => wrap_editor_text(text_sys, font, buf, base, end, wrap_w, mode, mut out)
+    }
+}
+
+priv fn reset_editor_entry(mut entry: EditorLineEntry, state: EditorEntryState, cacheable: bool) {
+    clear_or_shrink_copy(mut entry.lines, 0u64)
+    clear_or_shrink_copy(mut entry.stop_spans, 0u64)
+    clear_or_shrink_copy(mut entry.stops, 0u64)
+    entry.line_h = 0.0
+    entry.step = 0.0
+    entry.inset = 0.0
+    entry.cacheable = cacheable
+    entry.state = state
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn wrap_probe_status(res: EditorWrapResult) -> ProbeStatus {
+    if !res.width_cacheable { .WidthFallback }
+    else if !res.cacheable { .MetricsFallback }
+    else { .Cacheable }
+}
+
+priv fn fill_editor_line_entry<T: TextSystem>(
+    mut entry: EditorLineEntry, text_sys: T, move key: EditorLineKey, node: u32,
+    buf: Vec<u8>, base: u64, len: u64, remaining_lines: u64,
+) -> ProbeStatus needs { HostTextOps, EditorWrapOps } {
+    let font = key.font
+    let wrap_w = std.f32.from_bits(key.wrap_w_bits)
+    entry.key = move key
+    entry.node = node
+    entry.stop_spans.clear()
+    entry.stops.clear()
+    clear_or_shrink_copy(mut entry.text, len)
+    entry.text.push_bytes(buf.view_of()[base..base + len])
+    let size_pt = font.effective_pt()
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) {
+        reset_editor_entry(mut entry, .Invalid, true)
+        return .Cacheable
+    }
+    let res = run_editor_wrap(
+        text_sys, font, buf, base, len, wrap_w, .Retain { max_lines: remaining_lines },
+        mut entry.lines,
+    )
+    let status = wrap_probe_status(res)
+    let line_h = res.line_h
+    let pitch = font.pitch()
+    let step = if pitch > 0.0 { pitch } else { line_h }
+    let inset = if pitch > 0.0 && !font.trim_line_height {
+        ui.line_inset(step, line_h, res.base)
+    } else {
+        0.0
+    }
+    if !(line_h > 0.0) || !std.f32.is_finite(line_h)
+        || !(step > 0.0) || !std.f32.is_finite(step)
+        || !std.f32.is_finite(inset)
+    {
+        reset_editor_entry(mut entry, .Invalid, res.cacheable)
+        return status
+    }
+    if res.overflowed {
+        reset_editor_entry(mut entry, .Overflowed { max_lines: remaining_lines }, res.cacheable)
+        return status
+    }
+    shrink_copy_if_sparse(mut entry.lines)
+    entry.line_h = line_h
+    entry.step = step
+    entry.inset = inset
+    entry.cacheable = res.cacheable
+    entry.state = if !entry.lines.is_empty() { .Ready } else { .Invalid }
+    status
+}
+
+/// Moves the unmatched suffix `cache.entries[from..]` into `prev_entries` and indexes it once via
+/// `IdIndex` so keyed reconciliation stays O(N) even when every editor key is replaced.
+priv fn index_editor_suffix(mut cache: EditorLineCache, from: u64) {
+    let tail = cache.entries.len() - from
+    cache.prev_entries.clear()
+    cache.prev_ids.clear()
+    cache.prev_entries.reserve(tail)
+    cache.prev_ids.reserve(tail)
+    while cache.entries.len() > from {
+        if (try cache.entries.pop()) is .Ok(old) {
+            cache.prev_ids.push(old.key.id)
+            cache.prev_entries.push(.Some(move old))
+        } else {
+            break
+        }
+    }
+    cache.prev_ids.reverse()
+    cache.prev_entries.reverse()
+    cache.prev_index.fill(cache.prev_ids)
+    cache.pass_mode = .Indexed
+}
+
+/// Starts one ascending-`node` editor-line reconciliation pass.
+priv fn editor_pass_begin(
+    mut cache: EditorLineCache, decl: Decl, allow_pure_reuse: bool, caps: EditorLineCaps,
+) needs { EditorWrapOps } {
+    if !decl.has_scene_editors {
+        clear_editor_lines_if_absent(mut cache)
+        return
+    }
+    let source = EditorWrapOps.source()
+    // Generic TextSystems carry no cross-frame identity, so only `.Host` entries survive
+    // `Rebuild`/`Relayout`; `Paint` frames reuse cacheable retained lines for both.
+    let can_reuse = !(source is .Pure) || allow_pure_reuse
+    if !can_reuse && cache.preedit is .Some(_) {
+        let pre = move cache.preedit
+        cache.preedit = .None
+        if pre is .Some(e) {
+            e.cacheable = false
+            cache.preedit = .Some(move e)
+        }
+    }
+    cache.pass_mode = if can_reuse { .Keyed } else { .Positional }
+    cache.pass_out = 0u64
+    cache.pass_used_bytes = 0u64
+    cache.pass_rem_lines = caps.max_lines
+    cache.pass_caps = caps
+    cache.changed = !cache.applied || !can_reuse
+}
+
+/// Finishes an active editor-line reconciliation pass, truncating removed trailing entries and
+/// releasing any displaced-suffix scratch.
+priv fn editor_pass_end(mut cache: EditorLineCache) {
+    if cache.pass_mode is .Idle { return }
+    let out = cache.pass_out
+    if cache.entries.len() != out {
+        cache.entries.truncate(out)
+        cache.changed = true
+    }
+    if cache.pass_mode is .Indexed {
+        if cache.prev_entries.cap() > EDITOR_SHRINK_MIN && out < cache.prev_entries.cap() / 4u64 {
+            release_editor_prev_scratch(mut cache)
+        } else {
+            cache.prev_entries.clear()
+            cache.prev_ids.clear()
+        }
+    }
+    if out == 0u64 {
+        clear_editor_line_cache(mut cache)
+    }
+    cache.applied = true
+    cache.pass_mode = .Idle
+}
+
+/// Reconciles one `Scene`-owned editor node inside an active pass.
+/// Returns `(block_h, wrapped, status)`.
+priv fn visit_scene_editor<T: TextSystem>(
+    mut cache: EditorLineCache, decl: Decl, i: u64, wrap_w: f32, text_sys: T,
+) -> (Option<f32>, bool, ProbeStatus) needs { HostTextOps, EditorWrapOps } {
+    let .Some((base, len, font)) = editor_node_span(decl, i) else { return (.None, false, .Cacheable) }
+    let max_bytes = cache.pass_caps.max_bytes
+    if len > max_bytes || cache.pass_used_bytes > max_bytes - len { return (.None, false, .Cacheable) }
+    cache.pass_used_bytes += len
+    let id = decl.id[i]
+    let node = i.to_u32()
+    let source = EditorWrapOps.source()
+    let wrap_w_bits = wrap_w.to_bits()
+    let key = EditorLineKey { id, source, font, wrap_w_bits }
+    let span = decl.bytes.view_of()[base..base + len]
+    let out_ix = cache.pass_out
+    let rem_lines = cache.pass_rem_lines
+    let needs_fill = if cache.pass_mode is .Positional {
+        // Positional refill when reuse is disabled: O(1) per editor, reusing slot buffers.
+        if out_ix >= cache.entries.len() {
+            cache.entries.push(EditorLineEntry {
+                key: EditorLineKey { id, source, font, wrap_w_bits },
+            })
+        }
+        true
+    } else if cache.pass_mode is .Keyed && out_ix < cache.entries.len()
+        && cache.entries[out_ix].key.id == id
+    {
+        !editor_entry_reusable(cache.entries[out_ix], key, span, rem_lines)
+    } else {
+        cache.changed = true
+        if cache.pass_mode is .Keyed && out_ix < cache.entries.len() {
+            index_editor_suffix(mut cache, out_ix)
+        }
+        let reused: Option<EditorLineEntry> = if cache.pass_mode is .Indexed {
+            match cache.prev_index.find(cache.prev_ids, id) {
+                .Some(k) => std.mem.replace(mut cache.prev_entries[k], Option<EditorLineEntry>.None)
+                .None => Option<EditorLineEntry>.None
+            }
+        } else {
+            Option<EditorLineEntry>.None
+        }
+        match move reused {
+            .Some(old) => {
+                cache.entries.push(move old)
+                !editor_entry_reusable(cache.entries[out_ix], key, span, rem_lines)
+            }
+            .None => {
+                cache.entries.push(EditorLineEntry {
+                    key: EditorLineKey { id, source, font, wrap_w_bits },
+                })
+                true
+            }
+        }
+    }
+    let status: ProbeStatus = if needs_fill {
+        let st = fill_editor_line_entry(
+            mut cache.entries[out_ix], text_sys, move key, node,
+            decl.bytes, base, len, rem_lines,
+        )
+        cache.changed = true
+        st
+    } else {
+        if cache.entries[out_ix].node != node {
+            cache.entries[out_ix].node = node
+            cache.changed = true
+        }
+        .Cacheable
+    }
+    cache.pass_out = out_ix + 1u64
+    if cache.entries[out_ix].state is .Ready {
+        let n_lines = cache.entries[out_ix].lines.len()
+        cache.pass_rem_lines -= n_lines
+        let bh = ui.nonneg_f32(font.block_height(cache.entries[out_ix].line_h, n_lines))
+        return (.Some(bh), needs_fill, status)
+    }
+    (.None, needs_fill, status)
+}
+
+priv fn finish_editor_count(
+    font: ui.Font, res: EditorWrapResult, h_mode: EditorHeightMode, i: u64, mut laid: Laid,
+) -> EditorLayoutHeight {
+    merge_probe_status(mut laid, i, wrap_probe_status(res))
+    if laid.probes[i] < 2u8 { laid.probes[i] += 1u8 }
+    if h_mode is .Retry && !res.width_cacheable { return .Keep }
+    if !(res.line_h > 0.0) || !std.f32.is_finite(res.line_h) || res.line_count == 0u64 {
+        return .Fallback
+    }
+    .Height(ui.nonneg_f32(font.block_height(res.line_h, res.line_count)))
+}
+
+/// Shared `grow_w` entry point for `View.editor`: retains and returns the wrapped block height when
+/// an editor pass is active, or counts lines with the same `WrapCursor` without allocating (and
+/// without shifting `HostMemo` slots) when called from a `@budget(max_heap_allocs: 0)` layout entry.
+priv fn layout_scene_editor<T: TextSystem>(
+    decl: Decl, i: u64, wrap_w: f32, h_mode: EditorHeightMode, text_sys: T, mut laid: Laid,
+) -> EditorLayoutHeight needs { HostTextOps, EditorWrapOps } {
+    if !(laid.editor_lines.pass_mode is .Idle) {
+        let (bh, wrapped, status) = visit_scene_editor(mut laid.editor_lines, decl, i, wrap_w, text_sys)
+        merge_probe_status(mut laid, i, status)
+        if wrapped && decl.text_len[i] != 0u32 && laid.probes[i] < 2u8 {
+            laid.probes[i] += 1u8
+        }
+        return match bh { .Some(h) => .Height(h), .None => .Fallback }
+    }
+    if h_mode is .Fixed | .Keep { return .Keep }
+    let .Some((base, len, font)) = editor_node_span(decl, i) else { return .Fallback }
+    let size_pt = font.effective_pt()
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return .Fallback }
+    let unused: Vec<EditorLine> = []
+    let end = base + len
+    let slice = decl.bytes.view_of()[base..end]
+    if EditorWrapOps.wrap_editor(font, slice, wrap_w, .Count, mut unused) is .Some(res) {
+        return finish_editor_count(font, res, h_mode, i, mut laid)
+    }
+    if HostTextOps.wrap(font, decl.bytes, base.to_u32(), len.to_u32(), wrap_w) is .Some(m) {
+        record_probe_status(mut laid, i, m)
+        if laid.probes[i] < 2u8 { laid.probes[i] += 1u8 }
+        if h_mode is .Retry && !m.width_cacheable { return .Keep }
+        return .Height(ui.nonneg_f32(m.ink.h))
+    }
+    let res = wrap_editor_text(text_sys, font, decl.bytes, base, end, wrap_w, .Count, mut unused)
+    finish_editor_count(font, res, h_mode, i, mut laid)
+}
+
+/// Refreshes retained editor lines on a `Paint`-only frame (or directly in unit tests) using the
+/// same `editor_node_wrap_width` limit as `grow_w`. Returns `true` when the retained table changed.
+priv fn refresh_editor_lines_capped<T: TextSystem>(
+    decl: Decl, widths: Vec<ui.Sizing>, text_sys: T, allow_pure_reuse: bool,
+    caps: EditorLineCaps, mut laid: Laid,
+) -> bool needs { HostTextOps, EditorWrapOps } {
+    editor_pass_begin(mut laid.editor_lines, decl, allow_pure_reuse, caps)
+    if laid.editor_lines.pass_mode is .Idle { return laid.editor_lines.changed }
+    let n = decl.len()
+    let last_node: u32 = ui.NO_NODE
+    for mk in decl.marks {
+        if !is_scene_editor_mark(mk) || mk.node == last_node { continue }
+        let i = mk.node.to_u64()
+        if i >= n || i >= laid.target.len() || i >= laid.nat.len()
+            || i >= widths.len() || i >= decl.min_w.len() || i >= decl.max_w.len()
+            || i >= decl.msg.len() || i >= decl.kind.len()
+            || i >= decl.style.len() || decl.style[i].to_u64() >= decl.styles.len()
+            || decl.msg[i] is .Some || !(decl.kind[i] is .Button)
+        {
+            continue
+        }
+        last_node = mk.node
+        let (_, wrap_w) = editor_node_wrap_width(decl, widths[i], laid, i)
+        let _ = visit_scene_editor(mut laid.editor_lines, decl, i, wrap_w, text_sys)
+    }
+    editor_pass_end(mut laid.editor_lines)
+    laid.editor_lines.changed
+}
+
+/// Copies valid retained visual-line blocks from `laid` into `shown` after `commit`, pre-reserving
+/// `prev` so the following rotating `Paint` frame stays zero-allocation.
+priv fn copy_editor_lines_to_shown(laid: Laid, mut shown: Shown, mut prev: Shown) {
+    let blocks_n: u64 = 0u64
+    let lines_n: u64 = 0u64
+    for e in laid.editor_lines.entries {
+        if e.state is .Ready && !e.lines.is_empty() {
+            blocks_n += 1u64
+            lines_n = std.u64.saturating_add(lines_n, e.lines.len())
+        }
+    }
+    shown.editor_blocks.clear()
+    shown.editor_lines.clear()
+    if blocks_n == 0u64 { return }
+    grow_vec(mut shown.editor_blocks, blocks_n)
+    grow_vec(mut prev.editor_blocks, blocks_n)
+    grow_vec(mut shown.editor_lines, lines_n)
+    grow_vec(mut prev.editor_lines, lines_n)
+    let max_u32 = std.u32.MAX.to_u64()
+    for e in laid.editor_lines.entries {
+        if !(e.state is .Ready) || e.lines.is_empty() { continue }
+        let first = shown.editor_lines.len()
+        let count = e.lines.len()
+        if first > max_u32 || count > max_u32 - first { continue }
+        shown.editor_lines.append_copy(e.lines)
+        shown.editor_blocks.push(EditorBlock {
+            node: e.node,
+            first_line: first.to_u32(),
+            line_count: count.to_u32(),
+            line_h: e.line_h,
+            step: e.step,
+            inset: e.inset,
+        })
+    }
+}

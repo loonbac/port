@@ -11,7 +11,7 @@ pub fn is_no_clip(r: ui.Rect) -> bool { r.x == 0.0 && r.y == 0.0 && r.w == 0.0 &
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn finite_rect(r: ui.Rect) -> bool {
+pub fn finite_rect(r: ui.Rect) -> bool {
     std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
 }
 
@@ -37,7 +37,7 @@ priv fn card_rect_fits(r: ui.Rect, pixel_scale: f32) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-fn same_rect_bits(a: ui.Rect, b: ui.Rect) -> bool {
+pub fn same_rect_bits(a: ui.Rect, b: ui.Rect) -> bool {
     a.x.to_bits() == b.x.to_bits()
         && a.y.to_bits() == b.y.to_bits()
         && a.w.to_bits() == b.w.to_bits()
@@ -213,6 +213,86 @@ priv struct ParentCache {
     child_ay: f32 = 0.0
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn is_scroll_container(k: ui.engine.Kind) -> bool {
+    k is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ }
+}
+
+/// Returns the `steps`-th (1-based) strict ancestor of `start` with explicit `clip_children`,
+/// or the highest visited node if fewer exist.
+@budget(max_heap_allocs: 0)
+priv fn ancestor_clip_at(decl: ui.engine.Decl, start: u32, steps: u64) -> u64 {
+    let rem = steps
+    let prev = start.to_u64()
+    let cur = decl.parent[prev]
+    while cur != ui.NO_NODE {
+        let px = cur.to_u64()
+        if px >= prev { break }
+        if decl.clips_children(px) {
+            rem -= 1u64
+            if rem == 0u64 { return px }
+        }
+        prev = px
+        cur = decl.parent[px]
+    }
+    prev
+}
+
+/// Accumulates explicit `clip_children` ancestor clips for a declared overlay root at `i`,
+/// matching `commit`'s top-down `clip_rounded_to` order while escaping implicit `Scroll`/`List`
+/// viewport clips. Stops early at an unclipped ancestor or an enclosing declared overlay root,
+/// whose `shown.clip` has already escaped implicit scroll ancestors above it.
+@budget(max_heap_allocs: 0)
+priv fn overlay_escape_clip(
+    decl: ui.engine.Decl,
+    shown: ui.engine.Shown,
+    i: u64,
+    fallback: ui.Rect,
+    fallback_r: [f32; 4],
+) -> (ui.Rect, [f32; 4]) {
+    let chain: [u32; 32] = [0u32; 32]
+    let count: u64 = 0u64
+    let saw_scroll = false
+    let clip = ui.Rect.zero()
+    let radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let cur = decl.parent[i]
+    let prev = i
+    while cur != ui.NO_NODE {
+        let px = cur.to_u64()
+        if px >= prev { break }
+        if decl.clips_children(px) {
+            if count < PARENT_CACHE_CAP { chain[count] = cur }
+            count += 1u64
+        } else if is_scroll_container(decl.kind[px]) {
+            saw_scroll = true
+        }
+        if is_no_clip(shown.clip[px]) { break }
+        if decl.is_overlay(px) {
+            clip = shown.clip[px]
+            radii = shown.clip_radii_at(px)
+            break
+        }
+        prev = px
+        cur = decl.parent[px]
+    }
+    if !saw_scroll { return (fallback, fallback_r) }
+    let k = count
+    while k > 0u64 {
+        k -= 1u64
+        let px = if k < PARENT_CACHE_CAP {
+            chain[k].to_u64()
+        } else {
+            ancestor_clip_at(decl, chain[PARENT_CACHE_CAP - 1u64], k - PARENT_CACHE_CAP + 1u64)
+        }
+        let (inner, own_r) = inner_clip_box(shown.style[px], shown.presented[px])
+        let (nc, nr) = clip_rounded_to(clip, radii, inner, own_r)
+        clip = nc
+        radii = nr
+    }
+    (clip, radii)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn resolve_fade_backdrop(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64, is_btn: bool) -> (bool, f32) {
     let n = shown.style.len()
@@ -375,12 +455,16 @@ priv fn inherit_hover_bits(decl: ui.engine.Decl, i: u64, n: u64, hover_ix: u64, 
 }
 
 @budget(max_heap_allocs: 0)
-priv fn subtree_same_layer(decl: ui.engine.Decl, i: u64, end_i: u64, root_ov: bool, any_overlay: bool) -> bool {
-    if root_ov || !any_overlay { return true }
-    for j in (i + 1u64)..end_i {
-        if decl.is_overlay(j) { return false }
+priv fn subtree_has_overlay(decl: ui.engine.Decl, from: u64, to: u64) -> bool {
+    for j in from..to {
+        if decl.is_overlay(j) { return true }
     }
-    true
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn subtree_same_layer(decl: ui.engine.Decl, i: u64, end_i: u64, root_ov: bool, any_overlay: bool) -> bool {
+    root_ov || !any_overlay || !subtree_has_overlay(decl, i + 1u64, end_i)
 }
 
 @budget(max_heap_allocs: 0)
@@ -475,7 +559,9 @@ priv fn yields_to_rotation(picks: RotationPicks, from: u64, to: u64, card_count:
 /// Projection, accessibility and native encoding only borrow the sealed result.
 /// What this frame shows at its present time `t_ns`. Reads `decl`, `laid`, `eph` and
 /// `prev`; writes `shown` and the tracks. Propagates parent `(dx, dy, alpha)` and `clip`
-/// rigidly in one pre-order pass. Only a message's new layout animates; a viewport change never does.
+/// rigidly in one pre-order pass; declared overlay roots escape open implicit `Scroll`/`List`
+/// clips while preserving explicit `clip_children` ancestors and empty clips. Only a message's
+/// new layout animates; a viewport change never does.
 /// `Rebuild` callers clear `Kind.List` residuals first to match residual-baked `prev.laid`.
 @budget(max_heap_allocs: 0)
 pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemera, prev: ui.engine.Shown, mut motion: ui.engine.Tracks, kind: ui.engine.FrameKind, t_ns: u64, mut shown: ui.engine.Shown) {
@@ -635,6 +721,12 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
                             && p_clip.w > 0.0 && p_clip.h > 0.0
                             && std.f32.is_finite(st) && std.f32.is_finite(stx)
                             && card_rect_fits(sr, eph.pixel_scale)
+                            // Overlay-layer cards capture overlay bands and would clip escaped overlays.
+                            && !(any_overlay && shown.style[p_ix].overlay
+                                && subtree_has_overlay(decl, first_child, end_child)
+                                && overlay_escape_clip(
+                                    decl, shown, first_child, p_clip, p_clip_radii,
+                                ) != (p_clip, p_clip_radii))
                         {
                             use_card = card_push(mut shown, ui.engine.CardSlot {
                                 from: first_child
@@ -793,6 +885,14 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
         shown.scales.push(total)
         shown.scales_y.push(total_y)
         shown.presented.push(r)
+        // Only escape positive clips; keep empty clips from closed or clipped-out ancestors.
+        if any_overlay && p_node != ui.NO_NODE && p_clip.w > 0.0 && p_clip.h > 0.0
+            && decl.is_overlay(i)
+        {
+            let (ov_clip, ov_radii) = overlay_escape_clip(decl, shown, i, p_clip, p_clip_radii)
+            p_clip = ov_clip
+            p_clip_radii = ov_radii
+        }
         shown.clip.push(p_clip)
         shown.clip_radii.push(p_clip_radii)
         let op = shown.style[i].opacity
@@ -1078,7 +1178,7 @@ priv fn is_quad_kind(k: ui.engine.Kind) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-fn is_container(k: ui.engine.Kind) -> bool {
+pub fn is_container(k: ui.engine.Kind) -> bool {
     !(k is ui.engine.Kind.Text | ui.engine.Kind.Button | ui.engine.Kind.Spacer | ui.engine.Kind.Icon | ui.engine.Kind.Surface { slot: _ })
 }
 
@@ -1132,7 +1232,7 @@ pub fn project(decl: ui.engine.Decl, shown: ui.engine.Shown, paint: bool, mut ou
 }
 
 @derive(Copy)
-enum Projection { Paint, Input, Accessibility }
+pub enum Projection { Paint, Input, Accessibility }
 
 namespace ui
 
@@ -1219,7 +1319,7 @@ pub fn project_frame(decl: ui.engine.Decl, shown: ui.engine.Shown, mode: Project
 /// Whether declared node `k` is a modal backdrop candidate: an overlay container that blocks input.
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn is_modal_backdrop(d: Decl, k: u64) -> bool {
+pub fn is_modal_backdrop(d: Decl, k: u64) -> bool {
     d.has_overlay && d.is_overlay(k) && d.styles[d.style[k].to_u64()].blocks_input && is_container(d.kind[k])
 }
 
@@ -1240,7 +1340,7 @@ pub fn modal_backdrop_cover(d: Decl, s: Shown, k: u64) -> Option<ui.Rect> {
 /// enclosing `Scroll`/`List`/`clip_children` viewport (`s.clip[i]`), falling back to that
 /// viewport itself when `i` is an offscreen row inside a scroll/list.
 @budget(max_heap_allocs: 0)
-fn backdrop_area(s: Shown, i: u64, area: ui.Rect) -> ui.Rect {
+pub fn backdrop_area(s: Shown, i: u64, area: ui.Rect) -> ui.Rect {
     let clip = s.clip[i]
     if is_no_clip(clip) { return area }
     let vis = clip_to(clip, area)
@@ -1258,8 +1358,9 @@ priv fn backdrop_viewport(s: Shown) -> ui.Rect {
     }
 }
 
-/// Cached `backdrop_frame` for a subtree `[from, until)` whose root `from` is the highest ancestor
-/// with an off-viewport `Shown.clip` (monotone under `commit`).
+/// Cached `backdrop_frame` for a non-overlay subtree `[from, until)` whose root `from` is the
+/// highest ancestor with an off-viewport `Shown.clip` (monotone under `commit` except where a
+/// declared overlay root escapes enclosing implicit `Scroll`/`List` clips).
 @derive(Copy)
 priv struct FrameSpan {
     priv from: u64 = 0
@@ -1267,27 +1368,65 @@ priv struct FrameSpan {
     priv frame: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 }
 
+/// Folds one enclosing explicit clip `area` into a bottom-up escaped `backdrop_frame` walk.
+/// Resets to `vp` (returning `false`) when `area` is disjoint from `vp`, since all enclosing
+/// explicit clips share the escaped overlay's non-empty clip and thus intersect `vp` together iff
+/// each one intersects `vp` individually.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fold_escaped_frame(frame: ui.Rect, vp: ui.Rect, area: ui.Rect) -> (ui.Rect, bool) {
+    let vc = clip_to(vp, area)
+    if !(vc.w > 0.0 && vc.h > 0.0) { return (vp, false) }
+    let next = clip_to(frame, area)
+    (if next.w > 0.0 && next.h > 0.0 { next } else { vc }, true)
+}
+
 /// Nearest enclosing clip of node `i` that intersects `vp`, or `vp` when none does.
-/// Reuses `cache` across preorder walks so nested off-viewport subtrees take O(N) amortized steps.
+/// Reuses `cache` across preorder walks for non-overlay nodes so nested off-viewport subtrees
+/// take O(N) amortized steps; overlay nodes bypass `cache` and skip escaped implicit scroll clips
+/// in one bottom-up O(D) pass.
+@budget(max_heap_allocs: 0)
 priv fn backdrop_frame(d: Decl, s: Shown, i: u64, vp: ui.Rect, mut cache: FrameSpan) -> ui.Rect {
-    if i >= cache.from && i < cache.until { return cache.frame }
+    let is_ov = i < s.style.len() && s.style[i].overlay
+    if !is_ov && i >= cache.from && i < cache.until { return cache.frame }
     let cur = i
     let top = std.u64.MAX
     let frame = vp
+    let escaped = false
+    let live = s.live_row_len()
     while cur < d.parent.len() && cur < s.clip.len() {
-        let clip = s.clip[cur]
-        if is_no_clip(clip) { break }
-        let vc = clip_to(vp, clip)
-        if vc.w > 0.0 && vc.h > 0.0 {
-            frame = vc
-            break
+        let raw = s.clip[cur]
+        let in_live = cur < d.len() && cur < live
+        if escaped {
+            if in_live && d.clips_children(cur) {
+                let (inner, _) = inner_clip_box(s.style[cur], s.presented[cur])
+                frame = fold_escaped_frame(frame, vp, inner).0
+            }
+            if is_no_clip(raw) { break }
+            if in_live && d.is_overlay(cur) {
+                let (next, hit) = fold_escaped_frame(frame, vp, raw)
+                frame = next
+                if hit { break }
+            }
+        } else {
+            if is_no_clip(raw) { break }
+            let vc = clip_to(vp, raw)
+            if vc.w > 0.0 && vc.h > 0.0 {
+                frame = vc
+                break
+            }
+            top = cur
+            if is_ov && d.has_overlay && in_live && raw.w > 0.0 && raw.h > 0.0
+                && d.is_overlay(cur)
+            {
+                escaped = true
+            }
         }
-        top = cur
         let p = d.parent[cur]
         if p == ui.NO_NODE || p.to_u64() >= cur { break }
         cur = p.to_u64()
     }
-    if top < d.end.len() {
+    if !is_ov && top < d.end.len() {
         cache = FrameSpan { from: top, until: d.end[top].to_u64(), frame }
     }
     frame
@@ -1344,7 +1483,7 @@ priv fn button_covered(d: Decl, s: Shown, i: u64, at: ui.Rect) -> bool {
 /// Choose a focus ring against the same clipped button and modal rules as
 /// projection. Do this before exposing the pose to any downstream reader.
 @budget(max_heap_allocs: 0)
-fn ring_visible(d: Decl, s: Shown, focus: ui.Id) -> bool {
+pub fn ring_visible(d: Decl, s: Shown, focus: ui.Id) -> bool {
     let .Some(node) = d.find(focus) else { return false }
     let i = node.to_u64()
     if !is_clickable(d, i, d.kind[i]) || !(s.alpha[i] > 0.0) || !std.f32.is_finite(s.alpha[i]) {
@@ -1359,7 +1498,7 @@ fn ring_visible(d: Decl, s: Shown, focus: ui.Id) -> bool {
 /// Returns `Some(node)` when `focus` is a live, enabled, unclipped, non-occluded focusable node
 /// currently hidden only by zero alpha (for example on the first frame of `fade_enter`).
 @budget(max_heap_allocs: 0)
-fn focus_zero_alpha_node(d: Decl, s: Shown, focus: ui.Id) -> Option<u64> {
+pub fn focus_zero_alpha_node(d: Decl, s: Shown, focus: ui.Id) -> Option<u64> {
     let .Some(node) = d.find(focus) else { return .None }
     let i = node.to_u64()
     if !is_clickable(d, i, d.kind[i]) || s.alpha[i] != 0.0 { return .None }
@@ -1373,7 +1512,7 @@ fn focus_zero_alpha_node(d: Decl, s: Shown, focus: ui.Id) -> Option<u64> {
 /// fill): always for keyboard/programmatic focus, and for pointer focus only on enabled
 /// editable fields.
 @budget(max_heap_allocs: 0)
-fn focus_is_visible(decl: Decl, eph: Ephemera) -> bool {
+pub fn focus_is_visible(decl: Decl, eph: Ephemera) -> bool {
     if eph.focus.is_none() { return false }
     if !eph.pointer_focus { return true }
     let .Some(node) = decl.find(eph.focus) else { return false }
@@ -1388,7 +1527,7 @@ fn focus_is_visible(decl: Decl, eph: Ephemera) -> bool {
 /// and `cancel_ime` together after post-commit focus resolution or occlusion release,
 /// before field chrome, accessibility, and encoding read `shown`.
 @budget(max_heap_allocs: 0)
-fn sync_focus_shown(decl: ui.engine.Decl, eph: ui.engine.Ephemera, mut shown: ui.engine.Shown) {
+pub fn sync_focus_shown(decl: ui.engine.Decl, eph: ui.engine.Ephemera, mut shown: ui.engine.Shown) {
     let keep_bits: u8 = 255u8 ^ ui.engine.FOCUS
     let live_end = decl.len()
     let show_focus = focus_is_visible(decl, eph)
@@ -1422,7 +1561,7 @@ fn sync_focus_shown(decl: ui.engine.Decl, eph: ui.engine.Ephemera, mut shown: ui
 /// `opacity_window`, and parent `shown.alpha`), and `shown.focus_anchor` for live nodes when
 /// `shown.has_hover_effects` is true.
 @budget(max_heap_allocs: 0)
-fn sync_hover_effects(decl: ui.engine.Decl, eph: ui.engine.Ephemera, mut shown: ui.engine.Shown) {
+pub fn sync_hover_effects(decl: ui.engine.Decl, eph: ui.engine.Ephemera, mut shown: ui.engine.Shown) {
     if !shown.has_hover_effects { return }
     let n = decl.len()
     let show_focus = shown.focus_visible
@@ -1462,7 +1601,7 @@ fn sync_hover_effects(decl: ui.engine.Decl, eph: ui.engine.Ephemera, mut shown: 
 /// Rebuilds alpha-dependent `shown` sidecars (`clips`, `live`, `tris`, and `surfaces`) after
 /// post-commit `sync_hover_effects` / `sync_focus_shown` updates `shown.alpha`.
 @budget(max_heap_allocs: 0)
-fn refresh_hover_sidecars(decl: ui.engine.Decl, now_ns: u64, mut shown: ui.engine.Shown) {
+pub fn refresh_hover_sidecars(decl: ui.engine.Decl, now_ns: u64, mut shown: ui.engine.Shown) {
     if decl.canvases.len() > 0u64 || decl.tris.len() > 0u64 {
         shown.clips.clear()
         shown.clip_slot_radii.clear()

@@ -32,6 +32,7 @@ priv fn replay_bt1_inner<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Cl
     trial_set_draw_limit(mut tr, strict_draw_ceiling(limit))
     let seed_info = format_trial_seeds(rp.seed, campaign_seed)
     let out: str = "TRACE ${rp.suite} (${seed_info}, ${tr.planned()} planned steps)\n"
+    std.tasks.fiber_seed(rp.seed)
     let end: ModelWalkEnd = walk_model_judge<M, S, A>(m, rp.suite, mut tr, true, true, |ev: ModelWalkEv<S>| {
         match ev {
             ModelWalkEv.Root { state } => out.push("  0. [*] --> ${sc_node_display(state)}\n"),
@@ -83,6 +84,7 @@ priv fn replay_bt1_inner<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Cl
 /// formatting each state transition through `S`'s `@derive(verify.Statechart)`. Pass `.Some(n)` for
 /// a strict step-count width (`n == 0` stays strict) or `.None` to decode at full `u64` width.
 /// Omits the `replay token:` line when the token's suite is empty or the replay is refused.
+/// Calls `std.tasks.fiber_seed` with the token's `trial_seed` before walking `s.model`.
 pub fn Spec.replay_trace<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Clone, C>(
     s: Spec<M, S, A, C>,
     token: str,
@@ -458,7 +460,8 @@ priv fn render_witness_trace<M: Model<S, A> + Named<A>, S: Clone + Eq + Statecha
 
 /// Formats any `Proof<A>` (including `Witness.Trace`, `Edge`, `Lasso`, and `Tape`) against `s`
 /// using `S`'s `@derive(verify.Statechart)`, preserving `Bounded`, `Sampled`, and `Unknown`
-/// honesty.
+/// honesty. Replaying a `ModelJudge` `bt1_` witness calls `std.tasks.fiber_seed` with its
+/// `trial_seed` (as in `Spec.replay_trace`).
 pub fn Spec.format_proof<M: Model<S, A> + Named<A>, S: Clone + Eq + Statechart, A: Clone, C>(
     s: Spec<M, S, A, C>,
     suite: str,
@@ -478,6 +481,7 @@ pub fn Spec.format_proof<M: Model<S, A> + Named<A>, S: Clone + Eq + Statechart, 
 /// Formats a tape-backed `Proof<B>` (such as `Proof<StepFrame>` from `campaign` or `simulate`)
 /// against `s` using `S`'s `@derive(verify.Statechart)`, printing `trial_seed` and (on fresh
 /// runs) `campaign_seed` separately and omitting the replay token on empty suites or drift.
+/// Replaying a `ModelJudge` `bt1_` witness calls `std.tasks.fiber_seed` with its `trial_seed`.
 pub fn Spec.format_tape<M: Model<S, A> + Named<A>, S: Clone + Statechart, A: Clone, C, B>(
     s: Spec<M, S, A, C>,
     suite: str,

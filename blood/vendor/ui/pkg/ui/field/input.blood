@@ -73,9 +73,7 @@ fn FieldPointer.repeated(p: FieldPointer, x: f32, ns: u64) -> bool {
 /// `at` is a byte offset returned by `hit`. Double-click then drag extends
 /// by whole words in either direction. Triple-click selects the entire line.
 pub fn TextField.press(mut f: TextField, at: u64, x: f32, extend: bool, ns: u64) {
-    let p = f.pointer
-    let again = !extend && p.repeated(x, ns)
-    let clicks = if again { p.clicks % 3 + 1 } else { 1u32 }
+    let clicks = field_next_clicks(f.pointer, x, extend, ns)
     let caret = field_boundary(f.value, at, false)
     let span = if clicks == 3 { ui.doc.Selection { anchor: 0, caret: f.value.len } }
         else if clicks == 2 { field_run(f.value, caret) }
@@ -85,20 +83,8 @@ pub fn TextField.press(mut f: TextField, at: u64, x: f32, extend: bool, ns: u64)
 }
 
 pub fn TextField.drag(mut f: TextField, at: u64) {
-    let p = f.pointer
-    if !p.down || p.clicks == 3 { return }
-    let caret = field_boundary(f.value, at, false)
-    let origin = p.origin
-    if p.clicks != 2 {
-        field_place(mut f, origin.anchor, caret)
-    } else if caret < origin.start() {
-        let word = field_run(f.value, caret)
-        field_place(mut f, origin.end(), word.start())
-    } else if caret > origin.end() {
-        let word = field_run(f.value, f.value.prev_grapheme(caret))
-        field_place(mut f, origin.start(), word.end())
-    } else {
-        field_place(mut f, origin.anchor, origin.caret)
+    if field_pointer_drag(f.pointer, f.value, (0, f.value.len()), at) is .Some(sel) {
+        field_place(mut f, sel.anchor, sel.caret)
     }
 }
 

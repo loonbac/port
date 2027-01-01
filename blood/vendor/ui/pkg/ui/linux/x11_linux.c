@@ -1094,16 +1094,37 @@ static inline bool x11_parse_dpi_value(const char *s, size_t len, double *out) {
     return true;
 }
 
+static inline float x11_clamp_display_scale(double raw) {
+    if (!isfinite(raw) || raw < 1.0) return 1.0f;
+    if (raw > 4.0) return 4.0f;
+    return (float)raw;
+}
+
+// Fallback display scale from GDK_SCALE then QT_SCALE_FACTOR when Xft.dpi is absent or invalid.
+static inline float x11_env_display_scale(const char *gdk_scale, const char *qt_scale) {
+    const char *cands[2] = { gdk_scale, qt_scale };
+    for (size_t i = 0u; i < 2u; i++) {
+        const char *v = cands[i];
+        if (!v || !v[0]) continue;
+        double parsed = 0.0;
+        if (x11_parse_dpi_value(v, strlen(v), &parsed)) {
+            return x11_clamp_display_scale(parsed);
+        }
+    }
+    return 1.0f;
+}
+
 // Reads `Xft.dpi` from an X11 RESOURCE_MANAGER STRING property and maps it to [1.0, 4.0],
-// matching Wayland's display scale bounds. The last `Xft.dpi` entry wins; invalid entries
-// fall back to 1.0.
-static inline float x11_parse_xft_dpi_scale(const char *data, size_t len) {
-    if (!data || len == 0u) return 1.0f;
+// matching Wayland's display scale bounds. The last `Xft.dpi` entry wins; absent or invalid
+// entries return `fallback` (clamped to [1.0, 4.0]).
+static inline float x11_parse_xft_dpi_scale(const char *data, size_t len, float fallback) {
+    float fb = x11_clamp_display_scale((double)fallback);
+    if (!data || len == 0u) return fb;
     while (len > 0u && data[len - 1u] == '\0') len--;
-    if (len == 0u || memchr(data, '\0', len) != NULL) return 1.0f;
+    if (len == 0u || memchr(data, '\0', len) != NULL) return fb;
     static const char key[] = "Xft.dpi";
     const size_t key_len = sizeof(key) - 1u;
-    float scale = 1.0f;
+    float scale = fb;
     bool continued = false;
     size_t pos = 0u;
     while (pos < len) {
@@ -1130,10 +1151,9 @@ static inline float x11_parse_xft_dpi_scale(const char *data, size_t len) {
                     const char *val = data + i + 1u;
                     size_t vlen = trim - (i + 1u);
                     if (!next_continued && x11_parse_dpi_value(val, vlen, &dpi)) {
-                        float sc = (float)(dpi / 96.0);
-                        scale = (!isfinite(sc) || sc < 1.0f) ? 1.0f : (sc > 4.0f ? 4.0f : sc);
+                        scale = x11_clamp_display_scale(dpi / 96.0);
                     } else {
-                        scale = 1.0f;
+                        scale = fb;
                     }
                 }
             }
@@ -1143,19 +1163,20 @@ static inline float x11_parse_xft_dpi_scale(const char *data, size_t len) {
     return scale;
 }
 
-static float x11_read_display_scale(xcb_connection_t *xcb, xcb_window_t root) {
-    if (!xcb || root == XCB_WINDOW_NONE) return 1.0f;
+static float x11_read_display_scale(xcb_connection_t *xcb, xcb_window_t root, float fallback) {
+    float fb = x11_clamp_display_scale((double)fallback);
+    if (!xcb || root == XCB_WINDOW_NONE) return fb;
     xcb_get_property_reply_t *r = xcb_get_property_reply(
         xcb, xcb_get_property(xcb, 0, root, XCB_ATOM_RESOURCE_MANAGER, XCB_ATOM_STRING,
                               0u, X11_RESOURCE_MANAGER_MAX / 4u),
         NULL);
-    if (!r) return 1.0f;
-    float scale = 1.0f;
+    if (!r) return fb;
+    float scale = fb;
     if (r->type == XCB_ATOM_STRING && r->format == 8u && r->bytes_after == 0u) {
         int rlen = xcb_get_property_value_length(r);
         const char *val = (const char *)xcb_get_property_value(r);
         if (val && rlen > 0 && (uint64_t)rlen <= (uint64_t)r->length * 4uLL) {
-            scale = x11_parse_xft_dpi_scale(val, (size_t)rlen);
+            scale = x11_parse_xft_dpi_scale(val, (size_t)rlen, fb);
         }
     }
     free(r);
@@ -1203,6 +1224,8 @@ static bool x11_create_window(LinuxShell *s, xcb_screen_t *scr, uint32_t events,
         return false;
     }
     s->xwin = win;
+    s->x11_w_px = pw;
+    s->x11_h_px = ph;
     s->x11_argb_colormap = attrs.colormap;
     return true;
 }
@@ -1365,14 +1388,22 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     xcb_screen_t *scr = it.data;
     if (!scr) return false;
     s->xroot = scr->root;
-    s->scale = x11_read_display_scale(s->xcb, root0);
+    s->xroot0 = root0;
+    s->x11_env_scale = x11_env_display_scale(getenv("GDK_SCALE"), getenv("QT_SCALE_FACTOR"));
+    if (root0 != XCB_WINDOW_NONE) {
+        // Subscribe before reading RESOURCE_MANAGER so a concurrent xrdb update is not missed;
+        // also covers no_key panels/overlays and screens where s->xroot != root0.
+        uint32_t root_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+        xcb_change_window_attributes(s->xcb, root0, XCB_CW_EVENT_MASK, &root_mask);
+    }
+    s->scale = x11_read_display_scale(s->xcb, root0, s->x11_env_scale);
     s->xscr_w = scr->width_in_pixels;
     s->xscr_h = scr->height_in_pixels;
     s->x11_min_kc = setup->min_keycode;
     s->x11_max_kc = setup->max_keycode;
     x11_init_xkb_ext(s);
     s->xkb_rules_names = intern(s->xcb, "_XKB_RULES_NAMES");
-    if (!s->no_key && s->xkb_rules_names != XCB_ATOM_NONE) {
+    if (!s->no_key && s->xkb_rules_names != XCB_ATOM_NONE && s->xroot != s->xroot0) {
         // Per-client mask: `setxkbmap` writes `_XKB_RULES_NAMES` after map notification fires.
         uint32_t root_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
         xcb_change_window_attributes(s->xcb, s->xroot, XCB_CW_EVENT_MASK, &root_mask);
@@ -1448,6 +1479,27 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     return s->gpu != NULL;
 }
 
+static void x11_refresh_display_scale(LinuxShell *s) {
+    if (!s || !s->xcb || s->xroot0 == XCB_WINDOW_NONE || xcb_connection_has_error(s->xcb)) return;
+    float next = x11_read_display_scale(s->xcb, s->xroot0, s->x11_env_scale);
+    if (xcb_connection_has_error(s->xcb) || fabsf(next - s->scale) < 0.0005f) return;
+    s->scale = next;
+    sync_x11_min_size(s);
+    bool resized = false;
+    if (s->x11_acked_full || s->fullscreen) {
+        uint32_t nw = 0u, nh = 0u;
+        if (x11_configure_size_pt(s->x11_w_px, s->x11_h_px, effective_scale(s), &nw, &nh)) {
+            uint32_t old_w = s->w_pt, old_h = s->h_pt;
+            set_size(s, nw, nh);
+            resized = (s->w_pt != old_w || s->h_pt != old_h);
+        }
+    } else {
+        configure_x11_window_size(s);
+    }
+    if (!resized) resize_gpu_for_shell(s);
+    ui_linux_request_repaint(s);
+}
+
 // Keys and pointers carry the same core state. Only the low byte holds modifiers.
 static uint8_t x11_state_mods(const LinuxShell *s, uint16_t state) {
     uint8_t mods = (uint8_t)(state & 0xFFu);
@@ -1487,6 +1539,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
     X11ClipState *cs = x11_clip_find(s);
     xcb_generic_event_t *ev;
     bool exposed = false;
+    bool scale_dirty = false;
     while ((ev = xcb_poll_for_event(s->xcb)) != NULL) {
         uint8_t type = ev->response_type & 0x7Fu;
         bool synthetic = (ev->response_type & 0x80u) != 0u;
@@ -1498,6 +1551,10 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             }
         } else if (type == XCB_CONFIGURE_NOTIFY) {
             const xcb_configure_notify_event_t *cn = (const xcb_configure_notify_event_t *)ev;
+            if (cn->window == s->xwin && cn->width > 0u && cn->height > 0u) {
+                s->x11_w_px = cn->width;
+                s->x11_h_px = cn->height;
+            }
             uint32_t nw = 0u, nh = 0u;
             // Keep WM_NORMAL_HINTS PMinSize advisory: ConfigureNotify carries the real X11 drawable
             // size, so clamping up would diverge the wgpu swapchain on tiling WMs or small displays.
@@ -1613,6 +1670,10 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             const xcb_property_notify_event_t *pn = (const xcb_property_notify_event_t *)ev;
             if (cs && cs->reading && cs->read_incr && pn->window == s->xwin && pn->atom == cs->atom_prop && pn->state == XCB_PROPERTY_NEW_VALUE) {
                 x11_clip_read_prop(s, cs, cs->atom_prop);
+            } else if (!synthetic && s->xroot0 != XCB_WINDOW_NONE
+                       && pn->window == s->xroot0 && pn->atom == XCB_ATOM_RESOURCE_MANAGER
+                       && (pn->state == XCB_PROPERTY_NEW_VALUE || pn->state == XCB_PROPERTY_DELETE)) {
+                scale_dirty = true;
             } else if (!s->no_key && s->xkb_ctx && s->xkb_rules_names != XCB_ATOM_NONE
                        && pn->window == s->xroot && pn->atom == s->xkb_rules_names
                        && pn->state == XCB_PROPERTY_NEW_VALUE) {
@@ -1709,6 +1770,8 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         && mono_ns() >= s->x11_withdraw_deadline_ns) {
         x11_finish_withdraw(s);
     }
+    // Coalesce DELETE + NEW_VALUE bursts (such as `xrdb -load`) into one GetProperty roundtrip.
+    if (scale_dirty && !s->dead) x11_refresh_display_scale(s);
     if (exposed) ui_linux_request_repaint(s);
 }
 
@@ -1941,6 +2004,10 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     s->x11_map_seq = 0u;
     s->x11_above_mode = X11_ABOVE_DEFAULT;
     s->x11_withdraw_state = X11_WITHDRAW_IDLE;
+    s->xroot0 = XCB_WINDOW_NONE;
+    s->x11_env_scale = 0.0f;
+    s->x11_w_px = 0u;
+    s->x11_h_px = 0u;
     s->x11_mapped = false;
     s->x11_acked_full = false;
     if (s->kind == UI_SURFACE_XCB) s->cur_kind = UI_CURSOR_DEFAULT;

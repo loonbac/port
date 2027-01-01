@@ -12,10 +12,10 @@ pub const FRACTIONAL_LINE_H_PT: f32 = 16.25
 /// and wrapping drift in headless tests.
 @derive(Copy)
 pub struct TestText {
-    outline: ui.OutlineText = ui.OutlineText { advance: 7.375, line: 16.25, ascent: 12.1875, cap: 9.140625 }
+    pub outline: ui.OutlineText = ui.OutlineText { advance: 7.375, line: 16.25, ascent: 12.1875, cap: 9.140625 }
 }
 
-fn test_text_pos_or(v: f32, fallback: f32) -> f32 {
+pub fn test_text_pos_or(v: f32, fallback: f32) -> f32 {
     if std.f32.is_finite(v) && v > 0.0 { std.num.min<f32>(v, ui.MAX_LAYOUT_F32) } else { fallback }
 }
 

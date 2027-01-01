@@ -8,7 +8,7 @@ pub const FONT_METRICS_LEN: u64 = 4u64
 /// One face at one size, in points: how far glyphs rise above the baseline (`ascent`) and fall
 /// below it (`descent`, positive), the gap a line adds (`leading`), and a capital's height.
 @derive(Eq, Show, Copy)
-pub struct FontMetrics { ascent: f32, descent: f32, leading: f32, cap_height: f32 }
+pub struct FontMetrics { pub ascent: f32, pub descent: f32, pub leading: f32, pub cap_height: f32 }
 
 /// The ratios layout used before real metrics, scaled by `sc` (relative to 13 pt body): a 16 pt
 /// line with its baseline 12 pt below the top. `OutlineText` and headless `HostText` keep these.

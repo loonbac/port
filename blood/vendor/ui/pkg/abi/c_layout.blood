@@ -18,6 +18,7 @@ priv fn place_at(
     let out: Vec<Placed> = []; let seen = std.Set.new<str>(); let off: u64 = 0
     let dep_seen = dep_seen_new()
     let top: u64 = larger(1, layout.align.to_u64()); let member_align: u64 = 1
+    let has_field_align = false
     for i in 0..fields.len() {
         let f = fields[i].clone()
         shader_check_ident(d, f.name, "field name", f.name)?
@@ -33,7 +34,12 @@ priv fn place_at(
         let want = if i == 0 && !(d is .C) { larger(own, layout.align.to_u64()) } else { own }
         let a = larger(sp.align, want); let at = round_up(off, a, f.name)?
         if nopad && at != off { fail refuse(f.name, "`@repr(C, nopad)` leaves ${at - off} padding bytes before this field") }
-        let lead: str = if want > sp.align { align_spec(d, want) } else { "" }
+        let lead: str = if want > sp.align {
+            has_field_align = true
+            align_spec(d, want)
+        } else {
+            ""
+        }
         let sep: str = if sp.base.ends_with("*") { "" } else { " " }
         let item_decl = md.decl ?? "${sp.base}${sep}${f.name}${sp.suffix}"
         out.push(Placed {
@@ -45,7 +51,7 @@ priv fn place_at(
     }
     let size = round_up(off, top, "")?
     if nopad && size != off { fail refuse("", "`@repr(C, nopad)` leaves ${size - off} tail padding bytes") }
-    Placement { fields: out, size, align: top, member_align }
+    Placement { fields: out, size, align: top, member_align, has_field_align }
 }
 
 priv fn placed_offset(name: str, offset: u64) -> Placed {
@@ -64,6 +70,7 @@ priv fn place_tagged_at(s: std.meta.Schema, def: std.meta.Def, int: std.meta.Sca
     let tag = spell_scalar(int, d, "tag", mut pre)?
     let written = std.meta.layout(s, def).fields; let field_at: u64 = 0
     let arms: str = ""; let inner: Vec<Placed> = []; let wide: u64 = 1; let most: u64 = 0
+    let has_field_align = false
     let seen_defs = Set.new<u64>(); let seen_tys = Set.new<u64>()
     for v in variants { if v.fields.len() != 0 {
         for f in v.fields { if reaches_nominal_with(s, field_ty(f), def, mut seen_defs, mut seen_tys) { fail refuse(f.name, "variant `${v.name}` holds its own enum, which Blood boxes, so it has no C layout") } }
@@ -77,6 +84,7 @@ priv fn place_tagged_at(s: std.meta.Schema, def: std.meta.Def, int: std.meta.Sca
         let body = ""
         for f in p.fields { body.push("            ${f.decl};\n"); inner.push(placed_offset("payload.${v.name}.${f.name}", f.offset)) }
         arms.push("        struct {\n${body}        } ${v.name};\n")
+        if p.has_field_align { has_field_align = true }
         wide = larger(wide, p.align); most = larger(most, p.size)
     } }
     let off = round_up(tag.size, wide, "payload")?
@@ -86,7 +94,7 @@ priv fn place_tagged_at(s: std.meta.Schema, def: std.meta.Def, int: std.meta.Sca
     let fields: Vec<Placed> = [placed_offset("tag", 0), placed_offset("payload", off)]
     for x in inner { fields.push(placed_offset(x.name, add_u64(off, x.offset, x.name)?)) }
     let total = round_up(add_u64(off, most, "payload")?, top, "")?
-    TaggedUnion { lines: "    ${lead}${tag.base} tag;\n    union {\n${arms}    } payload;\n", at: Placement { fields, size: total, align: top, member_align } }
+    TaggedUnion { lines: "    ${lead}${tag.base} tag;\n    union {\n${arms}    } payload;\n", at: Placement { fields, size: total, align: top, member_align, has_field_align } }
 }
 
 /// The `Name_Variant = index` constants every C enum exposes, in declaration order: the one
@@ -123,6 +131,7 @@ priv fn struct_decl(name: str, lines: str, p: Placement, d: Dialect, mut pre: Pr
             } else {
                 ""
             }
+            if p.has_field_align { emit_alignas_prelude(mut pre) }
             "typedef struct${attr} ${name} {\n${lines}} ${name};\n"
         }
         .Metal => "struct ${name} {\n${lines}};\n"

@@ -73,6 +73,7 @@ priv fn sweep_in<J: Judge>(suite: str, options: CampaignOptions, mode: SweepMode
         if mode is SweepMode.FirstFailure && reports.len() > 0u64 { break () }
         let trial_seed: u64 = derive_trial_seed(options.seed, k)
         let tr: Trial = trial_fresh(trial_seed, options.max_steps)
+        std.tasks.fiber_seed(trial_seed)
         let chk: Check = Judge.run(judge, mut tr)
         match trial_finish(mut tr, suite, chk) {
             TrialOutcome.TapeError => {
@@ -92,7 +93,7 @@ priv fn sweep_in<J: Judge>(suite: str, options: CampaignOptions, mode: SweepMode
                     let t_mut: std.Tape = tape
                     let draws: Vec<u64> = std.mem.replace<Vec<u64>>(mut t_mut.draws, [])
                     let draws_before: u64 = draws.len()
-                    let res: ShrinkOut = shrink_inner<J>(judge, hit.id, options.max_steps, options.shrink_replays, move draws)
+                    let res: ShrinkOut = shrink_inner<J>(judge, hit.id, .Some(trial_seed), options.max_steps, options.shrink_replays, move draws)
                     let found: Shrunk = res.shrunk
                     push_unique_ids(mut met, found.secondary)
                     let report_steps: u64 = if res.has_hit { res.steps } else { step_count_of(frames, hit.at) }
@@ -161,7 +162,9 @@ priv fn campaign_in<J: Judge>(suite: str, options: CampaignOptions, judge: J) ->
 /// Fresh trials from `options.seed`, each failing trial whose bug is new shrunk under its own id and
 /// reported. `FirstFailure` stops at the first report; `HarvestAll` runs every trial, so one
 /// sweep over several planted bugs reports each of them. A non-empty `options.name` overrides
-/// `name`; if both are empty, the suite defaults to `"sweep"`.
+/// `name`; if both are empty, the suite defaults to `"sweep"`. Calls
+/// `std.tasks.fiber_seed(trial_seed)` before each trial and each shrink replay (matching
+/// `simulate_with`).
 pub fn sweep<J: Judge>(name: str, options: CampaignOptions, mode: SweepMode, judge: J) -> Harvest {
     let suite: str = resolve_campaign_suite(name, options.name, "sweep")
     sweep_in<J>(suite, options, mode, judge)
@@ -170,7 +173,8 @@ pub fn sweep<J: Judge>(name: str, options: CampaignOptions, mode: SweepMode, jud
 /// A sweep that stops at its first bug: every trial passed, which is `Sampled` evidence and never
 /// a proof, or that bug `Violated` with its shrunk tape as the witness and the other bugs its
 /// shrink met. A non-empty `options.name` overrides `name`; if both are empty, the suite
-/// defaults to `"campaign"`.
+/// defaults to `"campaign"`. Calls `std.tasks.fiber_seed(trial_seed)` before each trial and each
+/// shrink replay (matching `simulate_with`).
 pub fn campaign<J: Judge>(name: str, options: CampaignOptions, judge: J) -> Proof<StepFrame> {
     let suite: str = resolve_campaign_suite(name, options.name, "campaign")
     campaign_in<J>(suite, options, judge)
@@ -196,6 +200,7 @@ priv fn sweep_spec<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
 }
 
 /// Runs a randomized tape-backed campaign over the exact spec `s`, returning the pure `Proof`.
+/// Calls `std.tasks.fiber_seed(trial_seed)` before each trial and shrink replay (as in `campaign`).
 pub fn Spec.try_campaign<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
     move s: Spec<M, S, A, Exact<M, S>>,
     options: CampaignOptions,
@@ -230,6 +235,7 @@ pub fn Spec.walk<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
 }
 
 /// Runs a randomized tape-backed sweep over the exact spec `s`, harvesting failures per `mode`.
+/// Calls `std.tasks.fiber_seed(trial_seed)` before each trial and shrink replay (as in `sweep`).
 pub fn Spec.sweep<M: Model<S, A> + Named<A>, S: std.Clone, A: std.Clone>(
     move s: Spec<M, S, A, Exact<M, S>>,
     options: CampaignOptions,

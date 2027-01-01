@@ -36,7 +36,7 @@ priv struct Spelled { priv base: str, priv suffix: str, priv size: u64, priv ali
 priv struct Placed { priv name: str, priv decl: str, priv offset: u64, priv base: str, priv suffix: str, priv align: u64, priv size: u64, priv target_size: u64, priv target_align: u64 }
 /// A struct laid out by C's rules: its fields in order, its size, its total alignment, and the
 /// widest alignment of its members alone (excluding any record-level `@align(N)`).
-priv struct Placement { priv fields: Vec<Placed>, priv size: u64, priv align: u64, priv member_align: u64 }
+priv struct Placement { priv fields: Vec<Placed>, priv size: u64, priv align: u64, priv member_align: u64, priv has_field_align: bool = false }
 /// One proven-valid nominal (`@repr(C)` struct, non-linear `@repr(transparent)` wrapper, or
 /// `@repr(C, uN)` tagged union) cached per declaration with its deepest `spell_ty_at` offset
 /// (`height`) relative to entry depth and whether pointer pointees were validated (`checked`).
@@ -68,11 +68,11 @@ priv fn prelude_new() -> Prelude {
     }
 }
 
-/// Non-empty `#define` macros emitted by C preludes; reserved unconditionally because a later
-/// service op or sibling declaration in `abi.c_header` can place them above an earlier prototype.
+/// `#define` macros emitted by C preludes; reserved unconditionally because a later service op or
+/// sibling declaration in `abi.c_header` can place them above an earlier prototype.
 priv fn is_prelude_macro(name: str) -> bool {
     name == "blood_f16_abi_checked" || name == "blood_abi_memcpy"
-        || name == "blood_abi_trap" || name == "BLOOD_ALIGN"
+        || name == "blood_abi_trap" || name == "BLOOD_ALIGN" || is_alignas_prelude_macro(name)
 }
 
 priv fn is_pow2(a: u64) -> bool { a != 0 && (a & (a - 1)) == 0 }
@@ -96,7 +96,7 @@ priv fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
 priv fn field_ty(f: std.meta.Field) -> std.meta.Ty {
     match f.refined { .Some(rf) => rf.base, .None => f.ty }
 }
-priv fn align_spec(d: Dialect, n: u64) -> str { match d { Dialect.C => "_Alignas(${n}) ", Dialect.Metal => "alignas(${n}) ", Dialect.Wgsl | Dialect.Hlsl => "" } }
+priv fn align_spec(d: Dialect, n: u64) -> str { match d { Dialect.C => "BLOOD_ALIGNAS(${n}) ", Dialect.Metal => "alignas(${n}) ", Dialect.Wgsl | Dialect.Hlsl => "" } }
 
 /// Blood's in-memory SIMD alignment, matching `compiler/codegen/layout.blood`'s `simd_align`:
 /// 2/4/8/16 lanes align to their byte size capped at 16; other widths align to their lane.
@@ -123,6 +123,16 @@ priv fn emit_typedef_prelude(mut pre: Prelude, name: str, body: str) {
 priv fn emit_align_prelude(mut pre: Prelude) {
     emit_prelude(mut pre, "blood_align_defined",
         "#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))\n#define BLOOD_ALIGN(blood_align_n) alignas(blood_align_n)\n#elif defined(_MSC_VER) && !defined(__clang__)\n#define BLOOD_ALIGN(blood_align_n) __declspec(align(blood_align_n))\n#elif defined(__clang__) || defined(__GNUC__)\n#define BLOOD_ALIGN(blood_align_n) __attribute__((__aligned__(blood_align_n)))\n#else\n#error \"BLOOD_ALIGN requires Clang, GCC, MSVC, or C++11+ for record-level alignment\"\n#endif\n")
+}
+
+/// Member-level alignment macro for over-aligned C `struct` and tagged-union fields. Distinct from
+/// record-level `BLOOD_ALIGN` (placed on `struct`/`union` specifiers, where C11 `_Alignas` is
+/// invalid); `BLOOD_ALIGNAS` applies to individual members. Kept identical to
+/// `compiler/emit/cdylib_header`'s `hdr_alignas_define` (after its leading newline) so both headers
+/// compose cleanly (unification tracked in #5634).
+priv fn emit_alignas_prelude(mut pre: Prelude) {
+    emit_prelude(mut pre, "blood_alignas_defined",
+        "#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))\n#define BLOOD_ALIGNAS(blood_alignas_n) alignas(blood_alignas_n)\n#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n#define BLOOD_ALIGNAS(blood_alignas_n) alignas(blood_alignas_n)\n#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n#define BLOOD_ALIGNAS(blood_alignas_n) _Alignas(blood_alignas_n)\n#elif defined(_MSC_VER) && !defined(__clang__)\n#define BLOOD_ALIGNAS(blood_alignas_n) __declspec(align(blood_alignas_n))\n#elif defined(__clang__) || defined(__GNUC__)\n#define BLOOD_ALIGNAS(blood_alignas_n) __attribute__((__aligned__(blood_alignas_n)))\n#else\n#error \"BLOOD_ALIGNAS requires C11+, C++11+, Clang, GCC, or MSVC for field alignment\"\n#endif\n")
 }
 
 /// Portable scalar IEEE-754 binary16 typedef: `_Float16` on targets defining `__FLT16_MANT_DIG__`,

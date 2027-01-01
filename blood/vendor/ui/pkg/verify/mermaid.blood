@@ -149,6 +149,45 @@ priv fn unique_mermaid_node(move base: str, declared_ids: Set<str>, mut claimed:
     }
 }
 
+/// Builds a sanitized display label for an explored node whose id is not in `declared`, returning
+/// `.None` when `chart_detail` is empty. Uses `Type(detail)` when `raw_id` matches a sole declared
+/// flat-struct placeholder's encoded id, and `detail` otherwise.
+priv fn undeclared_node_label<S: Statechart>(
+    s: S,
+    raw_id: str,
+    declared: [ChartNode],
+) -> Option<str> {
+    let detail: str = Statechart.chart_detail(s)
+    if detail == "" { return .None }
+    let is_flat: bool = declared.len() == 1 &&
+        raw_id == verify.internal.chart_struct_id(declared[0].id, detail)
+    let raw: str = if is_flat { "${declared[0].label}(${detail})" } else { detail }
+    .Some(mermaid_clean(raw))
+}
+
+/// Disambiguates colliding cleaned display labels with ` #2`, ` #3`, ... (matching `trace.blood`)
+/// so distinct undeclared states stay visually distinct. `claimed` maps each reserved label to the
+/// next suffix to probe for that base, keeping total probes linear across collisions.
+priv fn unique_mermaid_label(move base: str, mut claimed: Map<str, u64>) -> str {
+    let start: u64 = match claimed.lookup(base) {
+        .Some(next) => next,
+        .None => {
+            // `claimed` retains a copy to detect later collisions while the caller owns `base`.
+            claimed.insert(base.clone(), 2)
+            return base
+        },
+    }
+    let (label, next): (str, u64) = loop (seq: u64 = start) {
+        let cand: str = "${base} #${seq}"
+        if !claimed.contains(cand) { break (cand, seq + 1) }
+        continue(seq + 1)
+    }
+    // `claimed` retains `label` and advances `base`'s cursor past the chosen suffix.
+    claimed.insert(label.clone(), 2)
+    claimed.insert(move base, next)
+    label
+}
+
 priv fn statechart_mermaid<M: Model<S, A> + Named<A>, S: Clone + Eq + Hash + Statechart, A: Clone, C>(
     m: M,
     suite: str,
@@ -168,10 +207,17 @@ priv fn statechart_mermaid<M: Model<S, A> + Named<A>, S: Clone + Eq + Hash + Sta
     let edges: Vec<str> = []
     let edge_seen: Set<str> = Set.new()
     let node_ids: Vec<str> = std.Vec.with_capacity<str>(g.states.len())
+    let undeclared: Vec<(u64, str)> = []
     for i in 0..g.states.len() {
         let id: StateId = state_id(i)
         let s: S = g.states.at(id)
-        let from_node: str = unique_mermaid_node(Statechart.chart_id(s), declared_ids, mut claimed)
+        let raw_id: str = Statechart.chart_id(s)
+        if !declared_ids.contains(raw_id) {
+            if undeclared_node_label(s, raw_id, declared) is .Some(label) {
+                undeclared.push((i, label))
+            }
+        }
+        let from_node: str = unique_mermaid_node(move raw_id, declared_ids, mut claimed)
         // `visited` owns a copy of each distinct node name while `node_ids` caches it for edges.
         if !visited.contains(from_node) { let _v = visited.insert(from_node.clone()); }
         if g.arrivals.at(id) is Arrival.Root && !init_seen.contains(from_node) {
@@ -208,13 +254,22 @@ priv fn statechart_mermaid<M: Model<S, A> + Named<A>, S: Clone + Eq + Hash + Sta
     } else {
         push_verdict_banner(suite, "", proof, mut out)
     }
+    let claimed_labels: Map<str, u64> = Map.new()
     for i in 0..declared.len() {
         let n: ChartNode = declared[i]
         if n.label != n.id || visited.contains(n.id) || declared.len() > 1 || inits.len() == 0 {
             // Skip a flat struct's sole type-name placeholder when explored states use hashed ids.
             // Use `state "label" as id` even when label == id because Mermaid treats bare `state id` as a no-op.
-            out.push("    state \"${mermaid_clean(n.label)}\" as ${n.id}\n")
+            let clean: str = mermaid_clean(n.label)
+            out.push("    state \"${clean}\" as ${n.id}\n")
+            if !undeclared.is_empty() {
+                claimed_labels.insert(move clean, 2)
+            }
         }
+    }
+    for (idx, base_label) in move undeclared {
+        let label: str = unique_mermaid_label(move base_label, mut claimed_labels)
+        out.push("    state \"${label}\" as ${node_ids[idx]}\n")
     }
     for i in 0..inits.len() {
         out.push("    [*] --> ${inits[i]}\n")

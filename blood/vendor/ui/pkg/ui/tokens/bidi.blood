@@ -139,6 +139,8 @@ pub fn bidi_class(cp: u32) -> u8 {
     if cp == 0xFEFFu32 { return BIDI_BN }
     // Variation Selectors and Combining Half Marks (before the 0xFE10..=0xFE6F ON range below).
     if (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32) { return BIDI_NSM }
+    // Small and fullwidth ES signs (before the 0xFE10..=0xFE6F and 0xFF01..=0xFF0F ON ranges).
+    if cp == 0xFE62u32 || cp == 0xFE63u32 || cp == 0xFF0Bu32 || cp == 0xFF0Du32 { return BIDI_ES }
     // Supplementary right-to-left scripts.
     if (cp >= 0x10800u32 && cp <= 0x10FFFu32) || (cp >= 0x1E800u32 && cp <= 0x1EFFFu32) {
         if cp >= 0x1EE00u32 && cp <= 0x1EEFFu32 { return BIDI_AL }

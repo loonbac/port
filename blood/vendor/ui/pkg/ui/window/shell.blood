@@ -230,12 +230,9 @@ priv layer AlertHost.Live: AlertHost needs { ui.WindowHost } {
 }
 
 priv fn show_alert_with(host: u64, alert: ui.Alert) -> Option<ui.AlertId> needs { AlertHost } {
-    if host == 0u64 || alert.title.is_empty() || alert.confirm.is_empty() { return .None }
+    if host == 0u64 || !alert.is_valid() { return .None }
     let cancel: view str = match alert.cancel {
-        .Some(label) => {
-            if label.is_empty() { return .None }
-            label
-        }
+        .Some(label) => label,
         .None => "",
     }
     let tok = AlertHost.show(
@@ -244,9 +241,63 @@ priv fn show_alert_with(host: u64, alert: ui.Alert) -> Option<ui.AlertId> needs 
         alert.message,
         alert.confirm,
         cancel,
-        alert_flags(alert),
+        alert.bits(),
     )
     if tok >= 1u64 && tok <= 0x7FFF_FFFFu64 { ui.AlertId.from_raw(tok.to_i32()) } else { .None }
+}
+
+/// Sets or restores the native macOS traffic-light button inset on a standard titled window.
+/// Passing `.None` restores AppKit's default positions; `.Some(inset)` places the leading button
+/// edge at `inset.start` (left in LTR, right in RTL) and top edge at `inset.top` logical points.
+/// Returns `false` without calling the host when closed or when either coordinate is non-finite,
+/// negative, or greater than `MAX_TRAFFIC_LIGHT_INSET_PT`. Normalizes `-0.0` to `0.0`. Returns
+/// `true` when applied or stored while entering or in full screen, or `false` when rejected or
+/// unsupported.
+pub fn Window.set_traffic_light_inset(
+    mut sh: ui.Window,
+    inset: Option<ui.TrafficLightInset>,
+) -> bool needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    if host == 0u64 { return false }
+    match inset {
+        .None => {
+            ui.WindowHost.set_traffic_light_inset(host, TRAFFIC_LIGHT_DEFAULT, 0.0, 0.0) == 1u64
+        }
+        .Some(i) => {
+            let .Some(start) = sanitize_inset_coord(i.start) else { return false }
+            let .Some(top) = sanitize_inset_coord(i.top) else { return false }
+            ui.WindowHost.set_traffic_light_inset(host, TRAFFIC_LIGHT_CUSTOM, start, top) == 1u64
+        }
+    }
+}
+
+/// Returns the window's physical titlebar clearances in logical points (already divided by UI
+/// scale). Returns `TitlebarInsets {}` when closed, headless, panel/HUD, entering or in full
+/// screen, off the main thread, or unsupported. Non-finite or non-positive values become `0.0`.
+pub fn Window.titlebar_insets(sh: ui.Window) -> ui.TitlebarInsets needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    if host == 0u64 { return ui.TitlebarInsets {} }
+    let slots: [f32; 3] = [0.0; 3]
+    let got = ui.WindowHost.titlebar_insets(host, mut slots)
+    decode_titlebar_insets(got, slots)
+}
+
+priv fn sanitize_inset_coord(v: f32) -> Option<f32> {
+    if !std.f32.is_finite(v) || v < 0.0 || v > ui.MAX_TRAFFIC_LIGHT_INSET_PT { return .None }
+    .Some(if v == 0.0 { 0.0 } else { v })
+}
+
+priv fn sanitize_clearance(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || !(v > 0.0) { 0.0 } else { v }
+}
+
+priv fn decode_titlebar_insets(got: u64, slots: [f32]) -> ui.TitlebarInsets {
+    if got != 1u64 || slots.len() < 3u64 { return ui.TitlebarInsets {} }
+    ui.TitlebarInsets {
+        top: sanitize_clearance(slots[0u64]),
+        left: sanitize_clearance(slots[1u64]),
+        right: sanitize_clearance(slots[2u64]),
+    }
 }
 
 /// Updates the window's theme and syncs native chrome appearance; returns `true` when the native host applied it.
@@ -393,6 +444,7 @@ priv struct LiveRelayoutBox {
     routing: ui.engine.Routing
     fields: Vec<ui.engine.FieldBinding>
     stops: Vec<ui.authority.GlyphStop>
+    stop_scratch: LineStopScratch
     text: ui.engine.HostText
     vw: f32
     vh: f32
@@ -482,7 +534,11 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
     }
     let vp_stale = ui.nonneg_f32(st.vw) != st.laid.viewport_w
         || ui.nonneg_f32(st.vh) != st.laid.viewport_h
-    if st.motion.sizing_busy(st.shown_ns) || (kind is .Paint && vp_stale) { kind = .Relayout }
+    if st.motion.sizing_busy(st.shown_ns)
+        || (kind is .Paint && (vp_stale || live_editors_need_relayout(st.decl, st.laid, st.sh.host_text())))
+    {
+        kind = .Relayout
+    }
     if kind is ui.engine.FrameKind.Idle {
         // Yield to the caller without disarming when the app explicitly asked for ticks.
         if st.sh.app_active { return 0u64 }
@@ -498,14 +554,12 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
     }
     let layout = kind is ui.engine.FrameKind.Relayout
     if layout {
-        if st.motion.sizing && st.sizes.active.len() > 0u64 {
-            ui.engine.place_frame_host(st.decl, st.vw, st.vh, st.sh, st.motion, st.now_ns, mut st.sizes, mut st.laid)
-        } else {
-            ui.engine.place_host(st.decl, st.vw, st.vh, st.sh, mut st.laid)
-        }
+        place_live_host(st.decl, st.vw, st.vh, st.sh, st.motion, st.now_ns, mut st.sizes, mut st.laid)
         // `scroll_clock` carries a change to the next `Scene.step`, which repaints and picks hover.
         let _ = st.eph.fit_scrolls(st.decl, st.laid, st.now_ns)
         st.ran.push(ui.engine.Phase.Layout)
+    } else {
+        refresh_live_editor_lines(st.decl, st.motion, st.sizes, st.sh.host_text(), mut st.laid)
     }
     swap_shown(mut st)
     ui.engine.commit(st.decl, st.laid, st.eph, st.prev, mut st.motion, kind, st.now_ns, mut st.shown)
@@ -513,7 +567,16 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
         ui.engine.sync_focus_shown(st.decl, st.eph, mut st.shown)
         if st.shown.has_hover_effects { ui.engine.refresh_hover_sidecars(st.decl, st.now_ns, mut st.shown) }
     }
+    copy_laid_editor_lines(st.laid, mut st.shown, mut st.prev)
     ui.engine.ensure_field_text(st.fields.view_of(), st.eph, mut st.shown)
+    prepare_live_editor_chrome(
+        st.decl, st.fields.view_of(), st.motion, st.sizes, st.text, st.eph,
+        mut st.laid, mut st.shown, mut st.prev,
+    )
+    prepare_live_editor_routes(
+        st.decl, st.fields.view_of(), st.text, st.eph, mut st.stop_scratch,
+        mut st.laid, st.shown, mut st.routing,
+    )
     ui.engine.refresh_field_chrome_host_text(st.decl, st.fields, st.stops.view_of(), st.laid, st.text, mut st.shown, st.eph)
     ui.engine.project(st.decl, st.shown, false, mut st.out)
     let _ = st.routing.prepare_at(mut st.latch, st.members, st.decl, st.laid, st.shown,
@@ -607,6 +670,7 @@ pub fn Window.poll_window<Msg>(
         routing: move w.routing,
         fields: move w.slab.v.fields,
         stops: move w.slab.v.field_stops,
+        stop_scratch: move w.field_stop_cache.editor_scratch,
         text: live_text,
         vw: w.slab.v.vw,
         vh: w.slab.v.vh,
@@ -654,6 +718,7 @@ pub fn Window.poll_window<Msg>(
             routing,
             fields,
             stops,
+            stop_scratch,
             text: _,
             vw: out_vw,
             vh: out_vh,
@@ -681,6 +746,7 @@ pub fn Window.poll_window<Msg>(
         w.routing = move routing
         w.slab.v.fields = move fields
         w.slab.v.field_stops = move stops
+        w.field_stop_cache.editor_scratch = move stop_scratch
         w.slab.v.vw = out_vw
         w.slab.v.vh = out_vh
         w.now_ns = out_now
@@ -756,6 +822,7 @@ priv fn make_spare_live_box() -> LiveRelayoutBox {
         routing: move empty_w.routing,
         fields: move empty_w.slab.v.fields,
         stops: move empty_w.slab.v.field_stops,
+        stop_scratch: move empty_w.field_stop_cache.editor_scratch,
         text: ui.engine.HostText.headless(),
         vw: 0.0,
         vh: 0.0,
@@ -779,7 +846,7 @@ priv fn swap_live_box_owners<Msg>(
 ) -> LiveRelayoutBox {
     let LiveRelayoutBox {
         sh: b_sh, decl, laid, sizes, shown, prev, out, ran,
-        eph, motion, a11y, members, latch, routing, fields, stops,
+        eph, motion, a11y, members, latch, routing, fields, stops, stop_scratch,
         text, vw, vh, now_ns, shown_ns, frames, has_later, wake_timers, fullscreen,
     } = move b
     LiveRelayoutBox {
@@ -799,6 +866,7 @@ priv fn swap_live_box_owners<Msg>(
         routing: std.mem.replace(mut w.routing, move routing),
         fields: std.mem.replace(mut w.slab.v.fields, move fields),
         stops: std.mem.replace(mut w.slab.v.field_stops, move stops),
+        stop_scratch: std.mem.replace(mut w.field_stop_cache.editor_scratch, move stop_scratch),
         text, vw, vh, now_ns, shown_ns, frames, has_later, wake_timers, fullscreen,
     }
 }
@@ -1008,8 +1076,9 @@ pub fn Window.window_display(sh: ui.Window) -> Option<ui.DisplayMetrics> needs {
     }
 }
 
-/// Sets logical-to-window UI scale in milli-units (`1000` = `1.0x`; clamped to `750..1600` on
-/// Linux, Windows, and macOS panels, and `750..2000` on macOS document windows).
+/// Sets logical-to-window UI scale in milli-units (`1000` = `1.0x`; clamped to `750..=1600`
+/// (`UI_SCALE_PANEL_MAX_MILLI`) on floating panels and overlays, and `750..=2000`
+/// (`UI_SCALE_MAX_MILLI`) on standard document windows across macOS, Linux, and Windows).
 @budget(max_heap_allocs: 0)
 pub fn Window.set_ui_scale(mut sh: ui.Window, scale_milli: u64) -> bool needs { ui.WindowHost } {
     let ok = sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_UI_SCALE) && scale_milli != 0u64

@@ -3,7 +3,7 @@
 /// transitions through transparent black keep their hue without darkening.
 namespace ui.engine
 
-const FILL_LANES: [ui.Prop; 4] = [ui.Prop.Red, ui.Prop.Green, ui.Prop.Blue, ui.Prop.FillAlpha]
+pub const FILL_LANES: [ui.Prop; 4] = [ui.Prop.Red, ui.Prop.Green, ui.Prop.Blue, ui.Prop.FillAlpha]
 
 /// Every track lane `start_tracks` (`X`, `Y` FLIP) and `Tracks.style_change` can insert for one
 /// opted live node in a single message rebuild.
@@ -93,7 +93,7 @@ priv fn unpremul_pose(t: Tracks, id: ui.Id, pp: motion.Pose, now: u64) -> motion
 /// `a_target == 0` so sweep and unchanged transparent rebuilds keep the held hue) using the current
 /// unpinned `.FillAlpha` lane before `.FillAlpha` is pinned independently.
 @budget(max_heap_allocs: 0)
-fn Tracks.unpremul_rgb(mut t: Tracks, id: ui.Id, now: u64) {
+pub fn Tracks.unpremul_rgb(mut t: Tracks, id: ui.Id, now: u64) {
     let n = t.items.len()
     let sa = slot(t, id, .FillAlpha)
     if sa >= n || t.items[sa].pin is .Pinned { .. } { return }
@@ -125,7 +125,7 @@ fn Tracks.unpremul_rgb(mut t: Tracks, id: ui.Id, now: u64) {
 }
 
 @budget(max_heap_allocs: 0)
-fn Tracks.value(t: Tracks, id: ui.Id, p: ui.Prop, fallback: f32, now: u64) -> motion.Pose {
+pub fn Tracks.value(t: Tracks, id: ui.Id, p: ui.Prop, fallback: f32, now: u64) -> motion.Pose {
     let i = slot(t, id, p)
     if i >= t.items.len() { return motion.Pose { x: fallback, v: 0.0 } }
     let it = t.items[i]
@@ -137,7 +137,7 @@ fn Tracks.value(t: Tracks, id: ui.Id, p: ui.Prop, fallback: f32, now: u64) -> mo
 /// An intervening rebuild is not a retarget. Compare against the destination,
 /// never against last frame's sample, which differs throughout a transition.
 @budget(max_heap_allocs: 0)
-fn Tracks.toward(mut t: Tracks, id: ui.Id, p: ui.Prop, x: f32, v: f32, to: f32, now: u64,
+pub fn Tracks.toward(mut t: Tracks, id: ui.Id, p: ui.Prop, x: f32, v: f32, to: f32, now: u64,
     transition: ui.Transition) {
     if transition is .Snap {
         if !t.is_pinned(id, p) { t.drop(id, p) }
@@ -189,7 +189,7 @@ priv fn Tracks.toward_fill(mut t: Tracks, id: ui.Id, p: ui.Prop, x: f32, v: f32,
 }
 
 @budget(max_heap_allocs: 0)
-fn style_target(s: ui.Style) -> ui.handoff.StyleTarget {
+pub fn style_target(s: ui.Style) -> ui.handoff.StyleTarget {
     let color = s.bg ?? ui.Color.clear()
     ui.handoff.StyleTarget {
         radius: ui.nonneg_f32(s.radius)
@@ -200,7 +200,7 @@ fn style_target(s: ui.Style) -> ui.handoff.StyleTarget {
 }
 
 @budget(max_heap_allocs: 0)
-fn Tracks.surface_to(mut t: Tracks, id: ui.Id, from: ui.handoff.StyleTarget,
+pub fn Tracks.surface_to(mut t: Tracks, id: ui.Id, from: ui.handoff.StyleTarget,
     velocity: ui.handoff.StyleTarget, style: ui.Style, now: u64) {
     let to = style_target(style)
     let custom = style.transition
@@ -285,7 +285,7 @@ priv fn returning_style_track_need(
 }
 
 @budget(max_heap_allocs: 0)
-fn Tracks.style_change(mut t: Tracks, id: ui.Id, old: ui.Style, next: ui.Style, returning: bool, now: u64) {
+pub fn Tracks.style_change(mut t: Tracks, id: ui.Id, old: ui.Style, next: ui.Style, returning: bool, now: u64) {
     let opted = returning || next.animate || next.transition is .Curve(_)
     if !opted {
         if t.items.len() == 0 { return }
@@ -321,7 +321,7 @@ fn Tracks.style_change(mut t: Tracks, id: ui.Id, old: ui.Style, next: ui.Style, 
 }
 
 @budget(max_heap_allocs: 0)
-fn Tracks.surface_at(t: Tracks, id: ui.Id, mut style: ui.Style, now: u64) {
+pub fn Tracks.surface_at(t: Tracks, id: ui.Id, mut style: ui.Style, now: u64) {
     style.radius = ui.nonneg_f32(t.value(id, .Radius, style.radius, now).x)
     style.border_w = ui.nonneg_f32(t.value(id, .Border, style.border_w, now).x)
     if style.bg is .Some(c) {
@@ -349,7 +349,7 @@ fn Tracks.surface_at(t: Tracks, id: ui.Id, mut style: ui.Style, now: u64) {
 
 /// Straight linear RGBA velocity for `id` at `now`, matching `ui.handoff.StyleTarget`.
 @budget(max_heap_allocs: 0)
-fn Tracks.fill_velocity_at(t: Tracks, id: ui.Id, c: ui.Color, now: u64) -> [f32; 4] {
+pub fn Tracks.fill_velocity_at(t: Tracks, id: ui.Id, c: ui.Color, now: u64) -> [f32; 4] {
     let n = t.items.len()
     let fa_slot = slot(t, id, .FillAlpha)
     let has_fa = fa_slot < n

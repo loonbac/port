@@ -2,9 +2,10 @@
 /// (`namespace ui.terminal`).
 ///
 /// Only wired from `PaneState.feed_local`; `PaneState.feed` stays pure and rejects non-direct
-/// media in `vt`. Linux and macOS resolve regular files via `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY`,
-/// traverse `t=t` paths under allowlisted temp roots with descriptor-relative `openat`/`unlinkat`
-/// (rejecting symlinks and non-regular files before unlinking), and read/unlink `t=s` objects via
+/// media in `vt`. Linux and macOS walk `t=f` and `t=t` path components with descriptor-relative
+/// `openat` and `O_NOFOLLOW` (rejecting symlinks, non-regular files, and on Linux
+/// procfs/sysfs/devpts/debugfs/tracefs/securityfs via `fstatfs`), require the
+/// `tty-graphics-protocol` marker in `t=t` basenames, and read/unlink `t=s` objects via
 /// the bounded opaque-token `KittyTransferSys` FFI (`kitty_transfer.c`). Windows and Wasm return
 /// `vt.KittyTransferError.Unsupported`.
 namespace ui.terminal
@@ -93,14 +94,17 @@ priv fn kt_trimmed_dir_len(bytes: [u8]) -> u64 {
 }
 
 /// Returns the trimmed byte length of `raw` when it is an absolute, non-root, NUL-free path
-/// with no `.` or `..` segments.
+/// with no `.` or `..` segments and outside `/proc`, `/sys`, and `/dev` (except `/dev/shm`).
 priv fn kt_valid_temp_dir_len(raw: [u8]) -> Option<u64> {
     let end: u64 = kt_trimmed_dir_len(raw)
     if end == 0u64 || raw[0u64] != '/' {
         return .None
     }
     let trimmed: [u8] = raw[0..end]
-    if std.bytes.find_byte_opt(trimmed, 0u8) is .Some(_) || kt_has_dot_segment(trimmed) {
+    if std.bytes.find_byte_opt(trimmed, 0u8) is .Some(_)
+        || kt_has_dot_segment(trimmed)
+        || kt_is_blocked_temp_root(trimmed)
+    {
         return .None
     }
     .Some(end)
@@ -124,9 +128,12 @@ priv fn kt_push_temp_dir(mut dirs: Vec<str>, raw: str) {
     dirs.push(move norm)
 }
 
-/// Enables local `t=f`, `t=t`, and `t=s` transfers with `t=t` deletion restricted to `tmpdir`
-/// (when absolute, non-empty, non-root, NUL-free, and free of `.` or `..` segments), `"/tmp"`,
-/// and `"/private/tmp"`.
+/// Enables local `t=t` transfers with deletion restricted to `tmpdir` (when absolute, non-empty,
+/// non-root, NUL-free, free of `.` or `..` segments, and outside `/proc`, `/sys`, and `/dev`
+/// except `/dev/shm`), `"/tmp"`, and `"/private/tmp"`. On Linux, both `t=f` and `t=t` also reject
+/// procfs, sysfs, devpts, debugfs, tracefs, and securityfs descriptors via `fstatfs`. Regular-file
+/// (`t=f`) and shared-memory (`t=s`) transfers stay disabled (`allow_file: false`,
+/// `allow_shared_mem: false`) unless callers explicitly opt in.
 pub fn KittyTransferLimits.local_with_tmpdir(tmpdir: Option<str>) -> KittyTransferLimits {
     let dirs: Vec<str> = Vec.new<str>()
     if tmpdir is .Some(dir) {
@@ -135,9 +142,9 @@ pub fn KittyTransferLimits.local_with_tmpdir(tmpdir: Option<str>) -> KittyTransf
     kt_push_temp_dir(mut dirs, "/tmp")
     kt_push_temp_dir(mut dirs, "/private/tmp")
     KittyTransferLimits {
-        allow_file: true,
+        allow_file: false,
         allow_temp_file: true,
-        allow_shared_mem: true,
+        allow_shared_mem: false,
         temp_dirs: move dirs,
     }
 }
@@ -197,6 +204,39 @@ priv fn kt_is_blocked_file_path(path: [u8]) -> bool {
     kt_has_segment_prefix(rest, b"dev")
         || kt_has_segment_prefix(rest, b"proc")
         || kt_has_segment_prefix(rest, b"sys")
+}
+
+/// Blocks `/proc`, `/sys`, and `/dev` as `t=t` temp roots, exempting `/dev/shm` (a standard Kitty
+/// temp directory on Linux). Mirrors `kt_is_blocked_temp_root` in `kitty_transfer.c`.
+priv fn kt_is_blocked_temp_root(path: [u8]) -> bool {
+    if !kt_is_blocked_file_path(path) {
+        return false
+    }
+    let start: u64 = 0u64
+    while start < path.len() && path[start] == '/' {
+        start += 1u64
+    }
+    let rest: [u8] = path[start..path.len()]
+    if !kt_has_segment_prefix(rest, b"dev") {
+        return true
+    }
+    let after: u64 = 3u64
+    while after < rest.len() && rest[after] == '/' {
+        after += 1u64
+    }
+    !kt_has_segment_prefix(rest[after..rest.len()], b"shm")
+}
+
+priv fn kt_contains_marker(buf: [u8]) -> bool {
+    let marker: [u8] = kt_TEMP_MARKER
+    std.bytes.find(buf, 0u64, buf.len(), marker) < buf.len()
+}
+
+priv fn kt_basename(path: [u8]) -> [u8] {
+    match std.bytes.rfind_byte(path, '/') {
+        .Some(idx) => path[(idx + 1u64)..path.len()],
+        .None => path,
+    }
 }
 
 priv fn kt_valid_shm_name(nb: [u8]) -> bool {
@@ -347,7 +387,7 @@ priv fn kt_load_temp_file(
     if std.bytes.find_byte_opt(pb, 0u8) is .Some(_) {
         return .Err(.InvalidPath)
     }
-    if !std.text.contains(req.path, kt_TEMP_MARKER) {
+    if !kt_contains_marker(kt_basename(pb)) {
         return .Err(.InvalidPath)
     }
     let .Some((dir_idx, dir_len)) = kt_match_temp_dir(pb, limits.temp_dirs) else {

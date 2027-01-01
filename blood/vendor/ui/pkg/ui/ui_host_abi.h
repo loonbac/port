@@ -1,7 +1,7 @@
-// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 60
+// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 62
 // host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows (pkg/ui/win/).
 // GPU instance and event structs come from mac/ui_types.h (derived from pkg/ui/gpu_abi.blood).
-// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 60 blood_ui_* prototypes
+// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 62 blood_ui_* prototypes
 // come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
@@ -89,6 +89,24 @@
 #define UI_ALERT_FLAGS_MASK          (UI_ALERT_STYLE_MASK | UI_ALERT_DESTRUCTIVE | UI_ALERT_REPLACE)
 #define UI_ALERT_MAX_TEXT_BYTES      4096uLL
 #define UI_ALERT_MAX_BUTTON_BYTES    256uLL
+// blood_ui_set_traffic_light_inset mode and maximum inset in logical points.
+// Matches ui.MAX_TRAFFIC_LIGHT_INSET_PT in pkg/ui/host/abi.blood.
+#define UI_TRAFFIC_LIGHT_DEFAULT      0uLL
+#define UI_TRAFFIC_LIGHT_CUSTOM       1uLL
+#define UI_TRAFFIC_LIGHT_MAX_INSET_PT 512.0f
+// blood_ui_set_ui_scale bounds in milli-units (1000 = 1.0x). Floating panels and overlays stop at
+// UI_SCALE_PANEL_MAX_MILLI; standard document windows allow up to UI_SCALE_MAX_MILLI.
+// Matches ui.UI_SCALE_{MIN,PANEL_MAX,MAX}_MILLI in pkg/ui/host/abi.blood.
+#define UI_SCALE_MIN_MILLI       750uLL
+#define UI_SCALE_PANEL_MAX_MILLI 1600uLL
+#define UI_SCALE_MAX_MILLI       2000uLL
+
+static inline uint64_t ui_clamp_scale_milli(uint64_t scale_milli, bool is_panel) {
+    uint64_t hi = is_panel ? UI_SCALE_PANEL_MAX_MILLI : UI_SCALE_MAX_MILLI;
+    if (scale_milli < UI_SCALE_MIN_MILLI) return UI_SCALE_MIN_MILLI;
+    if (scale_milli > hi) return hi;
+    return scale_milli;
+}
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.
@@ -254,11 +272,11 @@
 #define UI_CAP_QUAD_FROST        (1uLL << 18)
 #endif
 
-// Prototype contracts for ui_host_abi_gen.h (60 WindowHost functions + Blood-side callback
+// Prototype contracts for ui_host_abi_gen.h (62 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
-//   (0 in headless stub builds or while a scripted --headless-render shell runs its simulated timeline).
+//   (0 in headless stub builds or while a scripted or frame-counted --headless-render --frames N shell is open).
 // - blood_ui_close: returns 0 when the host was closed, deferred on a re-entrant same-thread borrow,
 //   or already closed/unknown. Enforced by macOS (closing a windowed surface off the main thread)
 //   and Windows (off its owning UI thread; also sets ERROR_ACCESS_DENIED): both return
@@ -294,9 +312,22 @@
 //   inside a live-poll callback, busy with an undrained latched completion or an active sheet
 //   (unless UI_ALERT_REPLACE is set and the sheet is host-owned; if a foreign sheet attaches during
 //   dismissal, UI_ALERT_CANCEL is delivered for the dismissed sheet), or given invalid args/flags.
+// - blood_ui_set_traffic_light_inset: sets or restores the native macOS traffic-light button inset
+//   on a standard titled window. mode == UI_TRAFFIC_LIGHT_DEFAULT (0) restores AppKit defaults
+//   (start and top ignored); mode == UI_TRAFFIC_LIGHT_CUSTOM (1) places the leading edge at start
+//   (left in LTR, right in RTL) and top edge at top logical points, each finite in
+//   0.0f..=UI_TRAFFIC_LIGHT_MAX_INSET_PT (scaled by ui_scale). Any other mode or out-of-range
+//   coordinate returns 0 without mutating stored state. Returns 1 when applied or stored while
+//   entering/in full screen, or 0 when rejected, closed/closing, headless, panel/HUD, off the main
+//   thread, or unsupported (Linux/Windows).
+// - blood_ui_titlebar_insets: writes [top, left, right] physical titlebar clearances in logical
+//   points (already divided by ui_scale) into out_ptr[0..3]. Requires out_ptr != NULL and
+//   out_len >= 3. Returns 1 when written, or 0 when out_ptr == NULL, out_len < 3, closed/closing,
+//   headless, panel/HUD, entering/in full screen, off the main thread, or unsupported
+//   (Linux/Windows).
 // - blood_ui_wait: waits up to wait_ms (capped at 2000 ms per call) for app-level wakeups when
 //   zero windows are open; returns immediately on wait_ms == 0, inside a live-poll callback, in
-//   stub builds, or on macOS when a scripted headless shell exists or any live shell inbox has
+//   stub builds, or on macOS/Windows when a scripted or frame-counted headless shell exists or any live shell inbox has
 //   pending events. macOS pumps NSApp only on the main thread when initialized, not inside
 //   sendEvent:, and no windowed shell is open (otherwise sleeps via poll(NULL, 0, capped)); Linux
 //   (UI_LINUX_HAS_SHELL) waits via poll(NULL, 0, capped) (no-op in stub builds); Windows waits via

@@ -57,22 +57,22 @@ pub fn Role.raw(r: ui.engine.Role) -> u8 {
 /// 64 bytes, align 8, zero implicit padding. `label_at`/`value_at` index the sibling UTF-8 slice.
 @repr(C, nopad) @derive(Eq, Show, abi.C, Copy)
 pub struct A11yNode {
-    id: u64
-    parent: u64
-    x: f32
-    y: f32
-    w: f32
-    h: f32
-    label_at: u32
-    label_len: u32
-    value_at: u32
-    value_len: u32
-    pos_in_set: u32
-    set_size: u32
-    role: u8
-    flags: u8
-    reserved: u16
-    pad: u32
+    pub id: u64
+    pub parent: u64
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub label_at: u32
+    pub label_len: u32
+    pub value_at: u32
+    pub value_len: u32
+    pub pos_in_set: u32
+    pub set_size: u32
+    pub role: u8
+    pub flags: u8
+    pub reserved: u16
+    pub pad: u32
 }
 
 @budget(max_heap_allocs: 0)
@@ -87,19 +87,19 @@ priv fn clamp_u32(v: u64) -> u32 {
 /// count, realized or not; every other node is 0 of 0.
 @derive(Copy)
 pub struct Sem {
-    id: ui.Id
-    parent: ui.Id
-    role: ui.engine.Role
-    label_at: u32
-    label_len: u32
-    label: u64
-    value_at: u32
-    value_len: u32
-    value: u64
-    flags: u8
-    pos_in_set: u64
-    set_size: u64
-    bounds: ui.Rect
+    pub id: ui.Id
+    pub parent: ui.Id
+    pub role: ui.engine.Role
+    pub label_at: u32
+    pub label_len: u32
+    pub label: u64
+    pub value_at: u32
+    pub value_len: u32
+    pub value: u64
+    pub flags: u8
+    pub pos_in_set: u64
+    pub set_size: u64
+    pub bounds: ui.Rect
 }
 
 @budget(max_heap_allocs: 0)
@@ -176,7 +176,7 @@ priv fn put_text(mut t: ui.engine.SemTree, from: Vec<u8>, at: u32, len: u32) -> 
 
 /// What changed since the last committed tree: nodes added or changed, ids removed, and the
 /// keyboard focus when it moved.
-pub struct TreeUpdate { nodes: Vec<ui.engine.Sem>, removed: Vec<ui.Id>, focus: Option<ui.Id> }
+pub struct TreeUpdate { pub nodes: Vec<ui.engine.Sem>, pub removed: Vec<ui.Id>, pub focus: Option<ui.Id> }
 
 @budget(max_heap_allocs: 0)
 pub fn TreeUpdate.is_empty(u: ui.engine.TreeUpdate) -> bool {
@@ -205,9 +205,9 @@ pub enum Seat {
 /// One active overlay container collected once per frame for linear backdrop occlusion.
 @derive(Copy)
 pub struct OverlayBackdrop {
-    at: u64
-    end: u64
-    cover: ui.Rect
+    pub at: u64
+    pub end: u64
+    pub cover: ui.Rect
 }
 
 /// Exact `f64` axis-aligned clip edges `(x0, y0, x1, y1)` for inner-clip accumulation so
@@ -265,23 +265,23 @@ priv struct A11yStackFrame {
 /// and how many frames built and diffed a tree. `seat` is empty without lists;
 /// otherwise it has one entry per declared node.
 pub struct Access {
-    curr: ui.engine.SemTree
-    was: ui.engine.SemTree
-    update: ui.engine.TreeUpdate
-    seat: Vec<ui.engine.Seat>
-    overlays: Vec<ui.engine.OverlayBackdrop>
+    pub curr: ui.engine.SemTree
+    pub was: ui.engine.SemTree
+    pub update: ui.engine.TreeUpdate
+    pub seat: Vec<ui.engine.Seat>
+    pub overlays: Vec<ui.engine.OverlayBackdrop>
     priv vis_text: Vec<A11yVisibleText>
     priv pending_names: Vec<A11yPendingName>
     priv active_owners: Vec<A11yOwnerFrame>
     priv active_stacks: Vec<A11yStackFrame>
-    focus: ui.Id
-    voice: ui.Id
-    diffs: u64
-    marks: u64 = 0
-    vis_sig: u64 = 0
-    moving: bool = false
-    scrolling: bool = false
-    scroll_clock: u64 = 0
+    pub focus: ui.Id
+    pub voice: ui.Id
+    pub diffs: u64
+    pub marks: u64 = 0
+    pub vis_sig: u64 = 0
+    pub moving: bool = false
+    pub scrolling: bool = false
+    pub scroll_clock: u64 = 0
     priv defer_sync: bool = false
 }
 
@@ -401,14 +401,14 @@ priv fn a11y_covered_by_backdrop(
 }
 
 @budget(max_heap_allocs: 0)
-fn a11y_inner_clip_rect(shown: ui.engine.Shown, i: u64) -> ui.Rect {
+pub fn a11y_inner_clip_rect(shown: ui.engine.Shown, i: u64) -> ui.Rect {
     if i >= shown.live_row_len() { return ui.engine.empty_clip() }
     let (inner, _) = ui.engine.inner_clip_box(shown.style[i], shown.presented[i])
     inner
 }
 
 @budget(max_heap_allocs: 0)
-fn a11y_viewport_open(shown: ui.engine.Shown, i: u64, area: ui.Rect) -> bool {
+pub fn a11y_viewport_open(shown: ui.engine.Shown, i: u64, area: ui.Rect) -> bool {
     let vp = ui.engine.clip_to(area, a11y_inner_clip_rect(shown, i))
     vp.w > 0.0 && vp.h > 0.0
 }
@@ -791,7 +791,7 @@ priv fn visibility_signature(
 
 /// Preserve the voice cursor only across virtualization. A deleted button
 /// and a row whose list disappeared are no longer valid native elements.
-fn offscreen_row(decl: Decl, shown: ui.engine.Shown, curr: SemTree, old: Sem) -> bool {
+pub fn offscreen_row(decl: Decl, shown: ui.engine.Shown, curr: SemTree, old: Sem) -> bool {
     if !(old.role is .ListItem) || old.pos_in_set == 0 { return false }
     let .Some(i) = decl.find(old.parent) else { return false }
     let ix = i.to_u64()
@@ -1305,9 +1305,16 @@ pub fn Access.begin(mut a: ui.engine.Access) {
 /// Reuse the diff's byte hash so an in-place, same-length value edit counts.
 /// There is no walk of layout/paint nodes on a hover-only frame.
 @budget(max_heap_allocs: 0)
-fn mark_signature(decl: Decl) -> u64 {
-    let h = decl.marks.len()
+pub fn mark_signature(decl: Decl) -> u64 {
+    let h: u64 = 0u64
     for mark in decl.marks {
+        if !(mark.extra == MARK_CURSOR && mark.flags == 0u8) { h += 1u64 }
+    }
+    for mark in decl.marks {
+        // Pointer cursors do not affect accessibility; keep flags when `apply_blocks` folds
+        // `ui.DISABLED` into a node's first `Mark` in place.
+        if mark.extra == MARK_CURSOR && mark.flags == 0u8 { continue }
+        let extra = if mark.extra == MARK_CURSOR { 0u8 } else { mark.extra }
         let bits: u64 = (if mark.is_switch { 1u64 } else { 0u64 })
             | (if mark.is_dialog { 2u64 } else { 0u64 })
             | (if mark.multiline_field { 4u64 } else { 0u64 })
@@ -1319,11 +1326,11 @@ fn mark_signature(decl: Decl) -> u64 {
             | (if mark.right_click is .Some(_) { 256u64 } else { 0u64 })
         h = (h ^ mark.node.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
         let packed = (mark.input_mask.to_u64() << 32u64)
-            | (mark.extra.to_u64() << 24u64)
+            | (extra.to_u64() << 24u64)
             | (mark.flags.to_u64() << 16u64)
             | bits
         h = (h ^ packed).wrapping_mul(std.hash.FNV_PRIME)
-        if mark.extra != 0u8 {
+        if extra != 0u8 {
             h = (h ^ mark.aux0.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
             h = (h ^ mark.aux1.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
             h = (h ^ mark.aux2.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
@@ -1491,15 +1498,12 @@ pub fn Access.node(a: ui.engine.Access, id: ui.Id) -> Option<ui.engine.Sem> {
     Option<ui.engine.Sem>.Some { value: a.curr.nodes[value] }
 }
 
-/// Appends `len` bytes of `bytes` from `at`, ASCII as is and any other byte as `?`.
+/// Appends `len` bytes of `bytes` from `at` as UTF-8, replacing invalid sequences with `U+FFFD`.
 priv fn say_text(mut out: str, bytes: Vec<u8>, at: u32, len: u32) {
     let from = at.to_u64()
     let end = from + len.to_u64()
     if end <= bytes.len() {
-        for i in from..end {
-            let b = bytes[i]
-            out.push_char(std.text.Char(if b < 128u8 { b.to_u32() } else { 63u32 }))
-        }
+        out.push(std.text.from_utf8_lossy(bytes.view_of()[from..end]))
     }
 }
 

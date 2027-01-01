@@ -75,7 +75,7 @@ On Linux, a build without the development packages still supports headless tests
 
 ### Linux: install wgpu-native outside the system search paths
 
-Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages. To use an unpacked wgpu-native v29 release, point `BLOOD_CC` at a Clang wrapper. Save this as `wgpu-clang` (with no `.sh` suffix, so Blood recognizes it as Clang for LTO, PGO, and linking) and set `prefix` to the directory containing `include/webgpu/` and `lib/libwgpu_native.so`:
+Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages. To use an unpacked wgpu-native v29 release, point `BLOOD_CC` at a Clang wrapper. Set `prefix` to the directory containing `include/webgpu/` and `lib/libwgpu_native.so`, and save this as `$prefix/bin/wgpu-clang` (with no `.sh` suffix, so Blood recognizes it as Clang for LTO, PGO, and linking). Placing the wrapper inside `$prefix/bin` lets Blood treat `$prefix/include` as a toolchain header root when `ui` is built as an external dependency:
 
 ```sh
 #!/bin/sh
@@ -86,8 +86,11 @@ exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,
 `UI_LINUX_HAS_WGPU=1` makes missing headers a build error. The runtime search path lets the executable find the shared library. If you customize the wrapper to filter flags by invocation, keep passing `-L` and `-Wl,-rpath,...` through on `-###` linker probes so Blood's direct `ld.lld` probe either falls back to the wrapper or keeps those flags instead of bypassing the wrapper without them. To check the setup from the repository root:
 
 ```sh
-chmod +x wgpu-clang
-BLOOD_CC="$PWD/wgpu-clang" blood build ui.smoke.main -o smoke
+prefix="$HOME/.local/wgpu-native"
+mkdir -p "$prefix/bin"
+# Save the script above to "$prefix/bin/wgpu-clang", then:
+chmod +x "$prefix/bin/wgpu-clang"
+BLOOD_CC="$prefix/bin/wgpu-clang" blood build ui.smoke.main -o smoke
 ./smoke --headless-render out.png --frames 2
 ```
 
@@ -140,7 +143,7 @@ With `col_rev` and `row_rev`, change `rev` whenever anything inside changes, inc
 | `v.toggle(key, label, checked, on_toggle)` | an on/off button. `on_toggle` is a plain function; `v.toggle_on` takes a closure. |
 | `v.field(key, label, value, spec, send)` | a single-line text field. `spec` is a `ui.FieldSpec`, and `send` turns the new text into a message. |
 | `v.text_field(key, label, field, spec, send)` | a text field that keeps a `ui.TextField` with undo and selection. `send` gets a `ui.FieldChange`. |
-| `v.editor(key, label, doc, owner)` | a multi-line editor over a `ui.SharedDocument` |
+| `v.editor(key, label, doc, owner, spec, send)` | a multi-line editor over a `ui.SharedDocument`. `spec` defaults to `ui.EditorSpec {}`; `Scene.input` (keys, `Enter`/`Shift+Enter`, `.Select` caret moves, clipboard, and injected `Preedit`/`Commit`) and focused `Scene.edit_field` (requiring `basis == .Some(doc.rev())`) deliver a `ui.EditorChange` to `send` for `doc.apply_change`. Focused editable panes paint 2D caret, selection, and wrapped IME preedit marks, publish `ImeCursor` for IME-capable native shells (macOS and Windows; default Linux and X11 return `0`), and scroll vertically to the caret (seeded from `pane.scroll_y` on focus, within retained editor caps), plus 2D `Up`/`Down` (with sticky goal-`x`) and 2D pointer selection (click, `Shift`-click, drag, line-clamped double-click, and logical-line `[lo, hi)` triple-click excluding trailing `\n`/`\r\n`, dispatching `.Select` on selection-changing pointer presses and drag moves). Committed-line paint and hit-testing/navigation share bounded cached monotonic LTR `GlyphStop`s (via `FieldStopHost.offsets` / 128 B-chunked `bidi_offsets_text`), with a shared uniform grapheme-cluster fallback for RTL/bidi, over-cap, and unmeasured lines (active preedit splices keep `text_line`). Per-line bidi/RTL stops, `PageUp`/`PageDown`, and internal wheel scrolling are not yet wired. |
 | `v.image(key, size, image)`, `v.icon(key, name, size, spec)` | an image or an icon |
 | `v.canvas(key, size, paint)` | vector strokes and shapes from a paint function |
 | `v.rect(key, box)` | an empty styled box |
@@ -257,9 +260,13 @@ test "clicking Add counts up" {
 - `v.canvas` draws at most 256 strokes and 128 triangles; extras are counted in `Ctx.dropped()`
   (and `Rec.dropped`) and reported by `ui.lint_layout`. Use `v.tris` for larger triangle meshes.
 - Key order is `v.on_key`, then `v.on_input` (unless it returns `.Pass`; `Hotkey` skips it), then a
-  focused editable single-line `v.field` or `v.text_field`'s own typing, caret (including Up and
-  Down on macOS), delete, select-all, paste, undo, redo, and selected-text copy and cut keys, then
-  `v.key`, then Tab, Enter, Escape, and other defaults. Empty-selection copy and cut fall through
+  focused editable `v.field`, `v.text_field`, or `v.editor`'s own typing (plus `Enter` and
+  `Shift+Enter` on `v.editor`), caret (unmodified or shifted Up and Down on all OSes for `v.editor`
+  and on macOS for single-line fields; `Cmd+Up`/`Down` on macOS and `Ctrl+Home`/`End` elsewhere, with or without `Shift`,
+  for `v.editor` document edges), delete, select-all, paste, undo, redo, and selected-text copy and
+  cut keys, then `v.key`, then Tab, Enter (outside `v.editor`), Escape, and other defaults.
+  Empty-selection
+  copy and cut fall through
   to `v.key`, as do keys on `v.platform_field`. `Backspace` and `Delete` stay claimed even when the
   field is empty, so holding a key does not spill into a window-level `v.key`. Attach `v.on_key`
   right after the field to override it (for example, `.Up` and `.Down` for a picker, or

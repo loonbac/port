@@ -176,7 +176,7 @@ pub fn Transfer.encode(t: Transfer, linear: f64) -> f64 {
         }
         Transfer.Hlg => if x <= 1.0 / 12.0 { std.f64.sqrt(3.0 * x) } else { HLG_A * std.f64.ln(12.0 * x - HLG_B) + HLG_C }
     }
-    std.f64.copysign(y, linear)
+    if linear < 0.0 { -y } else { y }
 }
 
 /// Signal to linear light. PQ codes below black decode to zero. Saturate only at `f32` range.
