@@ -35,31 +35,31 @@ pub fn AuditKind.slug(k: ui.AuditKind) -> str {
 /// One detected layout warning naming the offending element or draw buffer entry and its bounds.
 @derive(Eq)
 pub struct AuditWarning {
-    kind: ui.AuditKind
-    ref_id: str
-    detail: str
-    rect: ui.Rect
-    limit_rect: ui.Rect
+    pub kind: ui.AuditKind
+    pub ref_id: str
+    pub detail: str
+    pub rect: ui.Rect
+    pub limit_rect: ui.Rect
 }
 
 /// Semantic element descriptor passed alongside GPU buffers for selection and overlap checks.
 pub struct AuditItem {
-    ref_id: str
-    parent_ref: str = ""
-    rect: ui.Rect
-    layer: u8 = 0
-    interactive: bool = true
-    selected: bool = false
+    pub ref_id: str
+    pub parent_ref: str = ""
+    pub rect: ui.Rect
+    pub layer: u8 = 0
+    pub interactive: bool = true
+    pub selected: bool = false
 }
 
 /// Viewport and tolerance parameters for `ui.audit_frame_panes`.
 @derive(Eq, Copy)
 pub struct AuditConfig {
-    viewport: ui.Rect
-    clip_tol: f32 = 0.5
-    text_overflow_tol: f32 = 1.5
-    overlap_area_tol: f32 = 1.0
-    check_all_text_runs: bool = false
+    pub viewport: ui.Rect
+    pub clip_tol: f32 = 0.5
+    pub text_overflow_tol: f32 = 1.5
+    pub overlap_area_tol: f32 = 1.0
+    pub check_all_text_runs: bool = false
 }
 
 /// Sentinel owner index marking a draw or item as unowned chrome in `ui.audit_frame_panes`.
@@ -70,14 +70,14 @@ pub const NO_AUDIT_PANE: i32 = -1i32
 /// `max_scroll_y` is `.Some(max)` and `scroll_y >= max`.
 @derive(Eq, Copy)
 pub struct AuditPane {
-    id: u64 = 0u64
-    layer: u8 = 0u8
-    clip: ui.Rect
-    crisp: ui.Rect = ui.Rect.zero()
-    scroll_y: f32 = 0.0
-    max_scroll_y: Option<f32> = Option.None
-    top_fade_h: f32 = 0.0
-    bottom_fade_h: f32 = 0.0
+    pub id: u64 = 0u64
+    pub layer: u8 = 0u8
+    pub clip: ui.Rect
+    pub crisp: ui.Rect = ui.Rect.zero()
+    pub scroll_y: f32 = 0.0
+    pub max_scroll_y: Option<f32> = Option.None
+    pub top_fade_h: f32 = 0.0
+    pub bottom_fade_h: f32 = 0.0
 }
 
 priv const ALIGN_MASK: u8 = 3u8
@@ -116,7 +116,7 @@ priv fn audit_violates(r: ui.Rect, lim: ui.Rect, tol: f32) -> bool {
     }
 }
 
-fn audit_owner_pane(ix: u64, owners: [i32], pane_len: u64) -> Option<u64> {
+pub fn audit_owner_pane(ix: u64, owners: [i32], pane_len: u64) -> Option<u64> {
     if ix >= owners.len { return .None }
     let raw = owners[ix]
     if raw < 0i32 { return .None }
@@ -124,7 +124,7 @@ fn audit_owner_pane(ix: u64, owners: [i32], pane_len: u64) -> Option<u64> {
     if pi < pane_len { .Some(pi) } else { .None }
 }
 
-fn audit_span_in_bounds(byte_off: u32, byte_len: u32, text_len: u64) -> bool {
+pub fn audit_span_in_bounds(byte_off: u32, byte_len: u32, text_len: u64) -> bool {
     text_len == 0u64 || byte_off.to_u64() + byte_len.to_u64() <= text_len
 }
 
@@ -176,7 +176,7 @@ priv fn push_indexed_warn(mut out: Vec<ui.AuditWarning>, kind: ui.AuditKind, pre
     out.push(ui.AuditWarning { kind, ref_id: "${prefix}:${ix}", detail, rect, limit_rect })
 }
 
-fn audit_check_fade(
+pub fn audit_check_fade(
     r: ui.Rect,
     vis: ui.Rect,
     band: ui.Rect,
@@ -271,7 +271,7 @@ priv fn audit_check_box(
     }
 }
 
-fn audit_selection_limit(it: ui.AuditItem, idx: u64, panes: [ui.AuditPane], item_pane: [i32], cfg: ui.AuditConfig) -> ui.Rect {
+pub fn audit_selection_limit(it: ui.AuditItem, idx: u64, panes: [ui.AuditPane], item_pane: [i32], cfg: ui.AuditConfig) -> ui.Rect {
     match audit_owner_pane(idx, item_pane, panes.len) {
         .Some(pi) => {
             let pane = panes[pi]
@@ -289,7 +289,7 @@ fn audit_selection_limit(it: ui.AuditItem, idx: u64, panes: [ui.AuditPane], item
     }
 }
 
-fn audit_item_visible(it: ui.AuditItem, idx: u64, panes: [ui.AuditPane], item_pane: [i32]) -> ui.Rect {
+pub fn audit_item_visible(it: ui.AuditItem, idx: u64, panes: [ui.AuditPane], item_pane: [i32]) -> ui.Rect {
     match audit_owner_pane(idx, item_pane, panes.len) {
         .Some(pi) => {
             let pane = panes[pi]

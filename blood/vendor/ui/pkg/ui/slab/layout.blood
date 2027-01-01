@@ -30,16 +30,22 @@ priv fn button_pad(style_pad: ui.Insets, ink: ui.engine.GlyphMetrics, font: ui.F
 }
 
 @budget(max_heap_allocs: 0)
-priv fn editor_pad(style_pad: ui.Insets, ink: ui.engine.GlyphMetrics, font: ui.Font) -> ui.Insets {
+priv fn editor_pad_in(style_pad: ui.Insets, cell: bool) -> ui.Insets {
     if style_pad.specified { style_pad }
-    else if is_cell_medium(ink, font) { ui.Insets.xy(CELL_BUTTON_PAD_X, CELL_BUTTON_PAD_Y) }
+    else if cell { ui.Insets.xy(CELL_BUTTON_PAD_X, CELL_BUTTON_PAD_Y) }
     else { ui.Insets.xy(BUTTON_PAD_X, FIELD_PAD_Y) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn editor_pad(style_pad: ui.Insets, ink: ui.engine.GlyphMetrics, font: ui.Font) -> ui.Insets {
+    editor_pad_in(style_pad, is_cell_medium(ink, font))
 }
 
 /// Per-node field attributes read in one `mark_lower_bound` scan of sorted `decl.marks`.
 @derive(Copy)
 priv struct FieldMarkInfo {
     multiline: bool = false
+    scene_editor: bool = false
     any: bool = false
     /// Empty editable field showing hint text (first `field_label` mark; ignores IME preedit).
     placeholder: bool = false
@@ -58,6 +64,7 @@ priv fn field_mark_info(decl: ui.engine.Decl, i: u64) -> FieldMarkInfo {
         let mk = decl.marks[q]
         if mk.multiline_field {
             info.multiline = true
+            if is_scene_editor_mark(mk) { info.scene_editor = true }
             info.any = true
         }
         if mk.field_label is .Some && !saw_label {
@@ -73,7 +80,7 @@ priv fn field_mark_info(decl: ui.engine.Decl, i: u64) -> FieldMarkInfo {
 
 /// Returns `(multiline, any_field)` for node `i` via `mark_lower_bound` on sorted `decl.marks`.
 @budget(max_heap_allocs: 0)
-fn field_flags(decl: ui.engine.Decl, i: u64) -> (bool, bool) {
+pub fn field_flags(decl: ui.engine.Decl, i: u64) -> (bool, bool) {
     let info = field_mark_info(decl, i)
     (info.multiline, info.any)
 }
@@ -174,7 +181,8 @@ priv fn span_has_newline(decl: ui.engine.Decl, i: u64) -> bool {
     let end = start + decl.text_len[i].to_u64()
     if end > decl.bytes.len() { return false }
     for k in start..end {
-        if decl.bytes[k] == '\n' { return true }
+        let b = decl.bytes[k]
+        if b == '\n' || b == '\r' { return true }
     }
     false
 }
@@ -188,14 +196,14 @@ priv fn text_rect_with_default(at: ui.Rect, pad: ui.Insets, def_x: f32, def_y: f
 
 /// Medium-aware inner label rect for a button or single-line field (matching `button_pad`).
 @budget(max_heap_allocs: 0)
-fn button_text_rect_in(at: ui.Rect, pad: ui.Insets, cell: bool) -> ui.Rect {
+pub fn button_text_rect_in(at: ui.Rect, pad: ui.Insets, cell: bool) -> ui.Rect {
     if cell { text_rect_with_default(at, pad, CELL_BUTTON_PAD_X, CELL_BUTTON_PAD_Y) }
     else { text_rect_with_default(at, pad, BUTTON_PAD_X, BUTTON_PAD_Y) }
 }
 
 /// Medium-aware inner content rect for a multiline editor (matching `editor_pad`).
 @budget(max_heap_allocs: 0)
-fn editor_text_rect_in(at: ui.Rect, pad: ui.Insets, cell: bool) -> ui.Rect {
+pub fn editor_text_rect_in(at: ui.Rect, pad: ui.Insets, cell: bool) -> ui.Rect {
     if cell { text_rect_with_default(at, pad, CELL_BUTTON_PAD_X, CELL_BUTTON_PAD_Y) }
     else { text_rect_with_default(at, pad, BUTTON_PAD_X, FIELD_PAD_Y) }
 }
@@ -228,7 +236,7 @@ priv fn more(a: f32, b: f32) -> f32 {
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn pad_x(p: ui.Insets) -> f32 { ui.nonneg_f32(p.left) + ui.nonneg_f32(p.right) }
+pub fn pad_x(p: ui.Insets) -> f32 { ui.nonneg_f32(p.left) + ui.nonneg_f32(p.right) }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
@@ -244,6 +252,49 @@ priv fn border_w_of(decl: ui.engine.Decl, i: u64) -> f32 { ui.nonneg_f32(decl.st
 
 @budget(max_heap_allocs: 0)
 priv fn gap_of(decl: ui.engine.Decl, i: u64) -> f32 { ui.nonneg_f32(decl.gap[i]) }
+
+/// Clamps a signed `f64` span to `[0.0, ui.MAX_LAYOUT_F32]`, mapping non-finite values to `0.0`.
+@inline(always)
+priv fn nonneg_f64_to_f32(v: f64) -> f32 {
+    let lim = ui.MAX_LAYOUT_F32.to_f64()
+    if !std.f64.is_finite(v) || !(v > 0.0) { 0.0 }
+    else if v >= lim { ui.MAX_LAYOUT_F32 }
+    else { v.to_f32() }
+}
+
+/// Clamps a signed `f64` coordinate to `[-ui.MAX_LAYOUT_F32, ui.MAX_LAYOUT_F32]`.
+@inline(always)
+priv fn coord_f64_to_f32(v: f64) -> f32 {
+    let lim = ui.MAX_LAYOUT_F32.to_f64()
+    if !std.f64.is_finite(v) { 0.0 }
+    else if v >= lim { ui.MAX_LAYOUT_F32 }
+    else if v <= -lim { -ui.MAX_LAYOUT_F32 }
+    else {
+        let f = v.to_f32()
+        if f == 0.0 { 0.0 } else { f }
+    }
+}
+
+/// Child `j`'s outer natural width including its horizontal margins, clamped to `>= 0.0`.
+@inline(always)
+priv fn outer_nat_w(decl: ui.engine.Decl, j: u64, nat_w: f32) -> f32 {
+    let (ms, me) = margin_x_of(decl, j)
+    if ms == 0.0 && me == 0.0 { return nat_w }
+    let msum = ms.to_f64() + me.to_f64()
+    nonneg_f64_to_f32(nat_w.to_f64() + msum)
+}
+
+/// True when any direct child of container `i` (ending at `end`) has a non-zero horizontal margin.
+@inline
+priv fn has_child_margin(decl: ui.engine.Decl, i: u64, end: u64) -> bool {
+    if !has_margins(decl) { return false }
+    loop (j: u64 = i + 1) {
+        if j >= end { break false }
+        let (ms, me) = margin_x_of(decl, j)
+        if ms != 0.0 || me != 0.0 { break true }
+        continue(decl.end[j].to_u64())
+    }
+}
 
 /// Normalized `(min, max)` bounds for node `i` along one axis (`0.0` means unconstrained; `min` wins
 /// over a smaller positive `max`, matching `max(min, min(val, max))`).
@@ -436,38 +487,98 @@ priv fn layout_font(decl: ui.engine.Decl, i: u64) -> ui.Font {
     if face == f.face { f } else { ui.Font { face, ..f } }
 }
 
-/// Measures node `i`'s text on one line, or wrapped to `width`, and counts the probe.
-priv fn measure_ink<T: ui.engine.TextSystem>(decl: ui.engine.Decl, i: u64, font: ui.Font, t: T, mut laid: ui.engine.Laid, width: Option<f32>) -> ui.engine.GlyphMetrics needs { HostTextOps } {
-    laid.probes[i] = laid.probes[i] + 1u8
-    let raw = match width {
-        Option.Some { value } => text_wrap(t, font, decl.bytes, decl.text_at[i], decl.text_len[i], ui.nonneg_f32(value))
-        Option.None => text_line(t, font, decl.bytes, decl.text_at[i], decl.text_len[i])
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn merge_probe_status(mut laid: Laid, i: u64, status: ProbeStatus) {
+    if status is .WidthFallback {
+        laid.probe_status[i] = .WidthFallback
+    } else if status is .MetricsFallback && laid.probe_status[i] is .Cacheable {
+        laid.probe_status[i] = .MetricsFallback
     }
-    ui.engine.GlyphMetrics { w: ui.nonneg_f32(raw.w), h: ui.nonneg_f32(raw.h), base: ui.nonneg_f32(raw.base), cap: ui.nonneg_f32(raw.cap) }
+}
+
+@inline(always)
+priv fn record_probe_status(mut laid: Laid, i: u64, m: HostMeasure) {
+    let status: ProbeStatus = if !m.width_cacheable { .WidthFallback }
+        else if !m.metrics_cacheable { .MetricsFallback }
+        else { .Cacheable }
+    merge_probe_status(mut laid, i, status)
+}
+
+/// Measures node `i`'s text on one line, or wrapped to `width`, counts the probe, and records
+/// when a live host probe fell back.
+priv fn measure_ink<T: ui.engine.TextSystem>(decl: ui.engine.Decl, i: u64, font: ui.Font, t: T, mut laid: ui.engine.Laid, width: Option<f32>) -> HostMeasure needs { HostTextOps } {
+    laid.probes[i] = laid.probes[i] + 1u8
+    let m = match width {
+        .Some(value) => text_wrap_measure(t, font, decl.bytes, decl.text_at[i], decl.text_len[i], ui.nonneg_f32(value))
+        .None => text_line_measure(t, font, decl.bytes, decl.text_at[i], decl.text_len[i])
+    }
+    record_probe_status(mut laid, i, m)
+    let raw = m.ink
+    HostMeasure {
+        ink: ui.engine.GlyphMetrics { w: ui.nonneg_f32(raw.w), h: ui.nonneg_f32(raw.h), base: ui.nonneg_f32(raw.base), cap: ui.nonneg_f32(raw.cap) },
+        width_cacheable: m.width_cacheable,
+        metrics_cacheable: m.metrics_cacheable,
+    }
+}
+
+priv fn empty_ink<T: TextSystem>(decl: Decl, i: u64, t: T, mut laid: Laid) -> GlyphMetrics needs { HostTextOps } {
+    let m = text_empty_measure(t, layout_font(decl, i))
+    record_probe_status(mut laid, i, m)
+    GlyphMetrics { w: 0.0, h: ui.nonneg_f32(m.ink.h), base: ui.nonneg_f32(m.ink.base), cap: ui.nonneg_f32(m.ink.cap) }
+}
+
+/// Re-probes wrapping without consuming a `HostMemo` slot after a `fit_w` width fallback so a
+/// same-frame recovery wraps without shifting later wrap slots. Returns `.Some` only when the wrap
+/// width itself is cacheable, keeping `fit_w`'s height on sustained failures so `f32` rounding
+/// cannot split an unnarrowed or fitting line.
+priv fn retry_fallback_wrap<T: TextSystem>(
+    decl: Decl, i: u64, wrap_w: f32, t: T, mut laid: Laid,
+) -> Option<GlyphMetrics> needs { HostTextOps } {
+    if decl.text_len[i] == 0u32 || !(laid.probe_status[i] is .WidthFallback) { return .None }
+    let m = measure_ink(decl, i, layout_font(decl, i), t, mut laid, .Some(wrap_w))
+    if m.width_cacheable { .Some(m.ink) } else { .None }
+}
+
+priv fn multiline_wrap_height<T: TextSystem>(
+    decl: Decl, i: u64, text_w: f32, unnarrowed: bool, t: T, mut laid: Laid,
+) -> Option<f32> needs { HostTextOps } {
+    if (!unnarrowed && text_w < laid.line[i]) || span_has_newline(decl, i) {
+        return .Some(probe(decl, i, t, mut laid, .Some(text_w)).h)
+    }
+    let wrap_w = if unnarrowed { more(text_w, laid.line[i]) } else { text_w }
+    if retry_fallback_wrap(decl, i, wrap_w, t, mut laid) is .Some(ink) {
+        return .Some(ink.h)
+    }
+    .None
 }
 
 @budget(max_heap_allocs: 0)
-fn cacheable_probe(d: Decl, i: u64) -> bool {
+pub fn cacheable_probe(d: Decl, i: u64) -> bool {
     d.text_len[i].to_u64() <= HOST_MEMO_MAX_BYTES
 }
 
 /// Only a typed host entry opens the cursor. An unwrapped line and a wrap
 /// share storage, but never a key, even when the requested width is zero.
-fn probe<T: TextSystem>(decl: Decl, i: u64, t: T, mut laid: Laid, width: Option<f32>) -> GlyphMetrics needs { HostTextOps } {
+pub fn probe<T: TextSystem>(decl: Decl, i: u64, t: T, mut laid: Laid, width: Option<f32>) -> GlyphMetrics needs { HostTextOps } {
     let slot = laid.memo.next
     let len = decl.text_len[i].to_u64()
     let font = layout_font(decl, i)
     if slot >= laid.memo.limit || !cacheable_probe(decl, i) {
-        return measure_ink(decl, i, font, t, mut laid, width)
+        return measure_ink(decl, i, font, t, mut laid, width).ink
     }
     let start = decl.text_at[i].to_u64()
-    if start + len > decl.bytes.len() { return measure_ink(decl, i, font, t, mut laid, width) }
+    if start + len > decl.bytes.len() { return measure_ink(decl, i, font, t, mut laid, width).ink }
     let bytes = decl.bytes.view_of()[start..start + len]
     laid.memo.next += 1
     if laid.memo.find(slot, bytes, font, width) is .Some(ink) { return ink }
-    let ink = measure_ink(decl, i, font, t, mut laid, width)
-    laid.memo.record(slot, bytes, font, width, ink)
-    ink
+    let m = measure_ink(decl, i, font, t, mut laid, width)
+    if host_measure_cacheable(m) {
+        laid.memo.record(slot, bytes, font, width, m.ink)
+    } else {
+        host_memo_invalidate(mut laid.memo, slot)
+    }
+    m.ink
 }
 
 /// The content height of a column's children with its gaps: what a scroll view can move through.
@@ -522,12 +633,16 @@ priv fn fit_tracks(
     }
     if cols > 0 {
         let end = decl.end[i].to_u64()
+        let has_m = has_margins(decl)
         let k: u64 = 0
         loop (j: u64 = i + 1) {
             if j >= end { break () } else {
                 let c = at + k % cols
                 if !(decl.tracks[c] is .Fixed) {
-                    laid.track_w[c] = more(laid.track_w[c], laid.nat[j].w)
+                    let cw = if has_m {
+                        outer_nat_w(decl, j, laid.nat[j].w)
+                    } else { laid.nat[j].w }
+                    laid.track_w[c] = more(laid.track_w[c], cw)
                 }
                 k = k + 1
                 continue(decl.end[j].to_u64())
@@ -567,10 +682,9 @@ priv fn fit_tracks(
 
 /// Empty labels read the text system's empty-line metrics for their font without counting a
 /// shaping probe or calling `line`/`wrap` with a zero-length span.
-fn line_ink<T: TextSystem>(decl: Decl, i: u64, t: T, mut laid: Laid) -> GlyphMetrics needs { HostTextOps } {
+pub fn line_ink<T: TextSystem>(decl: Decl, i: u64, t: T, mut laid: Laid) -> GlyphMetrics needs { HostTextOps } {
     if decl.text_len[i] != 0 { return probe(decl, i, t, mut laid, .None) }
-    let raw = text_empty(t, layout_font(decl, i))
-    GlyphMetrics { w: 0.0, h: ui.nonneg_f32(raw.h), base: ui.nonneg_f32(raw.base), cap: ui.nonneg_f32(raw.cap) }
+    empty_ink(decl, i, t, mut laid)
 }
 
 /// Pass 1 up: node `i`'s natural width from its children's (and, for a leaf, its height too).
@@ -584,8 +698,7 @@ priv fn fit_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Sizi
             let multi = text_trim != ui.TextTrim.Cap && decl.text_len[i] != 0u32 && span_has_newline(decl, i)
             let skip_measure = text_skips_measure(decl, widths[i], heights[i], i)
             let ink = if skip_measure {
-                let raw = text_empty(t, layout_font(decl, i))
-                GlyphMetrics { w: 0.0, h: ui.nonneg_f32(raw.h), base: ui.nonneg_f32(raw.base), cap: ui.nonneg_f32(raw.cap) }
+                empty_ink(decl, i, t, mut laid)
             } else if multi {
                 probe(decl, i, t, mut laid, Option<f32>.Some { value: 1.0e9 })
             } else {
@@ -623,16 +736,40 @@ priv fn fit_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Sizi
             0.0
         }
         ui.engine.Kind.Row { align: _ } => {
-            let sum: f32 = 0.0
             let count: u64 = 0
-            loop (j: u64 = i + 1) {
-                if j >= end { break () } else {
-                    sum = sum + laid.nat[j].w
-                    count = count + 1
-                    continue(decl.end[j].to_u64())
+            if !has_margins(decl) {
+                let sum: f32 = 0.0
+                loop (j: u64 = i + 1) {
+                    if j >= end { break () } else {
+                        sum = sum + laid.nat[j].w
+                        count = count + 1
+                        continue(decl.end[j].to_u64())
+                    }
+                }
+                sum + gaps(decl, i, count) + px
+            } else {
+                let sum32: f32 = 0.0
+                let sum64: f64 = 0.0
+                let row_has_m = false
+                loop (j: u64 = i + 1) {
+                    if j >= end { break () } else {
+                        let nw = laid.nat[j].w
+                        let (ms, me) = margin_x_of(decl, j)
+                        if ms != 0.0 || me != 0.0 { row_has_m = true }
+                        let msum = ms.to_f64() + me.to_f64()
+                        sum32 = sum32 + nw
+                        sum64 = sum64 + (nw.to_f64() + msum)
+                        count = count + 1
+                        continue(decl.end[j].to_u64())
+                    }
+                }
+                if !row_has_m {
+                    sum32 + gaps(decl, i, count) + px
+                } else {
+                    let inner = nonneg_f64_to_f32(sum64 + gaps(decl, i, count).to_f64())
+                    nonneg_f64_to_f32(inner.to_f64() + px.to_f64())
                 }
             }
-            sum + gaps(decl, i, count) + px
         }
         ui.engine.Kind.Grid { at, cols } => fit_tracks(decl, i, at.to_u64(), cols.to_u64(), mut laid) + px
         ui.engine.Kind.Col { align: _ } | ui.engine.Kind.Stack => widest(decl, i, laid) + px
@@ -647,10 +784,12 @@ priv fn fit_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Sizi
 @budget(max_heap_allocs: 0)
 priv fn widest(decl: ui.engine.Decl, i: u64, laid: ui.engine.Laid) -> f32 {
     let end = decl.end[i].to_u64()
+    let has_m = has_margins(decl)
     let w: f32 = 0.0
     loop (j: u64 = i + 1) {
         if j >= end { break () } else {
-            w = more(w, laid.nat[j].w)
+            let cw = if has_m { outer_nat_w(decl, j, laid.nat[j].w) } else { laid.nat[j].w }
+            w = more(w, cw)
             continue(decl.end[j].to_u64())
         }
     }
@@ -672,7 +811,7 @@ priv fn unnarrowed_w(width: ui.Sizing, assigned_w: f32, nat_w: f32, max_w: f32) 
 /// Internal to `pkg/ui`: true when `fit_w` skips host text measurement for `Kind.Text` node `i`.
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn text_skips_measure(decl: ui.engine.Decl, w: ui.Sizing, h: ui.Sizing, i: u64) -> bool {
+pub fn text_skips_measure(decl: ui.engine.Decl, w: ui.Sizing, h: ui.Sizing, i: u64) -> bool {
     decl.styles[decl.style[i].to_u64()].skip_text_measure
         && (w is ui.Sizing.Fixed { pt: _ })
         && (h is ui.Sizing.Fixed { pt: _ })
@@ -681,7 +820,7 @@ fn text_skips_measure(decl: ui.engine.Decl, w: ui.Sizing, h: ui.Sizing, i: u64) 
 /// Internal to `pkg/ui`: true when `grow_w` runs a wrap probe for `Kind.Text` node `i`.
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn text_probes_wrap(decl: ui.engine.Decl, w: ui.Sizing, h: ui.Sizing, laid: Laid, i: u64, assigned_w: f32) -> bool {
+pub fn text_probes_wrap(decl: ui.engine.Decl, w: ui.Sizing, h: ui.Sizing, laid: Laid, i: u64, assigned_w: f32) -> bool {
     !(h is ui.Sizing.Fixed { pt: _ }) && text_wraps(decl, w, laid, i, assigned_w)
 }
 
@@ -697,7 +836,7 @@ priv fn text_wraps(decl: ui.engine.Decl, width: ui.Sizing, laid: ui.engine.Laid,
 
 /// Pass 1 down: node `i` has its width; text narrower than its line wraps (the second probe),
 /// and each child gets its width and x.
-priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Sizing>, heights: Vec<ui.Sizing>, i: u64, t: T, mut laid: ui.engine.Laid) needs { HostTextOps } {
+priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Sizing>, heights: Vec<ui.Sizing>, i: u64, t: T, mut laid: ui.engine.Laid) needs { HostTextOps, EditorWrapOps } {
     if i == 0u64 {
         laid.target[0u64].w = clamp_w(decl, 0u64, laid.target[0u64].w)
     }
@@ -712,14 +851,24 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
     match decl.kind[i] {
         ui.engine.Kind.Text => {
             if text_probes_wrap(decl, widths[i], heights[i], laid, i, r.w) {
-                let ink = probe(decl, i, t, mut laid, Option<f32>.Some { value: inner_w })
+                let ink = probe(decl, i, t, mut laid, .Some(inner_w))
                 laid.nat[i].h = clamp_h(decl, i, fixed_or(heights[i], ink.h + pad_y(pad)))
+            } else if !(heights[i] is ui.Sizing.Fixed { pt: _ })
+                && decl.styles[decl.style[i].to_u64()].text_trim != ui.TextTrim.Cap
+            {
+                let wrap_w = if unnarrowed { more(inner_w, laid.line[i]) } else { inner_w }
+                if retry_fallback_wrap(decl, i, wrap_w, t, mut laid) is .Some(ink) {
+                    laid.nat[i].h = clamp_h(decl, i, fixed_or(heights[i], ink.h + pad_y(pad)))
+                }
             }
         }
         ui.engine.Kind.Row { align: _ } => {
+            let has_m = has_margins(decl)
+            let row_has_m = false
             let fixed_total: f32 = 0.0
             let hug_wanted: f32 = 0.0
             let hug_min_total: f64 = 0.0
+            let margin_total: f64 = 0.0
             let fill_nat: f32 = 0.0
             let fills_equal = true
             let fill_bounded = false
@@ -728,6 +877,13 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             let count: u64 = 0
             loop (j: u64 = i + 1) {
                 if j >= end { break () } else {
+                    if has_m {
+                        let (ms, me) = margin_x_of(decl, j)
+                        if ms != 0.0 || me != 0.0 {
+                            row_has_m = true
+                            margin_total = margin_total + (ms.to_f64() + me.to_f64())
+                        }
+                    }
                     match widths[j] {
                         ui.Sizing.Fill => {
                             let w = laid.nat[j].w
@@ -751,7 +907,13 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             }
             let gap = gap_of(decl, i)
             let gap_total = gaps(decl, i, count)
-            let available = ui.nonneg_f32(inner_w - fixed_total - gap_total)
+            let available = if row_has_m {
+                nonneg_f64_to_f32(
+                    inner_w.to_f64() - fixed_total.to_f64() - gap_total.to_f64() - margin_total
+                )
+            } else {
+                ui.nonneg_f32(inner_w - fixed_total - gap_total)
+            }
             let hugs_fit = unnarrowed || hug_wanted <= available
             let hug_total = if hug_wanted < available { hug_wanted } else { available }
             let hug_cap = if !hugs_fit && hugs > 1 {
@@ -810,10 +972,20 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
                             }
                         }
                     }
-                    laid.target[j].x = x.to_f32()
-                    laid.target[j].w = w
-                    used_children = used_children + w.to_f64()
-                    x = x + w.to_f64() + gap.to_f64()
+                    if row_has_m {
+                        let (ms, me) = margin_x_of(decl, j)
+                        let ms64 = ms.to_f64()
+                        let span = w.to_f64() + (ms64 + me.to_f64())
+                        laid.target[j].x = coord_f64_to_f32(x + ms64)
+                        laid.target[j].w = w
+                        used_children = used_children + span
+                        x = x + span + gap.to_f64()
+                    } else {
+                        laid.target[j].x = x.to_f32()
+                        laid.target[j].w = w
+                        used_children = used_children + w.to_f64()
+                        x = x + w.to_f64() + gap.to_f64()
+                    }
                     continue(decl.end[j].to_u64())
                 }
             }
@@ -826,8 +998,16 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
                     let jx = x0.to_f64() + lead
                     loop (j: u64 = i + 1) {
                         if j >= end { break () }
-                        laid.target[j].x = jx.to_f32()
-                        jx = jx + laid.target[j].w.to_f64() + step_gap
+                        if row_has_m {
+                            let (ms, me) = margin_x_of(decl, j)
+                            let ms64 = ms.to_f64()
+                            let msum = ms64 + me.to_f64()
+                            laid.target[j].x = coord_f64_to_f32(jx + ms64)
+                            jx = jx + (laid.target[j].w.to_f64() + msum) + step_gap
+                        } else {
+                            laid.target[j].x = jx.to_f32()
+                            jx = jx + laid.target[j].w.to_f64() + step_gap
+                        }
                         continue(decl.end[j].to_u64())
                     }
                 }
@@ -864,8 +1044,7 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
                         let c = k % n
                         if c == 0 { x = x0 }
                         let tw = laid.track_w[a + c]
-                        laid.target[j].x = x
-                        laid.target[j].w = clamp_w(decl, j, across_len(widths[j], tw, laid.nat[j].w))
+                        place_child_x(decl, widths, j, x, tw, ui.Align.Start, mut laid)
                         x = x + tw + gap_of(decl, i)
                         k = k + 1
                         continue(decl.end[j].to_u64())
@@ -891,12 +1070,43 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             stretch_w(decl, widths, i, x0, room, ui.Align.Start, mut laid)
         }
         ui.engine.Kind.Button => {
-            if !(heights[i] is ui.Sizing.Fixed { pt: _ }) && decl.text_len[i] != 0u32 && is_multiline_field(decl, i) {
-                let ep = editor_pad(pad, ui.engine.GlyphMetrics { w: laid.line[i], h: laid.nat[i].h, base: laid.base[i] }, decl.font[i])
-                let text_w = ui.nonneg_f32(r.w - pad_x(ep))
-                if (!unnarrowed && text_w < laid.line[i]) || span_has_newline(decl, i) {
-                    let ink = probe(decl, i, t, mut laid, Option<f32>.Some { value: text_w })
-                    laid.nat[i].h = clamp_h(decl, i, fixed_or(heights[i], ink.h + pad_y(ep)))
+            if decl.has_routes {
+                let fm = field_mark_info(decl, i)
+                let need_h = !(heights[i] is ui.Sizing.Fixed { pt: _ }) && decl.text_len[i] != 0u32
+                if fm.scene_editor {
+                    let ep = editor_pad_in(pad, laid.cell_medium)
+                    let (text_w, wrap_w) = editor_node_wrap_width(decl, widths[i], laid, i)
+                    let must_wrap = (!unnarrowed && text_w < laid.line[i]) || span_has_newline(decl, i)
+                    let h_mode: EditorHeightMode = if !need_h {
+                        .Fixed
+                    } else if must_wrap {
+                        .Wrap
+                    } else if laid.probe_status[i] is .WidthFallback {
+                        .Retry
+                    } else if !unnarrowed {
+                        .Wrap
+                    } else {
+                        .Keep
+                    }
+                    match layout_scene_editor(decl, i, wrap_w, h_mode, t, mut laid) {
+                        .Height(block_h) => {
+                            if need_h {
+                                laid.nat[i].h = clamp_h(decl, i, fixed_or(heights[i], block_h + pad_y(ep)))
+                            }
+                        }
+                        .Keep => ()
+                        .Fallback => {
+                            if need_h && multiline_wrap_height(decl, i, text_w, unnarrowed, t, mut laid) is .Some(h) {
+                                laid.nat[i].h = clamp_h(decl, i, fixed_or(heights[i], h + pad_y(ep)))
+                            }
+                        }
+                    }
+                } else if fm.multiline && need_h {
+                    let ep = editor_pad(pad, ui.engine.GlyphMetrics { w: laid.line[i], h: laid.nat[i].h, base: laid.base[i] }, decl.font[i])
+                    let text_w = ui.nonneg_f32(r.w - pad_x(ep))
+                    if multiline_wrap_height(decl, i, text_w, unnarrowed, t, mut laid) is .Some(h) {
+                        laid.nat[i].h = clamp_h(decl, i, fixed_or(heights[i], h + pad_y(ep)))
+                    }
                 }
             }
         }
@@ -905,13 +1115,63 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
     // Reflect direct children before descending. Each child's own direction controls
     // its contents, including an LTR island in an RTL row.
     if decl.styles[decl.style[i].to_u64()].direction == .RightToLeft {
+        let rtl_has_m = has_child_margin(decl, i, end)
         loop (j: u64 = i + 1) {
             if j >= end { break }
             let child = laid.target[j]
-            laid.target[j].x = r.x + (r.w - child.w) - (child.x - r.x)
+            laid.target[j].x = if rtl_has_m {
+                coord_f64_to_f32(
+                    r.x.to_f64() + (r.w.to_f64() - child.w.to_f64())
+                        - (child.x.to_f64() - r.x.to_f64())
+                )
+            } else {
+                r.x + (r.w - child.w) - (child.x - r.x)
+            }
             continue(decl.end[j].to_u64())
         }
     }
+}
+
+/// Places child `j` horizontally inside `[x0, x0 + room]`, applying its logical `margin_x` first.
+@inline(always)
+priv fn place_child_x(
+    decl: ui.engine.Decl,
+    widths: Vec<ui.Sizing>,
+    j: u64,
+    x0: f32,
+    room: f32,
+    align: ui.Align,
+    mut laid: ui.engine.Laid,
+) {
+    let (ms, me) = margin_x_of(decl, j)
+    if ms == 0.0 && me == 0.0 {
+        let cw = clamp_w(decl, j, across_len(widths[j], room, laid.nat[j].w))
+        let off = match align {
+            ui.Align.Center => (room - cw) / 2.0
+            ui.Align.End => room - cw
+            ui.Align.Start | ui.Align.Baseline => 0.0
+        }
+        laid.target[j].x = x0 + off
+        laid.target[j].w = cw
+        return
+    }
+    let msum = ms.to_f64() + me.to_f64()
+    let raw_room = room.to_f64() - msum
+    let room_j = nonneg_f64_to_f32(raw_room)
+    let nat_w = laid.nat[j].w
+    let outer = outer_nat_w(decl, j, nat_w)
+    if outer < ui.MAX_LAYOUT_F32 && room >= outer {
+        room_j = more(room_j, nat_w)
+    }
+    let cw = clamp_w(decl, j, across_len(widths[j], room_j, nat_w))
+    let align_room = if raw_room < 0.0 { raw_room } else { room_j.to_f64() }
+    let off = match align {
+        ui.Align.Center => (align_room - cw.to_f64()) * 0.5
+        ui.Align.End => align_room - cw.to_f64()
+        ui.Align.Start | ui.Align.Baseline => 0.0
+    }
+    laid.target[j].x = coord_f64_to_f32(x0.to_f64() + ms.to_f64() + off)
+    laid.target[j].w = cw
 }
 
 /// Children across a column (or over a stack): each at its parent's inner x, as wide as `across_len` says.
@@ -920,14 +1180,7 @@ priv fn stretch_w(decl: ui.engine.Decl, widths: Vec<ui.Sizing>, i: u64, x0: f32,
     let end = decl.end[i].to_u64()
     loop (j: u64 = i + 1) {
         if j >= end { break () } else {
-            let cw = clamp_w(decl, j, across_len(widths[j], room, laid.nat[j].w))
-            let off = match align {
-                ui.Align.Center => (room - cw) / 2.0
-                ui.Align.End => room - cw
-                ui.Align.Start | ui.Align.Baseline => 0.0
-            }
-            laid.target[j].x = x0 + off
-            laid.target[j].w = cw
+            place_child_x(decl, widths, j, x0, room, align, mut laid)
             continue(decl.end[j].to_u64())
         }
     }
@@ -935,7 +1188,7 @@ priv fn stretch_w(decl: ui.engine.Decl, widths: Vec<ui.Sizing>, i: u64, x0: f32,
 
 /// One row of a grid: its height, and the child that starts the next row.
 @derive(Copy)
-pub struct GridRow { h: f32, next: u64 }
+pub struct GridRow { pub h: f32, pub next: u64 }
 
 /// The grid row of `cols` cells starting at child `j`.
 @budget(max_heap_allocs: 0)
@@ -1253,7 +1506,7 @@ impl ui.engine.TextSystem for NoText {
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
-fn place_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, vw: f32, vh: f32, t: T, mut laid: ui.engine.Laid) needs { HostTextOps } {
+pub fn place_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, vw: f32, vh: f32, t: T, mut laid: ui.engine.Laid) needs { HostTextOps } {
     place_axes(decl, decl.w, decl.h, vw, vh, t, mut laid)
 }
 
@@ -1264,19 +1517,29 @@ pub fn place<T: ui.engine.TextSystem>(decl: ui.engine.Decl, vw: f32, vh: f32, t:
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
-fn place_host_text(decl: ui.engine.Decl, vw: f32, vh: f32, text: HostText, mut laid: ui.engine.Laid) needs { ui.WindowHost } {
-    provide { LiveHostText(text) } { place_with(decl, vw, vh, NoText {}, mut laid) }
+pub fn place_host_text(decl: ui.engine.Decl, vw: f32, vh: f32, text: HostText, mut laid: ui.engine.Laid) needs { ui.WindowHost } {
+    provide { LiveHostText(text), LiveEditorWrap(text) } {
+        place_axes_inner(decl, decl.w, decl.h, vw, vh, NoText {}, false, mut laid)
+    }
+}
+
+priv fn place_frame_inner<T: TextSystem>(d: Decl, vw: f32, vh: f32, text: T,
+    motion: Tracks, now: u64, retain_editors: bool, mut sizes: SizeInputs, mut laid: Laid,
+) needs { HostTextOps, EditorWrapOps } {
+    if motion.sizing && sizes.active.len() > 0 {
+        motion.sizes(now, mut sizes)
+        place_axes_inner(d, sizes.widths, sizes.heights, vw, vh, text, retain_editors, mut laid)
+    } else {
+        place_axes_inner(d, d.w, d.h, vw, vh, text, retain_editors, mut laid)
+    }
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
 @budget(max_heap_allocs: 0)
-fn place_frame_with<T: TextSystem>(d: Decl, vw: f32, vh: f32, text: T,
+pub fn place_frame_with<T: TextSystem>(d: Decl, vw: f32, vh: f32, text: T,
     motion: Tracks, now: u64, mut sizes: SizeInputs, mut laid: Laid) needs { HostTextOps } {
-    if motion.sizing && sizes.active.len() > 0 {
-        motion.sizes(now, mut sizes)
-        place_axes(d, sizes.widths, sizes.heights, vw, vh, text, mut laid)
-    } else {
-        place_with(d, vw, vh, text, mut laid)
+    provide { PureEditorWrap } {
+        place_frame_inner(d, vw, vh, text, motion, now, false, mut sizes, mut laid)
     }
 }
 
@@ -1290,12 +1553,14 @@ pub fn place_frame<T: TextSystem>(d: Decl, vw: f32, vh: f32, text: T,
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
 @budget(max_heap_allocs: 0)
-fn place_frame_host_text(d: Decl, vw: f32, vh: f32, text: HostText,
+pub fn place_frame_host_text(d: Decl, vw: f32, vh: f32, text: HostText,
     motion: Tracks, now: u64, mut sizes: SizeInputs, mut laid: Laid) needs { ui.WindowHost } {
-    provide { LiveHostText(text) } { place_frame_with(d, vw, vh, NoText {}, motion, now, mut sizes, mut laid) }
+    provide { LiveHostText(text), LiveEditorWrap(text) } {
+        place_frame_inner(d, vw, vh, NoText {}, motion, now, false, mut sizes, mut laid)
+    }
 }
 
-fn init_axes(decl: Decl, mut laid: Laid) {
+pub fn init_axes(decl: Decl, mut laid: Laid) {
     let n = decl.len()
     laid.nat.clear()
     laid.target.clear()
@@ -1304,6 +1569,7 @@ fn init_axes(decl: Decl, mut laid: Laid) {
     laid.probes.clear()
     laid.cap.clear()
     laid.line_h.clear()
+    laid.probe_status.clear()
     laid.track_w.clear()
     laid.cell_medium = false
     laid.viewport_w = 0.0
@@ -1316,6 +1582,7 @@ fn init_axes(decl: Decl, mut laid: Laid) {
         laid.probes.push(0u8)
         laid.cap.push(0.0)
         laid.line_h.push(0.0)
+        laid.probe_status.push(.Cacheable)
     }
     for c in 0..decl.tracks.len() { laid.track_w.push(0.0) }
 }
@@ -1323,16 +1590,22 @@ fn init_axes(decl: Decl, mut laid: Laid) {
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
 /// Reports whether the active text system uses cell-based (terminal) metrics at body font size.
 @budget(max_heap_allocs: 0)
-fn detect_cell_medium<T: TextSystem>(t: T) -> bool needs { HostTextOps } {
+pub fn detect_cell_medium<T: TextSystem>(t: T) -> bool needs { HostTextOps } {
     let body = ui.Font.body()
     is_cell_medium(text_empty(t, body), body)
 }
 
-fn place_axes<T: TextSystem>(decl: Decl, widths: Vec<ui.Sizing>, heights: Vec<ui.Sizing>,
-    vw: f32, vh: f32, t: T, mut laid: Laid) needs { HostTextOps } {
+priv fn place_axes_inner<T: TextSystem>(decl: Decl, widths: Vec<ui.Sizing>, heights: Vec<ui.Sizing>,
+    vw: f32, vh: f32, t: T, retain_editors: bool, mut laid: Laid,
+) needs { HostTextOps, EditorWrapOps } {
     let n = decl.len()
     init_axes(decl, mut laid)
     for k in 0..n { fit_w(decl, widths, heights, n - 1 - k, t, mut laid) }
+    if retain_editors {
+        editor_pass_begin(mut laid.editor_lines, decl, false, EditorLineCaps {})
+    } else if decl.has_scene_editors {
+        laid.editor_lines.applied = false
+    }
     if n > 0 {
         laid.cell_medium = detect_cell_medium(t)
         let safe_vw = ui.nonneg_f32(vw)
@@ -1341,8 +1614,18 @@ fn place_axes<T: TextSystem>(decl: Decl, widths: Vec<ui.Sizing>, heights: Vec<ui
         laid.viewport_h = safe_vh
         laid.target[0] = ui.Rect.new(0.0, 0.0, safe_vw, safe_vh)
         for i in 0..n { grow_w(decl, widths, heights, i, t, mut laid) }
+        if retain_editors { editor_pass_end(mut laid.editor_lines) }
         for k in 0..n { fit_h(decl, heights, n - 1 - k, mut laid) }
         for i in 0..n { grow_h(decl, heights, i, mut laid) }
+    } else if retain_editors {
+        editor_pass_end(mut laid.editor_lines)
+    }
+}
+
+pub fn place_axes<T: TextSystem>(decl: Decl, widths: Vec<ui.Sizing>, heights: Vec<ui.Sizing>,
+    vw: f32, vh: f32, t: T, mut laid: Laid) needs { HostTextOps } {
+    provide { PureEditorWrap } {
+        place_axes_inner(decl, widths, heights, vw, vh, t, false, mut laid)
     }
 }
 

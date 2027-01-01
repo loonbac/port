@@ -3,7 +3,7 @@ namespace ui.render_plan
 
 /// Index into this plan only. Each row produces one distinct output.
 @derive(Copy, Eq)
-pub struct PassId { index: u32 }
+pub struct PassId { pub index: u32 }
 
 /// All dependencies point strictly backward. Color, Glass, Glyphs, External,
 /// Composite, single-sample Scene and Resolve produce readable color. A glass
@@ -23,7 +23,7 @@ pub enum Pass {
     Present { color: PassId }
 }
 
-pub struct RenderPlan { device_gen: u64, passes: Vec<Pass> }
+pub struct RenderPlan { pub device_gen: u64, pub passes: Vec<Pass> }
 
 @derive(Copy, Eq)
 pub enum PlanError {

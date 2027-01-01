@@ -242,19 +242,21 @@ priv fn framed_shrink_cursor(move draws: Vec<u64>, budget: u64, max_steps: u64) 
     std.tape.ShrinkCursor.for_frames(std.Tape.replaying_strict(draws), budget, max_steps)
 }
 
-priv fn shrink_inner<J: Judge>(judge: J, lock: FailureId, max_steps: u64, budget: u64, move draws: Vec<u64>) -> ShrinkOut {
+priv fn shrink_inner<J: Judge>(judge: J, lock: FailureId, trial_seed: Option<u64>, max_steps: u64, budget: u64, move draws: Vec<u64>) -> ShrinkOut {
     let suite: str = lock.suite_name() ?? ""
     let c = framed_shrink_cursor(move draws, budget, max_steps)
     shrink_fixpoint(c, lock, |xs: Vec<u64>, max_draws: u64, max_planned: u64, mut out: JudgeStep| {
+        if trial_seed is .Some(seed) { std.tasks.fiber_seed(seed) }
         out = judge_hit<J>(judge, suite, max_steps, max_draws, max_planned, xs)
     })
 }
 
 /// Shrinks one failing tape under its failure's id, strictly reducing by ShortLex order, respecting
 /// `std.Tape.rejected`, and normalizing any out-of-width draws so the final tape replays strictly.
-/// At most `budget` replays are spent.
+/// At most `budget` replays are spent. Does not call `std.tasks.fiber_seed` (it takes no
+/// `trial_seed`); fiber-dependent callers should seed inside `Judge.run` or use `sweep`/`campaign`.
 pub fn shrink<J: Judge>(judge: J, lock: FailureId, max_steps: u64, budget: u64, move draws: Vec<u64>) -> Shrunk {
-    shrink_inner<J>(judge, lock, max_steps, budget, draws).shrunk
+    shrink_inner<J>(judge, lock, .None, max_steps, budget, draws).shrunk
 }
 
 priv fn tape_used_draws(t: std.Tape) -> Vec<u64> {

@@ -34,12 +34,24 @@ priv fn scan_oklch_tok(bytes: [u8], pos: u64, end: u64) -> u64 {
 }
 
 @inline
-priv fn skip_ws_comma(bytes: [u8], pos: u64, end: u64) -> u64 {
+priv fn skip_ws_comma(bytes: [u8], pos: u64, end: u64) -> (u64, bool) {
     let i = skip_ws(bytes, pos, end)
     if i < end && bytes[i] == ',' {
-        return skip_ws(bytes, i + 1, end)
+        return (skip_ws(bytes, i + 1, end), true)
     }
-    i
+    (i, false)
+}
+
+@inline
+priv fn is_css_none(bytes: [u8]) -> bool {
+    bytes.len() == 4 && std.bytes.eq_ignore_ascii_case(bytes, 0, 4, "none")
+}
+
+@inline
+priv fn is_css_none_tok(bytes: [u8], pos: u64, end: u64) -> bool {
+    if end - pos < 4 || !is_css_none(bytes[pos..(pos + 4)]) { return false }
+    let j = pos + 4
+    j == end || is_ws(bytes[j]) || bytes[j] == '/'
 }
 
 @inline
@@ -119,8 +131,9 @@ priv fn parse_css_number(bytes: [u8]) -> Option<f64> {
     .Some(v)
 }
 
-priv fn parse_rgb_channel(bytes: [u8], pos: u64, end: u64) -> Option<(u8, u64)> {
+priv fn parse_rgb_channel(bytes: [u8], pos: u64, end: u64, allow_none: bool) -> Option<(u8, u64)> {
     let i = skip_ws(bytes, pos, end)
+    if allow_none && is_css_none_tok(bytes, i, end) { return .Some((0, i + 4)) }
     let .Some((v, j)) = scan_float_prefix(bytes, i, end) else { return .None }
     if j < end && bytes[j] == '%' {
         let p = clamp_range(v, 0.0, 100.0)
@@ -154,7 +167,8 @@ priv fn parse_plain_decimal(bytes: [u8], start: u64, end: u64) -> Option<f64> {
     .Some(v)
 }
 
-priv fn parse_css_pct(bytes: [u8], pct: f64) -> Option<f64> {
+priv fn parse_css_pct(bytes: [u8], pct: f64, allow_none: bool) -> Option<f64> {
+    if allow_none && is_css_none(bytes) { return .Some(0.0) }
     let n = bytes.len()
     if n > 0 && bytes[n - 1] == '%' {
         let x = parse_css_number(bytes[0..(n - 1)])?
@@ -164,7 +178,8 @@ priv fn parse_css_pct(bytes: [u8], pct: f64) -> Option<f64> {
     parse_css_number(bytes)
 }
 
-priv fn parse_css_deg(bytes: [u8]) -> Option<f64> {
+priv fn parse_css_deg(bytes: [u8], allow_none: bool) -> Option<f64> {
+    if allow_none && is_css_none(bytes) { return .Some(0.0) }
     let n = bytes.len()
     let end = if n >= 3 && std.bytes.eq_ignore_ascii_case(bytes, n - 3, n, "deg") { n - 3 } else { n }
     parse_css_number(bytes[0..end])
@@ -213,14 +228,22 @@ pub fn parse_hex(bytes: [u8]) -> Option<u32> {
 /// `\n`, `\r`) channels (with an optional fourth alpha channel after `/`), rejecting mixed
 /// separators. RGB channels are finite numbers or percentages (clamped to `0..=255`); alpha is
 /// a finite number or percentage (clamped to `0..=1`), rounding each non-negative channel in
-/// `f64` (`+ 0.5`). Rejects surrounding whitespace.
+/// `f64` (`+ 0.5`). Modern syntax also resolves missing `none` components (ASCII case-insensitive)
+/// to `0`; legacy comma syntax rejects `none`. Rejects surrounding whitespace.
 pub fn parse_rgb(bytes: [u8]) -> Option<u32> {
     let .Some((_, start, close)) = strip_rgb_func(bytes) else { return .None }
-    let .Some((r, i1)) = parse_rgb_channel(bytes, start, close) else { return .None }
+    let r0 = skip_ws(bytes, start, close)
+    let r_none = is_css_none_tok(bytes, r0, close)
+    let (r, i1): (u8, u64) = if r_none {
+        (0, r0 + 4)
+    } else {
+        parse_rgb_channel(bytes, r0, close, false)?
+    }
     let w1 = skip_ws(bytes, i1, close)
     let legacy = w1 < close && bytes[w1] == ','
+    if legacy && r_none { return .None }
     let s1 = if legacy { w1 + 1 } else if w1 > i1 { w1 } else { return .None }
-    let .Some((g, i2)) = parse_rgb_channel(bytes, s1, close) else { return .None }
+    let .Some((g, i2)) = parse_rgb_channel(bytes, s1, close, !legacy) else { return .None }
     let w2 = skip_ws(bytes, i2, close)
     let s2 = if legacy {
         if w2 >= close || bytes[w2] != ',' { return .None }
@@ -230,22 +253,28 @@ pub fn parse_rgb(bytes: [u8]) -> Option<u32> {
     } else {
         return .None
     }
-    let .Some((b, i3)) = parse_rgb_channel(bytes, s2, close) else { return .None }
+    let .Some((b, i3)) = parse_rgb_channel(bytes, s2, close, !legacy) else { return .None }
     let i = skip_ws(bytes, i3, close)
     let a: u8 = 255
     if i < close {
         let alpha_sep: u8 = if legacy { ',' } else { '/' }
         if bytes[i] != alpha_sep { return .None }
-        let .Some((av, j0)) = scan_float_prefix(bytes, skip_ws(bytes, i + 1, close), close) else { return .None }
-        let j = j0
-        let scaled = if j < close && bytes[j] == '%' {
-            j += 1
-            clamp_range(av, 0.0, 100.0) * 0.01
+        let a0 = skip_ws(bytes, i + 1, close)
+        if !legacy && is_css_none_tok(bytes, a0, close) {
+            if skip_ws(bytes, a0 + 4, close) != close { return .None }
+            a = 0
         } else {
-            clamp_range(av, 0.0, 1.0)
+            let .Some((av, j0)) = scan_float_prefix(bytes, a0, close) else { return .None }
+            let j = j0
+            let scaled = if j < close && bytes[j] == '%' {
+                j += 1
+                clamp_range(av, 0.0, 100.0) * 0.01
+            } else {
+                clamp_range(av, 0.0, 1.0)
+            }
+            if skip_ws(bytes, j, close) != close { return .None }
+            a = (scaled * 255.0 + 0.5).to_u8()
         }
-        if skip_ws(bytes, j, close) != close { return .None }
-        a = (scaled * 255.0 + 0.5).to_u8()
     }
     .Some((r.to_u32() << 24) | (g.to_u32() << 16) | (b.to_u32() << 8) | a.to_u32())
 }
@@ -301,8 +330,9 @@ pub fn to_srgb_u8_f64(linear: f64) -> u8 {
 /// `C` as a number or `%` of `0.4` (negative chroma
 /// clamped to `0`), `H` in finite degrees with optional `deg` suffix, and optional `/ A` in
 /// `0..1` or `%` (clamped to `0..1`), with `L`, `C`, and `H` separated by ASCII whitespace
-/// (` `, `\t`, `\n`, `\r`) or a single optional comma. Intermediate Oklab-to-linear channels stay in
-/// `f64` and encode via
+/// (` `, `\t`, `\n`, `\r`) or a single optional comma. Without commas, missing `none` components
+/// (ASCII case-insensitive) resolve to `0`; comma-separated input rejects `none`. Intermediate
+/// Oklab-to-linear channels stay in `f64` and encode via
 /// [[to_srgb_u8_f64]] to preserve rounding precision; out-of-gamut finite channels clamp to
 /// `[0, 255]` and non-finite intermediate channels map to `0`. Rejects surrounding whitespace.
 pub fn parse_oklch(bytes: [u8]) -> Option<u32> {
@@ -312,14 +342,15 @@ pub fn parse_oklch(bytes: [u8]) -> Option<u32> {
     let l0 = skip_ws(bytes, 6, end)
     let l1 = scan_oklch_tok(bytes, l0, end)
     if l1 == l0 { return .None }
-    let c0 = skip_ws_comma(bytes, l1, end)
+    let (c0, comma1) = skip_ws_comma(bytes, l1, end)
     if c0 == l1 { return .None }
     let c1 = scan_oklch_tok(bytes, c0, end)
     if c1 == c0 { return .None }
-    let h0 = skip_ws_comma(bytes, c1, end)
+    let (h0, comma2) = skip_ws_comma(bytes, c1, end)
     if h0 == c1 { return .None }
     let h1 = scan_oklch_tok(bytes, h0, end)
     if h1 == h0 { return .None }
+    let allow_none = !comma1 && !comma2
     let after_h = skip_ws(bytes, h1, end)
     let alpha = 1.0
     if after_h < end {
@@ -327,12 +358,12 @@ pub fn parse_oklch(bytes: [u8]) -> Option<u32> {
         let a0 = skip_ws(bytes, after_h + 1, end)
         let a1 = scan_oklch_tok(bytes, a0, end)
         if a1 == a0 || skip_ws(bytes, a1, end) != end { return .None }
-        alpha = parse_css_pct(bytes[a0..a1], 1.0)?
+        alpha = parse_css_pct(bytes[a0..a1], 1.0, allow_none)?
     }
-    let l = clamp_range(parse_css_pct(bytes[l0..l1], 1.0)?, 0.0, 1.0)
-    let c_raw = parse_css_pct(bytes[c0..c1], 0.4)?
+    let l = clamp_range(parse_css_pct(bytes[l0..l1], 1.0, allow_none)?, 0.0, 1.0)
+    let c_raw = parse_css_pct(bytes[c0..c1], 0.4, allow_none)?
     let c = if c_raw < 0.0 { 0.0 } else { c_raw }
-    let h = hue_deg_to_rad(parse_css_deg(bytes[h0..h1])?)
+    let h = hue_deg_to_rad(parse_css_deg(bytes[h0..h1], allow_none)?)
     let (rf, gf, bf) = oklab_to_linear_srgb_f64(l, c * std.f64.cos(h), c * std.f64.sin(h))
     let r = to_srgb_u8_f64(rf).to_u32()
     let g = to_srgb_u8_f64(gf).to_u32()
@@ -344,8 +375,13 @@ pub fn parse_oklch(bytes: [u8]) -> Option<u32> {
 /// Look up one of the 148 standard SVG 1.1 / CSS Color 4 named colors (ASCII case-insensitive,
 /// excluding `transparent`) and return packed opaque `0xRRGGBBFF`. Does not trim whitespace.
 pub fn lookup_named(bytes: [u8]) -> Option<u32> {
-    let lo: u64 = 0
-    let hi: u64 = NAMED_NAMES.len()
+    let len = bytes.len()
+    if len < NAMED_MIN_LEN || len > NAMED_MAX_LEN { return .None }
+    let first = std.text.ascii_lower(bytes[0])
+    if first < 'a' || first > 'z' { return .None }
+    let bucket = (first - 'a').to_u64()
+    let lo = NAMED_LETTER_OFFSETS[bucket].to_u64()
+    let hi = NAMED_LETTER_OFFSETS[bucket + 1].to_u64()
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1)
         let cmp = cmp_ascii_lower(bytes, NAMED_NAMES[mid])
@@ -359,6 +395,16 @@ pub fn lookup_named(bytes: [u8]) -> Option<u32> {
     }
     .None
 }
+
+priv const NAMED_MIN_LEN: u64 = 3
+priv const NAMED_MAX_LEN: u64 = 20
+
+/// Start index in `NAMED_NAMES` for each ASCII lowercase initial `'a'..='z'`, plus a trailing
+/// sentinel equal to `NAMED_NAMES.len()`.
+priv const NAMED_LETTER_OFFSETS: [u8; 27] = [
+    0, 5, 13, 21, 45, 45, 49, 57, 59, 62, 62, 63, 85, 100,
+    102, 108, 119, 119, 123, 137, 142, 142, 143, 146, 146, 148, 148,
+]
 
 /// All 148 standard SVG 1.1 / CSS Color 4 named colors in strictly ascending ASCII lowercase
 /// order (excluding `transparent`).

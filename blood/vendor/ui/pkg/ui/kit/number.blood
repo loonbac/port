@@ -1,0 +1,619 @@
+/// Headless numeric input state machine, validation, and thin `View` glue.
+///
+/// Uses `f64` with optional bounds and explicit decimal precision (`0..=15`) rather than
+/// `slider.blood`'s bounded `f32` helpers, and forces no palette, theme, or layout.
+/// `committed` is always the un-previewed model value (deferred-commit); non-finite values
+/// normalize to `0.0` and `-0.0` normalizes to `0.0`.
+namespace ui.kit
+
+priv const MAX_DECIMALS: u8 = 15u8
+priv const DEFAULT_SCRUB_FRAC: f64 = 0.25
+priv const DEFAULT_SCRUB_SPAN_PT: f64 = 400.0
+
+priv const POW10: [f64; 16] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0,
+    100000000.0, 1000000000.0, 10000000000.0, 100000000000.0,
+    1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0,
+]
+
+/// Outcome of [[NumberInput.apply]]; only `Commit` pushes undo and clears redo.
+///
+/// Undo and redo storage stay app-owned. Every variant other than `Commit` preserves redo.
+@derive(Copy, Eq, Show)
+pub enum NumberInput.Change {
+    /// No visible change and no undo entry (idle, duplicate preview, invalid, or clean close).
+    Unchanged
+    /// Live preview changed; display without pushing undo or clearing redo.
+    Preview(f64)
+    /// Edit closed with a finite change (guaranteed `before != after`).
+    Commit { pub before: f64, pub after: f64 }
+    /// Closed from a dirty preview without committing; restore this `before`, keep redo.
+    Revert(f64)
+}
+
+/// Validation failure reported by [[NumberInput.error]] (order: Empty, Syntax, Unit, Precision,
+/// BelowMin / AboveMax).
+@derive(Copy, Eq, Show)
+pub enum NumberInput.Error {
+    /// Blank text, or only the configured unit suffix.
+    Empty
+    /// Not a finite decimal number (ASCII whitespace and `.` only; includes partial drafts,
+    /// `nan`/`inf`, overflow, hex, commas, and trailing garbage on unitless specs).
+    Syntax
+    /// Trailing unit token does not match a non-empty `spec.unit` (case-sensitive).
+    Unit
+    /// Effective written fractional digits exceed `spec.decimals` (or plain `.` when `0`).
+    Precision
+    /// Parsed value is strictly below `spec.min`.
+    BelowMin
+    /// Parsed value is strictly above `spec.max`.
+    AboveMax
+}
+
+/// Input event fed to [[NumberInput.apply]] (emitted by [[number_field]] and [[number_scrub]]).
+@derive(Eq, Show)
+pub enum NumberInput.Event {
+    /// Raw text from `View.field`, kept verbatim while editing so caret and undo survive.
+    Text(str)
+    /// Relative step in multiples of `spec.step`; previews until `.Commit` or `.Cancel`.
+    Step(i64)
+    /// Horizontal drag-scrub sample relative to drag start, from a separate handle node.
+    Scrub { pub kind: ui.DragKind, pub dx: f32 }
+    /// Commit the active edit (Return or blur); stays open and returns `.Unchanged` if invalid.
+    Commit
+    /// Revert the active edit or scrub (Escape); preserves redo.
+    Cancel
+}
+
+/// Bounds, precision, unit, stepping, and scrub configuration for [[NumberInput]].
+///
+/// Never traps on non-finite or inverted values: non-finite `min`/`max` act as unbounded, and
+/// inverted `min > max` collapses `max` to `min`. `f64` holds ~15 significant digits: stepping and
+/// formatting cap effective fractional digits to `15 - integer_digits`, and `|v| >= 2^53` formats
+/// with shortest compact notation.
+@derive(Eq, Show)
+pub struct NumberInput.Spec {
+    pub min: Option<f64> = .None
+    pub max: Option<f64> = .None
+    /// Increment for arrow steps and scrub ticks. Values below `10^-decimals` (including `<= 0`)
+    /// or non-finite clamp up to `10^-decimals`.
+    pub step: f64 = 1.0
+    /// Maximum fractional decimal digits (`0` = integer; clamped to `0..=15`).
+    pub decimals: u8 = 2u8
+    /// Optional case-sensitive trailing unit accepted on parse (ASCII whitespace allowed), e.g.
+    /// `"px"`, `"%"`, `"°"`. Display text omits the unit so the app controls layout and spacing.
+    pub unit: str = ""
+    /// Value change per logical point of horizontal scrub. `.None` uses
+    /// `max(step / 4, (max - min) / 400)` when bounded, or `step / 4` otherwise; non-positive or
+    /// non-finite values fall back to that default without trapping.
+    pub scrub_per_point: Option<f64> = .None
+    /// Disables edits, key handling, and scrubbing (still allows `.Cancel`).
+    pub disabled: bool = false
+}
+
+@derive(Eq, Show)
+priv enum NumberMode {
+    Idle
+    Draft { text: str, error: Option<NumberInput.Error> }
+    Scrub { start: f64 }
+}
+
+/// Headless state for one numeric input with preview/commit/cancel semantics.
+///
+/// While typing, the raw draft is kept verbatim so `View.field` preserves caret position,
+/// selection, and field-local undo across batched same-frame keystrokes.
+@derive(Eq, Show)
+pub struct NumberInput {
+    priv edit: Edit<f64> = .Idle
+    priv mode: NumberMode = .Idle
+}
+
+priv fn norm_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn norm_committed(v: f64) -> f64 {
+    if std.f64.is_finite(v) { norm_zero(v) } else { 0.0 }
+}
+
+priv fn clamp_decimals(d: u8) -> u8 {
+    if d > MAX_DECIMALS { MAX_DECIMALS } else { d }
+}
+
+priv fn finite_bound(v: Option<f64>) -> Option<f64> {
+    match v {
+        .Some(x) => if std.f64.is_finite(x) { .Some(norm_zero(x)) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn norm_bounds(spec: NumberInput.Spec) -> (Option<f64>, Option<f64>) {
+    let lo = finite_bound(spec.min)
+    let hi = finite_bound(spec.max)
+    if lo is .Some(mn) && hi is .Some(mx) && mx < mn { return (.Some(mn), .Some(mn)) }
+    (lo, hi)
+}
+
+priv fn clamp_bounds(v: f64, lo: Option<f64>, hi: Option<f64>) -> f64 {
+    if lo is .Some(mn) && v <= mn { return mn }
+    if hi is .Some(mx) && v >= mx { return mx }
+    norm_zero(v)
+}
+
+/// Caps `decimals` to the remaining digits within 15 significant digits so `|v| * 10^eff < 1e15`
+/// (strictly below `2^52`), avoiding binary64 tail noise and `log10` rounding.
+priv fn sig_decimals(v: f64, decimals: u8) -> u8 {
+    let d = clamp_decimals(decimals)
+    let av = std.f64.abs(v)
+    if av < 1.0 || d == 0u8 { return d }
+    let int_digits: u8 = 1u8
+    while int_digits < MAX_DECIMALS && av >= POW10[int_digits.to_u64()] {
+        int_digits += 1u8
+    }
+    let avail = MAX_DECIMALS - int_digits
+    if avail < d { avail } else { d }
+}
+
+priv fn round_step_result(v: f64, decimals: u8) -> f64 {
+    if !std.f64.is_finite(v) { return v }
+    if std.f64.abs(v) >= MAX_EXACT_F64_INT { return norm_zero(v) }
+    let eff = sig_decimals(v, decimals)
+    if eff == 0u8 { return norm_zero(std.f64.round(v)) }
+    let factor = POW10[eff.to_u64()]
+    norm_zero(std.f64.round(v * factor) / factor)
+}
+
+priv fn effective_step(spec: NumberInput.Spec, d: u8) -> f64 {
+    let quantum = 1.0 / POW10[d.to_u64()]
+    if std.f64.is_finite(spec.step) && spec.step > quantum { spec.step } else { quantum }
+}
+
+priv fn is_incomplete_exp(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0u64 || (bs[0u64] != 'e' && bs[0u64] != 'E') { return false }
+    n == 1u64 || (n == 2u64 && (bs[1u64] == '+' || bs[1u64] == '-'))
+}
+
+/// True for a plausible unit suffix (ASCII letters, `%`, `/`, or non-ASCII UTF-8 except NBSP).
+/// Rejects digits, whitespace, and punctuation so `0x10`, `1e2e3`, `1,5`, `12_000`, `12!` stay
+/// `.Syntax`.
+priv fn is_unit_token(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0u64 { return false }
+    for i in 0u64..n {
+        let b = bs[i]
+        if b == 0xC2u8 && i + 1u64 < n && bs[i + 1u64] == 0xA0u8 { return false }
+        if !(std.text.is_ascii_alpha(b) || b == '%' || b == '/' || b >= 0x80u8) { return false }
+    }
+    true
+}
+
+priv fn parse_number(spec: NumberInput.Spec, text: str) -> f64 fails { NumberInput.Error } {
+    let trimmed = std.bytes.trim_ascii(text)
+    let unit = std.bytes.trim_ascii(spec.unit)
+    let u_len = unit.len()
+    if trimmed.is_empty() || (u_len > 0u64 && std.bytes.eq(trimmed, unit)) {
+        fail NumberInput.Error.Empty
+    }
+
+    // Strip a matching trailing unit before scanning so units like `"e2"` or `"x"` are accepted.
+    let body = if u_len > 0u64 && std.bytes.ends_with(trimmed, unit) {
+        std.bytes.trim_ascii_end(trimmed[0u64..trimmed.len() - u_len])
+    } else {
+        trimmed
+    }
+    let bn = body.len()
+    let i: u64 = 0u64
+    if i < bn && (body[i] == '+' || body[i] == '-') { i += 1u64 }
+    let int_digits: u64 = 0u64
+    while i < bn && std.text.is_ascii_digit(body[i]) {
+        int_digits += 1u64
+        i += 1u64
+    }
+    let has_dot = false
+    let frac_digits: u64 = 0u64
+    if i < bn && body[i] == '.' {
+        has_dot = true
+        i += 1u64
+        while i < bn && std.text.is_ascii_digit(body[i]) {
+            frac_digits += 1u64
+            i += 1u64
+        }
+    }
+    if int_digits == 0u64 && frac_digits == 0u64 { fail NumberInput.Error.Syntax }
+
+    let has_exp = false
+    let exp_neg = false
+    let exp_mag: u64 = 0u64
+    if i < bn && (body[i] == 'e' || body[i] == 'E') {
+        let j = i + 1u64
+        let neg = false
+        if j < bn && (body[j] == '+' || body[j] == '-') {
+            neg = body[j] == '-'
+            j += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        let acc: u64 = 0u64
+        while j < bn && std.text.is_ascii_digit(body[j]) {
+            let dig = (body[j] - '0').to_u64()
+            acc = std.u64.saturating_add(std.u64.saturating_mul(acc, 10u64), dig)
+            exp_digits += 1u64
+            j += 1u64
+        }
+        if exp_digits > 0u64 {
+            has_exp = true
+            exp_neg = neg
+            exp_mag = acc
+            i = j
+        }
+    }
+
+    // Validate the numeric token before classifying any trailing suffix (`1e500em` -> `.Syntax`).
+    let parsed = std.num.parse_f64_bytes(body[0u64..i]) catch {
+        std.Malformed => fail NumberInput.Error.Syntax
+    }
+    if !std.f64.is_finite(parsed) { fail NumberInput.Error.Syntax }
+
+    let rem = std.bytes.trim_ascii(body[i..bn])
+    if !rem.is_empty() {
+        let is_hex = int_digits == 1u64 && !has_dot && !has_exp && body[i - 1u64] == '0'
+            && (body[i] == 'x' || body[i] == 'X')
+            && (i + 1u64 == bn || std.text.is_ascii_hexdigit(body[i + 1u64]))
+        // Check the full unstripped suffix so `12em` (unit `m`) is `.Unit` while `1e`, `1e px`,
+        // and `1e+px` stay `.Syntax`.
+        let orig = std.bytes.trim_ascii(trimmed[i..trimmed.len()])
+        if u_len == 0u64 || is_hex || is_incomplete_exp(orig) || !is_unit_token(orig) {
+            fail NumberInput.Error.Syntax
+        }
+        fail NumberInput.Error.Unit
+    }
+
+    let d = clamp_decimals(spec.decimals).to_u64()
+    if !has_exp {
+        if (d == 0u64 && has_dot) || frac_digits > d {
+            fail NumberInput.Error.Precision
+        }
+    } else if exp_neg {
+        if std.u64.saturating_add(frac_digits, exp_mag) > d {
+            fail NumberInput.Error.Precision
+        }
+    } else if std.u64.saturating_sub(frac_digits, exp_mag) > d {
+        fail NumberInput.Error.Precision
+    }
+    let val = norm_zero(parsed)
+    let (lo, hi) = norm_bounds(spec)
+    if lo is .Some(mn) && val < mn { fail NumberInput.Error.BelowMin }
+    if hi is .Some(mx) && val > mx { fail NumberInput.Error.AboveMax }
+    val
+}
+
+priv fn format_number(value: f64, spec: NumberInput.Spec) -> str {
+    let v = norm_committed(value)
+    let out: str = ""
+    if std.f64.abs(v) >= MAX_EXACT_F64_INT {
+        out.push_f64_shortest_compact(v)
+        return out
+    }
+    // Call push_f64_trimmed directly (no pre-round) to avoid double-rounding exact binary64 ties.
+    out.push_f64_trimmed(v, sig_decimals(v, spec.decimals))
+    if out == "-0" { return "0" }
+    out
+}
+
+priv fn step_value(cur: f64, delta: i64, spec: NumberInput.Spec) -> f64 {
+    let d = clamp_decimals(spec.decimals)
+    let (lo, hi) = norm_bounds(spec)
+    if hi is .Some(mx) && cur > mx { return mx }
+    if lo is .Some(mn) && cur < mn { return mn }
+    let shifted = std.f64.fma(delta.to_f64(), effective_step(spec, d), cur)
+    if !std.f64.is_finite(shifted) {
+        return if delta > 0i64 { hi ?? norm_zero(cur) } else { lo ?? norm_zero(cur) }
+    }
+    clamp_bounds(round_step_result(shifted, d), lo, hi)
+}
+
+priv fn scrub_rate(spec: NumberInput.Spec, inc: f64, lo: Option<f64>, hi: Option<f64>) -> f64 {
+    if spec.scrub_per_point is .Some(r) && std.f64.is_finite(r) && r > 0.0 { return r }
+    let base_rate = inc * DEFAULT_SCRUB_FRAC
+    if lo is .Some(mn) && hi is .Some(mx) && mx > mn {
+        let span = mx - mn
+        let span_rate = if std.f64.is_finite(span) {
+            span / DEFAULT_SCRUB_SPAN_PT
+        } else {
+            mx / DEFAULT_SCRUB_SPAN_PT - mn / DEFAULT_SCRUB_SPAN_PT
+        }
+        if std.f64.is_finite(span_rate) && span_rate > base_rate { return span_rate }
+    }
+    base_rate
+}
+
+priv fn scrub_value(start: f64, dx: f32, spec: NumberInput.Spec) -> f64 {
+    if !std.f32.is_finite(dx) || dx == 0.0 { return norm_zero(start) }
+    let d = clamp_decimals(spec.decimals)
+    let inc = effective_step(spec, d)
+    let (lo, hi) = norm_bounds(spec)
+    let per_point = scrub_rate(spec, inc, lo, hi)
+    let dx_f = dx.to_f64()
+    let raw_ticks = dx_f * (per_point / inc)
+    let raw = if std.f64.is_finite(raw_ticks) {
+        let ticks = std.f64.round(raw_ticks)
+        if ticks == 0.0 { return norm_zero(start) }
+        std.f64.fma(ticks, inc, start)
+    } else {
+        // |dx * per_point / inc| >> 2^53 (even for subnormal f32 dx), so tick rounding is below
+        // 1 ULP of the displacement; fuse dx * per_point + start to avoid intermediate overflow.
+        std.f64.fma(dx_f, per_point, start)
+    }
+    if !std.f64.is_finite(raw) {
+        return if dx > 0.0 { hi ?? norm_zero(start) } else { lo ?? norm_zero(start) }
+    }
+    clamp_bounds(round_step_result(raw, d), lo, hi)
+}
+
+priv fn matches_base(s: NumberInput, base: f64) -> bool {
+    match s.edit {
+        .Active { base: b, .. } => b == base
+        .Idle => false
+    }
+}
+
+pub fn NumberInput.new() -> NumberInput {
+    NumberInput {}
+}
+
+/// Reflects the stored session until [[NumberInput.reconcile]] or [[NumberInput.apply]] runs; call
+/// `reconcile` on external changes or target switches.
+pub fn NumberInput.is_editing(s: NumberInput) -> bool {
+    s.edit is .Active
+}
+
+/// Active draft's error until [[NumberInput.reconcile]] or [[NumberInput.apply]] clears a stale
+/// session; call `reconcile` on external changes or target switches.
+pub fn NumberInput.error(s: NumberInput) -> Option<NumberInput.Error> {
+    match s.mode {
+        .Draft { error, .. } => error
+        .Idle | .Scrub => .None
+    }
+}
+
+priv fn to_change(ch: EditChange<f64>) -> NumberInput.Change {
+    match ch {
+        .Unchanged => .Unchanged
+        .Preview(v) => .Preview(v)
+        .Commit { before, after } => .Commit { before, after }
+        .Revert(v) => .Revert(v)
+    }
+}
+
+priv fn cancel_edit(mut s: NumberInput) -> EditChange<f64> {
+    s.mode = .Idle
+    edit_cancel(mut s.edit)
+}
+
+priv fn finish_edit(mut s: NumberInput, base: f64, val: f64) -> EditChange<f64> {
+    if val == base {
+        edit_cancel(mut s.edit)
+    } else {
+        let _ = edit_preview(mut s.edit, val)
+        edit_commit(mut s.edit)
+    }
+}
+
+/// Latest valid preview while actively editing from `committed`, or normalized `committed` when
+/// idle or stale (when `committed` changed externally).
+pub fn NumberInput.value(s: NumberInput, committed: f64) -> f64 {
+    let base = norm_committed(committed)
+    match s.edit {
+        .Active { base: b, current } => if b == base { current } else { base }
+        .Idle => base
+    }
+}
+
+/// Display text for `View.field`: the verbatim raw draft while typing from `committed`, otherwise
+/// the formatted active preview or normalized `committed` (without `spec.unit`).
+pub fn NumberInput.text(
+    s: NumberInput,
+    committed: f64,
+    spec: NumberInput.Spec = NumberInput.Spec {},
+) -> str {
+    let base = norm_committed(committed)
+    if matches_base(s, base) {
+        if s.mode is .Draft { text, .. } { return text.clone() }
+    }
+    format_number(s.value(base), spec)
+}
+
+/// Discards an active draft, step preview, or scrub (returning `true`) when `committed` is `.None`
+/// or differs from the session's starting `base`.
+pub fn NumberInput.reconcile(mut s: NumberInput, committed: Option<f64>) -> bool {
+    let live: Option<f64> = match committed {
+        .Some(v) => .Some(norm_committed(v))
+        .None => .None
+    }
+    let stale = edit_reconcile(mut s.edit, live)
+    if stale { s.mode = .Idle }
+    stale
+}
+
+/// Applies `event` against the un-previewed `committed` value and `spec`.
+///
+/// Auto-reconciles first: if `committed` differs from the active session's `base`, the stale
+/// session is discarded (so a stale `before` is never committed or reverted); do not feed this
+/// input's own `.Preview` back as `committed`. Typing and `.Step` preview until `.Commit` or
+/// `.Cancel`. Starting a scrub from a valid draft continues from its preview (keeping `base`);
+/// starting from an invalid draft or orphaned scrub resets from `committed`.
+pub fn NumberInput.apply(
+    mut s: NumberInput,
+    move event: NumberInput.Event,
+    committed: f64,
+    spec: NumberInput.Spec = NumberInput.Spec {},
+) -> NumberInput.Change {
+    let base = norm_committed(committed)
+    let _ = s.reconcile(.Some(base))
+    if spec.disabled {
+        let ch: EditChange<f64> = match move event {
+            .Cancel => cancel_edit(mut s)
+            .Scrub { kind: .Cancel, .. } => if s.mode is .Scrub { cancel_edit(mut s) } else { .Unchanged }
+            .Text | .Step | .Scrub | .Commit => .Unchanged
+        }
+        return to_change(ch)
+    }
+    let ch: EditChange<f64> = match move event {
+        .Text(raw) => {
+            if s.edit is .Idle { let _ = edit_begin(mut s.edit, base) }
+            match try parse_number(spec, raw) {
+                .Ok(val) => {
+                    s.mode = .Draft { text: move raw, error: .None }
+                    edit_preview(mut s.edit, val)
+                }
+                .Err(err) => {
+                    s.mode = .Draft { text: move raw, error: .Some(err) }
+                    .Unchanged
+                }
+            }
+        }
+        .Step(delta) => {
+            if delta == 0i64 { return .Unchanged }
+            let next = step_value(s.value(base), delta, spec)
+            if s.edit is .Idle {
+                if next == base { return .Unchanged }
+                let _ = edit_begin(mut s.edit, base)
+            }
+            s.mode = .Idle
+            edit_preview(mut s.edit, next)
+        }
+        .Scrub { kind, dx } => match kind {
+            .Start => {
+                let reset = match s.mode {
+                    .Scrub | .Draft { error: .Some, .. } => true
+                    .Draft { error: .None, .. } | .Idle => s.edit is .Idle
+                }
+                if reset {
+                    s.mode = .Scrub { start: base }
+                    let displaced = edit_begin(mut s.edit, base)
+                    let next = edit_preview(mut s.edit, scrub_value(base, dx, spec))
+                    if next is .Unchanged { displaced } else { next }
+                } else {
+                    let start = s.value(base)
+                    s.mode = .Scrub { start }
+                    edit_preview(mut s.edit, scrub_value(start, dx, spec))
+                }
+            }
+            .Move => {
+                let .Scrub { start } = s.mode else { return .Unchanged }
+                edit_preview(mut s.edit, scrub_value(start, dx, spec))
+            }
+            .End => {
+                let .Scrub { start } = s.mode else { return .Unchanged }
+                s.mode = .Idle
+                finish_edit(mut s, base, scrub_value(start, dx, spec))
+            }
+            .Cancel => if s.mode is .Scrub { cancel_edit(mut s) } else { .Unchanged }
+        }
+        .Commit => {
+            let prev_mode = move s.mode
+            s.mode = .Idle
+            match move prev_mode {
+                .Draft { text, .. } => match try parse_number(spec, text) {
+                    .Ok(val) => finish_edit(mut s, base, val)
+                    .Err(err) => {
+                        s.mode = .Draft { text: move text, error: .Some(err) }
+                        .Unchanged
+                    }
+                }
+                .Idle | .Scrub => {
+                    if s.edit is .Active { current, .. } && current != base {
+                        let (lo, hi) = norm_bounds(spec)
+                        let val = if lo is .Some(mn) && current <= mn {
+                            mn
+                        } else if hi is .Some(mx) && current >= mx {
+                            mx
+                        } else {
+                            clamp_bounds(round_step_result(current, spec.decimals), lo, hi)
+                        }
+                        finish_edit(mut s, base, val)
+                    } else {
+                        edit_commit(mut s.edit)
+                    }
+                }
+            }
+        }
+        .Cancel => cancel_edit(mut s)
+    }
+    to_change(ch)
+}
+
+/// Declares an unstyled `View.field` wired to `state` (the app styles it via `field`).
+///
+/// Uses `View.on_input_masked` (`.Key | .Blur`) for `Up`/`Down` (±1), `Shift+Up`/`Down` (±10),
+/// and live-gated plain `Return`/`Escape` (returning `.Pass` when idle, even on same-frame batched
+/// input). Occupies the field's single `on_input` slot; caller `View.on_key` runs first and can
+/// override all six keys. Relies on the host intercepting named keys during IME composition, and
+/// note `pkg/ui/web` does not currently forward `ArrowUp`/`ArrowDown` from `<input>`.
+///
+/// Blur ordering: blurring an active non-scrub edit emits `.Commit` (invalid drafts stay open).
+/// Because `Input.Down` blurs before `Input.Up` fires `on_click`, clicking a standalone `Cancel`
+/// button commits first (keep an outer draft snapshot for cancellable forms). A sibling
+/// `View.on_drag` emits `DragKind.Start` before `.Blur`, so call `reconcile(.None)` on `Start`.
+/// When a modal overlay occludes a focused field, `.Blur` is deferred until the next input event.
+pub fn number_field<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    state: NumberInput,
+    committed: f64,
+    spec: NumberInput.Spec = NumberInput.Spec {},
+    field: ui.FieldSpec = ui.FieldSpec {},
+    send: (move NumberInput.Event) -> Msg,
+) {
+    let base = norm_committed(committed)
+    let editing = matches_base(state, base)
+    if editing && state.mode is .Draft { text, .. } {
+        v.field(key, label, text, field) { move next => send(.Text(move next)) }
+    } else {
+        let shown = format_number(state.value(base), spec)
+        v.field(key, label, shown, field) { move next => send(.Text(move next)) }
+    }
+    if spec.disabled {
+        v.describe(ui.DISABLED, "")
+        return
+    }
+    let commit_on_blur = editing && !(state.mode is .Scrub)
+    let mask = ui.InputMask.of(.Key).with(.Blur)
+    v.on_input_masked(mask) { move ev =>
+        let plain = ev.mods == ui.Mods {}
+        let shift = ev.mods == ui.Mods { shift: true }
+        match ev.kind {
+            .Key { key: .Up, .. } | .Key { key: .Down, .. } => {
+                let dir = if ev.kind is .Key { key: .Up, .. } { 1i64 } else { -1i64 }
+                if plain { .Send(send(.Step(dir))) }
+                else if shift { .Send(send(.Step(dir * SLIDER_PAGE_STEPS))) }
+                else { .Pass }
+            }
+            .Key { key: .Escape, .. } => if editing && plain { .Send(send(.Cancel)) } else { .Pass }
+            .Key { key: .Enter, .. } => if editing && plain { .Send(send(.Commit)) } else { .Pass }
+            .Blur => if commit_on_blur { .Send(send(.Commit)) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// Attaches horizontal drag-to-scrub (`View.on_drag`) to a separate handle node (`View.on_drag`
+/// ignores field and `Scroll` nodes), and binds `Escape` via `View.on_key` while scrubbing
+/// (active after the `Scene.step` following `DragKind.Start`).
+///
+/// Note: `pkg/ui` currently exposes every `View.on_drag` node as `Role.Button` (removing a
+/// `v.text` label from visible-text association) and adds it to the `Tab` order with no opt-out;
+/// attach to a labeled handle node and keep `label` set on the paired [[number_field]].
+pub fn number_scrub<Msg>(
+    mut v: ui.View<Msg>,
+    state: NumberInput,
+    spec: NumberInput.Spec = NumberInput.Spec {},
+    send: (move NumberInput.Event) -> Msg,
+) {
+    if spec.disabled { return }
+    v.on_drag { ev => .Some(send(.Scrub { kind: ev.kind, dx: ev.dx })) }
+    if state.mode is .Scrub {
+        v.on_key(.Escape, ui.Mods {}, send(.Cancel))
+    }
+}

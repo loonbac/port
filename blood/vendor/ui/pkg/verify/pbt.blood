@@ -46,6 +46,8 @@ pub struct TrialOptions {
 /// (with `t.tracing == false` during normal trials and shrinking) and appended to
 /// `Proof.Violated.detail` before `; seed`; empty reproducing replays leave `detail` unchanged,
 /// and non-reproducing replays append `; trace: did not reproduce (<reason>)` instead of notes.
+/// Calls `std.tasks.fiber_seed` with `trial_seed` before each fresh trial, shrink replay,
+/// `replay`/`regress` run, and final tracing replay (matching `simulate_with`).
 ///
 /// Marked `@inline` with no `from {}` ceiling so trailing blocks can capture caller locals cleanly
 /// under `block_expand` without duplicating the trial/shrink driver.
@@ -69,7 +71,8 @@ pub fn check(
 /// `std.Tape.show` notes on a single final strict replay of a failing witness, with
 /// `t.tracing == false` during normal trials and shrinking, appended to `Proof.Violated.detail`
 /// before `; seed`, or `; trace: did not reproduce (<reason>)` when that replay does not
-/// reproduce) and calls `Proof.assert_ok` on the resulting `Proof<()>`.
+/// reproduce) and calls `Proof.assert_ok` on the resulting `Proof<()>`. Reseeds the VM fiber
+/// scheduler with `std.tasks.fiber_seed(trial_seed)` the same way as `check`.
 @inline
 pub fn property(
     options: TrialOptions,
@@ -199,11 +202,13 @@ priv fn pbt_check_finish(suite: str, resolved_seed: u64, configured_trials: u64,
     pbt_outcome_to_proof(suite, resolved_seed, configured_trials, pbt_runner_finish(move d.runner), d.trace_suffix)
 }
 
-/// Builds a bounded strict-replay tape with tracing enabled for `draws`, paired with its length.
-priv fn pbt_make_trace_tape(draws: Vec<u64>) -> (std.Tape, u64) {
+/// Builds a bounded strict-replay tape with tracing enabled for `draws`, reseeding the VM fiber
+/// scheduler from `seed` so the final trace replay matches the failing trial.
+priv fn pbt_make_trace_tape(seed: u64, draws: Vec<u64>) -> (std.Tape, u64) {
     let limit: u64 = draws.len()
     let t: std.Tape = strict_replay_bounded(draws, limit)
-    t.set_tracing(true);
+    t.set_tracing(true)
+    std.tasks.fiber_seed(seed);
     (t, limit)
 }
 
@@ -211,11 +216,11 @@ priv fn pbt_make_trace_tape(draws: Vec<u64>) -> (std.Tape, u64) {
 /// (`Failed` or `ReplayedFail`), returning `.None` for `Held` or `Undecided` runs.
 priv fn pbt_trace_tape_for_runner(r: PbtRunner) -> Option<(std.Tape, u64)> {
     match r.outcome {
-        .Some(PbtOutcome.ReplayedFail { draws, .. }) => .Some(pbt_make_trace_tape(draws)),
-        .Some(PbtOutcome.Failed { failure }) => .Some(pbt_make_trace_tape(failure.draws)),
+        .Some(PbtOutcome.ReplayedFail { seed, draws, .. }) => .Some(pbt_make_trace_tape(seed, draws)),
+        .Some(PbtOutcome.Failed { failure }) => .Some(pbt_make_trace_tape(failure.trial_seed, failure.draws)),
         .Some(PbtOutcome.Held { .. }) | .Some(PbtOutcome.Undecided { .. }) => .None,
-        .None => if r.trials.failed_at is .Some {
-            .Some(pbt_make_trace_tape(std.tape.ShrinkCursor.best(r.trials.cursor).draws))
+        .None => if r.trials.failed_at is .Some(trial) {
+            .Some(pbt_make_trace_tape(derive_trial_seed(r.trials.seed, trial), std.tape.ShrinkCursor.best(r.trials.cursor).draws))
         } else {
             .None
         },
@@ -344,8 +349,10 @@ priv fn pbt_trials_next(mut c: PbtTrials) -> Option<std.Tape> {
                 c.phase = PbtPhase.Done
                 return .None
             }
-            let t: std.Tape = std.tape.fresh(derive_trial_seed(c.seed, c.started))
-            c.started = c.started + 1u64;
+            let trial_seed: u64 = derive_trial_seed(c.seed, c.started)
+            let t: std.Tape = std.tape.fresh(trial_seed)
+            c.started = c.started + 1u64
+            std.tasks.fiber_seed(trial_seed);
             .Some(t)
         },
         PbtPhase.Shrink => {
@@ -358,7 +365,10 @@ priv fn pbt_trials_next(mut c: PbtTrials) -> Option<std.Tape> {
             }
             c.retry = false
             let best_len = std.tape.ShrinkCursor.best(c.cursor).draws.len()
-            let t: std.Tape = strict_replay_bounded(c.cand, best_len);
+            let t: std.Tape = strict_replay_bounded(c.cand, best_len)
+            if c.failed_at is .Some(trial) {
+                std.tasks.fiber_seed(derive_trial_seed(c.seed, trial))
+            }
             .Some(t)
         },
         PbtPhase.Done => .None,
@@ -484,7 +494,8 @@ priv fn pbt_prepare_replay(mut r: PbtRunner, token: str, label: str, index: u64)
     r.active_seed = rp.seed
     r.active_limit = limit
     r.active_index = index
-    let t: std.Tape = strict_replay_bounded(rp.draws, limit);
+    let t: std.Tape = strict_replay_bounded(rp.draws, limit)
+    std.tasks.fiber_seed(rp.seed);
     .Some(t)
 }
 

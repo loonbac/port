@@ -16,11 +16,11 @@ pub enum ButtonSize { Sm, Md, Lg }
 
 @derive(Copy)
 pub struct ButtonMetrics {
-    font_pt: f32
-    pad: ui.Insets
-    h: f32
-    icon_box: f32
-    icon_pt: f32
+    pub font_pt: f32
+    pub pad: ui.Insets
+    pub h: f32
+    pub icon_box: f32
+    pub icon_pt: f32
 }
 
 /// Geometry and typography preset for `size`.
@@ -54,11 +54,11 @@ pub fn ButtonSize.metrics(size: ButtonSize) -> ButtonMetrics {
 /// Configuration for `button`.
 @derive(Copy)
 pub struct ButtonStyle {
-    kind: ButtonKind = .Secondary
-    size: ButtonSize = .Md
-    radius: f32 = 6.0
-    disabled: bool = false
-    fill: bool = false
+    pub kind: ButtonKind = .Secondary
+    pub size: ButtonSize = .Md
+    pub radius: f32 = 6.0
+    pub disabled: bool = false
+    pub fill: bool = false
 }
 
 priv fn button_colors(theme: ui.tokens.Theme, kind: ButtonKind) -> (ui.Color, ui.Color, ui.Color, f32) {
@@ -158,7 +158,7 @@ priv fn color_contrast_f64(a: ui.Color, b: ui.Color) -> f64 {
 /// default tint falls below WCAG AA normal-text contrast (`4.5:1`) and the opposite pole gives
 /// higher minimum hover/pressed contrast.
 @budget(max_heap_allocs: 0)
-fn kit_button_fill_states(bg: ui.Color, fg: ui.Color) -> (Option<ui.Color>, Option<ui.Color>) {
+pub fn kit_button_fill_states(bg: ui.Color, fg: ui.Color) -> (Option<ui.Color>, Option<ui.Color>) {
     if !(bg.a > 0.0) { return (.None, .None) }
     let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
     let black = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }

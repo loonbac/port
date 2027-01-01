@@ -49,18 +49,97 @@ priv fn pp_has_sep_arg(trimmed: str, after_kw: u64) -> bool {
     }
 }
 
-/// Extract the leading `#ifndef <IDENT>` token (ignoring horizontal whitespace and closed
-/// inline `/* ... */` comments), or `""`.
+/// Extract the sole `#ifndef <IDENT>` token (allowing horizontal whitespace, closed inline
+/// `/* ... */` comments, and a trailing `//` or open `/*` comment), or `""`.
 priv fn pp_ifndef_token(trimmed: str) -> str {
     if !trimmed.starts_with("#ifndef") || trimmed.len <= 7u64 { return "" }
     let Option.Some(start) = pp_skip_ws_and_comments(trimmed, 7u64) else { return "" }
     if start == 7u64 || start >= trimmed.len { return "" }
-    let end: u64 = start
+    let first = trimmed.byte(start)
+    if !(std.text.is_ascii_alpha(first) || first == '_') { return "" }
+    let end: u64 = start + 1
     while end < trimmed.len {
         let b = trimmed.byte(end)
         if std.text.is_ascii_alnum(b) || b == '_' { end = end + 1 } else { break }
     }
-    if end == start { "" } else { trimmed[start..end].clone() }
+    // `None` means a trailing `/*` stays open past EOL, so the rest of the line is comment.
+    let Option.Some(tail) = pp_skip_ws_and_comments(trimmed, end) else {
+        return trimmed[start..end].clone()
+    }
+    if tail < trimmed.len {
+        let is_line_cmt = tail + 1 < trimmed.len
+            && trimmed.byte(tail) == '/'
+            && trimmed.byte(tail + 1) == '/'
+        if !is_line_cmt { return "" }
+    }
+    trimmed[start..end].clone()
+}
+
+@derive(Copy)
+priv enum ScanState {
+    Code,
+    Slash,
+    Line,
+    Block,
+    BlockStar,
+    Quote { delim: u8 },
+    QuoteEsc { delim: u8 },
+}
+
+/// Count `*/` pairs in `body`, carrying a trailing `*` across phase-2 spliced lines via `raw_star`.
+priv fn pp_count_closes(body: str, spliced: bool, mut raw_star: bool) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < body.len {
+        let b = body.byte(i)
+        if raw_star && b == '/' { n = n + 1 }
+        raw_star = b == '*'
+        i = i + 1
+    }
+    if !spliced { raw_star = false }
+    n
+}
+
+/// Advance comment and literal scan state across one line whose trailing phase-2 splice
+/// backslash (if `spliced`) has already been stripped.
+priv fn pp_scan_line(body: str, spliced: bool, init: ScanState) -> ScanState {
+    let st: ScanState = init
+    let i: u64 = 0
+    while i < body.len {
+        let b = body.byte(i)
+        st = match st {
+            .Code => {
+                if b == '/' { .Slash }
+                else if b == '"' || b == '\'' { .Quote { delim: b } }
+                else { .Code }
+            }
+            .Slash => {
+                if b == '/' { .Line }
+                else if b == '*' { .Block }
+                else if b == '"' || b == '\'' { .Quote { delim: b } }
+                else { .Code }
+            }
+            .Line => .Line
+            .Block => if b == '*' { .BlockStar } else { .Block }
+            .BlockStar => {
+                if b == '/' { .Code }
+                else if b == '*' { .BlockStar }
+                else { .Block }
+            }
+            .Quote { delim } => {
+                if b == '\\' { .QuoteEsc { delim } }
+                else if b == delim { .Code }
+                else { .Quote { delim } }
+            }
+            .QuoteEsc { delim } => .Quote { delim }
+        }
+        i = i + 1
+    }
+    if spliced { return st }
+    match st {
+        .Block | .BlockStar => .Block
+        _ => .Code
+    }
 }
 
 priv fn pp_opens_cond(trimmed: str) -> bool {
@@ -88,12 +167,35 @@ pub fn c_header(guard: str, decls: Vec<str>) -> str {
     for x in decls {
         let skip_depth: u64 = 0
         let keep_depth: u64 = 0
-        for line in std.text.lines(x) {
+        let lines = std.text.lines(x)
+        let rem_closes: u64 = 0
+        let pre_star: bool = false
+        for line in lines {
+            let n: u64 = if line.len > 0 && line.byte(line.len - 1) == '\r' {
+                line.len - 1
+            } else { line.len }
+            let sp: bool = n > 0 && line.byte(n - 1) == '\\'
+            let body: str = if sp { line[0u64..n - 1] } else { line[0u64..n] }
+            rem_closes = rem_closes + pp_count_closes(body, sp, mut pre_star)
+        }
+        let state: ScanState = .Code
+        let prev_spliced: bool = false
+        let raw_star: bool = false
+        for line in lines {
             let clen: u64 = if line.len > 0 && line.byte(line.len - 1) == '\r' { line.len - 1 } else { line.len }
             let clean: str = line[0u64..clen]
+            let spliced: bool = clen > 0 && clean.byte(clen - 1) == '\\'
+            let body: str = if spliced { clean[0u64..clen - 1] } else { clean }
+            let is_cont: bool = prev_spliced || !(state is .Code)
+            if rem_closes > 0 {
+                rem_closes = rem_closes - pp_count_closes(body, spliced, mut raw_star)
+            }
+            // Ignore an unclosed `/*` with no later `*/` in this declaration.
+            state = if rem_closes > 0 { pp_scan_line(body, spliced, state) } else { .Code }
+            prev_spliced = spliced
             let lo: u64 = 0
             while lo < clen && (clean.byte(lo) == ' ' || clean.byte(lo) == '\t') { lo = lo + 1 }
-            if lo >= clen || clean.byte(lo) != 35u8 {
+            if is_cont || lo >= clen || clean.byte(lo) != 35u8 {
                 if skip_depth == 0 { out.push(clean); out.push("\n") }
                 continue
             }

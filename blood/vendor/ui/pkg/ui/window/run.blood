@@ -85,6 +85,10 @@ priv fn run_present<Msg>(mut sh: ui.Window, mut w: ui.Scene<Msg>, kind: FrameKin
     }
 }
 
+priv fn run_sync_cursor<Msg>(mut sh: ui.Window, w: ui.Scene<Msg>) needs { ui.WindowHost } {
+    if sh.is_open() { let _ = sh.set_cursor(w.cursor()) }
+}
+
 priv fn run_advance<Msg: std.Clone>(
     move d: RunDriver,
     mut sh: ui.Window,
@@ -94,6 +98,7 @@ priv fn run_advance<Msg: std.Clone>(
 ) -> (RunDriver, Pump<Msg>) needs { ui.WindowHost, MeasureTextHost } {
     let text = ui.OutlineText {}
     let do_step = need_step
+    let sync_idle = need_step
     loop {
         if do_step {
             if d.host_hidden {
@@ -118,12 +123,14 @@ priv fn run_advance<Msg: std.Clone>(
             let kind = step_finish_host(mut w, mut sh, ht, ctx)
             w.slab.laid.end_host()
             run_present(mut sh, mut w, kind)
+            if !(kind is FrameKind.Idle) || sync_idle { run_sync_cursor(mut sh, w) }
             do_step = false
         }
         if w.quit {
             d.stage = .Done
             return (move d, .Done)
         }
+        let prev_frames = w.frames
         if d.poll_i >= d.poll_n {
             d.poll_i = 0u64
             d.poll_n = {
@@ -149,6 +156,7 @@ priv fn run_advance<Msg: std.Clone>(
                 return (move d, .Done)
             }
         }
+        sync_idle = d.poll_n > 0u64 || w.frames != prev_frames
         do_step = true
     }
 }
@@ -177,6 +185,7 @@ fn RunDriver.after_draw_measured<Msg: std.Clone>(move d: RunDriver, mut sh: ui.W
             let kind = step_finish_host(mut w, mut sh, d.step_text, d.step_ctx)
             w.slab.laid.end_host()
             run_present(mut sh, mut w, kind)
+            run_sync_cursor(mut sh, w)
             run_advance(move d, mut sh, mut w, wait_ms, false)
         }
         .RouteEvent => {

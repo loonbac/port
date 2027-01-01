@@ -11,13 +11,14 @@ pub fn reserve_floor(cap: u64, floor: u64, scaled: u64) -> u64 {
     if cap == 0u64 { 0u64 } else { std.num.max<u64>(floor, scaled) }
 }
 
-fn frame_keys_cap(cap: u64) -> u64 { reserve_floor(cap, 32u64, cap) }
-fn routing_backdrops_cap(cap: u64) -> u64 { reserve_floor(cap, 8u64, cap) }
+pub fn frame_keys_cap(cap: u64) -> u64 { reserve_floor(cap, 32u64, cap) }
+pub fn routing_backdrops_cap(cap: u64) -> u64 { reserve_floor(cap, 8u64, cap) }
 
 priv const STROKE_FLOOR: u64 = 64u64
 priv const CANVAS_FLOOR: u64 = 16u64
 priv const TRI_FLOOR: u64 = 64u64
 priv const PAINT_FLOOR: u64 = 64u64
+priv const MARGIN_FLOOR: u64 = 16u64
 priv const TAG_FLOOR: u64 = 16u64
 priv const CLIP_FLOOR: u64 = 64u64
 priv const SURFACE_FLOOR: u64 = 8u64
@@ -31,21 +32,21 @@ priv const FADE_BYTE_FLOOR: u64 = 1024u64
 @derive(Eq, Show, Copy)
 pub struct SidecarCaps {
     /// Reserved count for `Decl.{strokes, canvas_clip, drift}` and `Shown.live` (both buffers).
-    strokes: u64 = 0u64
+    pub strokes: u64 = 0u64
     /// Reserved count for `Decl.canvases` and `Shown.lives` (both buffers).
-    canvases: u64 = 0u64
+    pub canvases: u64 = 0u64
     /// Reserved count for `Decl.tris` and `Shown.tris` (both buffers).
-    tris: u64 = 0u64
+    pub tris: u64 = 0u64
     /// Reserved count for `Decl.paints` (both buffers).
-    paints: u64 = 0u64
+    pub paints: u64 = 0u64
     /// Reserved count for `Decl.paint_texts` (both buffers).
-    paint_texts: u64 = 0u64
+    pub paint_texts: u64 = 0u64
     /// Reserved count for `Shown.tags` (both buffers).
-    tags: u64 = 0u64
+    pub tags: u64 = 0u64
     /// Reserved count for `Shown.{clips, clip_slot_radii}` (both buffers).
-    clips: u64 = 0u64
+    pub clips: u64 = 0u64
     /// Reserved count for `Shown.surfaces` (both buffers).
-    surfaces: u64 = 0u64
+    pub surfaces: u64 = 0u64
 }
 
 pub fn SidecarCaps.for_cap(cap: u64) -> ui.engine.SidecarCaps {
@@ -56,7 +57,7 @@ pub fn SidecarCaps.for_cap(cap: u64) -> ui.engine.SidecarCaps {
     }
 }
 
-fn SidecarCaps.record_shown_reserve(mut caps: ui.engine.SidecarCaps, cap: u64) {
+pub fn SidecarCaps.record_shown_reserve(mut caps: ui.engine.SidecarCaps, cap: u64) {
     let base = SidecarCaps.for_cap(cap)
     if base.tags > caps.tags { caps.tags = base.tags }
     if base.clips > caps.clips { caps.clips = base.clips }
@@ -107,7 +108,7 @@ pub fn reserve_decl(mut d: ui.engine.Decl, cap: u64) {
     }
 }
 
-fn reserve_laid(mut l: ui.engine.Laid, cap: u64) {
+pub fn reserve_laid(mut l: ui.engine.Laid, cap: u64) {
     grow_vec(mut l.nat, cap)
     grow_vec(mut l.target, cap)
     grow_vec(mut l.base, cap)
@@ -115,6 +116,7 @@ fn reserve_laid(mut l: ui.engine.Laid, cap: u64) {
     grow_vec(mut l.probes, cap)
     grow_vec(mut l.cap, cap)
     grow_vec(mut l.line_h, cap)
+    grow_vec(mut l.probe_status, cap)
     grow_vec(mut l.track_w, reserve_floor(cap, 16u64, cap))
     let old_limit = l.memo.limit
     let limit = std.num.min<u64>(cap, 1024u64)
@@ -159,7 +161,7 @@ pub fn reserve_shown(mut s: ui.engine.Shown, cap: u64) {
 }
 
 /// Doubles `max(floor, 8)` until it reaches at least `need`.
-fn next_pow2_from(floor: u64, need: u64) -> u64 {
+pub fn next_pow2_from(floor: u64, need: u64) -> u64 {
     loop (cap: u64 = if floor < 8u64 { 8u64 } else { floor }) {
         if cap >= need { break cap }
         if cap >= 9223372036854775808u64 { break need }
@@ -285,6 +287,18 @@ pub fn ensure_sidecars(
     }
     grow_sidecar_pair(mut primary.paints, mut other.paints, paints, PAINT_FLOOR, mut caps.paints)
     grow_sidecar_pair(mut primary.paint_texts, mut other.paint_texts, paint_texts, PAINT_FLOOR, mut caps.paint_texts)
+    let margins = if primary.margin_count > 0u64 { primary.margins.len() } else { 0u64 }
+    if margins > primary.margins_cap || margins > other.margins_cap {
+        let next = next_pow2_from(MARGIN_FLOOR, margins)
+        if next > primary.margins_cap {
+            grow_vec(mut primary.margins, next)
+            primary.margins_cap = next
+        }
+        if next > other.margins_cap {
+            grow_vec(mut other.margins, next)
+            other.margins_cap = next
+        }
+    }
     grow_sidecar_pair(mut shown.tags, mut prev.tags, tags, TAG_FLOOR, mut caps.tags)
     grow_sidecar_pair(mut shown.surfaces, mut prev.surfaces, surfaces, SURFACE_FLOOR, mut caps.surfaces)
     if canvases > 0u64 || strokes > 0u64 || tris > 0u64 {
@@ -523,7 +537,7 @@ priv fn trim_shown_pair<T: std.Copy>(
     cap = target
 }
 
-fn trim_tracks(mut t: ui.engine.Tracks, allow_zero: bool) {
+pub fn trim_tracks(mut t: ui.engine.Tracks, allow_zero: bool) {
     let live = t.items.len()
     let target = if allow_zero && live == 0u64 {
         0u64
@@ -543,7 +557,7 @@ fn trim_tracks(mut t: ui.engine.Tracks, allow_zero: bool) {
     }
 }
 
-fn trim_sidecars(
+pub fn trim_sidecars(
     mut v_decl: ui.engine.Decl,
     mut d_decl: ui.engine.Decl,
     staged: bool,
@@ -560,6 +574,8 @@ fn trim_sidecars(
         d_decl.tris.clear()
         d_decl.paints.clear()
         d_decl.paint_texts.clear()
+        d_decl.margins.clear()
+        d_decl.margin_count = 0u64
     }
     let d_strokes = if staged {
         std.num.max<u64>(d_decl.strokes.len(), std.num.max<u64>(d_decl.canvas_clip.len(), d_decl.drift.len()))
@@ -606,6 +622,18 @@ fn trim_sidecars(
 
     trim_decl_pair(mut v_decl.paints, mut d_decl.paints, mode, PAINT_FLOOR, mut caps.paints)
     trim_decl_pair(mut v_decl.paint_texts, mut d_decl.paint_texts, mode, PAINT_FLOOR, mut caps.paint_texts)
+    let v_m_end = margins_end_from(v_decl, 0u64)
+    if v_m_end < v_decl.margins.len() { v_decl.margins.truncate(v_m_end) }
+    let d_m_end = if staged { margins_end_from(d_decl, 0u64) } else { 0u64 }
+    if d_m_end < d_decl.margins.len() { d_decl.margins.truncate(d_m_end) }
+    let need_margins = std.num.max<u64>(v_m_end, d_m_end)
+    let target_margins = trim_target(MARGIN_FLOOR, need_margins, 0u64)
+    if v_decl.margins_cap > target_margins || d_decl.margins_cap > target_margins {
+        shrink_copy_vec(mut v_decl.margins, target_margins)
+        v_decl.margins_cap = target_margins
+        trim_draft_vec(mut d_decl.margins, mode, target_margins)
+        d_decl.margins_cap = target_margins
+    }
 
     let base = SidecarCaps.for_cap(ghost_cap)
     if caps.tags > base.tags {

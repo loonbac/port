@@ -1,5 +1,5 @@
 // Native Windows desktop shell for Blood UI (pkg/ui/win/shell_win.c):
-// Implements all 60 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
+// Implements all 62 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
 // - pkg/ui/ui_host_table.h (Win32 SRWLOCK + CONDITION_VARIABLE 16-slot ABA-safe handle table)
 // - pkg/ui/ui_ime.h (RFC-3629 UTF-8 clamping + UiImeCommitQueue FIFO)
 // - pkg/ui/win/d3d12_win.c (owned D3D12 renderer + offline signed DXIL)
@@ -3784,7 +3784,7 @@ static bool match_scripted_headless(void *ptr, void *ctx) {
     WinShell *cand = (WinShell *)ptr;
     if (!cand->headless) return false;
     AcquireSRWLockShared(&cand->mu);
-    bool scripted = !cand->custom_headless;
+    bool scripted = !cand->custom_headless || cand->max_frames > 0;
     ReleaseSRWLockShared(&cand->mu);
     return scripted;
 }
@@ -5686,8 +5686,7 @@ uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t 
 uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     BORROW_SHELL(s, host);
     if (!s || scale_milli == 0uLL) return 0uLL;
-    if (scale_milli < 750uLL) scale_milli = 750uLL;
-    if (scale_milli > 1600uLL) scale_milli = 1600uLL;
+    scale_milli = ui_clamp_scale_milli(scale_milli, s->is_panel);
     float next_ui = (float)scale_milli / 1000.0f;
     if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1uLL;
     s->ui_scale = next_ui;
@@ -6155,6 +6154,18 @@ uint64_t blood_ui_show_alert(
 ) {
     (void)host; (void)title; (void)title_len; (void)message; (void)message_len;
     (void)confirm; (void)confirm_len; (void)cancel; (void)cancel_len; (void)flags;
+    return 0uLL;
+}
+
+// blood_ui_set_traffic_light_inset (unsupported on Windows; returns 0 cleanly)
+uint64_t blood_ui_set_traffic_light_inset(uint64_t host, uint64_t mode, float start, float top) {
+    (void)host; (void)mode; (void)start; (void)top;
+    return 0uLL;
+}
+
+// blood_ui_titlebar_insets (unsupported on Windows; returns 0 cleanly)
+uint64_t blood_ui_titlebar_insets(uint64_t host, float *out, uint64_t out_len) {
+    (void)host; (void)out; (void)out_len;
     return 0uLL;
 }
 

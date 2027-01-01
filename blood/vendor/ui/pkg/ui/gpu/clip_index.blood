@@ -9,8 +9,8 @@ pub const CLIP_INDEX_SLOTS: u64 = 32_768u64
 
 /// Generation-stamped slots: `(gen << 32) | clip slot`; a slot from another generation is empty.
 pub struct ClipIndex {
-    slots: Vec<u64> = []
-    gen: u32 = 0u32
+    pub slots: Vec<u64> = []
+    pub gen: u32 = 0u32
 }
 
 /// A sized, empty index (`CLIP_INDEX_SLOTS` slots, 256 KiB).
@@ -44,12 +44,12 @@ pub fn same_f32x4_bits(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
         && x[3u64].to_bits() == y[3u64].to_bits()
 }
 
-fn same_clip_bits(a: ui.engine.ClipRect, b: ui.engine.ClipRect) -> bool {
+pub fn same_clip_bits(a: ui.engine.ClipRect, b: ui.engine.ClipRect) -> bool {
     same_f32x4_bits(a.rect, b.rect) && same_f32x4_bits(a.radii, b.radii)
 }
 
 @overflow(wrap)
-fn clip_hash(c: ui.engine.ClipRect) -> u64 {
+pub fn clip_hash(c: ui.engine.ClipRect) -> u64 {
     let r = std.simd.f32x4.to_array(c.rect)
     let q = std.simd.f32x4.to_array(c.radii)
     let h: u64 = 0x9E37_79B9_7F4A_7C15u64

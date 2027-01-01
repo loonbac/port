@@ -6,7 +6,7 @@ pub fn alpha_u8(a: f32) -> u8 { (ui.clamp01(a) * 255.0 + 0.5).to_u8() }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn theme_palette(theme: ui.tokens.Theme) -> ui.Theme {
+pub fn theme_palette(theme: ui.tokens.Theme) -> ui.Theme {
     match theme {
         ui.tokens.Theme.Dark => ui.Theme.dark()
         ui.tokens.Theme.Light => ui.Theme.light()
@@ -17,7 +17,7 @@ fn theme_palette(theme: ui.tokens.Theme) -> ui.Theme {
 /// so pointer-clicked buttons do not stay painted as pressed/selected after release.
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn paint_state(state: u8, focus_visible: bool) -> u8 {
+pub fn paint_state(state: u8, focus_visible: bool) -> u8 {
     if focus_visible { state } else { state & (255u8 ^ ui.engine.FOCUS) }
 }
 
@@ -40,14 +40,14 @@ priv fn pick_state_color(base: Option<ui.Color>, hover: Option<ui.Color>, presse
 /// Resolves the Paint-only quad border color for `st` in `state`.
 @inline
 @budget(max_heap_allocs: 0)
-fn resolve_quad_border(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
+pub fn resolve_quad_border(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
     pick_state_color(st.border, st.hover_border, st.pressed_border, state)
 }
 
 /// Resolves the Paint-only ink color for `st` in `state`.
 @inline
 @budget(max_heap_allocs: 0)
-fn resolve_ink_color(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
+pub fn resolve_ink_color(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
     pick_state_color(st.color, st.hover_color, st.pressed_color, state)
 }
 
@@ -57,7 +57,7 @@ fn resolve_ink_color(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
 /// without implicit hover/press auto-tinting; unset `bg` (`.None`) leaves containers transparent
 /// and steps unstyled buttons across `ui.Theme` `bg` / `surface` / `border`.
 @budget(max_heap_allocs: 0)
-fn resolve_quad_fill(st: ui.Style, is_button: bool, state: u8, theme: ui.tokens.Theme) -> ui.Color {
+pub fn resolve_quad_fill(st: ui.Style, is_button: bool, state: u8, theme: ui.tokens.Theme) -> ui.Color {
     match pick_state_color(st.bg, st.hover_bg, st.pressed_bg, state) {
         .Some(fc) => fc
         .None => if !is_button {
@@ -112,7 +112,7 @@ pub fn resolve_corner_radii(st: ui.Style, at: ui.Rect) -> [f32; 4] {
 }
 
 @budget(max_heap_allocs: 0)
-fn resolve_corners(st: ui.Style, at: ui.Rect) -> ([f32; 4], bool) {
+pub fn resolve_corners(st: ui.Style, at: ui.Rect) -> ([f32; 4], bool) {
     let squircle = match st.corners {
         ui.CornerShape.Rounded => st.squircle
         ui.CornerShape.Squircle => true
@@ -123,7 +123,7 @@ fn resolve_corners(st: ui.Style, at: ui.Rect) -> ([f32; 4], bool) {
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn lin_y(c: ui.Color) -> f32 {
+pub fn lin_y(c: ui.Color) -> f32 {
     0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
 }
 
@@ -145,12 +145,12 @@ priv fn theme_ix(theme: ui.tokens.Theme) -> u64 {
 }
 
 /// Linear BT.709 luminance threshold and alpha for default caret contrast.
-const CARET_LUMA_THRESHOLD: f32 = 0.214
-const CARET_INK_ALPHA: f32 = 0.95
+pub const CARET_LUMA_THRESHOLD: f32 = 0.214
+pub const CARET_INK_ALPHA: f32 = 0.95
 
 /// High-contrast default caret ink for a backdrop with linear BT.709 luminance `bg_lin`.
 @budget(max_heap_allocs: 0)
-fn caret_ink_for_luma(bg_lin: f32) -> ui.Color {
+pub fn caret_ink_for_luma(bg_lin: f32) -> ui.Color {
     if bg_lin >= CARET_LUMA_THRESHOLD {
         ui.Color.srgb(30u8, 34u8, 39u8, CARET_INK_ALPHA)
     } else {
@@ -287,11 +287,12 @@ priv fn has_visible_shadow(st: ui.Style, alpha: f32) -> bool {
     sblur_q > 0.01 && sa_q > 0.001
 }
 
-/// True when a gradient needs a separate clear-fill rect to cast its drop shadow.
+/// True when a surface's quad kind reuses the shadow lanes (gradient or glass) and needs a
+/// separate clear-fill rect to cast its drop shadow at `alpha`.
 @inline
 @budget(max_heap_allocs: 0)
-priv fn has_gradient_shadow(st: ui.Style) -> bool {
-    !st.vibrancy && st.gradient is .Some(_) && has_visible_shadow(st, 1.0)
+priv fn needs_companion_shadow(st: ui.Style, alpha: f32) -> bool {
+    !st.vibrancy && (st.gradient is .Some(_) || is_glass_style(st)) && has_visible_shadow(st, alpha)
 }
 
 /// Size to the upper bounds before clipping. Scrolling more of the same
@@ -300,7 +301,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     let rounded_clips: u64 = 0
     let ax_run_clips: u64 = 0
     let grad_borders: u64 = 0
-    let grad_shadows: u64 = 0
+    let companion_shadows: u64 = 0
     for i in 0..shown.id.len() {
         let has_rr = ui.has_clip_radii(shown.clip_radii_at(i))
         if has_rr { rounded_clips += 1 }
@@ -310,10 +311,10 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
             ax_run_clips += 1
         }
         if i < shown.style.len() && has_gradient_border(shown.style[i]) { grad_borders += 1 }
-        if i < shown.style.len() && has_gradient_shadow(shown.style[i]) { grad_shadows += 1 }
+        if i < shown.style.len() && needs_companion_shadow(shown.style[i], 1.0) { companion_shadows += 1 }
     }
     // +2 for active/fading focus rings, +MAX_CARDS for optional rotation/stretch card markers.
-    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + 2u64 + MAX_CARDS)
+    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + companion_shadows + decl.paints.len() + shown.field_paints.len() + 2u64 + MAX_CARDS)
     ui.engine.grow_vec(mut fb.live_targets, decl.live_boxes.len())
     let gt_from = shown.ghost_texts_from.to_u64()
     let gi_from = shown.ghost_icons_from.to_u64()
@@ -333,7 +334,9 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     }
     if decl.bytes.len() > 0 || shown.field_text.len() > 0 || ghost_runs > 0 || decl.paint_texts.len() > 0 {
         let base_runs = std.u64.saturating_add(std.u64.saturating_add(decl.len(), decl.paint_texts.len()), ghost_runs)
-        ui.engine.grow_vec(mut fb.runs, std.u64.saturating_add(base_runs, locale_marks))
+        let with_loc = std.u64.saturating_add(base_runs, locale_marks)
+        let editor_extra = editor_extra_runs(decl, shown)
+        ui.engine.grow_vec(mut fb.runs, std.u64.saturating_add(with_loc, editor_extra))
     }
     if shown.field_text.len() > 0 || ghost_bytes > 0 {
         ui.engine.grow_vec(mut fb.text, std.u64.saturating_add(std.u64.saturating_add(decl.bytes.len(), shown.field_text.len()), ghost_bytes))
@@ -371,7 +374,7 @@ pub fn safe_clip(clip: ui.Rect) -> ui.Rect {
 /// closed to `empty_clip()` when `node >= shown.clip.len()`.
 @inline
 @budget(max_heap_allocs: 0)
-fn resolve_clip_slot(shown: ui.engine.Shown, node: u64, raw_ix: u32) -> ui.Rect {
+pub fn resolve_clip_slot(shown: ui.engine.Shown, node: u64, raw_ix: u32) -> ui.Rect {
     let ix = raw_ix.to_u64()
     if raw_ix != ui.engine.NO_CLIP && ix < shown.clips.len() {
         safe_clip(shown.clips[ix])
@@ -387,7 +390,7 @@ fn resolve_clip_slot(shown: ui.engine.Shown, node: u64, raw_ix: u32) -> ui.Rect 
 /// so it records conservative `Rect.zero()` bounds instead of a narrowed fallback `shown.clip`.
 @inline
 @budget(max_heap_allocs: 0)
-fn resolve_band_clip(raw_ix: u32, cull_clip: ui.Rect) -> ui.Rect {
+pub fn resolve_band_clip(raw_ix: u32, cull_clip: ui.Rect) -> ui.Rect {
     if raw_ix == ui.engine.NO_CLIP { ui.Rect.zero() } else { cull_clip }
 }
 
@@ -412,7 +415,7 @@ priv fn clip_slot_band_vec(cix: u32, band: u32, scale: f32, style: u32, scale_y:
 }
 
 @budget(max_heap_allocs: 0)
-fn apply_quad_clip(q: ui.engine.QuadInst, clip: ui.Rect, radii: [f32; 4], mut fb: FrameBuffers) -> ui.engine.QuadInst {
+pub fn apply_quad_clip(q: ui.engine.QuadInst, clip: ui.Rect, radii: [f32; 4], mut fb: FrameBuffers) -> ui.engine.QuadInst {
     if !ui.has_clip_radii(radii) || !(clip.w > 0.0 && clip.h > 0.0) { return q }
     q.with_clip_ix(intern_fb_clip(mut fb, clip, radii))
 }
@@ -439,7 +442,7 @@ priv fn apply_run_clip(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4], m
 /// Lane 2 carries horizontal/uniform presentation scale (zero means 1:1); lane 3 carries total
 /// vertical presentation scale when it differs from lane 2 (zero inherits lane 2).
 @budget(max_heap_allocs: 0)
-fn apply_run_clip_and_band(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4], band: u32, mut fb: FrameBuffers, scale: f32 = 1.0, style: u32 = 0u32, scale_y: f32 = 0.0) -> ui.engine.TextRun {
+pub fn apply_run_clip_and_band(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4], band: u32, mut fb: FrameBuffers, scale: f32 = 1.0, style: u32 = 0u32, scale_y: f32 = 0.0) -> ui.engine.TextRun {
     let clipped = apply_run_clip(run, clip, radii, mut fb)
     let b: u32 = band & ui.engine.MAX_DRAW_BAND
     let sy = if scale_y > 0.0 && std.f32.is_finite(scale_y) { scale_y } else { scale }
@@ -492,21 +495,21 @@ priv fn apply_icon_clip(ir: ui.engine.IconRun, clip: ui.Rect, radii: [f32; 4], m
 /// Test only; the original box is still the shader's coordinate system.
 @inline
 @budget(max_heap_allocs: 0)
-fn touches_clip(at: ui.Rect, clip: ui.Rect, pad: f32) -> bool {
+pub fn touches_clip(at: ui.Rect, clip: ui.Rect, pad: f32) -> bool {
     if !(clip.w > 0.0 && clip.h > 0.0) { return ui.engine.is_no_clip(clip) }
     if pad == 0.0 && !(at.w > 0.0 && at.h > 0.0) { return false }
     at.y - pad < clip.y + clip.h && at.y + at.h + pad > clip.y
         && at.x - pad < clip.x + clip.w && at.x + at.w + pad > clip.x
 }
 
-const FOCUS_OUTSET: f32 = 3.5
+pub const FOCUS_OUTSET: f32 = 3.5
 priv const FOCUS_STATE_LAYER_ALPHA: f32 = 0.10
 
 /// Metal's quad_vs pads by 1.5 pt, or 2.4 blur radii + |dy| + 2 pt
 /// for a shadow. Leave room for the border and the outset focus ring too.
 @inline
 @budget(max_heap_allocs: 0)
-fn quad_reach(st: ui.Style, focus: bool) -> f32 {
+pub fn quad_reach(st: ui.Style, focus: bool) -> f32 {
     let pad: f32 = 1.5
     if focus { pad += FOCUS_OUTSET }
     let sblur = half_border_w(st.shadow_blur)
@@ -521,34 +524,34 @@ fn quad_reach(st: ui.Style, focus: bool) -> f32 {
 }
 
 priv const BAND_BOX_CAP: u64 = 16u64
-const RANK_QUAD: u8 = 0u8
-const RANK_TRI: u8 = 1u8
-const RANK_IMAGE: u8 = 2u8
-const RANK_STROKE: u8 = 3u8
-const RANK_ICON: u8 = 4u8
-const RANK_GLYPH: u8 = 5u8
+pub const RANK_QUAD: u8 = 0u8
+pub const RANK_TRI: u8 = 1u8
+pub const RANK_IMAGE: u8 = 2u8
+pub const RANK_STROKE: u8 = 3u8
+pub const RANK_ICON: u8 = 4u8
+pub const RANK_GLYPH: u8 = 5u8
 
 /// Conservative clipped bounding box for one or more higher-rank primitives (`rank > 0`) in a band.
 @derive(Copy)
-struct BandBox {
-    x0: f32 = 0.0
-    y0: f32 = 0.0
-    x1: f32 = 0.0
-    y1: f32 = 0.0
-    max_rank: u8 = 0u8
+pub struct BandBox {
+    pub x0: f32 = 0.0
+    pub y0: f32 = 0.0
+    pub x1: f32 = 0.0
+    pub y1: f32 = 0.0
+    pub max_rank: u8 = 0u8
 }
 
 /// Per-layer ascending 8-bit draw-band state (`0..=255`). Backends draw primitives in ascending
 /// rank order (`0: quad, 1: tri, 2: image, 3: stroke, 4: icon, 5: glyph`) inside each band; a later
 /// primitive with lower rank that strictly overlaps any recorded box advances the band and clears
 /// the inline box list, while non-overlapping siblings stay in band 0.
-struct LayerBand {
-    band: u32 = 0u32
-    count: u32 = 0u32
+pub struct LayerBand {
+    pub band: u32 = 0u32
+    pub count: u32 = 0u32
     /// Band steps held back for upcoming card open/close boundaries so a card marker
     /// (including `group_opacity` with `shown.alpha[root] == 1.0`) is never dropped at 255.
-    reserved: u32 = 0u32
-    boxes: [BandBox; 16] = [BandBox {}; 16]
+    pub reserved: u32 = 0u32
+    pub boxes: [BandBox; 16] = [BandBox {}; 16]
 }
 
 /// Tracks independent `base` and `ov` draw bands, plus node-ordered sidecar cursors used only
@@ -576,6 +579,7 @@ priv struct DrawBands {
     focus_end: u64 = 0u64
     focus_fade_end: u64 = 0u64
     mark_cur: u64 = 0u64
+    editor_cur: u64 = 0u64
 }
 
 /// Magic tag in `TextRun.clip` lane 0 of a zero-size, transparent locale marker run
@@ -629,7 +633,7 @@ pub fn clip_aabb(x0: f32, y0: f32, x1: f32, y1: f32, clip: ui.Rect) -> (f32, f32
 }
 
 @budget(max_heap_allocs: 0)
-fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f32) -> u32 {
+pub fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f32) -> u32 {
     let cap = if lb.reserved < ui.engine.MAX_DRAW_BAND { ui.engine.MAX_DRAW_BAND - lb.reserved } else { 0u32 }
     if !(x1 > x0 && y1 > y0) || lb.band >= cap { return lb.band }
     let n = lb.count.to_u64()
@@ -930,8 +934,7 @@ priv enum SurfaceBody { Absent, Present }
 @budget(max_heap_allocs: 0)
 priv fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, body: SurfaceBody) -> ui.Rect {
     let reach = if focus is .On { at.inset(-FOCUS_OUTSET) } else { at }
-    let is_glass = is_glass_style(st)
-    if body is .Present && !st.vibrancy && (st.gradient is .Some(_) || !is_glass) {
+    if body is .Present && !st.vibrancy {
         if has_visible_shadow(st, alpha) {
             let sblur_raw = half_border_w(st.shadow_blur)
             let sblur_q = sblur_raw.to_f16().to_f32()
@@ -1007,6 +1010,12 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
     if !vibrancy && (frost > 0.0 || is_glass) {
         fb.glass_layers |= if overlay { 2u8 } else { 1u8 }
     }
+    if needs_companion_shadow(shown.style[i], alpha) {
+        // Gradient and glass quads reuse the shadow lanes, so use a separate clear-fill rect.
+        let sq = ui.engine.quad(at, clip, ui.engine.QUAD_RECT, flags, eff_radius, 0.0, clear, clear, shown.style[i].shadow_blur, shown.style[i].shadow_dy, shadow_alpha, alpha)
+        let sq2 = if asym { sq.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64]) } else { sq }
+        fb.quads.push(apply_quad_clip(sq2, clip, clip_r, mut fb))
+    }
     if vibrancy {
         let q = ui.engine.quad(at, clip, ui.engine.QUAD_VIBRANCY, flags, eff_radius, 0.0, clear, clear, 0.0, 0.0, 0.0, alpha)
         let q2 = if asym { q.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64]) } else { q }
@@ -1018,12 +1027,6 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
         let q = ui.engine.gradient_quad(at, clip, flags, eff_radius, g.from, g.to, g.vertical, rim_w, rim_a, alpha)
         let q2 = if asym { q.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64]) } else { q }
         let q3 = if frost > 0.0 { ui.engine.frosted(q2, frost) } else { q2 }
-        if has_visible_shadow(shown.style[i], alpha) {
-            // Gradient shadow lanes hold direction and rim alpha, so use a separate clear-fill rect.
-            let sq = ui.engine.quad(at, clip, ui.engine.QUAD_RECT, flags, eff_radius, 0.0, clear, clear, shown.style[i].shadow_blur, shown.style[i].shadow_dy, shadow_alpha, alpha)
-            let sq2 = if asym { sq.with_radii(eff_radii[0], eff_radii[1], eff_radii[2], eff_radii[3]) } else { sq }
-            fb.quads.push(apply_quad_clip(sq2, clip, clip_r, mut fb))
-        }
         fb.quads.push(apply_quad_clip(q3, clip, clip_r, mut fb))
         if grad_border is .Some(bc) {
             // `QUAD_GRADIENT` already consumes `second_ink` for its second stop across all backends.
@@ -1069,7 +1072,7 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
 /// A node's inner text box after its style padding. Unlike button defaults,
 /// text uses exactly the declared insets (none when zero).
 @budget(max_heap_allocs: 0)
-fn inset_rect(at: ui.Rect, pad: ui.Insets) -> ui.Rect {
+pub fn inset_rect(at: ui.Rect, pad: ui.Insets) -> ui.Rect {
     let l = ui.nonneg_f32(pad.left)
     let t = ui.nonneg_f32(pad.top)
     let r = ui.nonneg_f32(pad.right)
@@ -1754,8 +1757,8 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             }
             let sh = std.simd.f32x2.to_array(run.shift)
             let shifted_tr = ui.Rect.new(run_tr.x + sh[0u64], run_tr.y + sh[1u64], run_tr.w, run_tr.h)
+            let snapped = false
             if zoom != 1.0 || zoom_y != 1.0 {
-                let snapped = false
                 if shown.snap_scaled_text_origin && live && zoom == zoom_y
                     && unscaled_origin(decl, shown, i) is .Some((ux, uy)) {
                     let rw = at.w / zoom
@@ -1813,12 +1816,12 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
                 }
                 ui.trace_text(mut trace, i, run_band, vis, use_muted_hint)
             }
+            let loc_at: u32 = 0u32
+            let loc_len: u32 = 0u32
             if live && decl.marks.len() > 0u64 && rgba[3u64] > 0u8 && run_len > 0u32 {
                 while bands.mark_cur < decl.marks.len() && decl.marks[bands.mark_cur].node.to_u64() < i {
                     bands.mark_cur += 1u64
                 }
-                let loc_at: u32 = 0u32
-                let loc_len: u32 = 0u32
                 while bands.mark_cur < decl.marks.len() && decl.marks[bands.mark_cur].node.to_u64() == i {
                     let mk = decl.marks[bands.mark_cur]
                     if mk.extra == ui.engine.MARK_LOCALE && mk.value_len > 0u32 {
@@ -1827,11 +1830,44 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
                     }
                     bands.mark_cur += 1u64
                 }
+            }
+            let emitted_lines = false
+            if live && is_ml_field {
+                let picked: Option<(EditorBlock, bool)> = if has_preedit {
+                    match shown.editor_preedit_block {
+                        .Some(pb) => if pb.node.to_u64() == i { .Some((pb, true)) } else { .None }
+                        .None => .None
+                    }
+                } else if !shown.editor_blocks.is_empty() {
+                    match editor_block_at(shown.editor_blocks.view_of(), i, mut bands.editor_cur) {
+                        .Some(b) => .Some((b, false))
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                if picked is .Some((block, is_pre)) {
+                    let ectx = EditorRunEmit {
+                        run, tr, run_clip, run_r, run_band,
+                        run_at, run_len, loc_at, loc_len,
+                        size_pt, slide_y: sh[1u64], zoom, zoom_y,
+                        line_style: f.run_style() & RUN_STYLE_NO_PITCH_MASK,
+                        base_align, snapped,
+                    }
+                    let src = if is_pre {
+                        shown.editor_preedit_lines.view_of()
+                    } else {
+                        shown.editor_lines.view_of()
+                    }
+                    emitted_lines = emit_editor_line_runs(src, block, ectx, mut fb)
+                }
+            }
+            if !emitted_lines {
                 if loc_len > 0u32 {
                     fb.runs.push(locale_marker_run(run_at, run_len, loc_at, loc_len))
                 }
+                fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb, zoom, f.run_style(), zoom_y))
             }
-            fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb, zoom, f.run_style(), zoom_y))
         }
     }
 }
@@ -2116,6 +2152,169 @@ priv fn field_run_clip(
         let (own, own_r) = ui.engine.clip_rounded_to(clip, clip_r, at, rad)
         ui.engine.clip_rounded_to(own, own_r, tr, [0.0, 0.0, 0.0, 0.0])
     }
+}
+
+priv fn editor_block_extra_runs(
+    decl: ui.engine.Decl, shown: ui.engine.Shown, block: EditorBlock, has_preedit: bool,
+    mut fs_cur: u64,
+) -> u64 {
+    let count = block.line_count.to_u64()
+    if count <= 1u64 { return 0u64 }
+    let i = block.node.to_u64()
+    if i >= decl.len() || i >= shown.presented.len() || i >= shown.clip.len()
+        || i >= shown.style.len() || i >= decl.font.len() || i >= decl.text_len.len()
+        || (decl.text_len[i] == 0u32 && !has_preedit)
+    {
+        return 0u64
+    }
+    let size_pt = decl.font[i].effective_pt()
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return 0u64 }
+    let at = shown.presented[i]
+    let st = shown.style[i]
+    let tr = editor_text_rect_in(at, st.pad, shown.cell_medium)
+    let zoom_y = shown.scale_y_at(i)
+    let ml_top = 0.0f32
+    let fsn = shown.field_slides.len()
+    if fs_cur > fsn || (fs_cur > 0u64 && shown.field_slides[fs_cur - 1u64].node.to_u64() >= i) {
+        fs_cur = 0u64
+    }
+    while fs_cur < fsn && shown.field_slides[fs_cur].node.to_u64() < i { fs_cur += 1u64 }
+    if fs_cur < fsn && shown.field_slides[fs_cur].node.to_u64() == i {
+        let fs = shown.field_slides[fs_cur]
+        let (top, _) = multiline_field_slide(tr.h, fs.top_inset, fs.dy, zoom_y)
+        ml_top = top
+        fs_cur += 1u64
+    }
+    let (run_clip, _) = field_run_clip(
+        safe_clip(shown.clip[i]), shown.clip_radii_at(i), at, st, tr, ml_top,
+    )
+    let vis = if is_no_clip(run_clip) {
+        count
+    } else {
+        editor_visible_line_bound(block, run_clip.h, size_pt, zoom_y)
+    }
+    if vis > 1u64 { vis - 1u64 } else { 0u64 }
+}
+
+/// Extra `TextRun` slots beyond the one-per-node baseline in `FrameBuffers.ensure_for` for live
+/// `Scene`-owned multiline editors with more than one visible visual line.
+@budget(max_heap_allocs: 0)
+priv fn editor_extra_runs(decl: ui.engine.Decl, shown: ui.engine.Shown) -> u64 {
+    let pre_node = if shown.field_text.len() > 0u64 {
+        shown.field_preedit_node
+    } else {
+        ui.NO_NODE
+    }
+    let has_pre_block = pre_node != ui.NO_NODE
+        && shown.editor_preedit_block is .Some(pb) && pb.node == pre_node
+    if shown.editor_blocks.is_empty() && !has_pre_block { return 0u64 }
+    let extra: u64 = 0u64
+    let fs_cur: u64 = 0u64
+    for block in shown.editor_blocks {
+        if block.node == pre_node { continue }
+        let add = editor_block_extra_runs(decl, shown, block, false, mut fs_cur)
+        extra = std.u64.saturating_add(extra, add)
+    }
+    if has_pre_block && shown.editor_preedit_block is .Some(pb) {
+        let pre_cur: u64 = 0u64
+        let add = editor_block_extra_runs(decl, shown, pb, true, mut pre_cur)
+        extra = std.u64.saturating_add(extra, add)
+    }
+    extra
+}
+
+priv struct EditorRunEmit {
+    priv run: ui.engine.TextRun
+    priv tr: ui.Rect
+    priv run_clip: ui.Rect
+    priv run_r: [f32; 4]
+    priv run_band: u32
+    priv run_at: u32
+    priv run_len: u32
+    priv loc_at: u32
+    priv loc_len: u32
+    priv size_pt: f32
+    priv slide_y: f32
+    priv zoom: f32
+    priv zoom_y: f32
+    priv line_style: u32
+    priv base_align: u8
+    priv snapped: bool
+}
+
+/// Emits one single-line `TextRun` per visible non-empty visual line in `block`, sharing one
+/// interned clip slot and one optional enclosing locale marker. Returns `false` only when `block`
+/// points outside `lines` so the caller can fall back to the single-run path.
+@budget(max_heap_allocs: 0)
+priv fn emit_editor_line_runs(
+    lines: [EditorLine], block: EditorBlock, ctx: EditorRunEmit, mut fb: FrameBuffers,
+) -> bool {
+    let first = block.first_line.to_u64()
+    let count = block.line_count.to_u64()
+    if count == 0u64 || first > lines.len() || count > lines.len() - first { return false }
+    if !(ctx.zoom > 0.0) || !std.f32.is_finite(ctx.zoom)
+        || !(ctx.zoom_y > 0.0) || !std.f32.is_finite(ctx.zoom_y)
+    {
+        return true
+    }
+    let (band_off_nat, band_h_nat) = editor_line_band_nat(block.line_h, ctx.size_pt)
+    let screen_h = band_h_nat * ctx.zoom_y
+    let step_y = block.step * ctx.zoom_y
+    let base_y = ctx.tr.y + ctx.slide_y + (block.inset + band_off_nat) * ctx.zoom_y
+    if !(screen_h > 0.0) || !std.f32.is_finite(screen_h)
+        || !(step_y > 0.0) || !std.f32.is_finite(step_y)
+        || !std.f32.is_finite(base_y)
+    {
+        return true
+    }
+    let has_clip = !is_no_clip(ctx.run_clip)
+    if has_clip && !(ctx.run_clip.w > 0.0 && ctx.run_clip.h > 0.0) { return true }
+    let clip_y0 = ctx.run_clip.y
+    let clip_y1 = ctx.run_clip.y + ctx.run_clip.h
+    let first_k = if has_clip {
+        editor_first_visible_line(count, base_y, screen_h, step_y, clip_y0)
+    } else {
+        0u64
+    }
+    let rc = std.simd.f32x4.to_array(ctx.run.rect)
+    let rsh = std.simd.f32x2.to_array(ctx.run.shift)
+    let tmpl = ctx.run
+    let have_tmpl = false
+    for k in first_k..count {
+        let dy_nat = block.inset + band_off_nat + k.to_f32() * block.step
+        let y0 = ctx.tr.y + ctx.slide_y + dy_nat * ctx.zoom_y
+        if has_clip && !(y0 < clip_y1) { break }
+        if has_clip && !(y0 + screen_h > clip_y0) { continue }
+        let ln = lines[first + k]
+        if ln.hi <= ln.lo || ln.hi > ctx.run_len || ln.lo > std.u32.MAX - ctx.run_at { continue }
+        let (line_w, use_al) = editor_line_run_width(ln.width, ctx.tr.w, ctx.zoom, ctx.base_align)
+        if !(line_w > 0.0) || !std.f32.is_finite(line_w) { continue }
+        let (rx, ry, sy) = if ctx.snapped {
+            (rc[0u64], rc[1u64] + dy_nat, rsh[1u64] + dy_nat * (ctx.zoom_y - 1.0))
+        } else {
+            (ctx.tr.x, ctx.tr.y + dy_nat * ctx.zoom_y, rsh[1u64])
+        }
+        if !std.f32.is_finite(ry) || !std.f32.is_finite(sy) { continue }
+        if !have_tmpl {
+            if ctx.loc_len > 0u32 {
+                fb.runs.push(locale_marker_run(ctx.run_at, ctx.run_len, ctx.loc_at, ctx.loc_len))
+            }
+            tmpl = apply_run_clip_and_band(
+                ctx.run, ctx.run_clip, ctx.run_r, ctx.run_band, mut fb,
+                ctx.zoom, ctx.line_style, ctx.zoom_y,
+            )
+            have_tmpl = true
+        }
+        fb.runs.push(ui.engine.TextRun {
+            rect: std.simd.f32x4.from_array([rx, ry, line_w, screen_h])
+            shift: std.simd.f32x2.from_array([rsh[0u64], sy])
+            byte_off: ctx.run_at + ln.lo
+            byte_len: ln.hi - ln.lo
+            align: (tmpl.align & 0xfcu8) | use_al
+            ..tmpl
+        })
+    }
+    true
 }
 
 namespace ui

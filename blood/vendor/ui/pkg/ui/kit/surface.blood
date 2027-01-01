@@ -2,7 +2,7 @@
 namespace ui.kit
 
 @budget(max_heap_allocs: 0)
-fn kit_theme(theme: ui.tokens.Theme) -> ui.Theme {
+pub fn kit_theme(theme: ui.tokens.Theme) -> ui.Theme {
     match theme {
         ui.tokens.Theme.Dark => ui.Theme.dark()
         ui.tokens.Theme.Light => ui.Theme.light()
@@ -10,7 +10,7 @@ fn kit_theme(theme: ui.tokens.Theme) -> ui.Theme {
 }
 
 @budget(max_heap_allocs: 0)
-fn kit_status_color(theme: ui.tokens.Theme, kind: FeedbackTone) -> ui.Color {
+pub fn kit_status_color(theme: ui.tokens.Theme, kind: FeedbackTone) -> ui.Color {
     let rgb: u32 = match theme {
         ui.tokens.Theme.Dark => match kind {
             FeedbackTone.Info => 0x93baedu32

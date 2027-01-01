@@ -8,6 +8,9 @@
  * (`t=f`) and temp files (`t=t`) use `pread(2)` in 64 KiB chunks after
  * `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY` + `S_ISREG` checks.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -26,6 +29,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 
 /* Status codes aligned with `vt.KittyTransferError` (plus `0` for OK). */
@@ -285,6 +291,28 @@ static bool kt_is_blocked_file_path(const uint8_t *path, uint64_t path_len) {
         || kt_has_segment_prefix(rest, rest_len, "sys", 3u);
 }
 
+/* Matches `kt_is_blocked_temp_root` in `kitty_transfer.blood`: blocks `/proc`, `/sys`, and `/dev`
+ * except `/dev/shm` (a standard Kitty `t=t` temp directory on Linux). */
+static bool kt_is_blocked_temp_root(const uint8_t *path, uint64_t path_len) {
+    if (!kt_is_blocked_file_path(path, path_len)) {
+        return false;
+    }
+    uint64_t start = 0u;
+    while (start < path_len && path[start] == (uint8_t)'/') {
+        start++;
+    }
+    const uint8_t *rest = path + start;
+    uint64_t rest_len = path_len - start;
+    if (!kt_has_segment_prefix(rest, rest_len, "dev", 3u)) {
+        return true;
+    }
+    uint64_t after = 3u;
+    while (after < rest_len && rest[after] == (uint8_t)'/') {
+        after++;
+    }
+    return !kt_has_segment_prefix(rest + after, rest_len - after, "shm", 3u);
+}
+
 static bool kt_valid_rel_path(const uint8_t *rel, uint64_t rel_len) {
     if (rel == NULL || rel_len == 0u || rel_len > BLOOD_KT_MAX_PATH) {
         return false;
@@ -317,41 +345,148 @@ static bool kt_valid_rel_path(const uint8_t *rel, uint64_t rel_len) {
     return false;
 }
 
-static bool kt_joined_contains_marker(
-    const uint8_t *dir,
-    uint64_t dir_len,
-    const uint8_t *rel,
-    uint64_t rel_len
-) {
+static bool kt_bytes_contains_marker(const uint8_t *buf, uint64_t len) {
     static const char marker[] = BLOOD_KT_TEMP_MARKER;
     const uint64_t marker_len = (uint64_t)(sizeof(marker) - 1u);
-    uint64_t total = dir_len + 1u + rel_len;
-    if (total < marker_len) {
+    if (len < marker_len) {
         return false;
     }
-    uint64_t limit = total - marker_len;
+    uint64_t limit = len - marker_len;
     for (uint64_t i = 0u; i <= limit; i++) {
-        uint64_t j = 0u;
-        while (j < marker_len) {
-            uint64_t pos = i + j;
-            uint8_t ch;
-            if (pos < dir_len) {
-                ch = dir[pos];
-            } else if (pos == dir_len) {
-                ch = (uint8_t)'/';
-            } else {
-                ch = rel[pos - dir_len - 1u];
-            }
-            if (ch != (uint8_t)marker[j]) {
-                break;
-            }
-            j++;
-        }
-        if (j == marker_len) {
+        if (memcmp(buf + i, marker, (size_t)marker_len) == 0) {
             return true;
         }
     }
     return false;
+}
+
+static bool kt_basename_contains_marker(const uint8_t *rel, uint64_t rel_len) {
+    uint64_t start = rel_len;
+    while (start > 0u && rel[start - 1u] != (uint8_t)'/') {
+        start--;
+    }
+    return kt_bytes_contains_marker(rel + start, rel_len - start);
+}
+
+#if defined(__linux__)
+/* Linux statfs.f_type constants (avoid <linux/magic.h> for musl sysroots without kernel headers). */
+#define BLOOD_KT_PROC_SUPER_MAGIC   UINT64_C(0x9fa0)
+#define BLOOD_KT_SYSFS_MAGIC        UINT64_C(0x62656572)
+#define BLOOD_KT_DEVPTS_SUPER_MAGIC UINT64_C(0x1cd1)
+#define BLOOD_KT_DEBUGFS_MAGIC      UINT64_C(0x64626720)
+#define BLOOD_KT_TRACEFS_MAGIC      UINT64_C(0x74726163)
+#define BLOOD_KT_SECURITYFS_MAGIC   UINT64_C(0x73636673)
+
+static int32_t kt_check_allowed_fs(int fd) {
+    struct statfs sfs;
+    int rc;
+    do {
+        rc = fstatfs(fd, &sfs);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        return kt_map_errno(errno);
+    }
+    uint64_t ftype = (uint64_t)(unsigned long)sfs.f_type;
+    if (ftype == BLOOD_KT_PROC_SUPER_MAGIC
+        || ftype == BLOOD_KT_SYSFS_MAGIC
+        || ftype == BLOOD_KT_DEVPTS_SUPER_MAGIC
+        || ftype == BLOOD_KT_DEBUGFS_MAGIC
+        || ftype == BLOOD_KT_TRACEFS_MAGIC
+        || ftype == BLOOD_KT_SECURITYFS_MAGIC)
+    {
+        return BLOOD_KT_ACCESS_DENIED;
+    }
+    return BLOOD_KT_OK;
+}
+#endif
+
+/* Traverse intermediate directories with search-only rights so execute-only (0111/0711) parents work. */
+#if defined(__linux__)
+#define BLOOD_KT_DIR_OPEN_FLAGS (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#elif defined(__APPLE__)
+#define BLOOD_KT_DIR_OPEN_FLAGS (O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#else
+#define BLOOD_KT_DIR_OPEN_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY)
+#endif
+
+static int32_t kt_open_abs_file_nofollow(
+    const uint8_t *path_ptr,
+    uint64_t path_len,
+    int *out_fd
+) {
+    uint64_t at = 0u;
+    while (at < path_len && path_ptr[at] == (uint8_t)'/') {
+        at++;
+    }
+    if (at == path_len) {
+        return BLOOD_KT_ACCESS_DENIED;
+    }
+
+    const char *root = "/";
+#if defined(__APPLE__)
+    /* macOS exposes `/tmp` and `/var` as symlinks into `/private`; anchor directly at `/private`
+     * so every component beneath it is opened with `O_NOFOLLOW`. */
+    const uint8_t *rest = path_ptr + at;
+    uint64_t rest_len = path_len - at;
+    if (kt_has_segment_prefix(rest, rest_len, "tmp", 3u)
+        || kt_has_segment_prefix(rest, rest_len, "var", 3u))
+    {
+        root = "/private";
+    }
+#endif
+
+    int cur;
+    do {
+        cur = open(root, BLOOD_KT_DIR_OPEN_FLAGS);
+    } while (cur < 0 && errno == EINTR);
+    if (cur < 0) {
+        return kt_map_errno(errno);
+    }
+
+    char seg[BLOOD_KT_MAX_PATH + 1u];
+    for (;;) {
+        const uint8_t *slash = (const uint8_t *)memchr(path_ptr + at, '/', (size_t)(path_len - at));
+        uint64_t end = (slash != NULL) ? (uint64_t)(slash - path_ptr) : path_len;
+        uint64_t slen = end - at;
+        memcpy(seg, path_ptr + at, (size_t)slen);
+        seg[slen] = '\0';
+
+        if (slash == NULL) {
+            int fd;
+            do {
+                fd = openat(cur, seg, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+            } while (fd < 0 && errno == EINTR);
+            int err = errno;
+            (void)close(cur);
+            if (fd < 0) {
+                return kt_map_errno(err);
+            }
+            *out_fd = fd;
+            return BLOOD_KT_OK;
+        }
+
+        uint64_t next_at = end;
+        while (next_at < path_len && path_ptr[next_at] == (uint8_t)'/') {
+            next_at++;
+        }
+
+        int next;
+        do {
+            next = openat(cur, seg, BLOOD_KT_DIR_OPEN_FLAGS);
+        } while (next < 0 && errno == EINTR);
+        if (next < 0) {
+            int err = errno;
+            (void)close(cur);
+            return kt_map_errno(err);
+        }
+        (void)close(cur);
+        if (next_at == path_len) {
+            (void)close(next);
+            return BLOOD_KT_ACCESS_DENIED;
+        }
+        cur = next;
+        at = next_at;
+    }
 }
 
 /* Distinct error codes (`NotFound` / `InvalidOffset` / `TooLarge` / `AccessDenied`) expose a
@@ -379,16 +514,10 @@ int32_t blood_ui_terminal_kt_file_take(
         return BLOOD_KT_ACCESS_DENIED;
     }
 
-    char path[BLOOD_KT_MAX_PATH + 1u];
-    memcpy(path, path_ptr, (size_t)path_len);
-    path[path_len] = '\0';
-
-    int fd;
-    do {
-        fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
-        return kt_map_errno(errno);
+    int fd = -1;
+    int32_t open_rc = kt_open_abs_file_nofollow(path_ptr, path_len, &fd);
+    if (open_rc != BLOOD_KT_OK) {
+        return open_rc;
     }
 
     struct stat st;
@@ -401,6 +530,13 @@ int32_t blood_ui_terminal_kt_file_take(
         (void)close(fd);
         return BLOOD_KT_ACCESS_DENIED;
     }
+#if defined(__linux__)
+    int32_t fs_rc = kt_check_allowed_fs(fd);
+    if (fs_rc != BLOOD_KT_OK) {
+        (void)close(fd);
+        return fs_rc;
+    }
+#endif
 
     int32_t rc = kt_read_fd_to_slot(
         fd,
@@ -441,8 +577,11 @@ int32_t blood_ui_terminal_kt_temp_take(
     if (dir_len + 1u + rel_len > BLOOD_KT_MAX_PATH) {
         return BLOOD_KT_INVALID_PATH;
     }
-    if (!kt_joined_contains_marker(dir_ptr, dir_len, rel_ptr, rel_len)) {
+    if (!kt_basename_contains_marker(rel_ptr, rel_len)) {
         return BLOOD_KT_INVALID_PATH;
+    }
+    if (kt_is_blocked_temp_root(dir_ptr, dir_len)) {
+        return BLOOD_KT_ACCESS_DENIED;
     }
 
     char seg[BLOOD_KT_MAX_PATH + 1u];
@@ -509,6 +648,14 @@ int32_t blood_ui_terminal_kt_temp_take(
         (void)close(cur);
         return BLOOD_KT_ACCESS_DENIED;
     }
+#if defined(__linux__)
+    int32_t fs_rc = kt_check_allowed_fs(fd);
+    if (fs_rc != BLOOD_KT_OK) {
+        (void)close(fd);
+        (void)close(cur);
+        return fs_rc;
+    }
+#endif
 
     /* Unlink only after confirming a regular file opened `O_NOFOLLOW` under `dir`, even if the
      * subsequent offset, size, or read check fails (avoids leaking temp files). */
@@ -561,7 +708,6 @@ int32_t blood_ui_terminal_kt_shm_take(
             return BLOOD_KT_INVALID_PATH;
         }
     }
-
     char name[256];
     memcpy(name, name_ptr, (size_t)name_len);
     name[name_len] = '\0';

@@ -4,7 +4,7 @@ namespace ui.kit
 /// One shared selection plate moves behind the actions. Labels and hit targets never
 /// travel with it. Each label must be unique within its row. Empty `labels`, non-finite
 /// widths, and `width <= 4.0` are ignored.
-fn segment_item<Msg>(mut v: ui.View<Msg>, lbl: str, width: f32, selected: bool, theme: ui.tokens.Theme, move msg: Msg) {
+pub fn segment_item<Msg>(mut v: ui.View<Msg>, lbl: str, width: f32, selected: bool, theme: ui.tokens.Theme, move msg: Msg) {
     let t = kit_theme(theme)
     let id = v.scope_id().child(lbl)
     let item_st = v.style(ui.Style {
@@ -19,7 +19,7 @@ fn segment_item<Msg>(mut v: ui.View<Msg>, lbl: str, width: f32, selected: bool, 
 }
 
 @inline
-fn segments_shell<Msg>(
+pub fn segments_shell<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     count: u64,

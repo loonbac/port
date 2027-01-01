@@ -326,8 +326,9 @@ Before handling a shortcut in the Activity, check `view.isComposingText()`
 on the UI thread. If true, let the keyboard finish the current word first.
 This reads the live Android editor without waiting for Blood.
 
-Keep a `ui.android.Editor` per editable value in the model. Set its keyboard
-(Text, Message, Password, Link or Number), action (Done, Send, Next or Newline)
+Keep a `ui.android.Editor` per editable value in the model. Set its `ui.Keyboard`
+(Text, Message, Password, Link, Email, Search, Number, Decimal, Phone or Plain),
+`ui.ReturnKey` action (Done, Next, Send, Newline, Search or Go)
 and style. On `ui.android.EV_TEXT_SCALE`, convert each base size and
 line height from sp to dp using `ui.android.scaled_size(data, base_sp)`.
 Use the result for both painted text and the editor. The View sends this

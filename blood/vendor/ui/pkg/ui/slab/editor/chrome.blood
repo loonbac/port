@@ -1,0 +1,910 @@
+/// 2D caret, selection, IME preedit chrome, `ImeCursor`, and vertical scroll-to-caret for
+/// `Scene`-owned multiline `View.editor` nodes, sharing `editor/lines.blood`'s visual-line map.
+namespace ui.engine
+
+/// Caret bar width and maximum IME preedit underline thickness in unscaled logical points.
+priv const EDITOR_CARET_W_PT: f32 = 1.5
+
+/// Fraction of `font.effective_pt()` appended to a selection highlight across a consumed break
+/// byte (newline or soft-wrap space) so selected blank lines and line breaks stay visible.
+priv const EDITOR_BREAK_GAP_RATIO: f32 = 0.35
+
+/// Minimum visible width in unscaled logical points for a selected consumed line break.
+priv const EDITOR_BREAK_GAP_MIN_PT: f32 = 2.0
+
+/// Unscaled node-local inner text rect (`editor_text_rect_in`) paired with presentation scale.
+/// `Shown.field_paints` stores unscaled local points (scaled by `emit_paint_rect`), while
+/// `Shown.ime_cursor` stores presented window points.
+@derive(Copy)
+priv struct EditorChromeBox {
+    priv at: ui.Rect
+    priv sx: f32
+    priv sy: f32
+    priv nat_x0: f32
+    priv nat_y0: f32
+    priv nat_w: f32
+    priv nat_h: f32
+    /// Visible vertical slice of `[0.0, nat_h]` after intersecting `safe_clip(shown.clip[i])`.
+    priv vis_y0: f32
+    priv vis_y1: f32
+}
+
+/// Resolved focus, committed selection, and optional active IME preedit for one `View.editor`.
+@derive(Copy)
+priv struct EditorChromeSel {
+    priv focused: bool = false
+    priv avail: u32 = 0u32
+    priv sel_lo: u32 = 0u32
+    priv sel_hi: u32 = 0u32
+    priv caret: u32 = 0u32
+    priv preedit: Option<EditorPreeditSpan> = .None
+}
+
+/// Active IME preedit splice `(lo..hi)` in committed bytes and `0..plen` in `eph.preedit_text()`.
+@derive(Copy)
+priv struct EditorPreeditSpan {
+    priv lo: u32
+    priv hi: u32
+    priv plen: u32
+    priv cursor_start: u32
+    priv cursor_end: u32
+}
+
+/// Horizontal-offset source for one `View.editor` paint pass: committed lines share cached
+/// monotonic `GlyphStop`s (with uniform cluster fallback); active preedit splices use `text_line`.
+@derive(Copy)
+priv enum EditorXMode {
+    Preedit
+    Committed { entry: Option<u64> }
+}
+
+/// Visual geometry shared across span-mark and caret emission for one `View.editor` frame.
+priv struct EditorPaintContext {
+    priv node: u32
+    priv box: EditorChromeBox
+    priv font: ui.Font
+    priv align: ui.TextAlign
+    priv base_y: f32
+    priv step: f32
+    priv band_h: f32
+    priv x_mode: EditorXMode
+}
+
+/// Kind of horizontal span mark emitted across visible visual lines.
+@derive(Copy)
+priv enum EditorMarkKind {
+    Fill { color: ui.Color, break_gap: f32 }
+    Underline { color: ui.Color }
+}
+
+/// Binary-searches `blocks` (sorted ascending by `node`) for `node`.
+priv fn find_editor_block(blocks: [EditorBlock], node: u32) -> Option<EditorBlock> {
+    match try std.slice.binary_search_by(blocks, { b => b.node.cmp(node) }) {
+        .Ok(ix) => .Some(blocks[ix])
+        .Err(_) => .None
+    }
+}
+
+/// Returns the last visual-line index in `0..count` whose `lo <= byte` (downstream affinity at
+/// mid-word cluster splits where `lines[k].hi == lines[k + 1].lo`), or `0` when `byte` precedes
+/// `lines[first].lo`. Caller ensures `count > 0` and `first + count <= lines.len()`.
+priv fn editor_line_for_byte(lines: [EditorLine], first: u64, count: u64, byte: u32) -> u64 {
+    if count <= 1u64 || byte < lines[first].lo { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if lines[first + mid].lo <= byte { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Computes the unscaled node-local inner text rect for live node `i`, or `.None` when the node's
+/// presentation scale is collapsed/non-finite or any derived coordinate is non-finite.
+priv fn editor_chrome_box(shown: Shown, i: u64, cell: bool) -> Option<EditorChromeBox> {
+    let sx = shown.scale_at(i)
+    let sy = shown.scale_y_at(i)
+    if !(sx > 0.0) || !std.f32.is_finite(sx) || !(sy > 0.0) || !std.f32.is_finite(sy) {
+        return .None
+    }
+    let at = shown.presented[i]
+    let tr = editor_text_rect_in(at, shown.style[i].pad, cell)
+    let nat_x0 = (tr.x - at.x) / sx
+    let nat_y0 = (tr.y - at.y) / sy
+    let nat_w = tr.w / sx
+    let nat_h = tr.h / sy
+    if !std.f32.is_finite(nat_x0) || !std.f32.is_finite(nat_y0)
+        || !std.f32.is_finite(nat_w) || !std.f32.is_finite(nat_h)
+    {
+        return .None
+    }
+    let vis_y0 = 0.0f32
+    let vis_y1 = if nat_h > 0.0 { nat_h } else { 0.0 }
+    if vis_y1 > 0.0 && i < shown.clip.len() {
+        let c = safe_clip(shown.clip[i])
+        if !is_no_clip(c) {
+            if !(c.w > 0.0 && c.h > 0.0) {
+                vis_y1 = 0.0
+            } else {
+                let cy0 = (c.y - tr.y) / sy
+                let cy1 = (c.y + c.h - tr.y) / sy
+                if std.f32.is_finite(cy0) && std.f32.is_finite(cy1) {
+                    vis_y0 = field_clamp_f32(cy0, 0.0, nat_h)
+                    vis_y1 = field_clamp_f32(cy1, vis_y0, nat_h)
+                }
+            }
+        }
+    }
+    .Some(EditorChromeBox { at, sx, sy, nat_x0, nat_y0, nat_w, nat_h, vis_y0, vis_y1 })
+}
+
+/// Resolves focus, grapheme-clamped committed selection, and optional revision-matched IME preedit
+/// for a `Scene`-owned multiline field. Shared by `prepare_editor_chrome` and
+/// `refresh_multiline_chrome` so preedit wrapping and paint agree on the exact spliced bytes.
+priv fn resolve_editor_sel(
+    decl: Decl, f: FieldBinding, eph: Ephemera, allow_preedit: bool,
+) -> EditorChromeSel {
+    let i = f.node.to_u64()
+    if i >= decl.text_at.len() { return EditorChromeSel {} }
+    let bytes: [u8] = decl.bytes.view_of()
+    let text_at = decl.text_at[i]
+    let avail = field_span_avail(bytes, text_at, f.value_len)
+    let caret_at: Option<u32> = match eph.caret {
+        .Some(c) => if c.field == f.id { .Some(c.at) } else { .None }
+        .None => .None
+    }
+    let focused = !f.read_only && eph.focus == f.id && caret_at is .Some(_)
+    if !focused { return EditorChromeSel { avail } }
+    let fallback = match caret_at {
+        .Some(c_at) => field_clamp_u32(c_at, avail)
+        .None => 0u32
+    }
+    let (raw_anchor, raw_head) = match eph.selection {
+        .Some(s) => if s.field == f.id {
+            (field_clamp_u32(s.anchor, avail), field_clamp_u32(s.head, avail))
+        } else {
+            (fallback, fallback)
+        }
+        .None => (fallback, fallback)
+    }
+    let anchor = clamp_field_offset(bytes, text_at, avail, raw_anchor.to_u64())
+    let caret = if raw_head == raw_anchor {
+        anchor
+    } else {
+        clamp_field_offset(bytes, text_at, avail, raw_head.to_u64())
+    }
+    let sel_lo = if anchor <= caret { anchor } else { caret }
+    let sel_hi = if anchor <= caret { caret } else { anchor }
+    let preedit: Option<EditorPreeditSpan> = if allow_preedit && eph.preedit is .Some(p)
+        && p.field == f.id
+    {
+        let pre_bytes: [u8] = eph.preedit_text()
+        let plen = field_span_avail(pre_bytes, 0u32, p.len)
+        if plen == 0u32 {
+            .None
+        } else if eph.preedit_document is .Some(_) {
+            // Fail closed on a stale-revision or mismatched-document marked range.
+            match active_editor_preedit_span(eph, f) {
+                .Some(span) => {
+                    let lo = clamp_field_offset(bytes, text_at, avail, span.start())
+                    let hi_raw = clamp_field_offset(bytes, text_at, avail, span.end())
+                    let hi = if hi_raw >= lo { hi_raw } else { lo }
+                    .Some(EditorPreeditSpan {
+                        lo, hi, plen, cursor_start: p.cursor_start, cursor_end: p.cursor_end,
+                    })
+                }
+                .None => .None
+            }
+        } else {
+            .Some(EditorPreeditSpan {
+                lo: sel_lo, hi: sel_hi, plen,
+                cursor_start: p.cursor_start, cursor_end: p.cursor_end,
+            })
+        }
+    } else {
+        .None
+    }
+    EditorChromeSel { focused: true, avail, sel_lo, sel_hi, caret, preedit }
+}
+
+priv fn editor_preedit_comp_len(avail: u32, pre: EditorPreeditSpan) -> u64 {
+    let tail = if avail >= pre.hi { (avail - pre.hi).to_u64() } else { 0u64 }
+    std.u64.saturating_add(std.u64.saturating_add(pre.lo.to_u64(), pre.plen.to_u64()), tail)
+}
+
+/// Replaces `out` with `committed[0..lo] ++ preedit[0..plen] ++ committed[hi..avail]`.
+/// Caller ensures `out.cap() >= editor_preedit_comp_len(avail, pre)`.
+priv fn splice_editor_preedit(
+    bytes: [u8], text_at: u32, avail: u32, pre_bytes: [u8], pre: EditorPreeditSpan,
+    mut out: Vec<u8>,
+) {
+    out.clear()
+    let base = if avail == 0u32 { 0u64 } else { text_at.to_u64() }
+    let lo = pre.lo.to_u64()
+    let hi = pre.hi.to_u64()
+    let av = avail.to_u64()
+    if lo > 0u64 { out.push_bytes(bytes[base..base + lo]) }
+    out.push_bytes(pre_bytes[0u64..pre.plen.to_u64()])
+    if hi < av { out.push_bytes(bytes[base + hi..base + av]) }
+}
+
+/// Wrap width for an active IME preedit on a `Paint`-only frame. `editor_node_wrap_width` returns
+/// `MAX_LAYOUT_F32` when committed text did not fill a `.Fill` editor; bound non-`.Hug` editors to
+/// their assigned inner width (keeping `laid.line[i]` to absorb a 1-ULP padding deficit) so a
+/// longer preedit wraps inside the box instead of clipping off the right edge.
+priv fn editor_preedit_wrap_width(
+    decl: Decl, width: ui.Sizing, laid: Laid, i: u64,
+) -> f32 {
+    let (text_w, base_w) = editor_node_wrap_width(decl, width, laid, i)
+    if base_w == ui.MAX_LAYOUT_F32 && !(width is ui.Sizing.Hug) {
+        let lw = if i < laid.line.len() { laid.line[i] } else { 0.0 }
+        more(text_w, lw)
+    } else {
+        base_w
+    }
+}
+
+priv fn reset_editor_preedit_cache(mut cache: EditorLineCache) {
+    if cache.preedit is .None { return }
+    let taken = move cache.preedit
+    cache.preedit = .None
+    if taken is .Some(e) {
+        if !e.text.is_empty() || !e.lines.is_empty() || !(e.state is .Invalid) || e.cacheable
+            || e.text.cap() > EDITOR_SHRINK_MIN || e.lines.cap() > EDITOR_SHRINK_MIN
+        {
+            clear_or_shrink_copy(mut e.text, 0u64)
+            reset_editor_entry(mut e, .Invalid, false)
+        }
+        cache.preedit = .Some(move e)
+    }
+}
+
+/// Wraps (or reuses the cached wrap of) the focused `View.editor`'s spliced IME preedit into
+/// `shown.editor_preedit_block` / `shown.editor_preedit_lines`, leaving committed
+/// `laid.editor_lines.entries` untouched.
+priv fn prepare_editor_preedit<T: TextSystem>(
+    decl: Decl, widths: Vec<ui.Sizing>, f: FieldBinding, sel: EditorChromeSel,
+    pre: EditorPreeditSpan, text_sys: T, eph: Ephemera,
+    mut laid: Laid, mut shown: Shown, mut prev: Shown,
+) needs { HostTextOps, EditorWrapOps } {
+    let i = f.node.to_u64()
+    if i >= laid.target.len() || i >= laid.nat.len() || i >= decl.w.len()
+        || i >= decl.min_w.len() || i >= decl.max_w.len() || i >= decl.font.len()
+        || i >= decl.text_at.len() || i >= decl.style.len()
+        || decl.style[i].to_u64() >= decl.styles.len()
+    {
+        reset_editor_preedit_cache(mut laid.editor_lines)
+        return
+    }
+    let comp_len = editor_preedit_comp_len(sel.avail, pre)
+    if comp_len == 0u64 || comp_len > EDITOR_LINE_MAX_BYTES {
+        reset_editor_preedit_cache(mut laid.editor_lines)
+        return
+    }
+    // Match ensure_field_text's reserve on prev so a rotated Paint frame after replacing a large
+    // selection with a short preedit does not allocate.
+    let full_need = std.u64.saturating_add(f.value_len.to_u64(), eph.preedit_bytes.len())
+    let reserve_len = std.num.max<u64>(comp_len, full_need)
+    grow_vec(mut shown.field_text, reserve_len)
+    grow_vec(mut prev.field_text, reserve_len)
+    splice_editor_preedit(
+        decl.bytes.view_of(), decl.text_at[i], sel.avail, eph.preedit_text(), pre,
+        mut shown.field_text,
+    )
+    let width = if i < widths.len() { widths[i] } else { decl.w[i] }
+    let wrap_w = editor_preedit_wrap_width(decl, width, laid, i)
+    let font = layout_font(decl, i)
+    let source = EditorWrapOps.source()
+    let wrap_w_bits = wrap_w.to_bits()
+    let key = EditorLineKey { id: f.id, source, font, wrap_w_bits }
+    let taken = move laid.editor_lines.preedit
+    laid.editor_lines.preedit = .None
+    let entry = match move taken {
+        .Some(e) => move e
+        .None => EditorLineEntry {
+            key: EditorLineKey { id: f.id, source, font, wrap_w_bits },
+        }
+    }
+    if editor_entry_reusable(entry, key, shown.field_text.view_of(), EDITOR_MAX_LINES) {
+        entry.node = f.node
+    } else {
+        let _ = fill_editor_line_entry(
+            mut entry, text_sys, move key, f.node, shown.field_text, 0u64, comp_len,
+            EDITOR_MAX_LINES,
+        )
+    }
+    if entry.state is .Ready && !entry.lines.is_empty() {
+        let count = entry.lines.len()
+        if count <= std.u32.MAX.to_u64() {
+            grow_vec(mut shown.editor_preedit_lines, count)
+            grow_vec(mut prev.editor_preedit_lines, count)
+            shown.editor_preedit_lines.append_copy(entry.lines)
+            shown.editor_preedit_block = .Some(EditorBlock {
+                node: f.node,
+                first_line: 0u32,
+                line_count: count.to_u32(),
+                line_h: entry.line_h,
+                step: entry.step,
+                inset: entry.inset,
+            })
+        }
+    }
+    laid.editor_lines.preedit = .Some(move entry)
+}
+
+/// Pre-wraps an active `View.editor` IME preedit and pre-reserves `shown` (and rotating `prev`)
+/// `field_slides` / `field_paints` before `@budget(max_heap_allocs: 0)`
+/// `refresh_field_chrome_with`. Returns immediately in O(1) when `decl` has no `View.editor`.
+priv fn prepare_editor_chrome<T: TextSystem>(
+    decl: Decl, fields: [FieldBinding], widths: Vec<ui.Sizing>, text_sys: T, eph: Ephemera,
+    mut laid: Laid, mut shown: Shown, mut prev: Shown,
+) needs { HostTextOps, EditorWrapOps } {
+    shown.editor_preedit_block = .None
+    shown.editor_preedit_lines.clear()
+    if !decl.has_scene_editors || fields.len() == 0u64 {
+        reset_editor_preedit_cache(mut laid.editor_lines)
+        return
+    }
+    let fn_len = fields.len()
+    grow_vec(mut shown.field_slides, fn_len)
+    grow_vec(mut prev.field_slides, fn_len)
+    let cell = laid.is_cell_medium()
+    let pre_claimed = false
+    let had_ml_preedit = false
+    let paint_need: u64 = 0u64
+    for f in fields {
+        let i = f.node.to_u64()
+        if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
+        if !is_scene_multiline(f) {
+            if f.kind is .SingleLine && !f.read_only && eph.focus == f.id
+                && eph.caret is .Some(c) && c.field == f.id
+            {
+                if !pre_claimed && eph.preedit is .Some(p) && p.field == f.id
+                    && field_span_avail(eph.preedit_text(), 0u32, p.len) > 0u32
+                {
+                    pre_claimed = true
+                }
+                paint_need = std.u64.saturating_add(paint_need, 2u64)
+            }
+            continue
+        }
+        let sel = resolve_editor_sel(decl, f, eph, !pre_claimed)
+        if !sel.focused || i >= decl.font.len() { continue }
+        let is_pre = false
+        if sel.preedit is .Some(pre) {
+            pre_claimed = true
+            had_ml_preedit = true
+            is_pre = true
+            prepare_editor_preedit(
+                decl, widths, f, sel, pre, text_sys, eph, mut laid, mut shown, mut prev,
+            )
+        }
+        let block_opt = if is_pre {
+            shown.editor_preedit_block
+        } else {
+            find_editor_block(shown.editor_blocks.view_of(), f.node)
+        }
+        let .Some(block) = block_opt else { continue }
+        let .Some(box) = editor_chrome_box(shown, i, cell) else { continue }
+        let size_pt = decl.font[i].effective_pt()
+        let need = if !is_pre && (sel.avail == 0u32 || sel.sel_lo == sel.sel_hi) {
+            1u64
+        } else {
+            let vis_h = if box.vis_y1 > box.vis_y0 { box.vis_y1 - box.vis_y0 } else { 0.0 }
+            let vis = editor_visible_line_bound(block, vis_h, size_pt, 1.0)
+            let per = if is_pre { std.u64.saturating_mul(vis, 2u64) } else { vis }
+            std.u64.saturating_add(per, 1u64)
+        }
+        paint_need = std.u64.saturating_add(paint_need, need)
+    }
+    if !had_ml_preedit { reset_editor_preedit_cache(mut laid.editor_lines) }
+    if paint_need > 0u64 {
+        grow_vec(mut shown.field_paints, paint_need)
+        grow_vec(mut prev.field_paints, paint_need)
+    }
+}
+
+/// Clamps `scroll_y` into `[0.0, max(0.0, content_h - viewport_h)]`.
+priv fn editor_clamp_scroll_y(scroll_y: f32, content_h: f32, viewport_h: f32) -> f32 {
+    if !(viewport_h > 0.0) || !std.f32.is_finite(viewport_h)
+        || !std.f32.is_finite(content_h) || !(content_h > viewport_h)
+        || !std.f32.is_finite(scroll_y)
+    {
+        return 0.0
+    }
+    field_clamp_f32(scroll_y, 0.0, content_h - viewport_h)
+}
+
+/// Minimally adjusts `prev_scroll` so `[reveal_top, reveal_bot]` stays inside
+/// `[scroll_y, scroll_y + viewport_h]`, preferring the top edge when a line exceeds `viewport_h`.
+priv fn editor_reveal_scroll_y(
+    prev_scroll: f32, reveal_top: f32, reveal_bot: f32, content_h: f32, viewport_h: f32,
+) -> f32 {
+    if !(viewport_h > 0.0) || !std.f32.is_finite(viewport_h)
+        || !std.f32.is_finite(content_h) || !(content_h > viewport_h)
+        || !std.f32.is_finite(reveal_top) || !std.f32.is_finite(reveal_bot)
+    {
+        return 0.0
+    }
+    let max_scroll = content_h - viewport_h
+    let offset = if std.f32.is_finite(prev_scroll) {
+        field_clamp_f32(prev_scroll, 0.0, max_scroll)
+    } else {
+        0.0
+    }
+    let span_h = reveal_bot - reveal_top
+    if span_h >= viewport_h || reveal_top < offset {
+        offset = reveal_top
+    } else if reveal_bot > offset + viewport_h {
+        offset = reveal_bot - viewport_h
+    }
+    field_clamp_f32(offset, 0.0, max_scroll)
+}
+
+/// Unscaled horizontal offset of `pos` within visual line `ln`: committed lines reuse
+/// `editor_committed_line_x` (matching hit-testing/navigation); preedit splices use `text_line`.
+priv fn editor_line_x_at<T: TextSystem>(
+    text: T, ctx: EditorPaintContext, entries: [EditorLineEntry],
+    buf: Vec<u8>, base: u64, k: u64, ln: EditorLine, pos: u32,
+) -> f32 needs { HostTextOps } {
+    if ctx.x_mode is .Committed { entry } {
+        if entry is .Some(eix) && eix < entries.len() {
+            let e = entries[eix]
+            return editor_committed_line_x(
+                e.stop_spans.view_of(), 0u64, e.stop_spans.len(),
+                e.stops.view_of(), buf.view_of(), base, k, ln, pos,
+            )
+        }
+        let no_sp: [EditorStopSpan] = []
+        let no_st: [ui.authority.GlyphStop] = []
+        return editor_committed_line_x(no_sp, 0u64, 0u64, no_st, buf.view_of(), base, k, ln, pos)
+    }
+    let line_w = editor_line_width(ln)
+    if pos <= ln.lo || ln.hi <= ln.lo { return 0.0 }
+    if pos >= ln.hi { return line_w }
+    if !(ctx.font.effective_pt() > 0.0) { return 0.0 }
+    let .Some((start, _, _)) = editor_line_byte_slice(buf.len(), base, ln) else { return 0.0 }
+    let seg = (pos - ln.lo).to_u64()
+    if seg > buf.len() - start { return 0.0 }
+    let w = ui.nonneg_f32(text_line(text, ctx.font, buf, start.to_u32(), seg.to_u32()).w)
+    if line_w > 0.0 { field_clamp_f32(w, 0.0, line_w) } else { w }
+}
+
+priv fn push_editor_mark(
+    mut paints: Vec<PaintAt>, node: u32, rect: ui.Rect, fill: ui.Color, caret_ink: bool,
+) {
+    if !(rect.w > 0.0) || !(rect.h > 0.0) || paints.len() >= paints.cap() { return }
+    if !std.f32.is_finite(rect.x) || !std.f32.is_finite(rect.y)
+        || !std.f32.is_finite(rect.w) || !std.f32.is_finite(rect.h)
+    {
+        return
+    }
+    paints.push(PaintAt { node, mark: ui.PaintRect { at: rect, fill }, caret_ink })
+}
+
+priv fn push_multiline_slide(mut slides: Vec<TextSlide>, node: u32, scroll_y: f32, top_inset: f32) {
+    if !(scroll_y > 0.0 || top_inset > 0.0) || slides.len() >= slides.cap() { return }
+    slides.push(TextSlide {
+        node, dx: 0.0, dy: 0.0 - scroll_y, fade_y: 0.0, min_w: 0.0, top_inset,
+    })
+}
+
+/// Emits `tr`-clamped `PaintAt` marks for `[span_lo, span_hi)` across only the visible visual
+/// lines in `lines[first..first + count]`.
+priv fn emit_editor_span_marks<T: TextSystem>(
+    text: T, ctx: EditorPaintContext, entries: [EditorLineEntry], buf: Vec<u8>, base: u64,
+    lines: [EditorLine], first: u64, count: u64,
+    span_lo: u32, span_hi: u32, kind: EditorMarkKind, mut paints: Vec<PaintAt>,
+) needs { HostTextOps } {
+    if span_lo >= span_hi || count == 0u64 { return }
+    let nat_w = ctx.box.nat_w
+    let vy0 = ctx.box.vis_y0
+    let vy1 = ctx.box.vis_y1
+    if !(vy1 > vy0) { return }
+    let k_lo = editor_line_for_byte(lines, first, count, span_lo)
+    let k_hi = editor_line_for_byte(lines, first, count, span_hi)
+    let vis_first = editor_first_visible_line(count, ctx.base_y, ctx.band_h, ctx.step, vy0)
+    let start_k = if k_lo > vis_first { k_lo } else { vis_first }
+    if start_k > k_hi { return }
+    let (fill, break_gap, is_underline) = match kind {
+        .Fill { color, break_gap } => (color, break_gap, false)
+        .Underline { color } => (color, 0.0f32, true)
+    }
+    let uh = if ctx.band_h < EDITOR_CARET_W_PT { ctx.band_h } else { EDITOR_CARET_W_PT }
+    for k in start_k..k_hi + 1u64 {
+        let ly0 = ctx.base_y + k.to_f32() * ctx.step
+        if !(ly0 < vy1) { break }
+        let ly1 = ly0 + ctx.band_h
+        if !(ly1 > vy0) { continue }
+        let (my0, my1) = if is_underline {
+            (field_clamp_f32(ly1 - uh, vy0, vy1), field_clamp_f32(ly1, vy0, vy1))
+        } else {
+            (field_clamp_f32(ly0, vy0, vy1), field_clamp_f32(ly1, vy0, vy1))
+        }
+        if !(my1 > my0) { continue }
+        let ln = lines[first + k]
+        let lw = if std.f32.is_finite(ln.width) && ln.width > 0.0 { ln.width } else { 0.0 }
+        let x0 = if k == k_lo {
+            editor_line_x_at(text, ctx, entries, buf, base, k, ln, span_lo)
+        } else {
+            0.0
+        }
+        let raw_x1 = if k == k_hi {
+            editor_line_x_at(text, ctx, entries, buf, base, k, ln, span_hi)
+        } else {
+            lw
+        }
+        let x1 = if raw_x1 > x0 { raw_x1 } else { x0 }
+        if break_gap > 0.0 && k < k_hi && k + 1u64 < count
+            && ln.hi < lines[first + k + 1u64].lo
+        {
+            x1 += break_gap
+        }
+        let align_dx = field_align_offset(ctx.align, nat_w, lw, false)
+        let rx0 = field_clamp_f32(align_dx + x0, 0.0, nat_w)
+        let rx1 = field_clamp_f32(align_dx + x1, 0.0, nat_w)
+        if rx1 > rx0 {
+            let r = ui.Rect.new(ctx.box.nat_x0 + rx0, ctx.box.nat_y0 + my0, rx1 - rx0, my1 - my0)
+            push_editor_mark(mut paints, ctx.node, r, fill, is_underline)
+        }
+    }
+}
+
+/// Computes the `tr`-clamped caret rect (and optionally pushes it to `paints`), returning the
+/// presented-space `ImeCursor` rect when the caret intersects `tr`.
+priv fn emit_editor_caret<T: TextSystem>(
+    text: T, ctx: EditorPaintContext, entries: [EditorLineEntry], buf: Vec<u8>, base: u64,
+    ln: EditorLine, caret_k: u64, caret_byte: u32,
+    draw_bar: bool, caret_color: ui.Color, mut paints: Vec<PaintAt>,
+) -> Option<ui.Rect> needs { HostTextOps } {
+    let nat_w = ctx.box.nat_w
+    let nat_h = ctx.box.nat_h
+    let ly0 = ctx.base_y + caret_k.to_f32() * ctx.step
+    let cy0 = field_clamp_f32(ly0, 0.0, nat_h)
+    let cy1 = field_clamp_f32(ly0 + ctx.band_h, 0.0, nat_h)
+    if !(cy1 > cy0) { return .None }
+    let lw = if std.f32.is_finite(ln.width) && ln.width > 0.0 { ln.width } else { 0.0 }
+    let align_dx = field_align_offset(ctx.align, nat_w, lw, false)
+    let raw_x = align_dx + editor_line_x_at(text, ctx, entries, buf, base, caret_k, ln, caret_byte)
+    let cw = if nat_w < EDITOR_CARET_W_PT { nat_w } else { EDITOR_CARET_W_PT }
+    let cx = ctx.box.nat_x0 + field_clamp_f32(raw_x, 0.0, nat_w - cw)
+    let cy = ctx.box.nat_y0 + cy0
+    let ch = cy1 - cy0
+    if draw_bar {
+        push_editor_mark(mut paints, ctx.node, ui.Rect.new(cx, cy, cw, ch), caret_color, true)
+    }
+    let ir = ui.Rect.new(
+        ctx.box.at.x + cx * ctx.box.sx,
+        ctx.box.at.y + cy * ctx.box.sy,
+        cw * ctx.box.sx,
+        ch * ctx.box.sy,
+    )
+    if std.f32.is_finite(ir.x) && std.f32.is_finite(ir.y)
+        && std.f32.is_finite(ir.w) && std.f32.is_finite(ir.h)
+    {
+        .Some(ir)
+    } else {
+        .None
+    }
+}
+
+priv fn editor_utf16_range(bytes: [u8], base: u64, lo: u32, hi: u32) -> (u32, u32) {
+    let u16_lo = ui.edit_utf16(bytes, base, lo.to_u64(), lo.to_u64())
+    if lo >= hi { return (u16_lo, u16_lo) }
+    let span = (hi - lo).to_u64()
+    let delta = ui.edit_utf16(bytes, base + lo.to_u64(), span, span)
+    (u16_lo, std.u32.saturating_add(u16_lo, delta))
+}
+
+priv fn valid_editor_slice(lines: [EditorLine], block: EditorBlock, max_byte: u32) -> bool {
+    let first = block.first_line.to_u64()
+    let count = block.line_count.to_u64()
+    if count == 0u64 || first > lines.len() || count > lines.len() - first { return false }
+    lines[first + count - 1u64].hi <= max_byte
+}
+
+/// Presented-space fallback `ImeCursor` rect when an active preedit splice has no retained
+/// `editor_preedit_block` (e.g. over `EDITOR_LINE_MAX_BYTES` / `EDITOR_MAX_LINES`), keeping the
+/// native IME alive so it can commit or cancel instead of stranding `eph.preedit`.
+priv fn fallback_preedit_ime_rect<T: TextSystem>(
+    text: T, decl: Decl, entries: [EditorLineEntry], node: u32, box: EditorChromeBox,
+    font: ui.Font, align: ui.TextAlign, commit_base: u64, avail: u32, pre_lo: u32, scroll_y: f32,
+    blocks: [EditorBlock], committed_lines: [EditorLine], mut paints: Vec<PaintAt>,
+) -> Option<ui.Rect> needs { HostTextOps } {
+    if !(box.nat_w > 0.0) || !(box.nat_h > 0.0) { return .None }
+    let size_pt = font.effective_pt()
+    if find_editor_block(blocks, node) is .Some(cb) {
+        let (band_off, band_h) = editor_line_band_nat(cb.line_h, size_pt)
+        let base_y = cb.inset + band_off - scroll_y
+        let empty_line = [EditorLine {}]
+        let is_empty = avail == 0u32
+        let lines: [EditorLine] = if is_empty { empty_line[0u64..1u64] } else { committed_lines }
+        let first = if is_empty { 0u64 } else { cb.first_line.to_u64() }
+        let count = if is_empty { 1u64 } else { cb.line_count.to_u64() }
+        if band_h > 0.0 && std.f32.is_finite(band_h)
+            && cb.step > 0.0 && std.f32.is_finite(cb.step)
+            && std.f32.is_finite(base_y)
+            && (is_empty || valid_editor_slice(lines, cb, avail))
+        {
+            let ck = editor_line_for_byte(lines, first, count, pre_lo)
+            let entry = find_ready_editor_entry(entries, node, count, avail)
+            let ctx = EditorPaintContext {
+                node, box, font, align, base_y, step: cb.step, band_h,
+                x_mode: .Committed { entry },
+            }
+            let dummy = ui.Color.srgb(0u8, 0u8, 0u8, 0.0)
+            if emit_editor_caret(
+                text, ctx, entries, decl.bytes, commit_base, lines[first + ck], ck, pre_lo,
+                false, dummy, mut paints,
+            ) is .Some(r) {
+                return .Some(r)
+            }
+        }
+    }
+    let cw = if box.nat_w < EDITOR_CARET_W_PT { box.nat_w } else { EDITOR_CARET_W_PT }
+    let ch = if box.nat_h < size_pt { box.nat_h } else { size_pt }
+    let ir = ui.Rect.new(
+        box.at.x + box.nat_x0 * box.sx,
+        box.at.y + box.nat_y0 * box.sy,
+        cw * box.sx,
+        ch * box.sy,
+    )
+    if std.f32.is_finite(ir.x) && std.f32.is_finite(ir.y)
+        && std.f32.is_finite(ir.w) && std.f32.is_finite(ir.h)
+    {
+        .Some(ir)
+    } else {
+        .None
+    }
+}
+
+priv fn editor_prev_scroll(f: FieldBinding, carried: Option<(ui.Id, f32)>) -> f32 {
+    match carried {
+        .Some((scroll_id, offset)) => if scroll_id == f.id { offset } else { f.scroll_y }
+        .None => f.scroll_y
+    }
+}
+
+priv fn editor_preedit_clause(
+    pre_bytes: [u8], pre: EditorPreeditSpan, comp_len: u32,
+) -> (u32, u32, u32) {
+    let cs = clamp_field_offset(pre_bytes, 0u32, pre.plen, pre.cursor_start.to_u64())
+    let ce = clamp_field_offset(pre_bytes, 0u32, pre.plen, pre.cursor_end.to_u64())
+    let mark_hi = field_clamp_u32(std.u32.saturating_add(pre.lo, pre.plen), comp_len)
+    let lo = field_clamp_u32(
+        std.u32.saturating_add(pre.lo, if cs <= ce { cs } else { ce }), mark_hi,
+    )
+    let hi = field_clamp_u32(
+        std.u32.saturating_add(pre.lo, if cs <= ce { ce } else { cs }), mark_hi,
+    )
+    (mark_hi, lo, hi)
+}
+
+/// Computes `(scroll_y, band_off, band_h, caret_k)` for a focused `View.editor`, shared between
+/// pre-chrome stop-window planning (`editor_planned_scroll_y`) and `begin_focused_editor_paint`.
+priv fn editor_focused_scroll_y(
+    font: ui.Font, block: EditorBlock, lines: [EditorLine], first: u64, count: u64,
+    caret_byte: u32, prev_scroll: f32, nat_h: f32,
+) -> Option<(f32, f32, f32, u64)> {
+    let (band_off, band_h) = editor_line_band_nat(block.line_h, font.effective_pt())
+    if !(band_h > 0.0) || !std.f32.is_finite(band_h)
+        || !(block.step > 0.0) || !std.f32.is_finite(block.step)
+    {
+        return .None
+    }
+    let caret_k = editor_line_for_byte(lines, first, count, caret_byte)
+    let caret_top = block.inset + band_off + caret_k.to_f32() * block.step
+    let reveal_top = if caret_k == 0u64 && caret_top + band_h <= nat_h { 0.0 } else { caret_top }
+    let content_h = ui.nonneg_f32(font.block_height(block.line_h, count))
+    let scroll_y = editor_reveal_scroll_y(
+        prev_scroll, reveal_top, caret_top + band_h, content_h, nat_h,
+    )
+    .Some((scroll_y, band_off, band_h, caret_k))
+}
+
+/// Predicts the vertical `scroll_y` that `refresh_multiline_chrome` will emit for a non-empty
+/// `View.editor` before `shown.field_slides` is written, so cached stops cover the exact viewport.
+priv fn editor_planned_scroll_y(
+    f: FieldBinding, box: EditorChromeBox, font: ui.Font, block: EditorBlock,
+    sel: EditorChromeSel, shown: Shown, eph: Ephemera,
+) -> f32 {
+    let count = block.line_count.to_u64()
+    if !sel.focused {
+        let content_h = ui.nonneg_f32(font.block_height(block.line_h, count))
+        return editor_clamp_scroll_y(f.scroll_y, content_h, box.nat_h)
+    }
+    let prev_scroll = editor_prev_scroll(f, shown.field_scroll)
+    if sel.preedit is .Some(pre) {
+        let comp_u64 = editor_preedit_comp_len(sel.avail, pre)
+        if comp_u64 <= shown.field_text.cap() && comp_u64 <= std.u32.MAX.to_u64() {
+            let comp_len = comp_u64.to_u32()
+            let plines = shown.editor_preedit_lines.view_of()
+            if shown.editor_preedit_block is .Some(pb) && pb.node == f.node
+                && valid_editor_slice(plines, pb, comp_len)
+            {
+                let (_, _, clause_hi) = editor_preedit_clause(eph.preedit_text(), pre, comp_len)
+                if editor_focused_scroll_y(
+                    font, pb, plines, pb.first_line.to_u64(), pb.line_count.to_u64(),
+                    clause_hi, prev_scroll, box.nat_h,
+                ) is .Some((sy, _, _, _)) {
+                    return sy
+                }
+            }
+        }
+        return prev_scroll
+    }
+    match editor_focused_scroll_y(
+        font, block, shown.editor_lines.view_of(), block.first_line.to_u64(), count,
+        sel.caret, prev_scroll, box.nat_h,
+    ) {
+        .Some((sy, _, _, _)) => sy
+        .None => prev_scroll
+    }
+}
+
+/// Reveals `caret_byte` vertically, records `field_scroll` and `field_slides`, and returns
+/// `(EditorPaintContext, caret_k)` when the inner text rect is non-empty and metrics are valid.
+priv fn begin_focused_editor_paint(
+    f: FieldBinding, box: EditorChromeBox, font: ui.Font, align: ui.TextAlign,
+    block: EditorBlock, lines: [EditorLine], first: u64, count: u64,
+    caret_byte: u32, prev_scroll: f32, x_mode: EditorXMode,
+    mut field_scroll: Option<(ui.Id, f32)>, mut slides: Vec<TextSlide>,
+) -> Option<(EditorPaintContext, u64)> {
+    let (scroll_y, band_off, band_h, caret_k) = editor_focused_scroll_y(
+        font, block, lines, first, count, caret_byte, prev_scroll, box.nat_h,
+    )?
+    // Always record focused scroll (including 0.0) so scrolling back to line 0 is not overwritten
+    // by a stale non-zero `pane.scroll_y` on the following frame.
+    if !f.id.is_none() { field_scroll = .Some((f.id, scroll_y)) }
+    push_multiline_slide(mut slides, f.node, scroll_y, f.top_inset)
+    if !(box.nat_w > 0.0) || !(box.nat_h > 0.0) { return .None }
+    let base_y = block.inset + band_off - scroll_y
+    if !std.f32.is_finite(base_y) { return .None }
+    .Some((EditorPaintContext {
+        node: f.node, box, font, align, base_y, step: block.step, band_h, x_mode,
+    }, caret_k))
+}
+
+/// Applies vertical scroll, 2D caret/selection/preedit marks, and `ime_cursor` for one
+/// `.MultiLine` field. `View.platform_field` (`input_owner: .Platform`) keeps its verbatim
+/// `scroll_y`/`top_inset` slide and never emits `Scene` chrome.
+priv fn refresh_multiline_chrome<T: TextSystem>(
+    decl: Decl, f: FieldBinding, laid: Laid, text: T, mut shown: Shown, eph: Ephemera,
+    carried_scroll: Option<(ui.Id, f32)>, selection_color: ui.Color,
+) needs { HostTextOps } {
+    if !is_scene_multiline(f) {
+        push_multiline_slide(mut shown.field_slides, f.node, f.scroll_y, f.top_inset)
+        return
+    }
+    let i = f.node.to_u64()
+    if i >= decl.font.len() || i >= decl.text_at.len()
+        || i >= decl.style.len() || decl.style[i].to_u64() >= decl.styles.len()
+    {
+        return
+    }
+    let sel = resolve_editor_sel(decl, f, eph, shown.field_preedit_node == ui.NO_NODE)
+    let bytes: [u8] = decl.bytes.view_of()
+    let text_at = decl.text_at[i]
+    let commit_base = if sel.avail == 0u32 { 0u64 } else { text_at.to_u64() }
+    let prev_scroll = editor_prev_scroll(f, carried_scroll)
+    let entries = laid.editor_lines.entries.view_of()
+    let .Some(box) = editor_chrome_box(shown, i, laid.is_cell_medium()) else {
+        if sel.focused && !f.id.is_none() && carried_scroll is .Some((sid, off)) && sid == f.id {
+            shown.field_scroll = .Some((f.id, off))
+        }
+        push_multiline_slide(mut shown.field_slides, f.node, f.scroll_y, f.top_inset)
+        return
+    }
+    let run_font = layout_font(decl, i)
+    let size_pt = run_font.effective_pt()
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return }
+    let align = field_text_align(shown.style[i], decl.font[i])
+    let caret_color = field_caret_color(decl, shown.style.view_of(), i)
+    let break_gap = std.num.max<f32>(EDITOR_BREAK_GAP_MIN_PT, size_pt * EDITOR_BREAK_GAP_RATIO)
+
+    if sel.preedit is .Some(pre) {
+        let comp_u64 = editor_preedit_comp_len(sel.avail, pre)
+        if comp_u64 > shown.field_text.cap() || comp_u64 > std.u32.MAX.to_u64() {
+            if !f.id.is_none() { shown.field_scroll = .Some((f.id, prev_scroll)) }
+            push_multiline_slide(mut shown.field_slides, f.node, prev_scroll, f.top_inset)
+            return
+        }
+        let pre_bytes: [u8] = eph.preedit_text()
+        splice_editor_preedit(bytes, text_at, sel.avail, pre_bytes, pre, mut shown.field_text)
+        shown.field_preedit_node = f.node
+        let comp_len = shown.field_text.len().to_u32()
+        let lines = shown.editor_preedit_lines.view_of()
+        let pre_block: Option<EditorBlock> = match shown.editor_preedit_block {
+            .Some(b) => if b.node == f.node && valid_editor_slice(lines, b, comp_len) {
+                .Some(b)
+            } else {
+                .None
+            }
+            .None => .None
+        }
+        let .Some(block) = pre_block else {
+            if !f.id.is_none() { shown.field_scroll = .Some((f.id, prev_scroll)) }
+            push_multiline_slide(mut shown.field_slides, f.node, prev_scroll, f.top_inset)
+            if fallback_preedit_ime_rect(
+                text, decl, entries, f.node, box, run_font, align, commit_base, sel.avail, pre.lo,
+                prev_scroll, shown.editor_blocks.view_of(), shown.editor_lines.view_of(),
+                mut shown.field_paints,
+            ) is .Some(r) {
+                let (u16_lo, u16_hi) = editor_utf16_range(bytes, commit_base, pre.lo, pre.hi)
+                shown.ime_cursor = ui.ImeCursor.at(r, u16_lo, u16_hi)
+            }
+            return
+        }
+        let first = block.first_line.to_u64()
+        let count = block.line_count.to_u64()
+        let (mark_hi, clause_lo, clause_hi) = editor_preedit_clause(pre_bytes, pre, comp_len)
+        let .Some((ctx, caret_k)) = begin_focused_editor_paint(
+            f, box, run_font, align, block, lines, first, count, clause_hi, prev_scroll, .Preedit,
+            mut shown.field_scroll, mut shown.field_slides,
+        ) else { return }
+        if clause_lo < clause_hi {
+            emit_editor_span_marks(
+                text, ctx, entries, shown.field_text, 0u64, lines, first, count,
+                clause_lo, clause_hi, .Fill { color: selection_color, break_gap },
+                mut shown.field_paints,
+            )
+        }
+        emit_editor_span_marks(
+            text, ctx, entries, shown.field_text, 0u64, lines, first, count,
+            pre.lo, mark_hi, .Underline { color: caret_color }, mut shown.field_paints,
+        )
+        if emit_editor_caret(
+            text, ctx, entries, shown.field_text, 0u64, lines[first + caret_k], caret_k,
+            clause_hi, clause_lo == clause_hi, caret_color, mut shown.field_paints,
+        ) is .Some(r) {
+            let (u16_lo, u16_hi) = editor_utf16_range(bytes, commit_base, pre.lo, pre.hi)
+            shown.ime_cursor = ui.ImeCursor.at(r, u16_lo, u16_hi)
+        }
+        return
+    }
+
+    let .Some(block) = find_editor_block(shown.editor_blocks.view_of(), f.node) else {
+        push_multiline_slide(mut shown.field_slides, f.node, f.scroll_y, f.top_inset)
+        return
+    }
+    // An empty editor retains wrapped lines for its placeholder label; keep caret alignment and
+    // scroll height anchored to a single empty line instead of the placeholder text.
+    let empty_line = [EditorLine {}]
+    let is_empty = sel.avail == 0u32
+    let lines: [EditorLine] = if is_empty {
+        empty_line[0u64..1u64]
+    } else {
+        shown.editor_lines.view_of()
+    }
+    let first = if is_empty { 0u64 } else { block.first_line.to_u64() }
+    let count = if is_empty { 1u64 } else { block.line_count.to_u64() }
+    if !is_empty && !valid_editor_slice(lines, block, sel.avail) {
+        push_multiline_slide(mut shown.field_slides, f.node, f.scroll_y, f.top_inset)
+        return
+    }
+    if !sel.focused {
+        let content_h = ui.nonneg_f32(run_font.block_height(block.line_h, count))
+        let scroll_y = editor_clamp_scroll_y(f.scroll_y, content_h, box.nat_h)
+        push_multiline_slide(mut shown.field_slides, f.node, scroll_y, f.top_inset)
+        return
+    }
+    let entry = find_ready_editor_entry(entries, f.node, count, sel.avail)
+    let .Some((ctx, caret_k)) = begin_focused_editor_paint(
+        f, box, run_font, align, block, lines, first, count, sel.caret, prev_scroll,
+        .Committed { entry }, mut shown.field_scroll, mut shown.field_slides,
+    ) else { return }
+    if sel.sel_lo < sel.sel_hi {
+        emit_editor_span_marks(
+            text, ctx, entries, decl.bytes, commit_base, lines, first, count,
+            sel.sel_lo, sel.sel_hi, .Fill { color: selection_color, break_gap },
+            mut shown.field_paints,
+        )
+    }
+    if emit_editor_caret(
+        text, ctx, entries, decl.bytes, commit_base, lines[first + caret_k], caret_k, sel.caret,
+        true, caret_color, mut shown.field_paints,
+    ) is .Some(r) {
+        let (u16_lo, u16_hi) = editor_utf16_range(bytes, commit_base, sel.sel_lo, sel.sel_hi)
+        shown.ime_cursor = ui.ImeCursor.at(r, u16_lo, u16_hi)
+    }
+}

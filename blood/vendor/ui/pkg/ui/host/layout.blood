@@ -5,6 +5,9 @@ namespace ui.engine
 
 /// Maximum UTF-8 byte length stored inline in `HostProbe.bytes` and accepted by `HostMemo.record`.
 priv const HOST_MEMO_MAX_BYTES: u64 = 96u64
+/// Tombstone `HostProbe.len` for an uncacheable slot; exceeds `HOST_MEMO_MAX_BYTES` so
+/// `HostMemo.find` never matches it while preserving dense slot indices and `HostProbe`'s layout.
+priv const HOST_MEMO_INVALID_LEN: u32 = std.u32.MAX
 
 /// Deterministic text system backing cached `HostMemo` and `MemoLayout` entries.
 /// `OutlineText` metrics compare by raw IEEE-754 bits so `-0.0` vs `+0.0` and
@@ -36,12 +39,12 @@ impl std.Eq for LayoutSource {
 /// Probe order keeps the slots dense irrespective of how many containers
 /// surround a label. Reordering only causes misses: the key is always exact.
 @derive(Copy)
-struct HostProbe {
-    font: ui.Font
-    width: Option<f32>
-    ink: GlyphMetrics
-    len: u32
-    bytes: [u8; 96] = [0u8; 96]
+pub struct HostProbe {
+    pub font: ui.Font
+    pub width: Option<f32>
+    pub ink: GlyphMetrics
+    pub len: u32
+    pub bytes: [u8; 96] = [0u8; 96]
 }
 
 @inline(always)
@@ -52,15 +55,15 @@ priv fn combine_layout_source(host: Option<ui.engine.HostText>, outline: Option<
     }
 }
 
-struct HostMemo {
-    source: Option<ui.engine.HostText> = .None
-    entries: Vec<HostProbe> = []
-    limit: u64
-    next: u64
+pub struct HostMemo {
+    pub source: Option<ui.engine.HostText> = .None
+    pub entries: Vec<HostProbe> = []
+    pub limit: u64
+    pub next: u64
     /// Internal flag; kept unmarked with a default so external struct literals stay valid (sealed via `Laid.memo`).
-    active: bool = false
+    pub active: bool = false
     /// Internal outline source, mutually exclusive with `source`; unmarked with a default for struct-literal compatibility.
-    outline: Option<ui.OutlineText> = .None
+    pub outline: Option<ui.OutlineText> = .None
 }
 
 @inline(always)
@@ -97,7 +100,7 @@ priv fn host_memo_end(mut m: HostMemo) {
     m.next = m.limit
 }
 
-fn HostMemo.new(cap: u64) -> HostMemo {
+pub fn HostMemo.new(cap: u64) -> HostMemo {
     let limit = std.num.min<u64>(cap, 1024)
     HostMemo { limit, next: limit }
 }
@@ -123,19 +126,35 @@ pub fn Laid.end_host(mut l: Laid) {
     host_memo_end(mut l.memo)
 }
 
-fn HostMemo.find(m: HostMemo, slot: u64, bytes: [u8], font: ui.Font, width: Option<f32>) -> Option<GlyphMetrics> {
-    if slot < m.entries.len() && m.entries[slot].len.to_u64() == bytes.len
+pub fn HostMemo.find(m: HostMemo, slot: u64, bytes: [u8], font: ui.Font, width: Option<f32>) -> Option<GlyphMetrics> {
+    let n = bytes.len()
+    if n <= HOST_MEMO_MAX_BYTES && slot < m.entries.len() && m.entries[slot].len.to_u64() == n
         && m.entries[slot].font == font && m.entries[slot].width == width
-        && std.bytes.eq(m.entries[slot].bytes[0..bytes.len], bytes) {
+        && std.bytes.eq(m.entries[slot].bytes[0..n], bytes) {
         return .Some(m.entries[slot].ink)
     }
     .None
 }
 
-fn HostMemo.record(mut m: HostMemo, slot: u64, bytes: [u8], font: ui.Font, width: Option<f32>, ink: GlyphMetrics) requires bytes.len <= HOST_MEMO_MAX_BYTES {
+pub fn HostMemo.record(mut m: HostMemo, slot: u64, bytes: [u8], font: ui.Font, width: Option<f32>, ink: GlyphMetrics) requires bytes.len <= HOST_MEMO_MAX_BYTES {
     let item = HostProbe { font, width, ink, len: bytes.len.to_u32() }
     let _ = std.slice.copy_bytes(mut item.bytes, bytes)
     if slot < m.entries.len() { m.entries[slot] = item } else { m.entries.push(item) }
+}
+
+/// Marks `slot` as an uncacheable miss without shifting later positional slots. Callers pass
+/// `slot < m.limit` after `host_memo_begin_host` so pushing stays inside reserved capacity.
+priv fn host_memo_invalidate(mut m: HostMemo, slot: u64) {
+    if slot < m.entries.len() {
+        m.entries[slot].len = HOST_MEMO_INVALID_LEN
+    } else {
+        m.entries.push(HostProbe {
+            font: ui.Font.body(),
+            width: .None,
+            ink: GlyphMetrics { w: 0.0, h: 0.0, base: 0.0, cap: 0.0 },
+            len: HOST_MEMO_INVALID_LEN,
+        })
+    }
 }
 
 /// Equivalent to place_host_text(..., sh.host_text(), ...), reusing short measurements
@@ -148,7 +167,7 @@ pub fn place_host(d: Decl, vw: f32, vh: f32, sh: ui.Window, mut laid: Laid) need
 
 /// Equivalent to place_frame_host_text(..., sh.host_text(), ...), reusing the same
 /// host-scoped measurement cache as place_host.
-fn place_frame_host(
+pub fn place_frame_host(
     d: Decl,
     vw: f32,
     vh: f32,

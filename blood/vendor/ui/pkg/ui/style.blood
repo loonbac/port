@@ -83,25 +83,25 @@ pub enum IconTint {
 /// Per-node icon configuration stored in `Decl.icons`; UTF-8 symbol/path bytes live in `Decl.bytes`.
 @derive(Eq, Copy)
 pub struct IconSpec {
-    kind: ui.IconKind = ui.IconKind.Symbol
+    pub kind: ui.IconKind = ui.IconKind.Symbol
     /// Symbol weight (0 Regular .. 3 Bold); `IconTint.Native` on `Symbol` adds `ui.ICON_MULTICOLOR`.
-    weight: u8 = 0u8
+    pub weight: u8 = 0u8
     /// Explicit point size (`0.0` sizes from the laid-out rect).
-    pt_size: f32 = 0.0
-    tint: ui.IconTint = ui.IconTint.StyleInk
+    pub pt_size: f32 = 0.0
+    pub tint: ui.IconTint = ui.IconTint.StyleInk
     /// Draw on the modal overlay layer (`ui.ICON_OVERLAY`); also set when `Style.overlay` is true.
-    overlay: bool = false
+    pub overlay: bool = false
 }
 
 /// Padding inside a container's four edges, in points.
 @derive(Eq, Show, Hash, Copy)
 pub struct Insets {
-    left: f32 = 0.0
-    top: f32 = 0.0
-    right: f32 = 0.0
-    bottom: f32 = 0.0
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub right: f32 = 0.0
+    pub bottom: f32 = 0.0
     /// An omitted `Box.pad` (`Insets.unset()`) falls back to `Style.pad`, and an omitted `Style.pad` leaves a control's own default padding in effect.
-    specified: bool = true
+    pub specified: bool = true
 }
 
 /// Sentinel omitted padding (`specified: false`) used as the default for `Style.pad` and `Box.pad`.
@@ -133,8 +133,8 @@ pub fn Insets.xy(x: f32, y: f32) -> ui.Insets { ui.Insets { left: x, top: y, rig
 ///   to `(1.0, 1.0)`, so only `t == 1.0` returns `1.0`.
 @derive(Eq, Show, Hash, Copy)
 pub struct OpacityWindow {
-    start: f32 = 0.0
-    end: f32 = 1.0
+    pub start: f32 = 0.0
+    pub end: f32 = 1.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -170,7 +170,7 @@ pub fn OpacityWindow.apply(w: ui.OpacityWindow, op: f32) -> f32 {
 /// Maps raw presence `(opacity, velocity)` into windowed presented `(alpha, velocity)`.
 /// Internal to pkg/ui (bare Vis.Public only because priv is file-scoped in Blood; do not call outside pkg/ui).
 @budget(max_heap_allocs: 0)
-fn OpacityWindow.apply_pose(w: ui.OpacityWindow, x: f32, v: f32) -> (f32, f32) {
+pub fn OpacityWindow.apply_pose(w: ui.OpacityWindow, x: f32, v: f32) -> (f32, f32) {
     let cx = ui.clamp01(x)
     let cv = if std.f32.is_finite(v) && x >= 0.0 && x <= 1.0 { v } else { 0.0 }
     if w.start == 0.0 && w.end == 1.0 { return (cx, cv) }
@@ -190,7 +190,7 @@ fn OpacityWindow.apply_pose(w: ui.OpacityWindow, x: f32, v: f32) -> (f32, f32) {
 /// Maps desired local presented `(alpha, velocity)` back into raw presence space for `Prop.Alpha`.
 /// Internal to pkg/ui (bare Vis.Public only because priv is file-scoped in Blood; do not call outside pkg/ui).
 @budget(max_heap_allocs: 0)
-fn OpacityWindow.invert_pose(w: ui.OpacityWindow, a: f32, v: f32, target: f32) -> (f32, f32) {
+pub fn OpacityWindow.invert_pose(w: ui.OpacityWindow, a: f32, v: f32, target: f32) -> (f32, f32) {
     let ca = ui.clamp01(a)
     let cv = if std.f32.is_finite(v) { v } else { 0.0 }
     if w.start == 0.0 && w.end == 1.0 { return (ca, cv) }
@@ -252,103 +252,103 @@ pub enum Overscroll {
 /// Visual, padding, clip, motion, and typography style of a declared node; `Decl.styles[0]` is `Style.plain()`.
 @derive(Eq, Hash, Copy)
 pub struct Style {
-    direction: ui.Direction = .Inherit
-    pad: ui.Insets = ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, specified: false }
-    radius: f32 = 0.0
+    pub direction: ui.Direction = .Inherit
+    pub pad: ui.Insets = ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, specified: false }
+    pub radius: f32 = 0.0
     /// Optional per-corner radii `[tl, tr, br, bl]` in points. When present, overrides `radius`.
-    radii: Option<ui.CornerRadii> = Option.None
-    squircle: bool = false
+    pub radii: Option<ui.CornerRadii> = Option.None
+    pub squircle: bool = false
     /// Corner geometry: `Rounded` (respects `radius` + `squircle`), `Squircle`, `Capsule`, `Circle`, or `Sharp`.
-    corners: ui.CornerShape = ui.CornerShape.Rounded
+    pub corners: ui.CornerShape = ui.CornerShape.Rounded
     /// Inward border width in points. Non-positive and non-finite values normalize to `0.0`.
     /// When `clip_children` is set (or on `Scroll`/`List`), positive finite `border_w` deliberately
     /// reserves that inward strip regardless of whether a visible stroke paints (for example
     /// `.Some(Color.clear())`, sub-threshold widths/alphas, `gradient` without `rim_alpha`,
     /// `vibrancy`, opacity fades, or `Spacer`-backed `View.canvas` nodes) so clipping and scroll
     /// bounds never jump with paint state.
-    border_w: f32 = 0.0
+    pub border_w: f32 = 0.0
     /// Optional direct fill color (e.g. translucent Liquid Glass tint); `.None` leaves containers clear and uses `ui.Theme` steps on buttons.
-    bg: Option<ui.Color> = Option.None
+    pub bg: Option<ui.Color> = Option.None
     /// Optional explicit fill color used on the Paint-only path while hovered (and while pressed/focused when `pressed_bg` is `.None`).
-    hover_bg: Option<ui.Color> = Option.None
+    pub hover_bg: Option<ui.Color> = Option.None
     /// Optional explicit fill color used on the Paint-only path while pressed or keyboard-focused.
-    pressed_bg: Option<ui.Color> = Option.None
+    pub pressed_bg: Option<ui.Color> = Option.None
     /// Optional direct border / glass rim color; falls back to `ui.Theme.border` (when `border_w > 0`) or the glass default.
-    border: Option<ui.Color> = Option.None
+    pub border: Option<ui.Color> = Option.None
     /// Optional explicit border / glass rim color used on the Paint-only path while hovered (and while pressed/focused when `pressed_border` is `.None`).
-    hover_border: Option<ui.Color> = Option.None
+    pub hover_border: Option<ui.Color> = Option.None
     /// Optional explicit border / glass rim color used on the Paint-only path while pressed or keyboard-focused.
-    pressed_border: Option<ui.Color> = Option.None
+    pub pressed_border: Option<ui.Color> = Option.None
     /// Optional direct text / icon color; falls back to `ui.Theme.text`, except empty editable
     /// field placeholder hints (without active IME preedit), which fall back to `ui.Theme.muted`.
-    color: Option<ui.Color> = Option.None
+    pub color: Option<ui.Color> = Option.None
     /// Optional explicit text / icon ink color used on the Paint-only path while hovered (and while pressed/focused when `pressed_color` is `.None`).
-    hover_color: Option<ui.Color> = Option.None
+    pub hover_color: Option<ui.Color> = Option.None
     /// Optional explicit text / icon ink color used on the Paint-only path while pressed or keyboard-focused.
-    pressed_color: Option<ui.Color> = Option.None
+    pub pressed_color: Option<ui.Color> = Option.None
     /// Optional direct caret / IME underline ink override; wins over `color` and backdrop contrast.
-    caret_ink: Option<ui.Color> = Option.None
+    pub caret_ink: Option<ui.Color> = Option.None
     /// Typography for `View.text`, `View.text_box`, `View.button_styled`, `View.button_box`,
     /// `View.label_styled`, and `View.text_field_in_styled`. Defaults to `ui.Font.body()`.
-    font: ui.Font = ui.Font {}
+    pub font: ui.Font = ui.Font {}
     /// Optional horizontal text alignment override; falls back to `Font.align`.
-    text_align: Option<ui.TextAlign> = Option.None
+    pub text_align: Option<ui.TextAlign> = Option.None
     /// Optical vertical centering metric for single-line text (`Cap` = cap-height to baseline).
-    text_trim: ui.TextTrim = ui.TextTrim.None
+    pub text_trim: ui.TextTrim = ui.TextTrim.None
     /// Skip host text-width and wrap probing on `Fixed x Fixed` `Kind.Text` nodes (for pre-measured grids such as terminals).
-    skip_text_measure: bool = false
-    shadow_blur: f32 = 0.0
-    shadow_dy: f32 = 0.0
-    shadow_alpha: f32 = 0.0
+    pub skip_text_measure: bool = false
+    pub shadow_blur: f32 = 0.0
+    pub shadow_dy: f32 = 0.0
+    pub shadow_alpha: f32 = 0.0
     /// Uniform presentation scale for this node and its children. Layout stays at natural size.
     /// The anchor is a fraction of the node's bounds, measured from the physical top left.
-    scale: f32 = 1.0
+    pub scale: f32 = 1.0
     /// Clockwise degrees about anchor_x/y. Android caches the active card during rotation.
-    rotation: f32 = 0.0
-    anchor_x: f32 = 0.5
-    anchor_y: f32 = 0.5
+    pub rotation: f32 = 0.0
+    pub anchor_x: f32 = 0.5
+    pub anchor_y: f32 = 0.5
     /// Opacity of the subtree, multiplied through its ancestors.
-    opacity: f32 = 1.0
+    pub opacity: f32 = 1.0
     /// Optional explicit opacity (`0..=1`) used on the Paint-only path while hovered (and while
     /// pressed or keyboard-focus-visible when `pressed_opacity` is `.None`), replacing `opacity`
     /// before `opacity_window` and ancestor opacity multiplication. Sanitized via `clamp01` in `View.style`.
-    hover_opacity: Option<f32> = Option.None
+    pub hover_opacity: Option<f32> = Option.None
     /// Optional explicit opacity (`0..=1`) used on the Paint-only path while pressed or
     /// keyboard-focus-visible, replacing `opacity` before `opacity_window` and ancestor opacity
     /// multiplication. Sanitized via `clamp01` in `View.style`.
-    pressed_opacity: Option<f32> = Option.None
+    pub pressed_opacity: Option<f32> = Option.None
     /// When true, ORs `HOVER` and `PRESS` into this node's paint state whenever the pointer hovers
     /// or presses inside the nearest interactive ancestor's subtree (or direct parent's subtree if
     /// no ancestor is interactive). `FOCUS` is never inherited.
-    inherit_hover: bool = false
+    pub inherit_hover: bool = false
     /// Presentation-only opacity window over the resolved presence opacity.
-    opacity_window: ui.OpacityWindow = ui.OpacityWindow {}
+    pub opacity_window: ui.OpacityWindow = ui.OpacityWindow {}
     /// Local transition override, resolved via `ui.motion.Curve.resolve` (`Reduced` keeps fade and scroll lanes animated and snaps geometry; `Instant` snaps all). `.Inherit` uses the property default, `.Snap` lands immediately (and suppresses the node's own exit ghost), and `.Curve(spring)` uses an explicit spring and opts into FLIP/style motion; that exit curve applies to the node itself and is not inherited into descendant `Style.transition`.
-    transition: ui.Transition = ui.Transition.Inherit
+    pub transition: ui.Transition = ui.Transition.Inherit
     /// Opt this node into automatic FLIP X/Y layout springs and style-property transitions.
-    animate: bool = false
+    pub animate: bool = false
     /// Opt this node into an automatic 0 -> opacity fade when mounted under an existing parent.
-    fade_enter: bool = false
+    pub fade_enter: bool = false
     /// Opt this node into leaving a fading exit ghost when unmounted. Propagates to descendants unless suppressed by `snap_children` or `transition: .Snap`.
-    fade_exit: bool = false
+    pub fade_exit: bool = false
     /// Place direct children at their new positions on the same frame and skip child exit ghosts.
-    snap_children: bool = false
+    pub snap_children: bool = false
     /// Draw keyboard focus around this shape instead of the larger action box.
-    focus_for: ui.Id = ui.NO_KEY
-    enter_dy: f32 = 0.0
-    vibrancy: bool = false
+    pub focus_for: ui.Id = ui.NO_KEY
+    pub enter_dy: f32 = 0.0
+    pub vibrancy: bool = false
     /// Clips descendants, local group marks, canvas strokes, and attached triangles to the
     /// presented bounds inset inward by `nonneg_f32(border_w)` with concentric radii.
-    clip_children: bool = false
-    overlay: bool = false
+    pub clip_children: bool = false
+    pub overlay: bool = false
     /// On an `overlay` container, whether it acts as a hit- and focus-blocking modal backdrop.
-    blocks_input: bool = true
+    pub blocks_input: bool = true
     /// On an `overlay` box on the Mac, the opacity (0..1) of a blur of what lies under it, laid
     /// inside its rounded rect before it draws (`ui.QUAD_FROST`); 0 none, and none off the overlay.
-    frost: f32 = 0.0
+    pub frost: f32 = 0.0
     /// Its surface on the Mac: flat, or lit glass (`ui.QUAD_GLASS`, `ui.QUAD_GLASS_PILL`) whose rim
     /// is its border, or a faint white one.
-    glass: ui.Glass = ui.Glass.Flat
+    pub glass: ui.Glass = ui.Glass.Flat
     /// Edge feedback on a `Scroll` or `List` container (and horizontal stretch on clipping
     /// containers) when dragged past either end; defaults to `None`. Only vertical `Scroll` stretch
     /// is driven automatically; callers drive `List` and horizontal stretch via
@@ -366,9 +366,9 @@ pub struct Style {
     /// rotation on the same node, and yields to other overlapping or full active rotations.
     pub group_opacity: bool = false
     /// Optional per-quad Liquid Glass optics (rim width, glow spread/strength, prism, sheen, corner, wash).
-    glass_rim: Option<ui.GlassRim> = Option.None
+    pub glass_rim: Option<ui.GlassRim> = Option.None
     /// Optional 2-stop linear gradient surface (`ui.QUAD_GRADIENT`).
-    gradient: Option<ui.Gradient> = Option.None
+    pub gradient: Option<ui.Gradient> = Option.None
 }
 
 @budget(max_heap_allocs: 0)
@@ -492,24 +492,24 @@ priv fn style_id_raw(id: ui.StyleId) -> u32 { id.raw }
 /// typography) otherwise live on `ui.Style`.
 @derive(Copy)
 pub struct Box {
-    style: ui.StyleId = ui.StyleId.none()
-    w: ui.Sizing = ui.Sizing.Fill
-    h: ui.Sizing = ui.Sizing.Hug
-    gap: f32 = 0.0
+    pub style: ui.StyleId = ui.StyleId.none()
+    pub w: ui.Sizing = ui.Sizing.Fill
+    pub h: ui.Sizing = ui.Sizing.Hug
+    pub gap: f32 = 0.0
     /// Minimum width in points. Non-positive or non-finite values are unconstrained; wins over `max_w`.
-    min_w: f32 = 0.0
+    pub min_w: f32 = 0.0
     /// Maximum width in points. Non-positive or non-finite values are unconstrained.
-    max_w: f32 = 0.0
+    pub max_w: f32 = 0.0
     /// Minimum height in points. Non-positive or non-finite values are unconstrained; wins over `max_h`.
-    min_h: f32 = 0.0
+    pub min_h: f32 = 0.0
     /// Maximum height in points. Non-positive or non-finite values are unconstrained.
-    max_h: f32 = 0.0
-    align: ui.Align = ui.Align.Start
+    pub max_h: f32 = 0.0
+    pub align: ui.Align = ui.Align.Start
     /// Main-axis placement of children inside a `Row` or `Col` when extra space remains.
-    justify: ui.Justify = ui.Justify.Start
-    snap: bool = false
+    pub justify: ui.Justify = ui.Justify.Start
+    pub snap: bool = false
     /// Per-node padding overriding `Style.pad` when `specified` is true; `Insets.unset()` leaves `Style.pad` in effect.
-    pad: ui.Insets = ui.Insets.unset()
+    pub pad: ui.Insets = ui.Insets.unset()
 }
 
 @budget(max_heap_allocs: 0)
@@ -632,19 +632,19 @@ pub fn Size.new(w: f32, h: f32) -> ui.Size { ui.Size { w, h } }
 /// or a registered `FACE_USER`+ slot), and horizontal `align`.
 @derive(Eq, Show, Hash, Copy)
 pub struct Font {
-    scale: f32 = 1.0
-    face: u8 = 0u8
-    size_pt: f32 = 0.0
-    align: ui.TextAlign = ui.TextAlign.Left
-    explicit_face: bool = false
+    pub scale: f32 = 1.0
+    pub face: u8 = 0u8
+    pub size_pt: f32 = 0.0
+    pub align: ui.TextAlign = ui.TextAlign.Left
+    pub explicit_face: bool = false
     /// Baseline pitch in points. Zero uses the host line box.
-    line_height: f32 = 0.0
+    pub line_height: f32 = 0.0
     /// Keep first ascent and last descent at their natural height.
-    trim_line_height: bool = true
+    pub trim_line_height: bool = true
     /// Ask Android to use the font’s equal-width digits (OpenType tnum).
-    tabular_digits: bool = false
+    pub tabular_digits: bool = false
     /// Additional spacing in points, applied by Android's text shaper.
-    letter_spacing: f32 = 0.0
+    pub letter_spacing: f32 = 0.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -656,7 +656,7 @@ pub fn Font.block_height(f: ui.Font, natural: f32, lines: u64) -> f32 {
 }
 
 @budget(max_heap_allocs: 0)
-fn Font.pitch(f: ui.Font) -> f32 {
+pub fn Font.pitch(f: ui.Font) -> f32 {
     std.f32.round(std.num.min<f32>(ui.nonneg_f32(f.line_height), 255.9375) * 16.0) / 16.0
 }
 
@@ -682,7 +682,7 @@ priv fn tracked_span_width(advance: f32, count: u64) -> f32 {
 
 /// Nine bits of tracking magnitude, one for tabular digits and one for the sign.
 @budget(max_heap_allocs: 0)
-fn Font.feature_bits(f: ui.Font) -> u32 {
+pub fn Font.feature_bits(f: ui.Font) -> u32 {
     let digits = if f.tabular_digits { 512u32 } else { 0u32 }
     let spacing = clean_letter_spacing(f.letter_spacing)
     if spacing == 0.0 || !(f.effective_pt() > 0.0) { return digits }
@@ -695,13 +695,13 @@ fn Font.feature_bits(f: ui.Font) -> u32 {
 }
 
 @budget(max_heap_allocs: 0)
-fn Font.measure_key(f: ui.Font) -> u32 {
+pub fn Font.measure_key(f: ui.Font) -> u32 {
     f.face.to_u32() | (f.feature_bits() << 8u32)
 }
 
 /// Indexed TextRun lane 1: draw band (8), features (11), pitch in sixteenths (12), untrimmed (1).
 @budget(max_heap_allocs: 0)
-fn Font.run_style(f: ui.Font) -> u32 {
+pub fn Font.run_style(f: ui.Font) -> u32 {
     let pitch = (f.pitch() * 16.0).to_u32()
     let untrimmed = if pitch > 0u32 && !f.trim_line_height { 0x80000000u32 } else { 0u32 }
     (f.feature_bits() << 8u32) | (pitch << 19u32) | untrimmed
@@ -709,7 +709,7 @@ fn Font.run_style(f: ui.Font) -> u32 {
 
 /// Extra leading follows the ascent ratio. Contracting a line reverses the split.
 @budget(max_heap_allocs: 0)
-fn line_inset(pitch: f32, natural: f32, baseline: f32) -> f32 {
+pub fn line_inset(pitch: f32, natural: f32, baseline: f32) -> f32 {
     if !(natural > 0.0) || !std.f32.is_finite(natural)
         || !std.f32.is_finite(pitch) || !std.f32.is_finite(baseline)
     {
@@ -721,7 +721,7 @@ fn line_inset(pitch: f32, natural: f32, baseline: f32) -> f32 {
 }
 
 @budget(max_heap_allocs: 0)
-fn Font.set_lines(f: ui.Font, m: ui.engine.GlyphMetrics, lines: u64) -> ui.engine.GlyphMetrics {
+pub fn Font.set_lines(f: ui.Font, m: ui.engine.GlyphMetrics, lines: u64) -> ui.engine.GlyphMetrics {
     let pitch = f.pitch()
     if pitch == 0.0 { return m }
     let natural = m.h / std.num.max<u64>(1u64, lines).to_f32()

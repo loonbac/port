@@ -9,10 +9,10 @@ priv fn control(x: f32, neutral: f32) -> f32 {
     if std.f32.is_finite(x) { x } else { neutral }
 }
 
-/// Multiply light by `2^stops`, bounded to `±32` stops.
 @cold
 priv fn exp2_slow(s: f64) -> f64 { std.f64.exp2(s) }
 
+/// Multiply light by `2^stops`, bounded to `±32` stops.
 @inline(always)
 pub fn exposure(rgb: Rgb, stops: f32) -> Rgb {
     let c = rgb.clean()

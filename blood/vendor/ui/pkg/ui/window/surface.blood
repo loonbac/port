@@ -6,25 +6,25 @@ namespace ui.engine
 /// One declared `Kind.Surface` leaf recorded in `Decl.surfaces` so phase 3 collects placements in
 /// `O(surfaces)` without scanning trees that host no native subviews.
 @derive(Eq, Copy)
-pub struct SurfaceAt { node: u32, slot_id: u32 }
+pub struct SurfaceAt { pub node: u32, pub slot_id: u32 }
 
 /// Resolved placement of a `View.surface` slot for the committed frame, in window points.
 /// `clip` is `ui.Rect.zero()` when unclipped, or `empty_clip()` when clipped out; `visible` is
 /// `true` only when the node has positive finite opacity, positive size, and a non-empty clip.
 @derive(Eq, Copy)
 pub struct SurfacePlacement {
-    slot_id: u32
-    rect: ui.Rect
-    radii: ui.CornerRadii
-    clip: ui.Rect
-    visible: bool
-    overlay: bool
+    pub slot_id: u32
+    pub rect: ui.Rect
+    pub radii: ui.CornerRadii
+    pub clip: ui.Rect
+    pub visible: bool
+    pub overlay: bool
 }
 
 /// One local-space `TriInst` attached to `node` in `Decl.tris`, with an optional local `clip`
 /// rect (`ui.Rect.zero()` when unclipped).
 @derive(Copy)
-pub struct TriAt { node: u32, tri: ui.engine.TriInst, clip: ui.Rect }
+pub struct TriAt { pub node: u32, pub tri: ui.engine.TriInst, pub clip: ui.Rect }
 
 /// Threshold (in points) above which a `SurfacePlacement` rect, radius, or clip edge change
 /// triggers synchronous compositor transaction lockstep (`ui.PRESENT_SYNC_TX`).

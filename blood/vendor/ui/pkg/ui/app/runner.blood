@@ -34,6 +34,7 @@ pub struct WindowSlot<WinId, Msg> {
     priv last_info: Option<ui.WindowInfo> = .None
     priv hidden_by_user: bool = false
     priv applied_origin: Option<ui.app.Point> = .None
+    priv last_traffic_light: Option<ui.TrafficLightInset> = .None
 }
 
 priv struct LiveFd {
@@ -177,7 +178,21 @@ priv fn apply_panel_origin<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, pt
     lw.applied_origin = if lw.sh.set_panel_origin(pt.x, pt.y) { .Some(pt) } else { .None }
 }
 
-priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, fonts: ui.app.FontSet) needs { ui.WindowHost } {
+priv fn sync_traffic_light_inset<WinId, Msg>(
+    mut lw: ui.app.WindowSlot<WinId, Msg>,
+    want: Option<ui.TrafficLightInset>,
+) needs { ui.WindowHost } {
+    if !(want == lw.last_traffic_light) {
+        lw.last_traffic_light = want
+        let _ = lw.sh.set_traffic_light_inset(want)
+    }
+}
+
+priv fn apply_initial_props<WinId, Msg>(
+    mut lw: ui.app.WindowSlot<WinId, Msg>,
+    fonts: ui.app.FontSet,
+    traffic_light_inset: Option<ui.TrafficLightInset> = .None,
+) needs { ui.WindowHost } {
     lw.session.set_motion(lw.spec.motion)
     lw.sh.core.sidebar_w = kind_sidebar_w(lw.spec.kind)
     if lw.spec.screen_share_private {
@@ -188,6 +203,9 @@ priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, f
     }
     if kind_origin(lw.spec.kind) is .Some(pt) {
         apply_panel_origin(mut lw, pt)
+    }
+    if lw.spec.kind is .Standard && traffic_light_inset is .Some(_) {
+        sync_traffic_light_inset(mut lw, traffic_light_inset)
     }
     let i: u64 = 0u64
     while i < fonts.items.len() {
@@ -220,6 +238,7 @@ priv fn diff_window_props<WinId, Msg>(
     spec: ui.app.WindowSpec,
     on_macos: bool,
     headless: bool,
+    traffic_light_inset: Option<ui.TrafficLightInset> = .None,
 ) needs { ui.WindowHost } {
     if !std.bytes.eq(lw.title_bytes.view_of(), title) {
         let h = lw.sh.host_handle()
@@ -274,6 +293,7 @@ priv fn diff_window_props<WinId, Msg>(
     }
     // Diff reactive size and origin for FloatingPanel and OverlayHud (Standard uses initial_*).
     if spec.kind is .Standard {
+        sync_traffic_light_inset(mut lw, traffic_light_inset)
         // Linux set_min_size only stores constraints (no synchronous resize); macOS/Windows grow in place.
         if min_ok && !on_linux {
             let tw = if min_w_pt > prev_vw { min_w_pt } else { prev_vw }
@@ -640,7 +660,7 @@ priv fn slot_effective_now_ns(win_now: u64, host_clock_ns: u64, is_open: bool) -
 /// Latest monotonic timestamp (ns) observed across all live and previously closed windows.
 /// On live hosts `Runner.now_ns()` advances from `ui.WindowHost.now_ns()` across opens, polls
 /// (including empty timeouts), and `Runner.send`, without ever rewinding. `ui.WindowHost.now_ns()`
-/// returns `0` on stub hosts and while a scripted `--headless-render` shell is open, while routed
+/// returns `0` on stub hosts and while a scripted or frame-counted `--headless-render --frames N` shell is open, while routed
 /// host events (and any earlier host sample) still keep or advance `Runner.now_ns()`
 /// monotonically. It is still `0` before the first non-zero host sample or routed event.
 @budget(max_heap_allocs: 0)
@@ -890,10 +910,18 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
         let decl_id: WinId = r.sh.items[di].id
         let decl_spec: ui.app.WindowSpec = r.sh.items[di].spec
         let decl_has_change = r.sh.items[di].has_change
+        let decl_tl = r.sh.items[di].traffic_light_inset
         match find_live(r, decl_id) {
             .Some(ix) => {
                 clear_closed_by_user(mut r, decl_id)
-                diff_window_props(mut r.live[ix], shell_title_slice(r.sh, di), decl_spec, on_macos, r.headless)
+                diff_window_props(
+                    mut r.live[ix],
+                    shell_title_slice(r.sh, di),
+                    decl_spec,
+                    on_macos,
+                    r.headless,
+                    decl_tl,
+                )
                 r.live[ix].has_change = decl_has_change
             }
             .None => {
@@ -935,7 +963,7 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                         last_info: .None
                     }
                     copy_bytes(shell_title_slice(r.sh, di), mut lw.title_bytes)
-                    apply_initial_props(mut lw, r.fonts)
+                    apply_initial_props(mut lw, r.fonts, decl_tl)
                     if position_first {
                         let h = lw.sh.host_handle()
                         if h == 0u64 || ui.WindowHost.set_visible(h, 1u64) == 1u64 {
@@ -2093,6 +2121,12 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
     r.ev_i = 0u64
     r.ev_n = 0u64
     if use_host_clock { let _ = sample_host_clock(mut r) }
+    for i in 0..r.live.len() {
+        if r.live[i].sh.is_open() {
+            let cursor = r.live[i].session.scene.cursor()
+            let _ = r.live[i].sh.set_cursor(cursor)
+        }
+    }
     let wait_ms = compute_wait_ms(r)
     r.wake_now_flag = false
     let wn = r.live.len()

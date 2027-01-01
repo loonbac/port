@@ -17,7 +17,7 @@ priv const TAU_F64: f64 = 6.283185307179586
 
 /// A point in the canvas box's own coordinates, in points.
 @derive(Eq, Show, Copy)
-pub struct Pt { x: f32, y: f32 }
+pub struct Pt { pub x: f32, pub y: f32 }
 
 pub fn Pt.new(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
 
@@ -72,15 +72,15 @@ pub enum Drift {
 /// dash period and duty, its cap bits, and how it moves with time.
 @derive(Eq, Copy)
 pub struct StrokeStyle {
-    width: f32 = 1.0
-    ink: ui.Color = ui.Color.clear()
-    s0: f32 = 0.0
-    s1: f32 = 1.0
-    tail_feather_px: f32 = 0.0
-    dash_period: f32 = 0.0
-    dash_duty: f32 = 1.0
-    caps: u32 = 0u32
-    drift: ui.canvas.Drift = ui.canvas.Drift.Still
+    pub width: f32 = 1.0
+    pub ink: ui.Color = ui.Color.clear()
+    pub s0: f32 = 0.0
+    pub s1: f32 = 1.0
+    pub tail_feather_px: f32 = 0.0
+    pub dash_period: f32 = 0.0
+    pub dash_duty: f32 = 1.0
+    pub caps: u32 = 0u32
+    pub drift: ui.canvas.Drift = ui.canvas.Drift.Still
 }
 
 pub fn StrokeStyle.plain(ink: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { ink } }
@@ -105,18 +105,18 @@ pub const CTX_TRIS: u64 = 128u64
 @derive(Copy)
 pub struct Ctx {
     /// The box the painter draws in, in its own coordinates starting at zero.
-    bounds: ui.Rect
+    pub bounds: ui.Rect
     /// The frame's present time in nanoseconds.
-    t_ns: u64
+    pub t_ns: u64
     /// Optional local clip rect in canvas coordinates (`Rect.zero()` leaves unclipped).
-    clip: ui.Rect = ui.Rect.zero()
+    pub clip: ui.Rect = ui.Rect.zero()
     /// Each emitted stroke's local clip rect in canvas coordinates (`Rect.zero()` leaves it
     /// unclipped), parallel to `strokes`; phase 3 intersects it with the node's inherited clip.
     priv clips: [ui.Rect; 256]
     /// Context opacity multiplier `[0, 1]` applied to every stroke's premultiplied ink.
-    alpha: f32 = 1.0
+    pub alpha: f32 = 1.0
     /// When true, sets `STROKE_OVERLAY` in `StrokeInst.meta[2]` on emitted strokes.
-    overlay: bool = false
+    pub overlay: bool = false
     priv strokes: [ui.engine.StrokeInst; 256]
     priv drifts: [ui.canvas.Drift; 256]
     priv n: u64
@@ -549,18 +549,18 @@ pub fn quad_len(p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt) -> f32 {
 /// `ui.lint_layout` reports as `LayoutRule.CanvasOverflow`.
 @derive(Eq, Copy)
 pub struct Rec {
-    node: u32
-    from: u32
-    to: u32
-    live: bool = false
-    drifts: bool = false
-    clip: ui.Rect = ui.Rect.zero()
-    clip_ix: u32 = ui.engine.NO_CLIP
-    alpha: f32 = 1.0
-    overlay: bool = false
+    pub node: u32
+    pub from: u32
+    pub to: u32
+    pub live: bool = false
+    pub drifts: bool = false
+    pub clip: ui.Rect = ui.Rect.zero()
+    pub clip_ix: u32 = ui.engine.NO_CLIP
+    pub alpha: f32 = 1.0
+    pub overlay: bool = false
     /// Set by [[View.canvas_static]] / [[View.canvas_static_styled]] to opt non-drifting, timeless canvases into [[View.memo]] capture/replay.
-    pure: bool = false
-    dropped: u32 = 0u32
+    pub pure: bool = false
+    pub dropped: u32 = 0u32
 }
 
 /// The GPU clip-buffer index recorded in `st.meta[0]` (`ui.NO_CLIP` when unclipped).

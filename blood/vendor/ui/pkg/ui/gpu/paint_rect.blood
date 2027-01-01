@@ -14,18 +14,18 @@ pub enum Pin { Start, Center, End }
 /// shader (invisible when `fill` is transparent and no visible border is set).
 @derive(Copy)
 pub struct PaintRect {
-    at: Rect
-    fill: Color
-    radius: f32 = 0.0
-    pin_x: Pin = .Start
-    pin_y: Pin = .Start
-    border_w: f32 = 0.0
-    border_color: Color = Color.clear()
-    material: u32 = 0u32
+    pub at: Rect
+    pub fill: Color
+    pub radius: f32 = 0.0
+    pub pin_x: Pin = .Start
+    pub pin_y: Pin = .Start
+    pub border_w: f32 = 0.0
+    pub border_color: Color = Color.clear()
+    pub material: u32 = 0u32
 }
 
 @budget(max_heap_allocs: 0)
-fn Pin.offset(p: Pin, room: f32) -> f32 {
+pub fn Pin.offset(p: Pin, room: f32) -> f32 {
     match p { .Start => 0.0, .Center => room / 2.0, .End => room }
 }
 
@@ -33,13 +33,13 @@ fn Pin.offset(p: Pin, room: f32) -> f32 {
 pub const PAINT_HALF_MAX: f32 = 65504.0
 
 @budget(max_heap_allocs: 0)
-fn paint_bounds_ok(r: Rect) -> bool {
+pub fn paint_bounds_ok(r: Rect) -> bool {
     std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && r.w >= 0.0 && r.h >= 0.0
         && std.f32.is_finite(r.right()) && std.f32.is_finite(r.bottom())
 }
 
 @budget(max_heap_allocs: 0)
-fn paint_color_ok(c: Color, opacity: f32) -> bool {
+pub fn paint_color_ok(c: Color, opacity: f32) -> bool {
     let a = c.a * opacity
     c.a >= 0.0 && c.a <= 1.0 && (c.r * a).abs() <= PAINT_HALF_MAX
         && (c.g * a).abs() <= PAINT_HALF_MAX && (c.b * a).abs() <= PAINT_HALF_MAX
@@ -47,19 +47,19 @@ fn paint_color_ok(c: Color, opacity: f32) -> bool {
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn normalized_border(p: PaintRect) -> (f32, Color) {
+pub fn normalized_border(p: PaintRect) -> (f32, Color) {
     let bw = ui.nonneg_f32(p.border_w)
     if bw > 0.0 && p.border_color.a > 0.0 { (bw, p.border_color) } else { (0.0, Color.clear()) }
 }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn PaintRect.emits(p: PaintRect, border_w: f32) -> bool {
+pub fn PaintRect.emits(p: PaintRect, border_w: f32) -> bool {
     p.material <= ui.engine.MAX_MATERIALS && (p.fill.a > 0.0 || border_w > 0.0 || p.material > 0u32)
 }
 
 @budget(max_heap_allocs: 0)
-fn PaintRect.valid(p: PaintRect) -> bool {
+pub fn PaintRect.valid(p: PaintRect) -> bool {
     p.material <= ui.engine.MAX_MATERIALS && p.radius >= 0.0 && p.radius <= PAINT_HALF_MAX
         && paint_bounds_ok(p.at) && paint_color_ok(p.fill, 1.0) && paint_color_ok(p.border_color, 1.0)
 }
@@ -117,7 +117,7 @@ priv fn emit_paint_rect(p: ui.PaintRect, i: u64, s: ui.engine.Shown, own_clip: b
 
 
 @derive(Copy)
-pub struct PaintAt { node: u32, mark: ui.PaintRect, caret_ink: bool = false }
+pub struct PaintAt { pub node: u32, pub mark: ui.PaintRect, pub caret_ink: bool = false }
 
 namespace ui
 

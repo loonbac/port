@@ -6,25 +6,25 @@ namespace ui.engine
 @repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
 pub struct QuadInst {
     /// x, y, w, h in points.
-    rect: simd<f32, 4>
+    pub rect: simd<f32, 4>
     /// The clip rect in points: all-zero leaves the quad unclipped, one with no area hides it.
-    clip: simd<f32, 4>
+    pub clip: simd<f32, 4>
     /// `QUAD_RECT`, `QUAD_VIBRANCY`, `QUAD_GLASS`, `QUAD_GLASS_PILL` or `QUAD_GLOW`.
-    kind: u32
+    pub kind: u32
     /// `QUAD_SQUIRCLE`, `QUAD_OVERLAY` and `QUAD_FROST` bits.
-    flags: u32
+    pub flags: u32
     /// Corner radii top-left, top-right, bottom-right, bottom-left in points.
-    radii: simd<f16, 4>
+    pub radii: simd<f16, 4>
     /// The border (a glass quad's rim) width in points, a glass quad's glow spread in points and
     /// glow strength, and the frosted backdrop's opacity under `QUAD_FROST`.
-    border: simd<f16, 4>
+    pub border: simd<f16, 4>
     /// Linear-premultiplied sRGB rgba.
-    fill: simd<f16, 4>
+    pub fill: simd<f16, 4>
     /// The border's (a glass quad's rim's) linear-premultiplied sRGB rgba.
-    second_ink: simd<f16, 4>
+    pub second_ink: simd<f16, 4>
     /// Shadow blur sigma, dy, spread and alpha; on a glass quad its rim sheen, corner catch-light
     /// and top-down wash.
-    shadow: simd<f16, 4>
+    pub shadow: simd<f16, 4>
 }
 
 /// `QuadInst.kind`: a rect, a vibrancy hole, a glass surface, a glass pill, or a radial Gaussian
@@ -76,7 +76,7 @@ pub const IMAGE_OVERLAY_BAND_SHIFT: u32 = 8u32
 pub const IMAGE_OVERLAY_BAND_MASK: u32 = 65280u32
 pub const MAX_OVERLAY_BAND: u32 = 255u32
 /// Bit 6 in `QuadInst.flags`: internal caret, selection, or IME preedit mark emitted from
-/// `Shown.field_paints` for the focused single-line text field. Ignored by GPU shaders; hosts
+/// `Shown.field_paints` for the focused text field or `View.editor`. Ignored by GPU shaders; hosts
 /// rendering native text inputs (such as `pkg/ui/web`) suppress quads carrying this bit directly.
 pub const QUAD_FIELD_MARK: u32 = 64u32
 /// Bit 2 in `TextRun.align`: vertically center single-line text on its cap height (`text-box-trim` / `cap alphabetic`),
@@ -113,35 +113,35 @@ pub const RUN_SIZE_UNITS_PER_PT: f32 = 64.0
 @repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
 pub struct FrostUniforms {
     /// x, y, w, h in points.
-    rect: simd<f32, 4>
-    viewport_pt: simd<f32, 2>
+    pub rect: simd<f32, 4>
+    pub viewport_pt: simd<f32, 2>
     /// The corner radius in points.
-    radius: f32
+    pub radius: f32
     /// How much of the blur replaces what is under it, 0..1.
-    alpha: f32
+    pub alpha: f32
     /// Physical pixels per point.
-    scale: f32
+    pub scale: f32
     /// 1 for continuous squircle corners.
-    squircle: u32
+    pub squircle: u32
     /// Zeros, so the uniforms keep the 16-byte alignment of `rect` with no implicit padding.
-    pad: simd<f32, 2>
+    pub pad: simd<f32, 2>
 }
 
 /// One instanced glyph from the CoreText atlas as `mac/shaders.metal.inc` reads it: 32 bytes.
 @repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
 pub struct GlyphInst {
     /// x, y in physical pixels.
-    pos: simd<f32, 2>
+    pub pos: simd<f32, 2>
     /// Linear-premultiplied sRGB rgba.
-    color: simd<f16, 4>
+    pub color: simd<f16, 4>
     /// w, h in physical pixels.
-    size: simd<f16, 2>
+    pub size: simd<f16, 2>
     /// The atlas origin, normalized.
-    uv_pos: simd<f16, 2>
+    pub uv_pos: simd<f16, 2>
     /// The atlas extent, normalized.
-    uv_size: simd<f16, 2>
+    pub uv_size: simd<f16, 2>
     /// Bits 0..15 clip slot (0xFFFF none), bits 16..29 vertical feather (1/64 pt), bits 30..31 polarity.
-    clip_ix: u32
+    pub clip_ix: u32
 }
 
 /// One instanced vector stroke as `mac/shaders.metal.inc` reads it: exactly 64 bytes. A straight line
@@ -153,15 +153,15 @@ pub struct GlyphInst {
 @repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
 pub struct StrokeInst {
     /// p0.x, p0.y, then the control point x, y in points.
-    ctrl: simd<f32, 4>
+    pub ctrl: simd<f32, 4>
     /// p2.x, p2.y, the half width in points, and the total arc length in points.
-    end_w: simd<f32, 4>
+    pub end_w: simd<f32, 4>
     /// The visible arc-length window [s0, s1], the tail feather in pixels, and the dash period in points.
-    arc: simd<f16, 4>
+    pub arc: simd<f16, 4>
     /// Linear-premultiplied sRGB rgba.
-    ink: simd<f16, 4>
+    pub ink: simd<f16, 4>
     /// The clip index or `0xFFFFFFFF` for none, the dash duty in q8, the cap bits, and the kind tag.
-    meta: simd<u32, 4>
+    pub meta: simd<u32, 4>
 }
 
 /// A stroke is a line (`0`), a quadratic Bézier (`1`), or an arc of the circle through `ctrl` (`2`).
@@ -184,8 +184,8 @@ pub const MAX_CLIPS: u64 = 16_384u64
 /// `max(radii) <= 0.01` keeps the exact axis-aligned rectangle fast path.
 @repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
 pub struct ClipRect {
-    rect: simd<f32, 4>
-    radii: simd<f32, 4>
+    pub rect: simd<f32, 4>
+    pub radii: simd<f32, 4>
 }
 
 @budget(max_heap_allocs: 0)
@@ -213,14 +213,14 @@ pub fn clip_rect_uniform(r: ui.Rect, radius: f32) -> ui.engine.ClipRect {
 /// no padding. Vertices are in points; per-vertex inks are linear-premultiplied sRGB.
 @repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
 pub struct TriInst {
-    a: simd<f32, 2>
-    b: simd<f32, 2>
-    c: simd<f32, 2>
-    ink_a: simd<f16, 4>
-    ink_b: simd<f16, 4>
-    ink_c: simd<f16, 4>
+    pub a: simd<f32, 2>
+    pub b: simd<f32, 2>
+    pub c: simd<f32, 2>
+    pub ink_a: simd<f16, 4>
+    pub ink_b: simd<f16, 4>
+    pub ink_c: simd<f16, 4>
     /// `[clip_ix, flags, 0, 0]`: clip index (`NO_CLIP` for none), `QUAD_OVERLAY` / `TRI_SHARP_*` / `TRI_BAND_MASK`.
-    meta: simd<u32, 4>
+    pub meta: simd<u32, 4>
 }
 
 /// `TriInst.meta[1]` sharp-edge bits: exact top-left coverage on shared edges `AB`, `BC`, `CA`.
@@ -233,22 +233,22 @@ pub const TRI_SHARP_CA: u32 = 32u32
 pub struct TextRun {
     /// Where the run rests, in points. The shell puts a resting run's baseline on a whole device
     /// pixel and each glyph on a quarter pixel, so the text is sharp.
-    rect: simd<f32, 4>
-    clip: simd<f32, 4>
+    pub rect: simd<f32, 4>
+    pub clip: simd<f32, 4>
     /// The run's UTF-8 bytes in the frame's text.
-    byte_off: u32
-    byte_len: u32
+    pub byte_off: u32
+    pub byte_len: u32
     /// The size in points times 64 (`RUN_SIZE_UNITS_PER_PT`, max `1023.984375` pt); `0` marks a
     /// non-positive or `NaN` size, or a transparent locale marker. Prefer `TextRun.size_pt`.
     /// (Changed from 1/16 pt to 1/64 pt in v0.0.26; kept named `size_milli` for ABI stability.)
-    size_milli: u16
+    pub size_milli: u16
     /// The face slot (`ui.FACE_*`): a built-in system face, or one the app registered.
-    face: u8
+    pub face: u8
     /// Bits 0..1 align (0..2); bit 2 `RUN_TRIM_CAP`; bit 3 `RUN_BANDED`;
     /// bits 4..5 `RUN_ON_LIGHT` / `RUN_ON_DARK`; bit 6 `RUN_CLIP_INDEX`; bit 7 `RUN_OVERLAY`.
-    align: u8
+    pub align: u8
     /// sRGB rgba, 0..255.
-    rgba: [u8; 4]
+    pub rgba: [u8; 4]
     /// How far from `rect` the run is drawn right now, in points (`TextRun.shifted`). The glyphs
     /// are the ones the run rests with, moved by exactly this much, so a run on a spring travels
     /// by fractions of a pixel. At zero the run is drawn as it rests, pixel for pixel.
@@ -257,12 +257,12 @@ pub struct TextRun {
     /// `shift.x < 0` as horizontal scroll). Only when `Shown.snap_scaled_text_origin` is true
     /// does a uniformly scaled live run store its unscaled resting origin in `rect.xy`, fold the
     /// scale displacement into `shift`, and keep `loose` at 0.0.
-    shift: simd<f32, 2>
+    pub shift: simd<f32, 2>
     /// How much of the rest's pixel rounding a shifted run has let go of, 0..1: 0 keeps it, so
     /// the run lands on its rest without a step; 1 draws the run exactly at `rect` plus `shift`.
-    loose: f32
+    pub loose: f32
     /// Soft edge on the vertical clip in points (1/64 pt, 0..255.98). Zero preserves a sharp, stationary run.
-    fade_y: f32
+    pub fade_y: f32
 }
 
 /// `TextRun.align` backdrop polarity bits (bits 4..5; `0` = auto).
@@ -274,21 +274,21 @@ pub const RUN_ON_DARK: u8 = 32u8
 @repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
 pub struct IconRun {
     /// x, y, w, h in points.
-    rect: simd<f32, 4>
+    pub rect: simd<f32, 4>
     /// The clip rect in points: all-zero leaves the icon unclipped, one with no area hides it.
-    clip: simd<f32, 4>
+    pub clip: simd<f32, 4>
     /// The symbol name, file/bundle path, extension or emoji UTF-8 bytes in the frame's text.
-    byte_off: u32
-    byte_len: u32
+    pub byte_off: u32
+    pub byte_len: u32
     /// The symbol size in points times 64 (`RUN_SIZE_UNITS_PER_PT`, max `1023.984375` pt), or `0`
     /// to size from `rect`. Prefer `IconRun.size_pt`. (Changed from 1/16 pt to 1/64 pt in v0.0.26.)
-    size_milli: u16
+    pub size_milli: u16
     /// Bits 0..1 `ICON_*` kind (`ICON_KIND_MASK`); bits 2..5 draw band low nibble (`ICON_BAND_LO_MASK`); bit 6 `ICON_CLIP_INDEX`; bit 7 `ICON_OVERLAY`.
-    kind: u8
+    pub kind: u8
     /// Bits 0..2 symbol weight (`ICON_WEIGHT_MASK`); bit 3 `ICON_MULTICOLOR`; bits 4..7 draw band high nibble (`ICON_BAND_HI_MASK`).
-    weight: u8
+    pub weight: u8
     /// sRGB tint rgba (0..255) for monochrome `ICON_SYMBOL`; optional alpha (1..254) for full-color icons.
-    rgba: [u8; 4]
+    pub rgba: [u8; 4]
 }
 
 /// `IconRun.kind` values (`UI_ICON_*` in `ui_host_abi.h`).
@@ -309,42 +309,42 @@ pub const ICON_BAND_HI_MASK: u8 = 0xF0u8
 @repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
 pub struct ImageInst {
     /// x, y, w, h in points.
-    rect: simd<f32, 4>
+    pub rect: simd<f32, 4>
     /// The clip rect in points: all-zero leaves the image unclipped, one with no area hides it.
-    clip: simd<f32, 4>
+    pub clip: simd<f32, 4>
     /// The sampled part of the image: u0, v0, u1, v1, normalized.
-    uv: simd<f32, 4>
+    pub uv: simd<f32, 4>
     /// Linear-premultiplied rgba the texels are multiplied by.
-    tint: simd<f16, 4>
+    pub tint: simd<f16, 4>
     /// The `ImageId` the texels come from: an uploaded image, or `IMAGE_EXTERNAL` and a slot.
-    image: u32
+    pub image: u32
     /// Bit 2 the modal overlay layer.
-    flags: u32
+    pub flags: u32
 }
 
 /// One input event `MacHost.poll` hands back: 24 bytes.
 @repr(C, nopad) @derive(abi.C, Copy)
 pub struct HostEvent {
     /// 1 tick, 2 resize, 3 move, 4 down, 5 up, 6 scroll, 7 key, 8 text, 9 menu, 10 quit.
-    kind: u32
+    pub kind: u32
     /// Bit 0 Cmd, 1 Shift, 2 Alt, 3 Ctrl; EV_SCROLL packs WHEEL_* in bits 16..22.
-    mods: u32
+    pub mods: u32
     /// x * 16, a key, a menu command or w * 16.
-    a: i32
+    pub a: i32
     /// y * 16, a code point or h * 16.
-    b: i32
+    pub b: i32
     /// Monotonic nanoseconds.
-    t_ns: u64
+    pub t_ns: u64
 }
 
 /// The per-frame constants `mac/metal_mac.m` hands both shaders: 16 bytes.
 @repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
 pub struct FrameUniforms {
     /// The viewport's width and height in points.
-    viewport_pt: simd<f32, 2>
+    pub viewport_pt: simd<f32, 2>
     /// Physical pixels per point.
-    scale: f32
-    frame_ix: u32
+    pub scale: f32
+    pub frame_ix: u32
 }
 
 /// `mac/ui_types.h`, the C declarations of the types above with their layout asserts.
@@ -408,8 +408,8 @@ pub struct FrameBuffers {
     /// combined length fits in `u32`) extend `decl.bytes`; empty otherwise.
     pub text: Vec<u8> = []
     /// Bit 0: base, bit 1: overlay. Written alongside instances; no second quad scan.
-    glass_layers: u8 = 0
-    glyph_layers: u8 = 0
+    pub glass_layers: u8 = 0
+    pub glyph_layers: u8 = 0
     /// CPU-only bindings into this encoding, never part of the GPU ABI.
     priv live_targets: Vec<ui.engine.LiveTarget> = []
     priv live_valid: bool = false
@@ -525,7 +525,7 @@ priv fn premul(c: ui.Color, alpha_mul: f32) -> simd<f16, 4> {
 /// `clip_rect_rounded`), and large finite values clamp at `ui.PAINT_HALF_MAX`.
 @inline(always)
 @budget(max_heap_allocs: 0)
-fn half_border_w(w: f32) -> f32 {
+pub fn half_border_w(w: f32) -> f32 {
     let v = ui.nonneg_f32(w)
     if v > ui.PAINT_HALF_MAX { ui.PAINT_HALF_MAX } else { v }
 }

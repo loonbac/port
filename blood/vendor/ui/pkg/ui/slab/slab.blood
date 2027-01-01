@@ -25,7 +25,7 @@ pub enum Kind {
 
 /// Node `node` renders an icon described by `spec` from its bytes in `Decl.bytes`.
 @derive(Eq, Copy)
-pub struct IconAt { node: u32, spec: ui.IconSpec }
+pub struct IconAt { pub node: u32, pub spec: ui.IconSpec }
 
 /// The four phases of a frame, in the order `Window.step` runs them.
 @derive(Eq, Show, std.Name, Copy)
@@ -100,17 +100,17 @@ pub fn FrameKind.push_text(k: ui.engine.FrameKind, mut out: str) {
 /// Only the newest insertion can be edited in place: a chained call
 /// (style, pad, clip) may discard it until another node shares the slot.
 @derive(Copy)
-struct StyleBucket { gen: u32 = 0, slot: u32 = 0 }
+pub struct StyleBucket { pub gen: u32 = 0, pub slot: u32 = 0 }
 
-struct StyleIndex {
-    buckets: Vec<StyleBucket>
+pub struct StyleIndex {
+    pub buckets: Vec<StyleBucket>
     /// Active bucket generation; private so callers outside `ui.engine` cannot rewind it onto a stale slot.
     priv gen: u32 = 0
-    tail_node: u32 = NO_SLOT
-    tail_bucket: u64 = 0
+    pub tail_node: u32 = NO_SLOT
+    pub tail_bucket: u64 = 0
 }
 
-fn StyleIndex.new(cap: u64) -> StyleIndex {
+pub fn StyleIndex.new(cap: u64) -> StyleIndex {
     let ix = StyleIndex { buckets: Vec.filled(table_size(cap), StyleBucket {}) }
     ix.reset()
     ix
@@ -119,7 +119,7 @@ fn StyleIndex.new(cap: u64) -> StyleIndex {
 /// Generation zero is vacant. The only bucket touched on a normal begin
 /// is the permanent plain style at slot zero.
 @budget(max_heap_allocs: 0)
-fn StyleIndex.reset(mut ix: StyleIndex) {
+pub fn StyleIndex.reset(mut ix: StyleIndex) {
     if ix.gen == std.u32.MAX {
         for b in mut ix.buckets { b.gen = 0 }
         ix.gen = 0
@@ -134,7 +134,7 @@ fn StyleIndex.reset(mut ix: StyleIndex) {
 /// Hash all fields, including the exact color components, then verify
 /// equality. mix64 spreads the high bits of float hashes across the mask.
 @budget(max_heap_allocs: 0)
-fn StyleIndex.probe(ix: StyleIndex, styles: Vec<ui.Style>, s: ui.Style) -> u64 {
+pub fn StyleIndex.probe(ix: StyleIndex, styles: Vec<ui.Style>, s: ui.Style) -> u64 {
     let mask = ix.buckets.len() - 1
     let b = std.hash.mix64(s.hash()) & mask
     loop {
@@ -146,7 +146,7 @@ fn StyleIndex.probe(ix: StyleIndex, styles: Vec<ui.Style>, s: ui.Style) -> u64 {
 
 /// Resizes `ix.buckets` to `bucket_count` (a non-zero power of two), resets tail state,
 /// and re-inserts every existing style slot (`0` via `reset`, `1..styles.len()` via `probe`).
-fn StyleIndex.reindex(mut ix: StyleIndex, bucket_count: u64, styles: Vec<ui.Style>) {
+pub fn StyleIndex.reindex(mut ix: StyleIndex, bucket_count: u64, styles: Vec<ui.Style>) {
     ix.buckets = Vec.filled(bucket_count, StyleBucket {})
     ix.reset()
     for i in 1..styles.len() {
@@ -155,7 +155,7 @@ fn StyleIndex.reindex(mut ix: StyleIndex, bucket_count: u64, styles: Vec<ui.Styl
     }
 }
 
-fn StyleIndex.grow(mut ix: StyleIndex, styles: Vec<ui.Style>) {
+pub fn StyleIndex.grow(mut ix: StyleIndex, styles: Vec<ui.Style>) {
     ix.reindex(ix.buckets.len() * 2, styles)
 }
 
@@ -192,7 +192,7 @@ pub fn Decl.intern_style(mut d: Decl, node: u32, s: ui.Style) -> u32 {
 
 /// Set text: its size, and how far its first baseline lies below its top.
 @derive(Eq, Show, Copy)
-pub struct GlyphMetrics { w: f32, h: f32, base: f32, cap: f32 = 0.0 }
+pub struct GlyphMetrics { pub w: f32, pub h: f32, pub base: f32, pub cap: f32 = 0.0 }
 
 /// Pure text metrics for layout. `OutlineText` is the deterministic arm tests use;
 /// host-backed measurement goes through `HostText`'s inherent methods and `*_host` entry points.
@@ -212,74 +212,162 @@ pub trait TextSystem {
 /// `drift` says how each of `strokes` moves with time, `images` are the boxes showing an
 /// uploaded image, and `keys` the key bindings `draw` declared, first match wins.
 pub struct Decl {
-    id: Vec<ui.Id>
-    kind: Vec<ui.engine.Kind>
-    w: Vec<ui.Sizing>
-    h: Vec<ui.Sizing>
-    gap: Vec<f32>
-    parent: Vec<u32>
-    end: Vec<u32>
-    style: Vec<u32>
-    justify: Vec<ui.Justify>
-    min_w: Vec<f32>
-    max_w: Vec<f32>
-    min_h: Vec<f32>
-    max_h: Vec<f32>
-    snap: Vec<bool>
-    pad: Vec<ui.Insets>
-    msg: Vec<Option<u32>>
-    text_at: Vec<u32>
-    text_len: Vec<u32>
-    font: Vec<ui.Font>
-    bytes: Vec<u8>
-    tracks: Vec<ui.GridTrack>
-    lists: Vec<ui.ListAt>
-    shares: Vec<ui.engine.Share>
+    pub id: Vec<ui.Id>
+    pub kind: Vec<ui.engine.Kind>
+    pub w: Vec<ui.Sizing>
+    pub h: Vec<ui.Sizing>
+    pub gap: Vec<f32>
+    pub parent: Vec<u32>
+    pub end: Vec<u32>
+    pub style: Vec<u32>
+    pub justify: Vec<ui.Justify>
+    pub min_w: Vec<f32>
+    pub max_w: Vec<f32>
+    pub min_h: Vec<f32>
+    pub max_h: Vec<f32>
+    pub snap: Vec<bool>
+    pub pad: Vec<ui.Insets>
+    pub msg: Vec<Option<u32>>
+    pub text_at: Vec<u32>
+    pub text_len: Vec<u32>
+    pub font: Vec<ui.Font>
+    pub bytes: Vec<u8>
+    pub tracks: Vec<ui.GridTrack>
+    pub lists: Vec<ui.ListAt>
+    pub shares: Vec<ui.engine.Share>
     /// Kept in non-decreasing `node` pre-order; insert out-of-order entries via
     /// `insert_mark_sorted`.
-    marks: Vec<ui.engine.Mark>
-    slides: Vec<ui.engine.TextSlide>
-    live_boxes: Vec<ui.engine.LiveAt> = []
-    paints: Vec<ui.engine.PaintAt> = []
-    paint_texts: Vec<ui.engine.PaintTextAt> = []
-    styles: Vec<ui.Style>
+    pub marks: Vec<ui.engine.Mark>
+    pub slides: Vec<ui.engine.TextSlide>
+    pub live_boxes: Vec<ui.engine.LiveAt> = []
+    pub paints: Vec<ui.engine.PaintAt> = []
+    pub paint_texts: Vec<ui.engine.PaintTextAt> = []
+    pub styles: Vec<ui.Style>
     /// Style deduplication index owned by `ui.engine`; private so external callers cannot swap it
     /// out from under `styles` or construct a `Decl` literal outside `ui.engine`.
     priv palette: StyleIndex = StyleIndex.new(0)
     /// Monotonic wrapping counter incremented whenever `Decl.intern_style` mutates `styles`
     /// (including private-tail truncation/reuse); intentionally never reset by `Decl.clear`.
-    palette_gen: u64 = 0u64
+    pub palette_gen: u64 = 0u64
     /// Each canvas box this frame declared, and the strokes its painter emitted.
-    canvases: Vec<ui.canvas.Rec>
-    strokes: Vec<ui.engine.StrokeInst>
+    pub canvases: Vec<ui.canvas.Rec>
+    pub strokes: Vec<ui.engine.StrokeInst>
     /// Each stroke's local canvas clip rect, parallel to `strokes` (`Rect.zero()` for none).
-    canvas_clip: Vec<ui.Rect>
-    drift: Vec<ui.canvas.Drift>
-    images: Vec<ui.engine.ImageAt>
-    icons: Vec<ui.engine.IconAt>
-    surfaces: Vec<ui.engine.SurfaceAt> = []
-    tris: Vec<ui.engine.TriAt> = []
-    keys: Vec<ui.engine.KeyBind>
-    has_routes: bool = false
+    pub canvas_clip: Vec<ui.Rect>
+    pub drift: Vec<ui.canvas.Drift>
+    pub images: Vec<ui.engine.ImageAt>
+    pub icons: Vec<ui.engine.IconAt>
+    pub surfaces: Vec<ui.engine.SurfaceAt> = []
+    pub tris: Vec<ui.engine.TriAt> = []
+    pub keys: Vec<ui.engine.KeyBind>
+    pub has_routes: bool = false
+    /// Conservative latch: `true` once any `View.editor` is declared since `clear`.
+    priv has_scene_editors: bool = false
     /// Conservative latch: `true` once any `Style` with `overlay == true` is interned since `clear`.
     /// Private-tail truncation never clears it; `Decl.clear` resets it to `false`.
-    has_overlay: bool = false
+    pub has_overlay: bool = false
     /// Duration scale for the Android keyboard-focus state-layer fade (`<= 0` snaps).
     pub focus_fade_scale: f32 = 1.0
     /// Nodes whose fixed axes participate in placement springs, in declaration order.
-    sprung: Vec<u32>
+    pub sprung: Vec<u32>
+    /// Lazy node-indexed signed logical horizontal margins; empty (0 B) until the first non-zero
+    /// `View.margin_x`. `margin_count` tracks non-zero slots so empty checks stay O(1).
+    priv margins: Vec<MarginX> = []
+    /// Number of non-zero entries currently stored in `margins`.
+    priv margin_count: u64 = 0u64
+    /// Sound lower bound on `margins` backing capacity (never reset by `Decl.clear`).
+    priv margins_cap: u64 = 0u64
     /// Owner generation paired with this declaration; zero for unowned decoration.
     /// Empty in trees with no controls.
-    owner_gen: Vec<u64>
+    pub owner_gen: Vec<u64>
 }
 
 /// Node `node` shows uploaded image `image`, stretched over its rect.
 @derive(Eq, Copy)
-pub struct ImageAt { node: u32, image: ui.ImageId }
+pub struct ImageAt { pub node: u32, pub image: ui.ImageId }
 
 /// Node `node` carries shared tag `tag`: the node that takes the tag next grows out of its rect.
 @derive(Eq, Copy)
-pub struct Share { node: u32, tag: ui.Id }
+pub struct Share { pub node: u32, pub tag: ui.Id }
+
+/// Signed logical horizontal margins for one node, clamped to
+/// `[-ui.MAX_LAYOUT_F32, ui.MAX_LAYOUT_F32]`.
+@derive(Eq, Copy)
+priv struct MarginX {
+    priv start: f32 = 0.0
+    priv end: f32 = 0.0
+}
+
+/// Normalizes a signed horizontal margin: `NaN`, `+-Inf`, and `-0.0` become `0.0`; finite values
+/// clamp to `[-ui.MAX_LAYOUT_F32, ui.MAX_LAYOUT_F32]` so layout arithmetic cannot overflow `f32`.
+@inline(always)
+priv fn sanitize_margin_f32(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v == 0.0 { 0.0 }
+    else if v > ui.MAX_LAYOUT_F32 { ui.MAX_LAYOUT_F32 }
+    else if v < -ui.MAX_LAYOUT_F32 { -ui.MAX_LAYOUT_F32 }
+    else { v }
+}
+
+/// True when `d` holds at least one non-zero horizontal margin.
+@inline(always)
+priv fn has_margins(d: Decl) -> bool { d.margin_count > 0u64 }
+
+/// Exclusive end index of the last non-zero entry in `d.margins[from_node..]`, or `from_node`
+/// when none exists.
+@inline
+priv fn margins_end_from(d: Decl, from_node: u64) -> u64 {
+    let k = d.margins.len()
+    if d.margin_count == 0u64 || k <= from_node { return from_node }
+    while k > from_node {
+        let m = d.margins[k - 1u64]
+        if m.start != 0.0 || m.end != 0.0 { return k }
+        k = k - 1u64
+    }
+    from_node
+}
+
+/// True when `d.margins` holds at least one non-zero entry for a node index `>= from_node`.
+@inline(always)
+priv fn has_margins_from(d: Decl, from_node: u64) -> bool {
+    margins_end_from(d, from_node) > from_node
+}
+
+/// Returns `(start, end)` logical horizontal margins for node `i`, or `(0.0, 0.0)` when unset.
+@inline(always)
+priv fn margin_x_of(d: Decl, i: u64) -> (f32, f32) {
+    if d.margin_count == 0u64 || i >= d.margins.len() { return (0.0, 0.0) }
+    let m = d.margins[i]
+    (m.start, m.end)
+}
+
+/// Sets or clears node `node`'s logical horizontal margin (last call wins) in amortized O(1).
+/// Cleared slots stay in place (updating `margin_count`) so toggling a high-index node never
+/// repeats O(N) zero-fills; `Decl.clear` and `trim_sidecars` reclaim cleared tails.
+priv fn set_margin_x(mut d: Decl, node: u32, start: f32, end: f32) -> bool {
+    let ix = node.to_u64()
+    if ix >= d.len() { return false }
+    let s = sanitize_margin_f32(start)
+    let e = sanitize_margin_f32(end)
+    let zero = s == 0.0 && e == 0.0
+    let n = d.margins.len()
+    if ix >= n {
+        if zero { return false }
+        let need = ix + 1u64
+        d.margins.reserve(need - n)
+        for _k in n..ix { d.margins.push(MarginX {}) }
+        d.margins.push(MarginX { start: s, end: e })
+        d.margin_count += 1u64
+        if need > d.margins_cap { d.margins_cap = need }
+        return true
+    }
+    let prev = d.margins[ix]
+    if prev.start == s && prev.end == e { return false }
+    let was_zero = prev.start == 0.0 && prev.end == 0.0
+    if was_zero && !zero { d.margin_count += 1u64 }
+    else if !was_zero && zero { d.margin_count -= 1u64 }
+    d.margins[ix] = MarginX { start: s, end: e }
+    true
+}
 
 @budget(max_heap_allocs: 0)
 pub fn sub_cap(cap: u64, floor: u64, scaled: u64) -> u64 {
@@ -351,7 +439,7 @@ priv fn push_style_reserved(d: ui.engine.Decl, i: u64, mut dst: Vec<ui.Style>) {
 
 /// Appends node `i`'s `ui.Style` directly into `dst`, reserving one slot first.
 @inline
-fn Decl.push_style_of(d: ui.engine.Decl, i: u64, mut dst: Vec<ui.Style>) {
+pub fn Decl.push_style_of(d: ui.engine.Decl, i: u64, mut dst: Vec<ui.Style>) {
     dst.reserve(1u64)
     push_style_reserved(d, i, mut dst)
 }
@@ -451,26 +539,42 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.tris.clear()
     d.keys.clear()
     d.has_routes = false
+    d.has_scene_editors = false
     d.has_overlay = false
     d.focus_fade_scale = 1.0
     d.sprung.clear()
+    d.margins.clear()
+    d.margin_count = 0u64
     d.owner_gen.clear()
     d.styles.push(ui.Style.plain())
+}
+
+/// Per-node live host probe outcome for the current layout pass; `WidthFallback` dominates
+/// `MetricsFallback` so a later probe never clears an earlier width fallback.
+@derive(Eq, Copy)
+priv enum ProbeStatus {
+    Cacheable,
+    MetricsFallback,
+    WidthFallback,
 }
 
 /// Phase 2: each node's natural size, the rect layout gave it, and its first baseline below its
 /// top. `line` is a text's one-line width, `probes` how often layout called the text system for each node
 /// (never more than 2), and `track_w` each grid column's width, beside `Decl.tracks`.
 pub struct Laid {
-    nat: Vec<ui.Size>
-    target: Vec<ui.Rect>
-    base: Vec<f32>
-    line: Vec<f32>
-    probes: Vec<u8>
-    track_w: Vec<f32>
+    pub nat: Vec<ui.Size>
+    pub target: Vec<ui.Rect>
+    pub base: Vec<f32>
+    pub line: Vec<f32>
+    pub probes: Vec<u8>
+    pub track_w: Vec<f32>
     priv cap: Vec<f32>
     priv line_h: Vec<f32>
+    /// Worst live host probe fallback recorded for this node in the current layout pass.
+    priv probe_status: Vec<ProbeStatus>
     priv memo: HostMemo
+    /// Retained visual-line tables for `Scene`-owned multiline `View.editor` nodes.
+    priv editor_lines: EditorLineCache = EditorLineCache {}
     priv cell_medium: bool = false
     priv viewport_w: f32 = 0.0
     priv viewport_h: f32 = 0.0
@@ -486,6 +590,7 @@ pub fn Laid.new(cap: u64) -> ui.engine.Laid {
         probes: Vec.with_capacity<u8>(cap)
         cap: Vec.with_capacity<f32>(cap)
         line_h: Vec.with_capacity<f32>(cap)
+        probe_status: Vec.with_capacity<ProbeStatus>(cap)
         track_w: Vec.with_capacity<f32>(sub_cap(cap, 16u64, cap))
         cell_medium: false
     }
@@ -538,16 +643,16 @@ pub fn is_ghostable_kind(k: ui.engine.Kind) -> bool {
 /// UTF-8 bytes live in `Shown.fade_bytes[byte_off..byte_off + byte_len]`.
 @derive(Eq, Copy)
 pub struct FadeText {
-    node: u32 = ui.NO_NODE
-    byte_off: u32 = 0u32
-    byte_len: u32 = 0u32
-    font: ui.Font = ui.Font {}
-    flags: u8 = 0u8
-    backdrop_luma: f32 = 0.0
-    slide_dx: f32 = 0.0
-    slide_dy: f32 = 0.0
-    slide_fade_y: f32 = 0.0
-    min_w: f32 = 0.0
+    pub node: u32 = ui.NO_NODE
+    pub byte_off: u32 = 0u32
+    pub byte_len: u32 = 0u32
+    pub font: ui.Font = ui.Font {}
+    pub flags: u8 = 0u8
+    pub backdrop_luma: f32 = 0.0
+    pub slide_dx: f32 = 0.0
+    pub slide_dy: f32 = 0.0
+    pub slide_fade_y: f32 = 0.0
+    pub min_w: f32 = 0.0
     pub top_inset: f32 = 0.0
 }
 
@@ -555,10 +660,10 @@ pub struct FadeText {
 /// UTF-8 symbol/path bytes live in `Shown.fade_bytes[byte_off..byte_off + byte_len]`.
 @derive(Eq, Copy)
 pub struct FadeIcon {
-    node: u32 = ui.NO_NODE
-    byte_off: u32 = 0u32
-    byte_len: u32 = 0u32
-    spec: ui.IconSpec = ui.IconSpec {}
+    pub node: u32 = ui.NO_NODE
+    pub byte_off: u32 = 0u32
+    pub byte_len: u32 = 0u32
+    pub spec: ui.IconSpec = ui.IconSpec {}
 }
 
 /// Upper bound on shared image snapshot/invalidation stamps, keeping `std.u64.MAX` strictly above
@@ -621,7 +726,7 @@ pub fn CardSlot.is_stretch(c: ui.engine.CardSlot) -> bool {
 /// clipped/culled against `shown.clip`, and tagged with `STROKE_OVERLAY`), in each box's own
 /// coordinates, ordered base-before-overlay with one `lives` record per canvas.
 pub struct Shown {
-    rotation_supported: bool = false
+    pub rotation_supported: bool = false
     /// Keep uniformly scaled live text runs' unscaled resting origin in `TextRun.rect.xy` and fold
     /// the scale displacement into `TextRun.shift` with `loose = 0.0` (enabled on Android).
     /// Preserved by `Shown.clear`; `Frame` callers must set both `shown` and `prev`.
@@ -635,8 +740,8 @@ pub struct Shown {
     pub focus_fade_anchor: u32 = ui.NO_NODE
     /// Fade multiplier in `0..=1` applied to `focus_fade_anchor`'s state layer.
     pub focus_fade_alpha: f32 = 0.0
-    rotation_from: u64 = std.u64.MAX
-    rotation_end: u64 = 0u64
+    pub rotation_from: u64 = std.u64.MAX
+    pub rotation_end: u64 = 0u64
     /// Composited alpha in `0..=1` for a `group_opacity` card in `rotation_from..rotation_end`.
     pub group_alpha: f32 = 1.0
     /// When non-zero, `rotation_from..rotation_end` holds the children of a stretched
@@ -654,13 +759,13 @@ pub struct Shown {
         ui.engine.CardSlot {}, ui.engine.CardSlot {},
     ]
     priv card_len: u8 = 0u8
-    id: Vec<ui.Id>
-    kind: Vec<ui.engine.Kind>
+    pub id: Vec<ui.Id>
+    pub kind: Vec<ui.engine.Kind>
     /// Layout target per row; `Kind.List` descendants subtract committed paint-only
     /// list residuals (unlike `Kind.Scroll`) so `Rebuild` FLIP starts from the painted row.
-    laid: Vec<ui.Rect>
-    presented: Vec<ui.Rect>
-    scales: Vec<f32>
+    pub laid: Vec<ui.Rect>
+    pub presented: Vec<ui.Rect>
+    pub scales: Vec<f32>
     /// Total vertical presentation scale per row (includes ancestor `Overscroll.Stretch`), parallel to `scales`.
     priv scales_y: Vec<f32>
     /// Per-node `Ephemera.set_scale_xy` origin metadata for `unscaled_origin`, keeping
@@ -672,18 +777,18 @@ pub struct Shown {
     /// see `clips` below for post-projection edits).
     pub clip: Vec<ui.Rect>
     /// Accumulated per-corner clip radii `[tl, tr, br, bl]` in points, parallel to `clip`.
-    clip_radii: Vec<[f32; 4]> = []
+    pub clip_radii: Vec<[f32; 4]> = []
     /// Per-row opacity before compositing any enclosing non-stretch `cards()[k].group_alpha`
     /// (`from..to`).
     pub alpha: Vec<f32>
-    state: Vec<u8>
+    pub state: Vec<u8>
     /// Each row's sampled `Style`, the ghost's copy of the surface it fades.
-    style: Vec<ui.Style>
+    pub style: Vec<ui.Style>
     /// Effective exit transition per row (parallel to `style`), inheriting an ancestor's
     /// `transition` when `fade_exit` applies and the row's own `style.transition` is `.Inherit`.
     /// Kept separate from `style` so `prev.style[..].transition` stays the node's own opt-in.
     priv exit_transition: Vec<ui.Transition> = []
-    tags: Vec<ui.engine.Share>
+    pub tags: Vec<ui.engine.Share>
     /// Deduplicated projection-time window-space active clip rectangles indexed by both
     /// `StrokeInst.meta[0]` and `TriInst.meta[0]`. Post-projection mutations to `shown.presented`
     /// or `shown.clip` do not automatically shift interned `shown.clips` slots, revive primitives
@@ -691,75 +796,83 @@ pub struct Shown {
     /// out-of-range) entries perform whole-primitive culling against `shown.clip[node]`, while
     /// surviving `NO_CLIP` primitives keep `meta[0] == NO_CLIP` and record conservative unclipped
     /// bounds for draw-band placement and `layout_lint` so GPU rasterization matches painter order.
-    clips: Vec<ui.Rect>
+    pub clips: Vec<ui.Rect>
     /// Per-corner radii `[tl, tr, br, bl]` parallel to `clips`.
-    clip_slot_radii: Vec<[f32; 4]> = []
-    live: Vec<ui.engine.StrokeInst>
-    lives: Vec<ui.canvas.Rec>
-    surfaces: Vec<ui.engine.SurfacePlacement> = []
+    pub clip_slot_radii: Vec<[f32; 4]> = []
+    pub live: Vec<ui.engine.StrokeInst>
+    pub lives: Vec<ui.canvas.Rec>
+    pub surfaces: Vec<ui.engine.SurfacePlacement> = []
     /// Resolved triangles in each owning node's local coordinates (base-before-overlay), shifted by
     /// `shown.presented[node]` during `encode_gpu`.
-    tris: Vec<ui.engine.TriInst> = []
+    pub tris: Vec<ui.engine.TriInst> = []
     /// Owning `Decl` node indices parallel to `tris`, used by `encode_gpu` to
     /// interleave draw bands, shift node-local `tris` via `shown.presented[node]`, and cull
     /// `NO_CLIP` (or out-of-range) entries via `shown.clip[node]`; entries missing from
     /// `tri_nodes` or pointing out of range are skipped rather than emitted unshifted.
-    tri_nodes: Vec<u32> = []
-    field_slides: Vec<ui.engine.TextSlide> = []
-    field_paints: Vec<ui.engine.PaintAt> = []
-    field_text: Vec<u8> = []
-    field_preedit_node: u32 = ui.NO_NODE
-    ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
+    pub tri_nodes: Vec<u32> = []
+    pub field_slides: Vec<ui.engine.TextSlide> = []
+    pub field_paints: Vec<ui.engine.PaintAt> = []
+    pub field_text: Vec<u8> = []
+    pub field_preedit_node: u32 = ui.NO_NODE
+    pub ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
+    /// Per-node visual-line blocks for live `Scene`-owned multiline editors, sorted by `node`.
+    priv editor_blocks: Vec<EditorBlock> = []
+    /// Flat wrapped visual-line spans referenced by `editor_blocks`.
+    priv editor_lines: Vec<EditorLine> = []
+    /// Wrapped visual-line block for an active `View.editor` IME preedit splice in `field_text`.
+    priv editor_preedit_block: Option<EditorBlock> = .None
+    /// Flat wrapped visual-line spans referenced by `editor_preedit_block`.
+    priv editor_preedit_lines: Vec<EditorLine> = []
     /// Lazy snapshots of `fade_exit` text/button payloads: `0..ghost_texts_from` for live rows,
     /// `ghost_texts_from..` for exiting ghosts (evicted ghost slots set `node = ui.NO_NODE`).
-    fade_texts: Vec<ui.engine.FadeText> = []
+    pub fade_texts: Vec<ui.engine.FadeText> = []
     /// Lazy snapshots of `fade_exit` non-prewarm icon payloads: `0..ghost_icons_from` for live
     /// rows, `ghost_icons_from..` for exiting ghosts (evicted slots set `node = ui.NO_NODE`).
-    fade_icons: Vec<ui.engine.FadeIcon> = []
+    pub fade_icons: Vec<ui.engine.FadeIcon> = []
     /// Lazy snapshots of `fade_exit` uploaded image payloads: `0..ghost_images_from` for live
     /// rows, `ghost_images_from..` for exiting ghosts (evicted slots set `node = ui.NO_NODE`).
     priv fade_images: Vec<FadeImage> = []
     /// Lazy UTF-8 byte backing store for `fade_texts` and `fade_icons`; ghost slices start at
     /// `ghost_bytes_from` so `encode_gpu` splices `fb.text` only when an exiting ghost has bytes.
-    fade_bytes: Vec<u8> = []
+    pub fade_bytes: Vec<u8> = []
     /// Per-ghost index into `fade_texts` (`Text`/`Button`), `fade_icons` (`Icon`), or the
     /// internal image snapshot list (`Spacer`), parallel to rows `exiting_from..` when any
     /// `fade_exit` payload existed; `ui.NO_NODE` for none.
-    ghost_payload: Vec<u32> = []
-    ghost_texts_from: u32 = 0u32
-    ghost_icons_from: u32 = 0u32
+    pub ghost_payload: Vec<u32> = []
+    pub ghost_texts_from: u32 = 0u32
+    pub ghost_icons_from: u32 = 0u32
     priv ghost_images_from: u32 = 0
-    ghost_bytes_from: u32 = 0u32
-    fade_texts_cap: u64 = 0u64
-    fade_icons_cap: u64 = 0u64
+    pub ghost_bytes_from: u32 = 0u32
+    pub fade_texts_cap: u64 = 0u64
+    pub fade_icons_cap: u64 = 0u64
     priv fade_images_cap: u64 = 0
-    fade_bytes_cap: u64 = 0u64
-    ghost_payload_cap: u64 = 0u64
-    exiting_from: u32
+    pub fade_bytes_cap: u64 = 0u64
+    pub ghost_payload_cap: u64 = 0u64
+    pub exiting_from: u32
     /// Count of live rows in `0..exiting_from` carrying `fade_exit` on ghost-eligible kinds
     /// or uploaded-image `Spacer` nodes.
-    fade_exit_count: u64 = 0u64
-    focus_anchor: u32 = ui.NO_NODE
+    pub fade_exit_count: u64 = 0u64
+    pub focus_anchor: u32 = ui.NO_NODE
     /// True when logical focus should render visible focus chrome on this committed frame.
-    focus_visible: bool = false
+    pub focus_visible: bool = false
     /// True when any live node in this committed frame declares `hover_opacity`, `pressed_opacity`, or `inherit_hover`.
-    has_hover_effects: bool = false
+    pub has_hover_effects: bool = false
     /// True when any live node in this committed frame declares `hover_opacity` or `pressed_opacity`.
     priv has_state_opacity: bool = false
-    cancel_ime: bool = false
-    moving: bool = false
+    pub cancel_ime: bool = false
+    pub moving: bool = false
     /// A sprung scroll is still settling, whatever any other track is doing.
-    scrolling: bool = false
-    bounds_settled: bool = false
+    pub scrolling: bool = false
+    pub bounds_settled: bool = false
     priv viewport_w: f32 = 0.0
     priv viewport_h: f32 = 0.0
     /// True when the committed layout used cell-based (terminal) metrics.
     priv cell_medium: bool = false
-    /// Focused single-line field's horizontal scroll offset, carried across `commit` and
-    /// rewritten by `refresh_field_chrome_with`.
+    /// Focused field's scroll offset (horizontal for single-line, vertical for `View.editor`),
+    /// carried across `commit` and rewritten by `refresh_field_chrome_with`.
     priv field_scroll: Option<(ui.Id, f32)> = .None
     /// Reserved simultaneous ghost capacity (`cap` live + `cap` ghosts = `2 * cap` rows).
-    ghost_cap: u64
+    pub ghost_cap: u64
 }
 
 pub fn Shown.new(cap: u64) -> ui.engine.Shown {
@@ -909,6 +1022,10 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.field_slides.clear()
     s.field_paints.clear()
     s.field_text.clear()
+    s.editor_blocks.clear()
+    s.editor_lines.clear()
+    s.editor_preedit_block = .None
+    s.editor_preedit_lines.clear()
     s.fade_texts.clear()
     s.fade_icons.clear()
     s.fade_images.clear()
@@ -1039,27 +1156,27 @@ pub fn Shown.find(s: ui.engine.Shown, id: ui.Id) -> Option<u64> {
 /// A pointer target: a button, a scroll view the wheel moves, or an overlay backdrop blocker.
 @derive(Eq, Copy)
 pub struct Hit {
-    id: ui.Id
-    node: u32
-    at: ui.Rect
-    kind: ui.engine.Kind
-    overlay: bool = false
-    blocks: bool = false
-    clip: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
-    clip_radii: ui.CornerRadii = ui.CornerRadii {}
+    pub id: ui.Id
+    pub node: u32
+    pub at: ui.Rect
+    pub kind: ui.engine.Kind
+    pub overlay: bool = false
+    pub blocks: bool = false
+    pub clip: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub clip_radii: ui.CornerRadii = ui.CornerRadii {}
 }
 
 /// A filled rect: a container's background or a button, with its clip, state bits and opacity.
 @derive(Eq, Copy)
-pub struct Quad { at: ui.Rect, clip: ui.Rect, state: u8, alpha: f32 }
+pub struct Quad { pub at: ui.Rect, pub clip: ui.Rect, pub state: u8, pub alpha: f32 }
 
 /// A run of text to set at `at`.
 @derive(Eq, Copy)
-pub struct Run { at: ui.Rect, clip: ui.Rect, text_at: u32, text_len: u32, alpha: f32 }
+pub struct Run { pub at: ui.Rect, pub clip: ui.Rect, pub text_at: u32, pub text_len: u32, pub alpha: f32 }
 
 /// Phase 3's projection of `Shown`: what the shell draws and what input hits, back to front. A shell
 /// that encodes `shown` itself (`ui.engine.Backend.projects_paint`) fills `hits` alone.
-pub struct Projected { hits: Vec<ui.engine.Hit>, quads: Vec<ui.engine.Quad>, runs: Vec<ui.engine.Run> }
+pub struct Projected { pub hits: Vec<ui.engine.Hit>, pub quads: Vec<ui.engine.Quad>, pub runs: Vec<ui.engine.Run> }
 
 pub fn Projected.new(cap: u64) -> ui.engine.Projected {
     ui.engine.Projected {
@@ -1071,14 +1188,14 @@ pub fn Projected.new(cap: u64) -> ui.engine.Projected {
 
 /// One window's four groups. `prev` is the last presented `Shown`, which paint compares against.
 pub struct Frame<Msg> {
-    v: ui.View<Msg>
-    laid: ui.engine.Laid
-    sizes: SizeInputs
-    shown: ui.engine.Shown
-    prev: ui.engine.Shown
-    out: ui.engine.Projected
+    pub v: ui.View<Msg>
+    pub laid: ui.engine.Laid
+    pub sizes: SizeInputs
+    pub shown: ui.engine.Shown
+    pub prev: ui.engine.Shown
+    pub out: ui.engine.Projected
     /// The phases the last frame ran.
-    ran: Vec<ui.engine.Phase>
+    pub ran: Vec<ui.engine.Phase>
 }
 
 /// Swaps `prev` and `shown` in O(1) without copying any vectors, called at the start of phase 3 so

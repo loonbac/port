@@ -2,23 +2,23 @@
 namespace ui.handoff
 
 /// BUI1 magic, then schema_ver at 4 and payload_len at 8 in the 12-byte header.
-const MAGIC: [u8; 4] = b"BUI1"
-const MAGIC_LEN: u64 = 4
-const VERSION_AT: u64 = 4
-const PAYLOAD_LEN_AT: u64 = 8
-const HEADER_LEN: u64 = 12
+pub const MAGIC: [u8; 4] = b"BUI1"
+pub const MAGIC_LEN: u64 = 4
+pub const VERSION_AT: u64 = 4
+pub const PAYLOAD_LEN_AT: u64 = 8
+pub const HEADER_LEN: u64 = 12
 /// Each field prefix holds its tag at 0, kind at 4 and payload length at 5, 9 bytes in all.
-const FIELD_KIND_AT: u64 = 4
-const FIELD_LEN_AT: u64 = 5
-const FIELD_PREFIX_LEN: u64 = 9
-const MAX_FIELD_LEN: u64 = 0xffff_ffff
+pub const FIELD_KIND_AT: u64 = 4
+pub const FIELD_LEN_AT: u64 = 5
+pub const FIELD_PREFIX_LEN: u64 = 9
+pub const MAX_FIELD_LEN: u64 = 0xffff_ffff
 
 /// Wire kind tags, in `Value` order.
-const KIND_U64: u8 = 1
-const KIND_F32: u8 = 2
-const KIND_BOOL: u8 = 3
-const KIND_TEXT: u8 = 4
-const KIND_BYTES: u8 = 5
+pub const KIND_U64: u8 = 1
+pub const KIND_F32: u8 = 2
+pub const KIND_BOOL: u8 = 3
+pub const KIND_TEXT: u8 = 4
+pub const KIND_BYTES: u8 = 5
 
 /// One decoded field prefix: its wire kind and the payload window it spans.
 @derive(Copy)
@@ -29,7 +29,7 @@ priv struct FieldSpan {
 }
 
 /// The exact payload width of a fixed-width kind; none for Text, Bytes and unknown kinds.
-fn fixed_width(kind: u8) -> Option<u64> {
+pub fn fixed_width(kind: u8) -> Option<u64> {
     if kind == KIND_U64 { return .Some(8) }
     if kind == KIND_F32 { return .Some(4) }
     if kind == KIND_BOOL { return .Some(1) }
@@ -37,7 +37,7 @@ fn fixed_width(kind: u8) -> Option<u64> {
 }
 
 /// Opens a record with the fixed header and a zero payload length that `finish` backpatches.
-fn begin_record(schema_ver: u32) -> Buf {
+pub fn begin_record(schema_ver: u32) -> Buf {
     let bytes = std.bytes.Bytes.with_capacity(HEADER_LEN)
     bytes.push_bytes(MAGIC)
     bytes.push_u32_le(schema_ver)
@@ -74,7 +74,7 @@ priv fn append_field_indexed(mut bytes: std.bytes.Bytes, mut seen: std.Set<u32>,
 }
 
 /// Backpatches the payload length so the record can be validated as a whole.
-fn seal_record(move buf: Buf) -> Buf {
+pub fn seal_record(move buf: Buf) -> Buf {
     let Buf { bytes } = move buf
     let total = bytes.len()
     if total >= HEADER_LEN {
@@ -84,7 +84,7 @@ fn seal_record(move buf: Buf) -> Buf {
 }
 
 /// Checks the magic and that the whole header is present, the gate every walk opens through.
-fn check_header(bytes: [u8]) fails { DecodeError } {
+pub fn check_header(bytes: [u8]) fails { DecodeError } {
     if bytes.len < MAGIC_LEN { fail DecodeError.Truncated }
     if !std.bytes.eq(bytes[0..MAGIC_LEN], MAGIC) { fail DecodeError.Header }
     if bytes.len < HEADER_LEN { fail DecodeError.Truncated }
@@ -131,7 +131,7 @@ priv fn field_at(bytes: [u8], at: u64) -> FieldSpan fails { DecodeError } {
 }
 
 /// The wire kind of a value.
-fn field_kind(value: Value) -> u8 {
+pub fn field_kind(value: Value) -> u8 {
     match value {
         .U64(_) => KIND_U64,
         .F32(_) => KIND_F32,
@@ -142,7 +142,7 @@ fn field_kind(value: Value) -> u8 {
 }
 
 /// The exact payload byte count of a value on the wire.
-fn field_len(value: Value) -> u64 {
+pub fn field_len(value: Value) -> u64 {
     match value {
         .U64(_) => 8u64,
         .F32(_) => 4u64,
@@ -189,7 +189,7 @@ priv fn decode_bytes(bytes: [u8], span: FieldSpan) -> Value {
 }
 
 /// Every scalar feeding a retarget must be finite; signed zeros stay legal.
-fn sample_finite(sample: MorphSnapshot) -> bool {
+pub fn sample_finite(sample: MorphSnapshot) -> bool {
     let at: u64 = 0
     while at < 4 {
         if !std.f32.is_finite(sample.bounds[at]) { return false }

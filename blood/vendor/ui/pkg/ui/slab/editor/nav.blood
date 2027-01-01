@@ -1,0 +1,1062 @@
+/// Confirmed 2D visual-line snapshots, bounded per-line monotonic LTR `GlyphStop` caching, vertical
+/// `Up`/`Down` caret motion with sticky goal-`x`, and 2D pointer hit-testing/selection for
+/// `Scene`-owned multiline `View.editor` nodes.
+namespace ui.engine
+
+/// Maximum UTF-8 byte length of one visual line eligible for cached LTR `GlyphStop`s.
+priv const EDITOR_STOP_MAX_LINE_BYTES: u64 = 1024u64
+/// Maximum total cached LTR `GlyphStop`s retained across `View.editor` panes per frame.
+priv const EDITOR_MAX_STOPS: u64 = 8192u64
+/// Maximum total cached per-line `EditorStopSpan` entries retained across panes per frame.
+priv const EDITOR_MAX_STOP_SPANS: u64 = 512u64
+
+/// Slice of `GlyphStop`s (document-relative byte offsets, line-local unscaled `x`) for one visual
+/// line index `line` inside an `EditorLineEntry` or `FrameData.editor_stops`.
+@derive(Copy)
+priv struct EditorStopSpan {
+    priv line: u32 = 0u32
+    priv first: u32 = 0u32
+    priv count: u32 = 0u32
+}
+
+/// Confirmed 2D geometry and visual-line/stop slices for one live `Scene`-owned `View.editor`,
+/// stored as a `FrameData` sidecar keyed by `target`. Intentionally non-`Copy` (> 64 bytes) with
+/// zero heap fields so `clone()` never allocates.
+priv struct DisplayedEditor {
+    priv target: ui.authority.Target
+    priv text_rev: u64
+    priv value_len: u32
+    priv align: ui.TextAlign
+    priv text_rect: ui.Rect
+    priv slide_dy: f32
+    priv scale_x: f32
+    priv scale_y: f32
+    priv band_off: f32
+    priv band_h: f32
+    priv step: f32
+    priv inset: f32
+    priv first_line: u32
+    priv line_count: u32
+    priv first_stop_span: u32
+    priv stop_span_count: u32
+}
+
+/// Result of hit-testing a presented `(x, y)` point against a confirmed `DisplayedEditor`.
+@derive(Copy)
+priv struct EditorHit {
+    priv off: u32
+    priv past_pointer: bool
+}
+
+/// Ephemeral field state preserved across an accepted `View.editor` `.Select` dispatch.
+@derive(Copy)
+priv enum EditKeep {
+    GoalX { rev: u64, x: f32 }
+    PointerSelect
+}
+
+priv fn copy_displayed_editors(mut dst: Vec<DisplayedEditor>, src: Vec<DisplayedEditor>) {
+    dst.clear()
+    let n = src.len()
+    if n == 0u64 { return }
+    grow_vec(mut dst, n)
+    for e in src { dst.push(e.clone()) }
+}
+
+priv fn find_displayed_editor(frame: FrameData, target: ui.authority.Target) -> Option<u64> {
+    for i in 0u64..frame.editor_views.len() {
+        if frame.editor_views[i].target == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_editor_slide_dy(shown: Shown, node: u32) -> f32 {
+    let slides = shown.field_slides.view_of()
+    match try std.slice.binary_search_by(slides, { s => s.node.cmp(node) }) {
+        .Ok(ix) => {
+            let dy = slides[ix].dy
+            if std.f32.is_finite(dy) { dy } else { 0.0 }
+        }
+        .Err(_) => 0.0
+    }
+}
+
+priv fn find_editor_entry(entries: [EditorLineEntry], node: u32) -> Option<u64> {
+    match try std.slice.binary_search_by(entries, { e => e.node.cmp(node) }) {
+        .Ok(ix) => .Some(ix)
+        .Err(_) => .None
+    }
+}
+
+priv fn find_editor_stop_span(
+    spans: [EditorStopSpan], first: u64, count: u64, line: u32,
+) -> Option<EditorStopSpan> {
+    if count == 0u64 || first > spans.len() || count > spans.len() - first { return .None }
+    for k in first..first + count {
+        if spans[k].line == line { return .Some(spans[k]) }
+    }
+    .None
+}
+
+priv fn editor_line_width(ln: EditorLine) -> f32 {
+    if std.f32.is_finite(ln.width) && ln.width > 0.0 { ln.width } else { 0.0 }
+}
+
+priv fn editor_line_stops_eligible(ln: EditorLine) -> bool {
+    ln.hi > ln.lo && (ln.hi - ln.lo).to_u64() <= EDITOR_STOP_MAX_LINE_BYTES
+        && editor_line_width(ln) > 0.0
+}
+
+priv fn reserve_frame_editors(
+    mut f: FrameData, views: u64, lines: u64, spans: u64, stops: u64,
+) {
+    if views > 0u64 { grow_vec(mut f.editor_views, views) }
+    if lines > 0u64 { grow_vec(mut f.editor_lines, lines) }
+    if spans > 0u64 { grow_vec(mut f.editor_stop_spans, spans) }
+    if stops > 0u64 { grow_vec(mut f.editor_stops, stops) }
+}
+
+/// Pre-reserves all three rotating `FrameData` slots so subsequent `Paint` and `fast_hover` frames
+/// snapshot confirmed `View.editor` geometry without heap allocations.
+priv fn reserve_routing_editors(
+    mut r: Routing, views: u64, lines: u64, spans: u64, stops: u64,
+) {
+    reserve_frame_editors(mut r.staged, views, lines, spans, stops)
+    reserve_frame_editors(mut r.submitted, views, lines, spans, stops)
+    reserve_frame_editors(mut r.displayed, views, lines, spans, stops)
+}
+
+priv fn trim_editor_copy_slot<T: std.Copy>(mut v: Vec<T>, need: u64) {
+    if need == 0u64 {
+        if v.cap() > 0u64 { v = [] }
+        return
+    }
+    if v.cap() > EDITOR_SHRINK_MIN && need < v.cap() / 4u64 {
+        shrink_copy_vec(mut v, need)
+    }
+}
+
+priv fn trim_editor_copy_triple<T: std.Copy>(mut a: Vec<T>, mut b: Vec<T>, mut c: Vec<T>) {
+    let need = std.num.max<u64>(a.len(), std.num.max<u64>(b.len(), c.len()))
+    trim_editor_copy_slot(mut a, need)
+    trim_editor_copy_slot(mut b, need)
+    trim_editor_copy_slot(mut c, need)
+}
+
+priv fn trim_displayed_editor_slot(mut v: Vec<DisplayedEditor>, need: u64) {
+    if need == 0u64 {
+        if v.cap() > 0u64 { v = [] }
+        return
+    }
+    if v.cap() <= EDITOR_SHRINK_MIN || need >= v.cap() / 4u64 { return }
+    let old = std.mem.replace(mut v, Vec.with_capacity<DisplayedEditor>(need))
+    while (try old.pop()) is .Ok(item) { v.push(move item) }
+    v.reverse()
+}
+
+/// Shrinks oversized `Routing` editor-snapshot buffers while keeping enough capacity across the
+/// three rotating slots for an immediate zero-allocation `Paint` frame.
+priv fn trim_routing_editors(mut r: Routing) {
+    let v_need = std.num.max<u64>(
+        r.staged.editor_views.len(),
+        std.num.max<u64>(r.submitted.editor_views.len(), r.displayed.editor_views.len()),
+    )
+    trim_displayed_editor_slot(mut r.staged.editor_views, v_need)
+    trim_displayed_editor_slot(mut r.submitted.editor_views, v_need)
+    trim_displayed_editor_slot(mut r.displayed.editor_views, v_need)
+    trim_editor_copy_triple(
+        mut r.staged.editor_lines, mut r.submitted.editor_lines, mut r.displayed.editor_lines,
+    )
+    trim_editor_copy_triple(
+        mut r.staged.editor_stop_spans,
+        mut r.submitted.editor_stop_spans,
+        mut r.displayed.editor_stop_spans,
+    )
+    trim_editor_copy_triple(
+        mut r.staged.editor_stops, mut r.submitted.editor_stops, mut r.displayed.editor_stops,
+    )
+    if !r.pointer_frozen {
+        trim_displayed_editor_slot(mut r.pointer_frame.editor_views, 0u64)
+        trim_editor_copy_slot(mut r.pointer_frame.editor_lines, 0u64)
+        trim_editor_copy_slot(mut r.pointer_frame.editor_stop_spans, 0u64)
+        trim_editor_copy_slot(mut r.pointer_frame.editor_stops, 0u64)
+    }
+}
+
+/// Validated 2D geometry shared by `editor_routes_*` and `push_displayed_editor`.
+priv struct EditorRouteGeom {
+    priv node_ix: u64
+    priv block: EditorBlock
+    priv box: EditorChromeBox
+    priv text_rect: ui.Rect
+    priv font: ui.Font
+    priv band_off: f32
+    priv band_h: f32
+}
+
+/// Active visual-line window for one `View.editor`: visible slice plus focused caret/selection-edge
+/// neighbors (`extra`, at most 5 distinct lines since `caret` is one end of `sel_lo..sel_hi`).
+@derive(Copy)
+priv struct EditorStopWindow {
+    priv vis_lo: u32 = 0u32
+    priv vis_hi: u32 = 0u32
+    priv extra: [u32; 6] = [0u32; 6]
+    priv extra_n: u32 = 0u32
+}
+
+priv fn resolve_editor_route_geom(
+    decl: Decl, shown: Shown, f: FieldBinding, cell: bool,
+) -> Option<EditorRouteGeom> {
+    if !is_scene_multiline(f) || f.read_only { return .None }
+    let i = f.node.to_u64()
+    if i >= shown.presented.len() || i >= shown.style.len() || i >= decl.len()
+        || i >= decl.font.len() || i >= decl.text_at.len()
+        || i >= decl.style.len() || decl.style[i].to_u64() >= decl.styles.len()
+    {
+        return .None
+    }
+    let block = find_editor_block(shown.editor_blocks.view_of(), f.node)?
+    let box = editor_chrome_box(shown, i, cell)?
+    let text_rect = editor_text_rect_in(box.at, shown.style[i].pad, cell)
+    if !finite_rect(text_rect) || !(text_rect.w > 0.0) || !(text_rect.h > 0.0) { return .None }
+    let font = layout_font(decl, i)
+    let (band_off, band_h) = editor_line_band_nat(block.line_h, font.effective_pt())
+    if !(band_h > 0.0) || !std.f32.is_finite(band_h) || !std.f32.is_finite(band_off)
+        || !(block.step > 0.0) || !std.f32.is_finite(block.step)
+        || !std.f32.is_finite(block.inset)
+    {
+        return .None
+    }
+    .Some(EditorRouteGeom { node_ix: i, block, box, text_rect, font, band_off, band_h })
+}
+
+priv fn find_ready_editor_entry(
+    entries: [EditorLineEntry], node: u32, count: u64, avail: u32,
+) -> Option<u64> {
+    if avail == 0u32 { return .None }
+    let eix = find_editor_entry(entries, node)?
+    let e = entries[eix]
+    if e.state is .Ready && e.lines.len() == count && e.text.len() == avail.to_u64() {
+        .Some(eix)
+    } else {
+        .None
+    }
+}
+
+priv fn entry_missing_line_stop(entry: EditorLineEntry, k: u64) -> bool {
+    if k >= entry.lines.len() || !editor_line_stops_eligible(entry.lines[k]) { return false }
+    find_editor_stop_span(
+        entry.stop_spans.view_of(), 0u64, entry.stop_spans.len(), k.to_u32(),
+    ) is .None
+}
+
+priv fn editor_line_in_extra(k: u32, win: EditorStopWindow) -> bool {
+    for i in 0u64..win.extra_n.to_u64() {
+        if win.extra[i] == k { return true }
+    }
+    false
+}
+
+priv fn push_extra_line(mut win: EditorStopWindow, k: u64, count: u64) {
+    if k >= count || win.extra_n >= 6u32 { return }
+    let ku = k.to_u32()
+    if editor_line_in_extra(ku, win) { return }
+    win.extra[win.extra_n.to_u64()] = ku
+    win.extra_n += 1u32
+}
+
+/// Exclusive upper visible line index in `[lo, count]` in O(1), mirroring
+/// `editor_first_visible_line` with a one-step check against `f32` rounding.
+priv fn editor_visible_line_end(
+    count: u64, lo: u64, base_y: f32, step: f32, vis_y1: f32,
+) -> u64 {
+    if lo >= count { return count }
+    if !(step > 0.0) || !std.f32.is_finite(step) || !(vis_y1 > base_y) { return lo }
+    let raw = std.f32.ceil((vis_y1 - base_y) / step)
+    let h = if !std.f32.is_finite(raw) || raw >= count.to_f32() {
+        count
+    } else if !(raw > lo.to_f32()) {
+        lo
+    } else {
+        raw.to_u64()
+    }
+    if h < count && base_y + h.to_f32() * step < vis_y1 { h + 1u64 } else { h }
+}
+
+priv fn editor_stop_window(
+    f: FieldBinding, g: EditorRouteGeom, sel: EditorChromeSel,
+    shown: Shown, eph: Ephemera,
+) -> EditorStopWindow {
+    let count = g.block.line_count.to_u64()
+    let slines = shown.editor_lines.view_of()
+    let first = g.block.first_line.to_u64()
+    let scroll_y = editor_planned_scroll_y(f, g.box, g.font, g.block, sel, shown, eph)
+    let base_y = g.block.inset + g.band_off - scroll_y
+    let (vlo, vhi) = if count > 0u64 && g.box.vis_y1 > g.box.vis_y0 && std.f32.is_finite(base_y) {
+        let lo = editor_first_visible_line(count, base_y, g.band_h, g.block.step, g.box.vis_y0)
+        (lo, editor_visible_line_end(count, lo, base_y, g.block.step, g.box.vis_y1))
+    } else {
+        (0u64, 0u64)
+    }
+    let win = EditorStopWindow { vis_lo: vlo.to_u32(), vis_hi: vhi.to_u32() }
+    if sel.focused {
+        let ck = editor_line_for_byte(slines, first, count, sel.caret)
+        if ck > 0u64 { push_extra_line(mut win, ck - 1u64, count) }
+        push_extra_line(mut win, ck, count)
+        if ck + 1u64 < count { push_extra_line(mut win, ck + 1u64, count) }
+        if sel.sel_lo < sel.sel_hi {
+            let lk = editor_line_for_byte(slines, first, count, sel.sel_lo)
+            let hk = editor_line_for_byte(slines, first, count, sel.sel_hi)
+            if lk > 0u64 { push_extra_line(mut win, lk - 1u64, count) }
+            push_extra_line(mut win, lk, count)
+            push_extra_line(mut win, hk, count)
+            if hk + 1u64 < count { push_extra_line(mut win, hk + 1u64, count) }
+        }
+    }
+    win
+}
+
+/// Compacts `entry`'s cached stops in place (zero allocations) to lines inside `win` and within
+/// `(stop_cap, span_cap)`, reserving room for `win.extra` spans ahead of visible-only spans.
+/// Preserves ascending `first` order for non-empty spans; `count == 0` sentinels keep `first = 0`.
+priv fn compact_entry_to_budget(
+    mut entry: EditorLineEntry, win: EditorStopWindow, stop_cap: u64, span_cap: u64,
+    reserve_ex_st: u64, reserve_ex_sp: u64,
+) {
+    let rem_ex_sp = reserve_ex_sp
+    let rem_ex_st = reserve_ex_st
+    let n_sp = entry.stop_spans.len()
+    for i in 0u64..n_sp {
+        let sp = entry.stop_spans[i]
+        if editor_line_in_extra(sp.line, win) {
+            rem_ex_sp = std.u64.saturating_add(rem_ex_sp, 1u64)
+            rem_ex_st = std.u64.saturating_add(rem_ex_st, sp.count.to_u64())
+        }
+    }
+    let out_sp: u64 = 0u64
+    let out_st: u64 = 0u64
+    for i in 0u64..n_sp {
+        let sp = entry.stop_spans[i]
+        let in_ex = editor_line_in_extra(sp.line, win)
+        if !in_ex && !(sp.line >= win.vis_lo && sp.line < win.vis_hi) { continue }
+        let cnt = sp.count.to_u64()
+        let fits = if in_ex {
+            rem_ex_sp = std.u64.saturating_sub(rem_ex_sp, 1u64)
+            rem_ex_st = std.u64.saturating_sub(rem_ex_st, cnt)
+            out_sp < span_cap && cnt <= stop_cap - out_st
+        } else {
+            let need_sp = std.u64.saturating_add(out_sp, rem_ex_sp)
+            let need_st = std.u64.saturating_add(std.u64.saturating_add(out_st, rem_ex_st), cnt)
+            need_sp < span_cap && need_st <= stop_cap
+        }
+        if !fits { continue }
+        if cnt == 0u64 {
+            entry.stop_spans[out_sp] = EditorStopSpan { line: sp.line, first: 0u32, count: 0u32 }
+        } else {
+            let src = sp.first.to_u64()
+            if src != out_st {
+                for j in 0u64..cnt { entry.stops[out_st + j] = entry.stops[src + j] }
+            }
+            entry.stop_spans[out_sp] = EditorStopSpan {
+                line: sp.line, first: out_st.to_u32(), count: sp.count,
+            }
+            out_st += cnt
+        }
+        out_sp += 1u64
+    }
+    entry.stop_spans.truncate(out_sp)
+    entry.stops.truncate(out_st)
+}
+
+priv fn editor_line_byte_slice(
+    buf_len: u64, commit_base: u64, ln: EditorLine,
+) -> Option<(u64, u64, u64)> {
+    let lo = ln.lo.to_u64()
+    let seg = (ln.hi - ln.lo).to_u64()
+    if commit_base > buf_len || lo > buf_len - commit_base { return .None }
+    let start = commit_base + lo
+    if start > std.u32.MAX.to_u64() || seg > buf_len - start { return .None }
+    .Some((start, seg, lo))
+}
+
+priv fn missing_line_overflows(
+    entry: EditorLineEntry, bytes: [u8], commit_base: u64, k: u64,
+    mut rem_stops: u64, mut rem_spans: u64,
+) -> bool {
+    if !entry_missing_line_stop(entry, k) { return false }
+    if rem_spans == 0u64 || rem_stops < 2u64 { return true }
+    let .Some((start, seg, _)) = editor_line_byte_slice(bytes.len(), commit_base, entry.lines[k])
+        else { return false }
+    if editor_cluster_stops_exceed(bytes[start..start + seg], rem_stops) { return true }
+    rem_spans -= 1u64
+    rem_stops = std.u64.saturating_sub(rem_stops, seg + 1u64)
+    false
+}
+
+priv fn resolve_ready_editor_pane(
+    decl: Decl, f: FieldBinding, eph: Ephemera, laid: Laid, shown: Shown, cell: bool,
+) -> Option<(EditorRouteGeom, EditorChromeSel, u64)> {
+    let g = resolve_editor_route_geom(decl, shown, f, cell)?
+    let sel = resolve_editor_sel(decl, f, eph, true)
+    if sel.avail == 0u32 || !valid_editor_slice(shown.editor_lines.view_of(), g.block, sel.avail) {
+        return .None
+    }
+    let eix = find_ready_editor_entry(
+        laid.editor_lines.entries.view_of(), f.node, g.block.line_count.to_u64(), sel.avail,
+    )?
+    .Some((move g, sel, eix))
+}
+
+/// Begins a pre-chrome editor stop-sync pass. Returns `false` in O(1) when no `View.editor` blocks
+/// exist. When total retained stops/spans exceed the frame cap or any missing in-window line may
+/// not fit, compacts every live pane in place down to its current window (dropping scrolled-off
+/// spans without touching in-window spans) so unfocused panes never starve later panes.
+priv fn editor_routes_begin(
+    decl: Decl, fields: [FieldBinding], eph: Ephemera, mut laid: Laid, shown: Shown,
+) -> bool {
+    if !decl.has_scene_editors || fields.len() == 0u64 || shown.editor_blocks.is_empty() {
+        return false
+    }
+    let cell = laid.is_cell_medium()
+    let total_stops: u64 = 0u64
+    let total_spans: u64 = 0u64
+    for f in fields {
+        let .Some((_, _, eix)) = resolve_ready_editor_pane(decl, f, eph, laid, shown, cell) else {
+            continue
+        }
+        let e = laid.editor_lines.entries[eix]
+        total_stops = std.u64.saturating_add(total_stops, e.stops.len())
+        total_spans = std.u64.saturating_add(total_spans, e.stop_spans.len())
+    }
+    let need_compact = total_stops > EDITOR_MAX_STOPS || total_spans > EDITOR_MAX_STOP_SPANS
+    if !need_compact {
+        let rem_stops = EDITOR_MAX_STOPS - total_stops
+        let rem_spans = EDITOR_MAX_STOP_SPANS - total_spans
+        let bytes = decl.bytes.view_of()
+        for f in fields {
+            let .Some((g, sel, eix)) = resolve_ready_editor_pane(decl, f, eph, laid, shown, cell)
+                else { continue }
+            let win = editor_stop_window(f, g, sel, shown, eph)
+            let base = decl.text_at[g.node_ix].to_u64()
+            let e = laid.editor_lines.entries[eix]
+            for i in 0u64..win.extra_n.to_u64() {
+                if missing_line_overflows(
+                    e, bytes, base, win.extra[i].to_u64(), mut rem_stops, mut rem_spans,
+                ) {
+                    need_compact = true
+                    break
+                }
+            }
+            if !need_compact {
+                for k in win.vis_lo.to_u64()..win.vis_hi.to_u64() {
+                    if editor_line_in_extra(k.to_u32(), win) { continue }
+                    if missing_line_overflows(e, bytes, base, k, mut rem_stops, mut rem_spans) {
+                        need_compact = true
+                        break
+                    }
+                }
+            }
+            if need_compact { break }
+        }
+    }
+    if need_compact {
+        for f in fields {
+            let .Some((g, sel, eix)) = resolve_ready_editor_pane(decl, f, eph, laid, shown, cell)
+                else { continue }
+            let win = editor_stop_window(f, g, sel, shown, eph)
+            compact_entry_to_budget(
+                mut laid.editor_lines.entries[eix], win,
+                EDITOR_MAX_STOPS, EDITOR_MAX_STOP_SPANS, 0u64, 0u64,
+            )
+        }
+    }
+    true
+}
+
+/// Yields the next missing, budget-fitting visual line to measure (focused pane before unfocused;
+/// `extra` caret/selection-edge neighbors before `vis_lo..vis_hi`). Pre-checks
+/// `cluster_stops_exceed` before returning so over-budget lines make zero probes and zero allocs.
+priv fn editor_routes_next(
+    decl: Decl, fields: [FieldBinding], eph: Ephemera,
+    mut laid: Laid, shown: Shown, mut cursor: EditorStopCursor,
+) -> Option<EditorStopRequest> {
+    let cell = laid.is_cell_medium()
+    let bytes = decl.bytes.view_of()
+    while cursor.pass < 2u8 {
+        let want_focused = cursor.pass == 0u8
+        while cursor.field_ix < fields.len() {
+            let f = fields[cursor.field_ix]
+            let .Some((g, sel, eix)) = resolve_ready_editor_pane(decl, f, eph, laid, shown, cell)
+                else {
+                    cursor.field_ix += 1u64
+                    cursor.entered = false
+                    continue
+                }
+            if sel.focused != want_focused {
+                cursor.field_ix += 1u64
+                cursor.entered = false
+                continue
+            }
+            let stop_cap = std.u64.saturating_sub(EDITOR_MAX_STOPS, cursor.used_stops)
+            let span_cap = std.u64.saturating_sub(EDITOR_MAX_STOP_SPANS, cursor.used_spans)
+            let can_probe = g.font.effective_pt() > 0.0 && cursor.attempts < EDITOR_MAX_STOP_SPANS
+            if !cursor.entered {
+                let win = editor_stop_window(f, g, sel, shown, eph)
+                cursor.win = win
+                let ex_st: u64 = 0u64
+                let ex_sp: u64 = 0u64
+                if can_probe {
+                    for i in 0u64..win.extra_n.to_u64() {
+                        let k = win.extra[i].to_u64()
+                        if entry_missing_line_stop(laid.editor_lines.entries[eix], k) {
+                            let ln = laid.editor_lines.entries[eix].lines[k]
+                            ex_st = std.u64.saturating_add(ex_st, (ln.hi - ln.lo).to_u64() + 1u64)
+                            ex_sp += 1u64
+                        }
+                    }
+                }
+                let cur_st = laid.editor_lines.entries[eix].stops.len()
+                let cur_sp = laid.editor_lines.entries[eix].stop_spans.len()
+                if cur_st > stop_cap || cur_sp > span_cap
+                    || (ex_sp > 0u64 && ex_st <= stop_cap && ex_sp <= span_cap
+                        && (cur_st + ex_st > stop_cap || cur_sp + ex_sp > span_cap))
+                {
+                    let res_st = if ex_st <= stop_cap { ex_st } else { 0u64 }
+                    let res_sp = if ex_sp <= span_cap { ex_sp } else { 0u64 }
+                    compact_entry_to_budget(
+                        mut laid.editor_lines.entries[eix], win, stop_cap, span_cap, res_st, res_sp,
+                    )
+                }
+                cursor.entered = true
+                cursor.stage = 0u8
+                cursor.pos = 0u32
+            }
+            let win = cursor.win
+            let base = decl.text_at[g.node_ix].to_u64()
+            let e = laid.editor_lines.entries[eix]
+            if can_probe {
+                while cursor.stage < 2u8 {
+                    if cursor.attempts >= EDITOR_MAX_STOP_SPANS
+                        || e.stop_spans.len() >= span_cap
+                        || e.stops.len() + 2u64 > stop_cap
+                    {
+                        break
+                    }
+                    let k = if cursor.stage == 0u8 {
+                        if cursor.pos >= win.extra_n {
+                            cursor.stage = 1u8
+                            cursor.pos = win.vis_lo
+                            continue
+                        }
+                        let line = win.extra[cursor.pos.to_u64()]
+                        cursor.pos += 1u32
+                        line
+                    } else {
+                        if cursor.pos >= win.vis_hi { break }
+                        let line = cursor.pos
+                        cursor.pos += 1u32
+                        if editor_line_in_extra(line, win) { continue }
+                        line
+                    }
+                    let ku = k.to_u64()
+                    if !entry_missing_line_stop(e, ku) { continue }
+                    let ln = e.lines[ku]
+                    let .Some((start, seg, lo)) = editor_line_byte_slice(bytes.len(), base, ln)
+                        else { continue }
+                    let rem = stop_cap - e.stops.len()
+                    if editor_cluster_stops_exceed(bytes[start..start + seg], rem) { continue }
+                    cursor.attempts += 1u64
+                    return .Some(EditorStopRequest {
+                        eix, line: k, font: g.font, start, len: seg, lo,
+                        line_w: editor_line_width(ln),
+                    })
+                }
+            }
+            cursor.used_stops = std.u64.saturating_add(cursor.used_stops, e.stops.len())
+            cursor.used_spans = std.u64.saturating_add(cursor.used_spans, e.stop_spans.len())
+            cursor.field_ix += 1u64
+            cursor.entered = false
+        }
+        cursor.pass += 1u8
+        cursor.field_ix = 0u64
+        cursor.entered = false
+    }
+    .None
+}
+
+/// Commits one `measure_line_stops` result into `laid.editor_lines.entries[req.eix]`.
+/// `count == 0` (transient failure/rejection) records nothing so the next frame retries (capped at
+/// `EDITOR_MAX_STOP_SPANS` attempts per frame); usable non-monotonic (RTL/bidi) offsets record a
+/// `count: 0` sentinel so `Paint` frames do not re-probe.
+priv fn editor_routes_finish_line(
+    mut laid: Laid, req: EditorStopRequest, count: u64, bytes: [u64], xs: [f32],
+) {
+    if count == 0u64 || req.eix >= laid.editor_lines.entries.len()
+        || bytes.len() < count || xs.len() < count
+    {
+        return
+    }
+    let monotonic = for k in 1u64..count {
+        if !(xs[k] >= xs[k - 1u64]) { break false }
+    } else {
+        true
+    }
+    if !monotonic {
+        laid.editor_lines.entries[req.eix].stop_spans.push(EditorStopSpan {
+            line: req.line, first: 0u32, count: 0u32,
+        })
+        return
+    }
+    let first = laid.editor_lines.entries[req.eix].stops.len()
+    let max_u32 = std.u32.MAX.to_u64()
+    if first > max_u32 || count > max_u32 - first { return }
+    let x0 = xs[0u64]
+    grow_vec(mut laid.editor_lines.entries[req.eix].stops, first + count)
+    for k in 0u64..count {
+        let x = field_clamp_f32(xs[k] - x0, 0.0, req.line_w)
+        laid.editor_lines.entries[req.eix].stops.push(
+            ui.authority.GlyphStop { byte: req.lo + bytes[k], x },
+        )
+    }
+    laid.editor_lines.entries[req.eix].stop_spans.push(EditorStopSpan {
+        line: req.line, first: first.to_u32(), count: count.to_u32(),
+    })
+}
+
+/// Pre-reserves `routing`'s rotating `FrameData` editor-snapshot buffers to match what
+/// `push_displayed_editor` will copy (excluding `count == 0` RTL sentinels).
+priv fn editor_routes_end(
+    decl: Decl, fields: [FieldBinding], laid: Laid, shown: Shown, mut routing: Routing,
+) {
+    let cell = laid.is_cell_medium()
+    let views_n: u64 = 0u64
+    let lines_n: u64 = 0u64
+    let spans_n: u64 = 0u64
+    let stops_n: u64 = 0u64
+    let bytes = decl.bytes.view_of()
+    let slines = shown.editor_lines.view_of()
+    let entries = laid.editor_lines.entries.view_of()
+    for f in fields {
+        let .Some(g) = resolve_editor_route_geom(decl, shown, f, cell) else { continue }
+        let avail = field_span_avail(bytes, decl.text_at[g.node_ix], f.value_len)
+        if avail == 0u32 {
+            views_n = std.u64.saturating_add(views_n, 1u64)
+            lines_n = std.u64.saturating_add(lines_n, 1u64)
+            continue
+        }
+        if !valid_editor_slice(slines, g.block, avail) { continue }
+        let count = g.block.line_count.to_u64()
+        views_n = std.u64.saturating_add(views_n, 1u64)
+        lines_n = std.u64.saturating_add(lines_n, count)
+        if find_ready_editor_entry(entries, f.node, count, avail) is .Some(eix) {
+            let e = entries[eix]
+            for sp in e.stop_spans {
+                if sp.count > 0u32 { spans_n = std.u64.saturating_add(spans_n, 1u64) }
+            }
+            stops_n = std.u64.saturating_add(stops_n, e.stops.len())
+        }
+    }
+    reserve_routing_editors(mut routing, views_n, lines_n, spans_n, stops_n)
+}
+
+/// Snapshots one live `Scene`-owned `View.editor`'s 2D geometry, committed visual lines (one empty
+/// line when `value_len == 0`, never the placeholder label), and cached monotonic per-line
+/// `GlyphStop`s into `r.staged`. Deduplicates by `target` and skips over-cap, zero-extent, or
+/// collapsed/non-finite editors.
+priv fn push_displayed_editor(
+    mut r: Routing, target: ui.authority.Target, decl: Decl, laid: Laid, shown: Shown,
+    f: FieldBinding,
+) {
+    if find_displayed_editor(r.staged, target) is .Some(_) { return }
+    let .Some(g) = resolve_editor_route_geom(decl, shown, f, laid.is_cell_medium()) else { return }
+    let i = g.node_ix
+    let avail = field_span_avail(decl.bytes.view_of(), decl.text_at[i], f.value_len)
+    let is_empty = avail == 0u32
+    let slines = shown.editor_lines.view_of()
+    if !is_empty && !valid_editor_slice(slines, g.block, avail) { return }
+    let count = if is_empty { 1u64 } else { g.block.line_count.to_u64() }
+    let first_line = r.staged.editor_lines.len()
+    let max_u32 = std.u32.MAX.to_u64()
+    if first_line > max_u32 || count > max_u32 - first_line { return }
+    if is_empty {
+        r.staged.editor_lines.push(EditorLine {})
+    } else {
+        let src_first = g.block.first_line.to_u64()
+        for k in src_first..src_first + count { r.staged.editor_lines.push(slines[k]) }
+    }
+    let first_stop_span: u32 = 0u32
+    let stop_span_count: u32 = 0u32
+    if find_ready_editor_entry(laid.editor_lines.entries.view_of(), f.node, count, avail)
+        is .Some(eix)
+    {
+        let e = laid.editor_lines.entries[eix]
+        let sp_base = r.staged.editor_stop_spans.len()
+        let st_base = r.staged.editor_stops.len()
+        let sp_n = e.stop_spans.len()
+        let st_n = e.stops.len()
+        if st_n > 0u64 && sp_base <= max_u32 && sp_n <= max_u32 - sp_base
+            && st_base <= max_u32 && st_n <= max_u32 - st_base
+        {
+            let st_off = st_base.to_u32()
+            let pushed: u64 = 0u64
+            for sp in e.stop_spans {
+                if sp.count == 0u32 { continue }
+                r.staged.editor_stop_spans.push(EditorStopSpan {
+                    line: sp.line,
+                    first: std.u32.saturating_add(st_off, sp.first),
+                    count: sp.count,
+                })
+                pushed += 1u64
+            }
+            if pushed > 0u64 {
+                r.staged.editor_stops.append_copy(e.stops)
+                first_stop_span = sp_base.to_u32()
+                stop_span_count = pushed.to_u32()
+            }
+        }
+    }
+    r.staged.editor_views.push(DisplayedEditor {
+        target,
+        text_rev: f.text_rev,
+        value_len: f.value_len,
+        align: field_text_align(shown.style[i], decl.font[i]),
+        text_rect: g.text_rect,
+        slide_dy: find_editor_slide_dy(shown, f.node),
+        scale_x: g.box.sx,
+        scale_y: g.box.sy,
+        band_off: g.band_off,
+        band_h: g.band_h,
+        step: g.block.step,
+        inset: g.block.inset,
+        first_line: first_line.to_u32(),
+        line_count: count.to_u32(),
+        first_stop_span,
+        stop_span_count,
+    })
+}
+
+priv fn valid_displayed_editor(frame: FrameData, ev: DisplayedEditor, avail: u32) -> bool {
+    if !(ev.scale_x > 0.0) || !std.f32.is_finite(ev.scale_x)
+        || !(ev.scale_y > 0.0) || !std.f32.is_finite(ev.scale_y)
+        || !(ev.step > 0.0) || !std.f32.is_finite(ev.step)
+        || !(ev.band_h > 0.0) || !std.f32.is_finite(ev.band_h)
+        || !std.f32.is_finite(ev.band_off) || !std.f32.is_finite(ev.inset)
+        || !std.f32.is_finite(ev.slide_dy) || !finite_rect(ev.text_rect)
+        || !(ev.text_rect.w > 0.0) || !(ev.text_rect.h > 0.0)
+    {
+        return false
+    }
+    let first = ev.first_line.to_u64()
+    let count = ev.line_count.to_u64()
+    let total = frame.editor_lines.len()
+    if count == 0u64 || first > total || count > total - first { return false }
+    frame.editor_lines[first + count - 1u64].hi <= avail
+}
+
+/// Shared horizontal offset for a committed `View.editor` visual line, used by both
+/// `editor/chrome.blood` paint and `editor/nav.blood` navigation so they never diverge. Uses cached
+/// monotonic `GlyphStop`s when present, otherwise uniform UAX #29 grapheme-cluster spacing.
+priv fn editor_committed_line_x(
+    spans: [EditorStopSpan], sp_first: u64, sp_count: u64,
+    stops: [ui.authority.GlyphStop],
+    bytes: [u8], base: u64, k: u64, ln: EditorLine, pos: u32,
+) -> f32 {
+    let lw = editor_line_width(ln)
+    if pos <= ln.lo || ln.hi <= ln.lo { return 0.0 }
+    if find_editor_stop_span(spans, sp_first, sp_count, k.to_u32()) is .Some(sp)
+        && field_stops_valid(stops, sp.first, sp.count)
+    {
+        let clamped = if pos > ln.hi { ln.hi } else { pos }
+        return field_stop_x(stops, sp.first, sp.count, clamped, 0.0)
+    }
+    if pos >= ln.hi { return lw }
+    let line_at = base + ln.lo.to_u64()
+    if line_at > std.u32.MAX.to_u64() { return 0.0 }
+    field_cluster_x(bytes, line_at.to_u32(), ln.hi - ln.lo, pos - ln.lo, lw, 0.0)
+}
+
+priv fn editor_view_line_x(
+    frame: FrameData, ev: DisplayedEditor, bytes: [u8], text_at: u32,
+    k: u64, ln: EditorLine, pos: u32,
+) -> f32 {
+    editor_committed_line_x(
+        frame.editor_stop_spans.view_of(),
+        ev.first_stop_span.to_u64(), ev.stop_span_count.to_u64(),
+        frame.editor_stops.view_of(), bytes, text_at.to_u64(), k, ln, pos,
+    )
+}
+
+priv fn editor_view_hit_line_x(
+    frame: FrameData, ev: DisplayedEditor, bytes: [u8], text_at: u32,
+    k: u64, ln: EditorLine, local_x: f32,
+) -> (u32, bool) {
+    if ln.hi <= ln.lo { return (ln.lo, false) }
+    let lw = editor_line_width(ln)
+    let stops = frame.editor_stops.view_of()
+    if find_editor_stop_span(
+        frame.editor_stop_spans.view_of(),
+        ev.first_stop_span.to_u64(), ev.stop_span_count.to_u64(), k.to_u32(),
+    ) is .Some(sp) && field_stops_valid(stops, sp.first, sp.count) {
+        let raw = field_hit_stops(stops, sp.first, sp.count, local_x)
+        let off = if raw < ln.lo { ln.lo } else if raw > ln.hi { ln.hi } else { raw }
+        let past = off > ln.lo && field_stop_x(stops, sp.first, sp.count, off, 0.0) > local_x
+        return (off, past)
+    }
+    let line_at = text_at.to_u64() + ln.lo.to_u64()
+    if line_at > std.u32.MAX.to_u64() { return (ln.lo, false) }
+    let seg = ln.hi - ln.lo
+    let rel = field_hit_clusters(bytes, (line_at.to_u32(), seg), local_x, lw)
+    let past = rel > 0u32 && field_cluster_x(bytes, line_at.to_u32(), seg, rel, lw, 0.0) > local_x
+    (ln.lo + rel, past)
+}
+
+/// Maps presented `(x, y)` to a committed byte offset in `frame`'s confirmed `DisplayedEditor`.
+/// Points above line 0 clamp to line 0 at `x`; points at or below the last line's slot bottom map
+/// to `avail` (end of document). Fails closed (`.None`) on stale `text_rev`, missing snapshot, or
+/// collapsed/non-finite geometry.
+priv fn editor_hit_in_frame(
+    frame: FrameData, target: ui.authority.Target, text_rev: u64,
+    bytes: [u8], span: (u32, u32), x: f32, y: f32,
+) -> Option<EditorHit> {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return .None }
+    let ix = find_displayed_editor(frame, target)?
+    let ev = frame.editor_views[ix]
+    let avail = field_span_avail(bytes, span.0, span.1)
+    if ev.text_rev != text_rev || ev.value_len != span.1
+        || !valid_displayed_editor(frame, ev, avail)
+    {
+        return .None
+    }
+    if avail == 0u32 { return .Some(EditorHit { off: 0u32, past_pointer: false }) }
+    let lx = (x - ev.text_rect.x) / ev.scale_x
+    let ly = (y - ev.text_rect.y) / ev.scale_y - ev.slide_dy
+    let nat_w = ev.text_rect.w / ev.scale_x
+    if !std.f32.is_finite(lx) || !std.f32.is_finite(ly) || !std.f32.is_finite(nat_w) {
+        return .None
+    }
+    let gap = if ev.step > ev.band_h { (ev.step - ev.band_h) * 0.5 } else { 0.0 }
+    let origin = ev.inset + ev.band_off - gap
+    let count = ev.line_count.to_u64()
+    let slot_bot = origin + count.to_f32() * ev.step
+    let band_bot = ev.inset + ev.band_off + (count - 1u64).to_f32() * ev.step + ev.band_h
+    let doc_bot = if band_bot > slot_bot { band_bot } else { slot_bot }
+    if ly >= doc_bot { return .Some(EditorHit { off: avail, past_pointer: false }) }
+    let k = if ly < origin {
+        0u64
+    } else {
+        let raw = std.f32.floor((ly - origin) / ev.step)
+        let last = count - 1u64
+        if !(raw > 0.0) { 0u64 } else if raw >= last.to_f32() { last } else { raw.to_u64() }
+    }
+    let ln = frame.editor_lines[ev.first_line.to_u64() + k]
+    let align_dx = field_align_offset(ev.align, nat_w, editor_line_width(ln), false)
+    let (off, past_pointer) = editor_view_hit_line_x(
+        frame, ev, bytes, span.0, k, ln, lx - align_dx,
+    )
+    .Some(EditorHit { off, past_pointer })
+}
+
+priv fn hit_editor_offset<Msg>(
+    w: ui.Scene<Msg>, id: ui.Id, route: ui.authority.FieldRoute, x: f32, y: f32,
+) -> Option<EditorHit> {
+    let span = current_span(w, id)?
+    let bytes: [u8] = if w.staged {
+        w.draft.decl.bytes.view_of()
+    } else {
+        w.slab.v.decl.bytes.view_of()
+    }
+    if w.routing.pointer_frozen {
+        editor_hit_in_frame(
+            w.routing.pointer_frame, route.target, route.text_rev, bytes, span, x, y,
+        )
+    } else {
+        editor_hit_in_frame(
+            w.routing.displayed, route.target, route.text_rev, bytes, span, x, y,
+        )
+    }
+}
+
+/// Logical-line bounds `[lo, hi)` around `at`, excluding any trailing `\n` or `\r\n`.
+priv fn edit_line_bounds(bytes: [u8], base: u64, len: u64, at: u64) -> (u64, u64) {
+    (edit_line_edge(bytes, base, len, at, false), edit_line_edge(bytes, base, len, at, true))
+}
+
+/// Double-click run around `at` clamped to its logical line so whitespace runs never cross `\n`
+/// or `\r\n`. Returns `(line_lo, line_lo)` on an empty logical line.
+priv fn edit_line_run(bytes: [u8], base: u64, len: u64, at: u64) -> (u64, u64) {
+    let (line_lo, line_hi) = edit_line_bounds(bytes, base, len, at)
+    if line_hi <= line_lo { return (line_lo, line_lo) }
+    let span = line_hi - line_lo
+    let rel = if at <= line_lo { 0u64 } else if at >= line_hi { span } else { at - line_lo }
+    let (r_lo, r_hi) = ui.edit_run(bytes, base + line_lo, span, rel)
+    (line_lo + r_lo, line_lo + r_hi)
+}
+
+/// Drag-selection span for a `Scene`-owned multiline `View.editor`, extending by grapheme (1),
+/// line-clamped word/class run (2), or logical line `[lo, hi)` (3).
+priv fn editor_pointer_drag(
+    p: ui.FieldPointer, bytes: [u8], base: u64, avail: u64, at: u64,
+) -> Option<ui.doc.Selection> {
+    if !p.down { return .None }
+    let caret = ui.edit_snap(bytes, base, avail, at)
+    let origin = p.origin
+    if p.clicks == 3u32 {
+        let (lo, hi) = edit_line_bounds(bytes, base, avail, caret)
+        if lo < origin.start() {
+            .Some(ui.doc.Selection { anchor: origin.end(), caret: lo })
+        } else if hi > origin.end() {
+            .Some(ui.doc.Selection { anchor: origin.start(), caret: hi })
+        } else {
+            .Some(origin)
+        }
+    } else if p.clicks == 2u32 {
+        if caret < origin.start() {
+            let (lo, _) = edit_line_run(bytes, base, avail, caret)
+            .Some(ui.doc.Selection { anchor: origin.end(), caret: lo })
+        } else if caret > origin.end() {
+            let prev = ui.prev_utf8_cluster(bytes, base, base + caret) - base
+            let (_, hi) = edit_line_run(bytes, base, avail, prev)
+            let end = if hi > caret { hi } else { caret }
+            .Some(ui.doc.Selection { anchor: origin.start(), caret: end })
+        } else {
+            .Some(origin)
+        }
+    } else {
+        .Some(ui.doc.Selection { anchor: origin.anchor, caret })
+    }
+}
+
+/// Builds a revision-stamped `.Select` edit for a `View.editor` `Up`/`Down` step (with sticky
+/// `text_rect`-local unscaled `goal_x`, and `Shift` to extend). Fails closed on stale `text_rev`,
+/// missing/over-cap snapshot, or collapsed/non-finite geometry.
+priv fn editor_vertical_selection<Msg>(
+    mut w: ui.Scene<Msg>, f: FieldBinding, go_down: bool, shift: bool,
+) -> Option<PendingField> {
+    if !is_scene_multiline(f) || f.read_only { return .None }
+    let initial = w.eph.caret?
+    if initial.field != f.id { return .None }
+    let span = live_caret_span(w, f.id)?
+    flush_caret_deferred_selection(mut w, f.id)
+    let value = w.eph.caret?
+    if value.field != f.id { return .None }
+    let route = w.field_route(f.id)?
+    if !(route.kind is .MultiLine) || route.text_rev != f.text_rev { return .None }
+    let (next_anchor, head, goal_x) = {
+        let frame = w.routing.displayed
+        let ix = find_displayed_editor(frame, route.target)?
+        let ev = frame.editor_views[ix]
+        let bytes: [u8] = if w.staged {
+            w.draft.decl.bytes.view_of()
+        } else {
+            w.slab.v.decl.bytes.view_of()
+        }
+        let avail = field_span_avail(bytes, span.0, span.1)
+        if ev.text_rev != f.text_rev || ev.value_len != span.1
+            || !valid_displayed_editor(frame, ev, avail)
+        {
+            return .None
+        }
+        let nat_w = ev.text_rect.w / ev.scale_x
+        if !std.f32.is_finite(nat_w) { return .None }
+        let caret = clamp_field_offset(bytes, span.0, avail, value.at.to_u64())
+        let (anchor, from, had_sel) = if shift {
+            let a = match w.eph.selection {
+                .Some(sel) => if sel.field == f.id {
+                    clamp_field_offset(bytes, span.0, avail, sel.anchor.to_u64())
+                } else {
+                    caret
+                }
+                .None => caret
+            }
+            (a, caret, false)
+        } else {
+            match active_sel_bounds(w.eph, f.id, avail) {
+                .Some((lo, hi)) => {
+                    let edge = if go_down { hi } else { lo }
+                    (edge, edge, true)
+                }
+                .None => (caret, caret, false)
+            }
+        }
+        let first = ev.first_line.to_u64()
+        let count = ev.line_count.to_u64()
+        let lines = frame.editor_lines.view_of()
+        let k = editor_line_for_byte(lines, first, count, from)
+        let gx = if !had_sel && w.eph.caret_goal_x is .Some((gid, grev, saved))
+            && gid == f.id && grev == f.text_rev && std.f32.is_finite(saved)
+        {
+            saved
+        } else {
+            let ln = lines[first + k]
+            field_align_offset(ev.align, nat_w, editor_line_width(ln), false)
+                + editor_view_line_x(frame, ev, bytes, span.0, k, ln, from)
+        }
+        let target_head = if !go_down && k == 0u64 {
+            0u32
+        } else if go_down && k + 1u64 >= count {
+            avail
+        } else {
+            let tk = if go_down { k + 1u64 } else { k - 1u64 }
+            let tln = lines[first + tk]
+            let talign = field_align_offset(ev.align, nat_w, editor_line_width(tln), false)
+            let (off, _) = editor_view_hit_line_x(frame, ev, bytes, span.0, tk, tln, gx - talign)
+            // At a zero-gap soft-wrap split (tln.hi == next.lo), downstream affinity maps tln.hi
+            // to line tk + 1; step back one cluster so Up cannot trap and Down cannot skip tk.
+            if tk + 1u64 < count && off == tln.hi && tln.hi == lines[first + tk + 1u64].lo
+                && tln.hi > tln.lo
+            {
+                let base = span.0.to_u64()
+                let prev = ui.prev_utf8_cluster(
+                    bytes, base + tln.lo.to_u64(), base + tln.hi.to_u64(),
+                ) - base
+                let pu = prev.to_u32()
+                if pu >= tln.lo && pu < tln.hi { pu } else { tln.lo }
+            } else {
+                off
+            }
+        }
+        (if shift { anchor } else { target_head }, target_head, gx)
+    }
+    let eph_same = if next_anchor == head {
+        w.eph.caret == .Some(Caret { field: f.id, at: head }) && w.eph.selection is .None
+    } else {
+        w.eph.caret == .Some(Caret { field: f.id, at: head })
+            && w.eph.selection == .Some(Selection { field: f.id, anchor: next_anchor, head })
+    }
+    let next = ui.doc.Selection { anchor: next_anchor.to_u64(), caret: head.to_u64() }
+    if eph_same && f.selection == next {
+        w.eph.caret_goal_x = .Some((f.id, f.text_rev, goal_x))
+        return .None
+    }
+    w.eph.pending_edit_keep = .Some(.GoalX { rev: f.text_rev, x: goal_x })
+    .Some(field_change_at(w, f.id, ui.FieldOperation.Select, "", next, f.text_rev))
+}
+
+/// Builds a revision-stamped `.Select` edit after a `View.editor` pointer press or drag changed
+/// the local selection away from the declared pane selection, keeping `field_select` armed on
+/// acceptance. Returns `.None` when already equal or when the displayed route is stale.
+priv fn editor_pointer_select<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> Option<PendingField> {
+    if id.is_none() || w.eph.focus != id { return .None }
+    let f = current_field(w, id)?
+    if !is_scene_multiline(f) || f.read_only { return .None }
+    let route = w.field_route(id)?
+    if !(route.kind is .MultiLine) || route.text_rev != f.text_rev { return .None }
+    if displayed_editor_target(w, id) != f.editor { return .None }
+    let next = clamp_field_selection(w, id, input_selection(w, id, f))
+    if next == clamp_field_selection(w, id, f.selection) { return .None }
+    w.eph.pending_edit_keep = .Some(.PointerSelect)
+    .Some(field_change_at(w, id, ui.FieldOperation.Select, "", next, f.text_rev))
+}
+
+/// True when `field` is still the same focused, editable, non-composing `View.editor` at `rev` and
+/// accepted `requested` as its declared selection.
+priv fn editor_select_accepted<Msg>(
+    w: ui.Scene<Msg>, field: ui.Id, owner: ui.authority.Owner,
+    rev: u64, requested: ui.doc.Selection,
+) -> bool {
+    if w.eph.focus != field || field_owner(w, field) != owner { return false }
+    if w.eph.preedit is .Some(p) && p.field == field { return false }
+    let .Some(fresh) = current_field(w, field) else { return false }
+    is_scene_multiline(fresh) && !fresh.read_only && fresh.text_rev == rev
+        && clamp_field_selection(w, field, fresh.selection) == requested
+}

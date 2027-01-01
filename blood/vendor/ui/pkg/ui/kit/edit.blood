@@ -1,0 +1,89 @@
+/// Private preview/commit/cancel session for `ui.kit` controls.
+///
+/// Uses free `priv fn edit_*` helpers because `priv fn Type.method` is file-local today.
+/// Assumes reflexive `std.Eq` on `V` (do not store `NaN`). Draft validity belongs to the owning
+/// control; check all field errors before calling `edit_commit`.
+namespace ui.kit
+
+@derive(Copy, Eq, Show)
+priv enum EditChange<V> {
+    Unchanged
+    Preview(V)
+    Commit { before: V, after: V }
+    Revert(V)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Edit<V> {
+    Idle
+    Active { base: V, current: V }
+}
+
+priv fn take_edit<V>(mut e: Edit<V>) -> Edit<V> {
+    let prev = move e
+    e = .Idle
+    prev
+}
+
+/// Starts a session at `base`. Returns `.Revert(old_base)` only when displacing a dirty session.
+priv fn edit_begin<V: std.Eq + std.Clone>(mut e: Edit<V>, move base: V) -> EditChange<V> {
+    let current = base.clone()
+    let prev = take_edit(mut e)
+    e = .Active { base: move base, current: move current }
+    match move prev {
+        .Active { base: old_base, current: old_cur } => {
+            if old_cur != old_base { .Revert(move old_base) } else { .Unchanged }
+        }
+        .Idle => .Unchanged
+    }
+}
+
+/// Updates the active preview, returning `.Preview` only when `value != current`.
+priv fn edit_preview<V: std.Eq + std.Clone>(mut e: Edit<V>, move value: V) -> EditChange<V> {
+    match take_edit(mut e) {
+        .Idle => .Unchanged
+        .Active { base, current } => {
+            if current == value {
+                e = .Active { base: move base, current: move current }
+                return .Unchanged
+            }
+            let out = value.clone()
+            e = .Active { base: move base, current: move value }
+            .Preview(move out)
+        }
+    }
+}
+
+/// Closes and commits the active session, returning `.Unchanged` when idle or `current == base`.
+priv fn edit_commit<V: std.Eq>(mut e: Edit<V>) -> EditChange<V> {
+    match take_edit(mut e) {
+        .Idle => .Unchanged
+        .Active { base, current } => {
+            if current == base { .Unchanged } else { .Commit { before: move base, after: move current } }
+        }
+    }
+}
+
+/// Closes without committing; returns `.Revert(before)` only when `current != base`.
+priv fn edit_cancel<V: std.Eq>(mut e: Edit<V>) -> EditChange<V> {
+    match take_edit(mut e) {
+        .Idle => .Unchanged
+        .Active { base, current } => {
+            if current != base { .Revert(move base) } else { .Unchanged }
+        }
+    }
+}
+
+/// Discards the active session (without emitting `Revert`) and returns `true` when `live` is
+/// `.None` or differs from `base`.
+priv fn edit_reconcile<V: std.Eq>(mut e: Edit<V>, live: Option<V>) -> bool {
+    let stale = match e {
+        .Idle => false
+        .Active { base, .. } => match live {
+            .Some(v) => base != v
+            .None => true
+        }
+    }
+    if stale { e = .Idle }
+    stale
+}

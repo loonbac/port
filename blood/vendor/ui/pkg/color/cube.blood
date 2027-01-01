@@ -76,7 +76,7 @@ priv fn cube_range(s: str, line: u64) -> (f32, f32) fails { CubeError } {
     (cube_number(s[a.0..a.1], line)?, cube_number(s[b.0..b.1], line)?)
 }
 
-priv fn cube_title(s: str, line: u64) -> str fails { CubeError } {
+priv fn cube_title(s: str, line: u64, keep: bool) -> str fails { CubeError } {
     let error = CubeError { line, kind: CubeIssue.InvalidTitle }
     let n = s.len()
     if n < 2 || s.byte(0) != '"' { fail error }
@@ -85,7 +85,7 @@ priv fn cube_title(s: str, line: u64) -> str fails { CubeError } {
     if end == n || s.find_byte_in(1, end, 0u8) < end { fail error }
     let rest = s.next_word(end + 1)
     if rest.0 < n && s.byte(rest.0) != '#' { fail error }
-    s[1..end].clone()
+    if keep { s[1..end].clone() } else { "" }
 }
 
 @derive(Copy)
@@ -189,7 +189,7 @@ priv fn cube_line(mut lut: CubeLut, mut header: CubeHeader, s: str, line: u64, b
         let dup = CubeError { line, kind: CubeIssue.DuplicateHeader }
         if key == "TITLE" {
             if header.title { fail dup }
-            lut.title = cube_title(s[first.1..n].trim_view(), line)?
+            lut.title = cube_title(s[first.1..n].trim_view(), line, header.limit_3d is .None)?
             header.title = true
             return
         }

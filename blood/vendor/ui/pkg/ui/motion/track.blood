@@ -97,7 +97,7 @@ pub fn Curve.resolve(
 
 /// Separate enter and exit curves for presence transitions.
 @derive(Eq, Show, Copy)
-pub struct Pair { enter: Curve = .Inherit, exit: Curve = .Inherit }
+pub struct Pair { pub enter: Curve = .Inherit, pub exit: Curve = .Inherit }
 
 /// Uses `c` for both entering and exiting transitions.
 pub fn Pair.both(c: Curve) -> Pair { Pair { enter: c, exit: c } }
@@ -234,15 +234,15 @@ pub enum Stacking {
 /// Composable motion description combining curve, presence, space, stacking, fade, and handoff axes.
 @derive(Copy)
 pub struct Motion {
-    curve: Curve = .Inherit
-    presence: Pair = Pair {}
-    space: Space = .Paint
-    stacking: Stacking = .Local
-    fade_enter: bool = false
-    fade_exit: bool = false
-    enter_offset_y: f32 = 0.0
-    shared: ui.Id = ui.NO_KEY
-    snap_over: f32 = 0.0
+    pub curve: Curve = .Inherit
+    pub presence: Pair = Pair {}
+    pub space: Space = .Paint
+    pub stacking: Stacking = .Local
+    pub fade_enter: bool = false
+    pub fade_exit: bool = false
+    pub enter_offset_y: f32 = 0.0
+    pub shared: ui.Id = ui.NO_KEY
+    pub snap_over: f32 = 0.0
 }
 
 /// Resolves the effective curve for `m`, picking `m.presence` when non-`.Inherit` (else `m.curve`),
@@ -264,17 +264,17 @@ pub fn Motion.resolve(
 /// Inputs to `sticky_clamp` for a section spanning `[top_y, bottom_y]` against `stack_top`.
 @derive(Eq, Show, Copy)
 pub struct StickyOptions {
-    top_y: f32 = 0.0
-    bottom_y: f32 = 0.0
-    stack_top: f32 = 0.0
-    header_height: f32 = 0.0
-    fade_distance: f32 = 0.0
-    min_remaining: f32 = 0.0
+    pub top_y: f32 = 0.0
+    pub bottom_y: f32 = 0.0
+    pub stack_top: f32 = 0.0
+    pub header_height: f32 = 0.0
+    pub fade_distance: f32 = 0.0
+    pub min_remaining: f32 = 0.0
 }
 
 /// Output of `sticky_clamp` for a section header pinned inside a scroll viewport.
 @derive(Eq, Show, Copy)
-pub struct StickyPose { active: bool = false, offset_y: f32 = 0.0, shadow_alpha: f32 = 0.0 }
+pub struct StickyPose { pub active: bool = false, pub offset_y: f32 = 0.0, pub shadow_alpha: f32 = 0.0 }
 
 /// Computes pinned sticky header geometry for `options`. Non-finite inputs return an inactive `StickyPose`.
 pub fn sticky_clamp(options: StickyOptions) -> StickyPose {
@@ -402,7 +402,7 @@ pub fn Track.start_from(
 /// Points `t` at `target` as a number that belongs to no node: `token.enter` on the way up,
 /// `token.exit` on the way down, and straight there when `pref` snaps geometry. Asking for the
 /// target it already has, or for one that is not finite, changes nothing, unless `pref` now snaps it.
-fn Track.aim(mut t: Track, target: f32, token: motion.Token, pref: ui.MotionPref, now_ns: u64) {
+pub fn Track.aim(mut t: Track, target: f32, token: motion.Token, pref: ui.MotionPref, now_ns: u64) {
     let goal = finite_or(target, t.target())
     let rising = goal > t.target()
     let curve = Curve.resolve(.Spring(if rising { token.enter } else { token.exit }), pref, .Geometry, .None)
@@ -413,7 +413,7 @@ fn Track.aim(mut t: Track, target: f32, token: motion.Token, pref: ui.MotionPref
 }
 
 /// Starts `t` at `now_ns` if it started at time zero, before the host's clock was known.
-fn Track.rebase(mut t: Track, now_ns: u64) {
+pub fn Track.rebase(mut t: Track, now_ns: u64) {
     match t.state {
         .Rest(_) => {}
         .Sprung { seg, start_ns, end_ns } => {

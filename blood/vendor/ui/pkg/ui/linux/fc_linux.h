@@ -108,4 +108,58 @@ static inline bool ui_fc_resolve_name(
            ui_fc_find_postscript(name, path, cap, index_out, len_out);
 }
 
+static inline bool ui_fc_is_color(FcPattern *m) {
+#ifdef FC_COLOR
+    FcBool is_color = FcFalse;
+    return FcPatternGetBool(m, FC_COLOR, 0, &is_color) == FcResultMatch && is_color == FcTrue;
+#else
+    (void)m;
+    return false;
+#endif
+}
+
+static inline bool ui_fc_find_color_family(
+    const char *name, bool exact, char *path, size_t cap, int *index_out, size_t *len_out
+) {
+    FcPattern *pat = FcPatternBuild(NULL, FC_FAMILY, FcTypeString, (const FcChar8 *)name,
+                                    (char *)NULL);
+    if (!pat) return false;
+#ifdef FC_COLOR
+    if (!FcPatternAddBool(pat, FC_COLOR, FcTrue)) {
+        FcPatternDestroy(pat);
+        return false;
+    }
+#endif
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res = FcResultNoMatch;
+    FcPattern *m = FcFontMatch(NULL, pat, &res);
+    bool ok = res == FcResultMatch && m != NULL &&
+              (!exact || ui_fc_name_matches(m, FC_FAMILY, name)) &&
+#ifdef FC_COLOR
+              ui_fc_is_color(m) &&
+#endif
+              ui_fc_copy_file(m, path, cap, index_out, len_out);
+    if (m) FcPatternDestroy(m);
+    FcPatternDestroy(pat);
+    return ok;
+}
+
+// Finds an installed color emoji face via Fontconfig. Returns false when no color emoji font is
+// installed (never accepts a monochrome fallback returned for the generic "emoji" alias).
+static inline bool ui_fc_find_emoji(
+    char *path, size_t cap, int *index_out, size_t *len_out
+) {
+#ifdef FC_COLOR
+    if (ui_fc_find_color_family("emoji", false, path, cap, index_out, len_out)) return true;
+#endif
+    static const char *const families[] = {
+        "Noto Color Emoji", "Apple Color Emoji", "Twemoji", "Twitter Color Emoji", "JoyPixels",
+    };
+    for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+        if (ui_fc_find_color_family(families[i], true, path, cap, index_out, len_out)) return true;
+    }
+    return false;
+}
+
 #endif

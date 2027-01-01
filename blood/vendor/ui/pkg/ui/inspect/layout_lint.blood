@@ -40,8 +40,8 @@ pub fn LayoutRule.slug(r: ui.LayoutRule) -> str {
 /// One layout caliper finding naming the offending slab node(s), measured delta, and bounds.
 @derive(Eq)
 pub struct LayoutFinding {
-    rule: ui.LayoutRule, node: u32, other: u32, detail: str,
-    rect: ui.Rect, target_rect: ui.Rect, measured: f32 = 0.0, limit: f32 = 0.0,
+    pub rule: ui.LayoutRule, pub node: u32, pub other: u32, pub detail: str,
+    pub rect: ui.Rect, pub target_rect: ui.Rect, pub measured: f32 = 0.0, pub limit: f32 = 0.0,
 }
 
 /// Minimum readable point size enforced by `LayoutRule.TextBelow6pt`.
@@ -70,13 +70,13 @@ pub const MAX_FULLSCREEN_FILLS: u32 = 1u32
 /// `SquircleClip` enabled so setting opt-in bits never silently turns it off.
 @derive(Copy)
 pub struct LayoutLintConfig {
-    viewport: ui.Rect = ui.Rect.zero(), theme: ui.tokens.Theme = ui.tokens.Theme.Dark,
-    check_viewport_read: bool = false, check_text_below_6pt: bool = false,
-    flags: u8 = 0u8,
-    pad_tol_pt: f32 = 3.0, min_pill_edge_pt: f32 = 2.0,
-    pill_min_pt: f32 = 10.0, pill_max_w_pt: f32 = 260.0, pill_max_h_pt: f32 = 56.0,
-    left_row_min_w_pt: f32 = 180.0, inline_row_max_h_pt: f32 = 52.0, row_align_tol_pt: f32 = 3.0,
-    overflow_tol_pt: f32 = 1.5, overlap_area_tol: f32 = 1.0, min_hit_pt: f32 = 16.0,
+    pub viewport: ui.Rect = ui.Rect.zero(), pub theme: ui.tokens.Theme = ui.tokens.Theme.Dark,
+    pub check_viewport_read: bool = false, pub check_text_below_6pt: bool = false,
+    pub flags: u8 = 0u8,
+    pub pad_tol_pt: f32 = 3.0, pub min_pill_edge_pt: f32 = 2.0,
+    pub pill_min_pt: f32 = 10.0, pub pill_max_w_pt: f32 = 260.0, pub pill_max_h_pt: f32 = 56.0,
+    pub left_row_min_w_pt: f32 = 180.0, pub inline_row_max_h_pt: f32 = 52.0, pub row_align_tol_pt: f32 = 3.0,
+    pub overflow_tol_pt: f32 = 1.5, pub overlap_area_tol: f32 = 1.0, pub min_hit_pt: f32 = 16.0,
 }
 
 /// Strict lint preset enabling `ViewportRead`, `TextBelow6pt`, `SquircleClip`, and `RedundantOverdraw`.
@@ -551,7 +551,7 @@ priv fn ll_check_pills(d: ui.engine.Decl, l: ui.engine.Laid, s: ui.engine.Shown,
 }
 
 /// True when horizontal row `row` begins with a full-height leading vertical rail (e.g. a blockquote bar).
-fn ll_has_leading_rail(d: ui.engine.Decl, s: ui.engine.Shown, row: u64, r: ui.Rect) -> bool {
+pub fn ll_has_leading_rail(d: ui.engine.Decl, s: ui.engine.Shown, row: u64, r: ui.Rect) -> bool {
     let first = row + 1u64
     if first >= d.end[row].to_u64() { return false }
     let rr = s.presented[first]

@@ -1,7 +1,7 @@
 /// `Scene` capacity reservation, growth, and sidecar trimming entry points.
 namespace ui
 
-fn reserve_view<Msg>(mut v: View<Msg>, cap: u64) {
+pub fn reserve_view<Msg>(mut v: View<Msg>, cap: u64) {
     ui.engine.reserve_decl(mut v.decl, cap)
     ui.engine.grow_vec(mut v.msgs, cap)
     ui.engine.grow_vec(mut v.fields, ui.engine.reserve_floor(cap, 8u64, cap))
@@ -72,6 +72,8 @@ pub fn Scene.trim<Msg>(mut w: ui.Scene<Msg>) {
         mut w.sidecars,
     )
     trim_field_stop_cache(mut w.field_stop_cache)
+    trim_laid_editor_lines(mut w.slab.laid, mut w.slab.shown, mut w.slab.prev)
+    trim_routing_editor_lines(mut w.routing)
     w.note_trim()
 }
 
@@ -90,7 +92,7 @@ pub fn Scene.ensure_capacity<Msg>(mut w: ui.Scene<Msg>, need: u64) {
 
 /// Grows only `authority` and `members` during `refresh_live` so a borrowed `Msg` inside
 /// `dispatch` (`w.bindings` / `w.later`) cannot be invalidated. `build_view` grows the rest.
-fn ensure_membership_capacity(mut authority: ui.authority.ControlRegistry, mut members: ui.engine.Membership, cur: u64, need: u64) {
+pub fn ensure_membership_capacity(mut authority: ui.authority.ControlRegistry, mut members: ui.engine.Membership, cur: u64, need: u64) {
     if need <= cur { return }
     let next = next_window_capacity(cur, need)
     let later_cap = ui.engine.reserve_floor(next, ui.engine.LATER_RESERVE, next / 2u64)

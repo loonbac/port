@@ -1,0 +1,150 @@
+/// Declarative pointer cursors for interactive controls (`View.cursor`) and stateless resolution
+/// through `Scene.pick` and active pointer captures (`Scene.cursor`).
+namespace ui.engine
+
+/// Inserts or updates node `node`'s `MARK_CURSOR` entry in place (last write wins).
+priv fn set_cursor_mark(mut d: Decl, node: u32, cursor: ui.PointerCursor) {
+    let raw = cursor.raw()
+    let n = d.marks.len()
+    if n > 0u64 && d.marks[n - 1u64].node >= node {
+        let q = mark_lower_bound(d, node)
+        while q < n && d.marks[q].node == node {
+            if d.marks[q].extra == MARK_CURSOR {
+                d.marks[q].aux0 = raw
+                return
+            }
+            q += 1u64
+        }
+    }
+    insert_mark_sorted(mut d, Mark {
+        node, extra: MARK_CURSOR, flags: 0u8, value_at: 0u32, value_len: 0u32, aux0: raw
+    })
+}
+
+/// Node `i`'s own cursor: explicit `MARK_CURSOR` wins over automatic `.Text` for editable fields.
+priv fn own_cursor(decl: Decl, i: u64) -> Option<ui.PointerCursor> {
+    let n = decl.marks.len()
+    if n == 0u64 || i > std.u32.MAX.to_u64() { return .None }
+    let target = i.to_u32()
+    let explicit: Option<ui.PointerCursor> = .None
+    let is_field = false
+    let read_only = false
+    let q = mark_lower_bound(decl, target)
+    while q < n && decl.marks[q].node == target {
+        let mk = decl.marks[q]
+        if mk.extra == MARK_CURSOR { explicit = ui.PointerCursor.from_raw(mk.aux0) }
+        if mk.field_label is .Some(_) { is_field = true }
+        if (mk.flags & ui.READ_ONLY) != 0u8 { read_only = true }
+        q += 1u64
+    }
+    if explicit is .Some(_) { return explicit }
+    if is_field && !read_only { .Some(.Text) } else { .None }
+}
+
+/// Nearest explicit `MARK_CURSOR` on a strict ancestor of `node`, stopping at overlay roots so
+/// popovers, modals, and tooltips do not inherit a cursor from their enclosing trigger.
+priv fn ancestor_cursor(decl: Decl, node: u64) -> Option<ui.PointerCursor> {
+    let n = decl.len()
+    let mn = decl.marks.len()
+    let cur = node
+    let steps: u64 = 0u64
+    while cur < n && steps < n {
+        if decl.has_overlay && decl.is_overlay(cur) { return .None }
+        let p = decl.parent[cur]
+        if p == ui.NO_NODE { return .None }
+        let pi = p.to_u64()
+        if pi >= n { return .None }
+        let q = mark_lower_bound(decl, p)
+        let found: Option<ui.PointerCursor> = .None
+        while q < mn && decl.marks[q].node == p {
+            if decl.marks[q].extra == MARK_CURSOR {
+                found = ui.PointerCursor.from_raw(decl.marks[q].aux0)
+            }
+            q += 1u64
+        }
+        if found is .Some(_) { return found }
+        cur = pi
+        steps += 1u64
+    }
+    .None
+}
+
+priv fn captured_owner(
+    eph: Ephemera, authority: ui.authority.ControlRegistry, members: Membership,
+) -> Option<ui.authority.Owner> {
+    if eph.drag is .Some(dg) && drag_grip_live(authority, members, dg) {
+        return .Some(dg.owner)
+    }
+    if eph.input_grip is .Some(ig) && input_grip_live(authority, members, ig) {
+        return .Some(ig.owner)
+    }
+    if eph.grip is .Some(p) {
+        if ui.authority.admit(authority, p) is .Some(t) { return .Some(t.owner) }
+    }
+    .None
+}
+
+priv fn owner_cursor(
+    decl: Decl, members: Membership, use_m_index: bool, owner: ui.authority.Owner,
+) -> ui.PointerCursor {
+    let .Some(node) = find_decl_node(decl, members, use_m_index, ui.Id { bits: owner.key }) else {
+        return .Default
+    }
+    let ix = node.to_u64()
+    if ix >= decl.owner_gen.len() || decl.owner_gen[ix] != owner.gen { return .Default }
+    if is_disabled_node(decl, ix) { return .Default }
+    if own_cursor(decl, ix) is .Some(c) { return c }
+    ancestor_cursor(decl, ix) ?? .Default
+}
+
+namespace ui
+
+/// Sets the pointer cursor for the target node (the innermost open container before its first
+/// child, or the most recently closed node/container in the current `View.scope`). Applies only to
+/// primary interactive controls (buttons, fields, `on_click`, `on_drag`, `on_input`), matching
+/// `View.hovered` and `View.hover_within`: a cursor on a plain container is inherited by its
+/// descendant controls, not shown over empty space or non-interactive nodes.
+///
+/// Overrides: last write wins on the same node; an editable field's automatic `.Text` overrides an
+/// inherited ancestor cursor; explicit `.Default` overrides both an inherited cursor and automatic
+/// `.Text`. Inheritance stops at overlay roots. Disabled controls (`ui.DISABLED` or disabled via
+/// authority) are not picked, so the cursor falls through to any enabled control behind them (or
+/// `.Default`). Cursor marks are ignored by accessibility `mark_signature`.
+///
+/// Platform notes: on macOS, while `Scene.cursor` returns `.Default`, native text-field cursor
+/// rects still show an I-beam over enabled fields (including `read_only`, explicit `.Default`, and
+/// fields covered by a sibling or partially covered by an overlay), and cursor rects apply only
+/// inside the view bounds. On web (`pkg/ui/web`), CSS cursor forwarding is not wired yet; read
+/// `Scene.cursor` directly.
+pub fn View.cursor<Msg>(mut v: ui.View<Msg>, cursor: ui.PointerCursor) {
+    if v.is_probe { return }
+    let .Some(node) = last_scoped_node(v) else { return }
+    ui.engine.set_cursor_mark(mut v.decl, node, cursor)
+    v.memo_edit(node.to_u64())
+}
+
+/// Resolves the pointer cursor for the current pointer state without allocating. While a live
+/// non-touch capture (`on_drag`, `on_input`, or press/selection grip) is active, stays pinned to
+/// the captured control's cursor (even past the window edge, and even when `.Default`; on macOS,
+/// native cursor rects only apply inside the view bounds). Otherwise queries
+/// `Scene.pick(.Control, x, y)` against the confirmed (or frozen) route table, so it refreshes
+/// when content rebuilds or scrolls under a still pointer.
+///
+/// Enabled, non-read-only fields default to `.Text`; buttons, read-only fields, and other controls
+/// stay `.Default` unless given or inheriting `View.cursor`. Returns `.Default` on touch, when the
+/// pointer is away, over non-interactive space, or before the first confirmed frame. Built-in
+/// loops (`Window.run_with`, `Window.run_app`, `ui.run`, `ui.app.Runner`) apply this to open
+/// windows via `Window.set_cursor` (overwriting prior imperative calls); custom loops own
+/// `Window.set_cursor` directly, and `pkg/ui/web` does not forward CSS cursors yet.
+pub fn Scene.cursor<Msg>(w: ui.Scene<Msg>) -> ui.PointerCursor {
+    if w.eph.pointer is .Touches { .. } || w.slab.v.decl.marks.is_empty() { return .Default }
+    let use_ix = !w.staged && w.slab.v.decl.has_routes
+    if ui.engine.captured_owner(w.eph, w.authority, w.members) is .Some(owner) {
+        return ui.engine.owner_cursor(w.slab.v.decl, w.members, use_ix, owner)
+    }
+    if !(w.eph.pointer is .Hovers) { return .Default }
+    let (x, y) = (w.eph.pointer_x, w.eph.pointer_y)
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || x < 0.0 || y < 0.0 { return .Default }
+    let .Some(pick) = w.pick(.Control, x, y) else { return .Default }
+    ui.engine.owner_cursor(w.slab.v.decl, w.members, use_ix, pick.target.owner)
+}

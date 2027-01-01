@@ -2,7 +2,7 @@ namespace ui.render_plan
 
 /// Every dependency names an earlier pass. A pass reading itself is feedback, and reading a
 /// later pass is a forward read, so no multi-pass cycle can validate.
-fn check_edge(from: u64, to: u64, n: u64) fails { PlanError } {
+pub fn check_edge(from: u64, to: u64, n: u64) fails { PlanError } {
     if to >= n { fail PlanError.MissingPass }
     if to == from { fail PlanError.Feedback }
     if to > from { fail PlanError.ForwardRead }
@@ -10,7 +10,7 @@ fn check_edge(from: u64, to: u64, n: u64) fails { PlanError } {
 
 /// A color input must name an earlier pass that already produced readable color. A
 /// multisampled scene that has not been resolved, and a pass with no color output, are not.
-fn require_color(passes: [Pass], index: u64) fails { PlanError } {
+pub fn require_color(passes: [Pass], index: u64) fails { PlanError } {
     match passes[index] {
         .Color => ()
         .Glass { color: _, backdrop: _ } => ()
@@ -29,7 +29,7 @@ fn require_color(passes: [Pass], index: u64) fails { PlanError } {
 }
 
 /// An external input names exactly one live binding minted on the plan's device.
-fn require_texture(
+pub fn require_texture(
     leases: gpu.LeaseTracker,
     texture: gpu.ResourceId,
     device_gen: u64,
@@ -40,7 +40,7 @@ fn require_texture(
 }
 
 /// Each Scene names an earlier Depth with the same positive sample count.
-fn check_scene(passes: [Pass], at: u64, depth: u64, samples: u32) fails { PlanError } {
+pub fn check_scene(passes: [Pass], at: u64, depth: u64, samples: u32) fails { PlanError } {
     check_edge(at, depth, passes.len())?
     if samples == 0 { fail PlanError.DepthMismatch }
     if passes[depth] is .Depth { samples: actual } {
@@ -51,7 +51,7 @@ fn check_scene(passes: [Pass], at: u64, depth: u64, samples: u32) fails { PlanEr
 }
 
 /// A Resolve names an earlier multisampled Scene and resolves it exactly once.
-fn check_resolve(passes: [Pass], at: u64, scene: u64) fails { PlanError } {
+pub fn check_resolve(passes: [Pass], at: u64, scene: u64) fails { PlanError } {
     check_edge(at, scene, passes.len())?
     if passes[scene] is .Scene { depth: _, samples } {
         if samples < 2 { fail PlanError.Unresolved }
@@ -66,7 +66,7 @@ fn check_resolve(passes: [Pass], at: u64, scene: u64) fails { PlanError } {
 }
 
 /// A glass reads its exact color and a Backdrop that captured that same color, not a sibling.
-fn check_glass(passes: [Pass], at: u64, color: u64, backdrop: u64) fails { PlanError } {
+pub fn check_glass(passes: [Pass], at: u64, color: u64, backdrop: u64) fails { PlanError } {
     check_edge(at, color, passes.len())?
     check_edge(at, backdrop, passes.len())?
     require_color(passes, color)?
@@ -78,7 +78,7 @@ fn check_glass(passes: [Pass], at: u64, color: u64, backdrop: u64) fails { PlanE
 }
 
 /// Glyphs read an earlier atlas.
-fn check_glyphs(passes: [Pass], at: u64, color: u64, atlas: u64) fails { PlanError } {
+pub fn check_glyphs(passes: [Pass], at: u64, color: u64, atlas: u64) fails { PlanError } {
     check_edge(at, color, passes.len())?
     check_edge(at, atlas, passes.len())?
     require_color(passes, color)?
@@ -86,7 +86,7 @@ fn check_glyphs(passes: [Pass], at: u64, color: u64, atlas: u64) fails { PlanErr
 }
 
 /// A composite reads two earlier resolved colors.
-fn check_composite(passes: [Pass], at: u64, color: u64, source: u64) fails { PlanError } {
+pub fn check_composite(passes: [Pass], at: u64, color: u64, source: u64) fails { PlanError } {
     check_edge(at, color, passes.len())?
     check_edge(at, source, passes.len())?
     require_color(passes, color)?
@@ -94,7 +94,7 @@ fn check_composite(passes: [Pass], at: u64, color: u64, source: u64) fails { Pla
 }
 
 /// Check one pass's own inputs, in declaration order, after the edges make the indices safe.
-fn check_pass(
+pub fn check_pass(
     passes: [Pass],
     at: u64,
     device_gen: u64,
@@ -137,7 +137,7 @@ fn check_pass(
 }
 
 /// Exactly one Present, at the end.
-fn check_present_shape(passes: [Pass], n: u64) fails { PlanError } {
+pub fn check_present_shape(passes: [Pass], n: u64) fails { PlanError } {
     if n == 0 { fail PlanError.BadPresent }
     let count: u64 = 0
     for i in 0..n {
@@ -149,7 +149,7 @@ fn check_present_shape(passes: [Pass], n: u64) fails { PlanError } {
 
 /// Count later Scenes naming `depth`, stopping once a duplicate is seen (`check_edge`
 /// already ruled out indices `<= depth`).
-fn scenes_on(passes: [Pass], depth: u64) -> u64 {
+pub fn scenes_on(passes: [Pass], depth: u64) -> u64 {
     let count: u64 = 0
     let start = depth + 1
     for i in start..passes.len() {
@@ -165,7 +165,7 @@ fn scenes_on(passes: [Pass], depth: u64) -> u64 {
 
 /// Return 1 once a later Resolve names `scene`, else 0 (`check_resolve` already ruled
 /// out indices `<= scene` and duplicate resolves).
-fn resolves_on(passes: [Pass], scene: u64) -> u64 {
+pub fn resolves_on(passes: [Pass], scene: u64) -> u64 {
     let start = scene + 1
     for i in start..passes.len() {
         if passes[i] is .Resolve { scene: target } {
@@ -177,7 +177,7 @@ fn resolves_on(passes: [Pass], scene: u64) -> u64 {
 
 /// Pair every Depth with one Scene and resolve every multisampled Scene once. This runs after
 /// the specific edge errors so an invalid dependency is never reported as an unused producer.
-fn check_pairing(passes: [Pass], n: u64) fails { PlanError } {
+pub fn check_pairing(passes: [Pass], n: u64) fails { PlanError } {
     for i in 0..n {
         match passes[i] {
             .Depth { samples: _ } => {

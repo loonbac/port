@@ -25,11 +25,11 @@ pub enum Pen16 { Default, Dim, Ansi { n: u8, bold: bool } }
 /// by rank. With 16 colours every ground is the terminal's own and never reversed; a selected
 /// row is marked in `Accent` and bold text.
 @derive(Copy)
-pub struct ToneRow { l: f32, c: f32, h: f32, rgb: u32, c256: u8 }
+pub struct ToneRow { pub l: f32, pub c: f32, pub h: f32, pub rgb: u32, pub c256: u8 }
 
 /// One ink, with its columns as for `ToneRow` and the weight and slant every depth draws.
 @derive(Copy)
-pub struct InkRow { l: f32, c: f32, h: f32, rgb: u32, c256: u8, c16: Pen16, bold: bool = false, italic: bool = false }
+pub struct InkRow { pub l: f32, pub c: f32, pub h: f32, pub rgb: u32, pub c256: u8, pub c16: Pen16, pub bold: bool = false, pub italic: bool = false }
 
 @derive(Copy)
 pub enum Theme { Dark, Light }

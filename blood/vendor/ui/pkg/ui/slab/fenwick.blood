@@ -25,17 +25,17 @@ pub fn points(u: i64) -> f32 { u.to_f32() / UNITS_PER_PT }
 
 /// The row an offset falls in, that row's top, and the tree levels the search walked.
 @derive(Copy)
-pub struct Seek { row: u64, top: i64, steps: u64 }
+pub struct Seek { pub row: u64, pub top: i64, pub steps: u64 }
 
 pub struct Fenwick {
     /// `sum[k]` totals slots `k - low(k)..k` for `k` in `1..=cap`; `sum[0]` is unused.
-    sum: Vec<i64>
+    pub sum: Vec<i64>
     /// Each slot's own height.
-    each: Vec<i64>
-    lo: u64
-    hi: u64
+    pub each: Vec<i64>
+    pub lo: u64
+    pub hi: u64
     /// The highest power of two not above the slot count: where `seek` starts.
-    top_bit: u64
+    pub top_bit: u64
 }
 
 /// The lowest set bit of `k`: how many slots `sum[k]` covers.
@@ -197,19 +197,19 @@ namespace ui
 /// above it. Kept as a row and not an offset, the rows on screen stay still when rows above
 /// them are added or change height.
 @derive(Eq, Show, Copy)
-pub struct Anchor { row: u64, within: i64 }
+pub struct Anchor { pub row: u64, pub within: i64 }
 
 /// The group header pinned over a list: its row, and its top against the viewport's top, below
 /// zero while the next header pushes it out.
 @derive(Copy)
-pub struct Sticky { row: u64, y: f32 }
+pub struct Sticky { pub row: u64, pub y: f32 }
 
 /// What `draw` needs to declare a list: the rows `first..end` to realize, the anchor row and
 /// its top against the list's top (layout places the other rows from it, so a wrong estimate
 /// above the anchor never moves it), the header to pin, and how many rows the list has in all,
 /// which a screen reader says as each row's set size.
 @derive(Copy)
-pub struct ListAt { first: u64, end: u64, anchor: u64, top: f32, sticky: Option<ui.Sticky>, count: u64 }
+pub struct ListAt { pub first: u64, pub end: u64, pub anchor: u64, pub top: f32, pub sticky: Option<ui.Sticky>, pub count: u64 }
 
 pub fn ListAt.none() -> ui.ListAt {
     ui.ListAt { first: 0, end: 0, anchor: 0, top: 0.0, sticky: Option<ui.Sticky>.None, count: 0 }
@@ -218,11 +218,11 @@ pub fn ListAt.none() -> ui.ListAt {
 /// A virtual list: its row heights, a 1 in `heads` at each group header's row, where it is
 /// scrolled, its viewport's height and the rows it realizes beyond each edge (`over`).
 pub struct VList {
-    rows: ui.engine.Fenwick
-    heads: ui.engine.Fenwick
-    anchor: ui.Anchor
-    view: i64
-    over: i64
+    pub rows: ui.engine.Fenwick
+    pub heads: ui.engine.Fenwick
+    pub anchor: ui.Anchor
+    pub view: i64
+    pub over: i64
 }
 
 /// A list of `heights` (in list units), `heads` marking its group headers, with `front` free

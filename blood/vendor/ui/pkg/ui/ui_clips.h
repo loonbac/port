@@ -627,14 +627,55 @@ static inline bool ui_vclip_finish(
     UiVclipPlan *p, bool emitted, uint32_t drawn, ClipRect *want_clip
 ) {
     if (p->defer && !emitted) return false;
-    if (p->single_pass && drawn != 1u) {
+    if (p->single_pass) {
+        // Also commit the drawn == 1 span into box_y/box_h so later snap expansion sees it.
         if (!ui_vclip_apply_count(p, drawn)) return false;
-        if (!p->has_fade_y) {
+        if (drawn != 1u && !p->has_fade_y) {
             *want_clip = ui_make_run_clip(p->has_ref, p->ref_clip, p->cx, p->cy, p->cw, p->ch);
             return ui_clip_rect_valid(*want_clip);
         }
     }
     return true;
+}
+
+// Widens a run's own vertical clip (never past its parent clip, never on a stationary fade_y mask)
+// when emitted glyphs in [glyph_y0_px, glyph_y1_px] cross the run box after resting baseline
+// rounding. Each edge grows at most by the recorded screen-space snap offset in device pixels
+// (snap_min_px <= 0 <= snap_max_px), so half-open sharp clips in glyph_fs do not drop bottom-edge
+// glyphs (such as underscores) snapped downward across a fractional run boundary.
+static inline void ui_vclip_cover_snap(
+    UiVclipPlan *p, float snap_min_px, float snap_max_px,
+    float glyph_y0_px, float glyph_y1_px, ClipRect *want_clip
+) {
+    if (!p || !want_clip || p->has_fade_y) return;
+    if (!isfinite(p->sc) || !(p->sc > 0.0f)) return;
+    if (!isfinite(snap_min_px) || !isfinite(snap_max_px) ||
+        !isfinite(glyph_y0_px) || !isfinite(glyph_y1_px) ||
+        !(glyph_y1_px > glyph_y0_px)) return;
+    if (!(snap_min_px < 0.0f || snap_max_px > 0.0f)) return;
+    double dsc = (double)p->sc;
+    double b0 = (double)p->box_y;
+    double b1 = b0 + (double)p->box_h;
+    double sy0 = b0, sy1 = b1;
+    if (snap_min_px < 0.0f) {
+        double gy0 = (double)glyph_y0_px / dsc;
+        if (gy0 < b0) sy0 = fmax(gy0, b0 + (double)snap_min_px / dsc);
+    }
+    if (snap_max_px > 0.0f) {
+        double gy1 = (double)glyph_y1_px / dsc;
+        if (gy1 > b1) sy1 = fmin(gy1, b1 + (double)snap_max_px / dsc);
+    }
+    if (!(sy0 < b0 || sy1 > b1)) return;
+    float nby = p->box_y, nbh = p->box_h, ncy = p->cy, nch = p->ch;
+    if (!ui_apply_run_vspan(&nby, &nbh, sy0, sy1, true, 1.0f, 0.0f,
+                            p->has_clip, p->parent_y, p->parent_h, &ncy, &nch)) return;
+    ClipRect cand = ui_make_run_clip(p->has_ref, p->ref_clip, p->cx, ncy, p->cw, nch);
+    if (!ui_clip_rect_valid(cand)) return;
+    p->box_y = nby;
+    p->box_h = nbh;
+    p->cy = ncy;
+    p->ch = nch;
+    *want_clip = cand;
 }
 // Whether strokes[0..sn] upload as they are: base strokes before overlay strokes, no overlay
 // stroke cut off past cap, and every clip index in 0..fb_cn. When so, *base_n is the base count.

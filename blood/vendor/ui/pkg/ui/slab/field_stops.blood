@@ -54,12 +54,29 @@ priv struct FieldStopEntry {
     priv stops: Vec<ui.authority.GlyphStop> = []
 }
 
+/// Reusable scratch buffers for measuring one `View.editor` visual line's `GlyphStop`s.
+priv struct LineStopScratch {
+    priv text: Vec<u8> = []
+    priv bytes: Vec<u64> = []
+    priv x: Vec<f32> = []
+    priv bidi: BidiScratch = BidiScratch {}
+}
+
+priv fn trim_line_stop_scratch(mut s: LineStopScratch) {
+    clear_or_shrink(mut s.text, 0)
+    clear_or_shrink(mut s.bytes, 0)
+    clear_or_shrink(mut s.x, 0)
+    clear_or_shrink(mut s.bidi.lvl, 0)
+    clear_or_shrink(mut s.bidi.runs, 0)
+}
+
 /// Retained `GlyphStop`s for unshaped editable single-line fields across frames.
 priv struct FieldStopCache {
     priv entries: Vec<FieldStopEntry> = []
     priv scratch_bytes: Vec<u64> = []
     priv scratch_x: Vec<f32> = []
     priv scratch_bidi: BidiScratch = BidiScratch {}
+    priv editor_scratch: LineStopScratch = LineStopScratch {}
     priv caller_stops_len: u64 = 0
     priv applied_stops_len: u64 = 0
     priv applied_fields_len: u64 = 0
@@ -85,6 +102,7 @@ priv fn trim_field_stop_cache(mut cache: FieldStopCache) {
         for e in cache.entries { want = std.num.max<u64>(want, e.text.len() + 1) }
     }
     shrink_field_stop_scratch(mut cache, want, want)
+    trim_line_stop_scratch(mut cache.editor_scratch)
 }
 
 priv fn shrink_field_stop_entries(mut entries: Vec<FieldStopEntry>) {
@@ -239,6 +257,44 @@ priv fn field_stops_unchanged(
     matched == cache.entries.len() && cursor == stops_len
 }
 
+/// Measures grapheme-boundary `x` offsets for `text` via `FieldStopHost.offsets` (falling back to
+/// 128-byte-chunked `bidi_offsets_text`). Returns the stop count when usable, or `0` on failure.
+priv fn measure_text_stops<T: ui.engine.TextSystem>(
+    text: Vec<u8>, mut scratch_bytes: Vec<u64>, mut scratch_x: Vec<f32>,
+    mut scratch_bidi: BidiScratch, text_sys: T, font: ui.Font,
+) -> u64 needs { ui.engine.HostTextOps, FieldStopHost } {
+    let len = text.len()
+    scratch_bytes.clear()
+    scratch_bytes.push(0)
+    {
+        let raw: [u8] = text.view_of()
+        let pos: u64 = 0
+        while pos < len {
+            pos = next_cluster_pos(raw, pos, len)
+            scratch_bytes.push(pos)
+        }
+    }
+    let count = scratch_bytes.len()
+    let got = match FieldStopHost.offsets(font, text, scratch_bytes, mut scratch_x) {
+        .Some(n) => n
+        .None => bidi_offsets_text(
+            text_sys, font, text, scratch_bytes, mut scratch_x, mut scratch_bidi,
+        )
+    }
+    if got != count || !stops_are_usable(scratch_x.view_of(), count) { 0 } else { count }
+}
+
+/// Copies `span` into `scratch.text` and measures its grapheme stops via `measure_text_stops`.
+priv fn measure_line_stops<T: ui.engine.TextSystem>(
+    mut scratch: LineStopScratch, text_sys: T, font: ui.Font, span: [u8],
+) -> u64 needs { ui.engine.HostTextOps, FieldStopHost } {
+    scratch.text.clear()
+    scratch.text.push_bytes(span)
+    measure_text_stops(
+        scratch.text, mut scratch.bytes, mut scratch.x, mut scratch.bidi, text_sys, font,
+    )
+}
+
 priv fn fill_field_stop_entry<T: ui.engine.TextSystem>(
     mut entry: FieldStopEntry, mut scratch_bytes: Vec<u64>, mut scratch_x: Vec<f32>,
     mut scratch_bidi: BidiScratch, text_sys: T, move key: FieldStopKey, span: [u8],
@@ -247,25 +303,10 @@ priv fn fill_field_stop_entry<T: ui.engine.TextSystem>(
     entry.key = move key
     clear_or_shrink(mut entry.text, span.len())
     entry.text.push_bytes(span)
-    let len = entry.text.len()
-    scratch_bytes.clear()
-    scratch_bytes.push(0)
-    {
-        let raw: [u8] = entry.text.view_of()
-        let pos: u64 = 0
-        while pos < len {
-            pos = next_cluster_pos(raw, pos, len)
-            scratch_bytes.push(pos)
-        }
-    }
-    let count = scratch_bytes.len()
-    let got = match FieldStopHost.offsets(font, entry.text, scratch_bytes, mut scratch_x) {
-        .Some(n) => n
-        .None => bidi_offsets_text(
-            text_sys, font, entry.text, scratch_bytes, mut scratch_x, mut scratch_bidi,
-        )
-    }
-    if got != count || !stops_are_usable(scratch_x.view_of(), count) {
+    let count = measure_text_stops(
+        entry.text, mut scratch_bytes, mut scratch_x, mut scratch_bidi, text_sys, font,
+    )
+    if count == 0 {
         clear_or_shrink(mut entry.stops, 0)
         return
     }
@@ -289,6 +330,7 @@ priv fn sync_field_stops<T: ui.engine.TextSystem>(
         let changed = !cache.applied || cache.applied_fields_len != 0
             || cache.applied_stops_len != stops.len()
         clear_field_stop_cache(mut cache)
+        cache.editor_scratch = LineStopScratch {}
         cache.caller_stops_len = stops.len()
         cache.applied_stops_len = stops.len()
         cache.applied_fields_len = 0

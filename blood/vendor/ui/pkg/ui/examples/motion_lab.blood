@@ -908,15 +908,31 @@ priv fn tick_lab(mut app: Lab, raw_ns: u64, mut w: ui.Scene<Msg>) {
     w.input(mut app, ui.Input.Tick { now_ns: raw_ns })
 }
 
-/// Steps one fallback frame before the first live `EV_TICK`, keeping `w` monotonic with any host
-/// timestamp already recorded on `Scene.now_ns`.
-priv fn step_fallback_tick(mut app: Lab, mut w: ui.Scene<Msg>) {
+/// Steps one fallback frame on an empty poll before the first live `EV_TICK`.
+/// Uses `host_now_ns` (`ui.WindowHost.now_ns()`, same monotonic domain as `HostEvent.t_ns`) when
+/// non-zero, ticking `w` only while `w.wants_frame()` so `Scene` never anchors on a synthetic
+/// offset or overshoots real elapsed time. When `host_now_ns == 0` (frame-counted
+/// `--headless-render --frames N` shell), steps lab-owned tracks and (while `w.wants_frame()`)
+/// `Scene` by a fixed `FRAME_NS` so rendered frames stay deterministic; leaving `Scene` untouched
+/// when idle keeps it unanchored if a later `post_event` switches the shell back to live time.
+priv fn step_fallback_tick(mut app: Lab, host_now_ns: u64, mut w: ui.Scene<Msg>) {
+    let scene_active = w.wants_frame()
+    if host_now_ns > 0u64 {
+        if scene_active {
+            tick_lab(mut app, host_now_ns, mut w)
+        } else {
+            let _ = sync_clock(mut app, host_now_ns, mut w)
+        }
+        return
+    }
     if app.needs_tick() {
         let now = app.clock.step((FRAME_NS * app.clock.scale_milli().to_u64()) / 1000)
         app.prune(now)
         w.invalidate()
     }
-    w.input(mut app, ui.Input.Tick { now_ns: std.u64.saturating_add(w.now_ns, FRAME_NS) })
+    if scene_active {
+        w.input(mut app, ui.Input.Tick { now_ns: std.u64.saturating_add(w.now_ns, FRAME_NS) })
+    }
 }
 
 /// The executable entry: `blood run ui.motion_lab.main`.
@@ -983,8 +999,8 @@ pub fn run() -> u8 needs { ui.WindowHost } {
             }
         }
         if open && w.frames != last_proj_frame { w.invalidate(); had_discrete = true }
-        if !saw_live_tick && n == 0 && (app.needs_tick() || w.wants_frame()) {
-            step_fallback_tick(mut app, mut w)
+        if !saw_live_tick && !modal_ran && n == 0 && (app.needs_tick() || w.wants_frame()) {
+            step_fallback_tick(mut app, ui.WindowHost.now_ns(), mut w)
             saw_tick = true
         }
         if open && !w.quit {

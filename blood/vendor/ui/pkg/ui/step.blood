@@ -79,6 +79,14 @@ pub enum ScrollPhase {
     Cancelled
 }
 
+/// Whether a native host scroll view is actively driving a scroll offset (dragging or
+/// decelerating with possible rubber-band overscroll) or has settled back to normal clamping.
+@derive(Copy, Eq, Show)
+pub enum HostScroll {
+    Active
+    Settled
+}
+
 /// One input from the shell, in the window's unit.
 pub enum Input {
     Move { x: f32, y: f32 }
@@ -270,6 +278,8 @@ pub struct Scene<Msg> {
     priv has_staged_backup: bool = false
     priv staged_measure_dropped: bool = false
     priv drag_cleared_leave_target: Option<ui.engine.InputTarget> = .None
+    /// Requested selection of the active `begin_edit_field` probe for `.Consumed` mirroring.
+    priv edit_request_sel: ui.doc.Selection = ui.doc.Selection {}
     /// Current granted display refresh rate in Hz (default `60.0`).
     priv display_hz_val: f32 = 60.0
     /// Peak display refresh rate in Hz (default `60.0`, always `>= display_hz_val`).
@@ -506,6 +516,45 @@ pub fn Scene.rect_of<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
 @budget(max_heap_allocs: 0)
 pub fn Scene.scroll_of<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> f32 {
     w.eph.scroll_of(id)
+}
+
+/// Stores a finite, resting vertical scroll offset driven by a native host scroll view for a
+/// `View.scroll` (`Kind.Scroll`) `id`, marking the scene for repaint when the shown or target
+/// offset changes. While `state` is `.Active`, finite overscroll outside `0..=most` is preserved
+/// across layout fits; `.Settled` restores clamping for `Kind.Scroll` nodes (immediately when no
+/// rebuild, relayout, or staged draft is pending, or on that pending layout step). Hosts must send
+/// `.Settled` when tearing down an active scroll view; non-`Kind.Scroll` ids (such as `View.list`)
+/// are not clamped by `fit_scrolls` (use `Scene.shift_list` for `View.list`).
+///
+/// Normalizes `-0.0` to `0.0`. Returns `true` when the offset is stored (even if unchanged or
+/// clamped on `.Settled`), or `false` when `id` is `Id.none()`, `y` is non-finite, or a non-zero
+/// offset cannot be stored in a zero-capacity scroll table.
+@budget(max_heap_allocs: 0)
+pub fn Scene.set_host_scroll<Msg>(
+    mut w: ui.Scene<Msg>,
+    id: ui.Id,
+    y: f32,
+    state: ui.HostScroll,
+    t_ns: u64,
+) -> bool {
+    let was = w.eph.scroll_at(id, t_ns).x
+    let was_target = w.eph.scroll_of(id)
+    if !w.eph.set_host_scroll(id, y, state, t_ns) { return false }
+    let clamped = if state is .Settled
+        && !(w.pending is ui.engine.FrameKind.Rebuild { cause: _ } | ui.engine.FrameKind.Relayout)
+        && !w.staged
+    {
+        w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, t_ns)
+    } else {
+        false
+    }
+    let now = w.eph.scroll_of(id)
+    if clamped || now != was || now != was_target {
+        w.scroll_moved = true
+        w.hover_only_paint = false
+        w.pending = w.pending.join(ui.engine.FrameKind.Paint)
+    }
+    true
 }
 
 @budget(max_heap_allocs: 0)
@@ -1105,10 +1154,10 @@ pub fn Scene.is_dragging<Msg>(w: Scene<Msg>) -> bool {
     w.eph.drag is .Some(_)
 }
 
-/// Internal to `pkg/ui`: true when either a `View.on_drag` gesture or a `View.on_input`
-/// pointer capture is currently active on `w`.
+/// True when either a `View.on_drag` gesture or a `View.on_input` pointer capture is currently
+/// active on `w`.
 @budget(max_heap_allocs: 0)
-fn Scene.has_pointer_capture<Msg>(w: Scene<Msg>) -> bool {
+pub fn Scene.has_pointer_capture<Msg>(w: Scene<Msg>) -> bool {
     w.eph.drag is .Some(_) || w.eph.input_grip is .Some(_)
 }
 
@@ -1244,9 +1293,7 @@ fn step_finish<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem>(
     text: T,
     ctx: StepCtx,
 ) -> ui.engine.FrameKind {
-    provide { ui.engine.NoHostText, FieldStopHost.Pure } {
-        w.step_finish_ops(mut shell, text, ctx)
-    }
+    ui.engine.step_finish_pure(mut w, mut shell, text, ctx)
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood):
@@ -1267,6 +1314,7 @@ fn step_abort_draw<Msg>(mut w: ui.Scene<Msg>, kind: ui.engine.FrameKind) {
     w.hover_only_paint = false
     w.sidecars = ui.engine.SidecarCaps {}
     reset_field_stop_boundary(mut w.field_stop_cache)
+    ui.engine.step_reset_editor_lines(mut w.slab.laid)
     w.pending = w.pending.join(kind)
 }
 
@@ -1306,18 +1354,297 @@ pub fn Scene.step<A: ui.App<Msg>, Msg, S: ui.engine.Backend, T: ui.engine.TextSy
 
 namespace ui.engine
 
+/// Internal host editor-wrap hook wired by `step_finish_*` and `place_*_host_text` without
+/// widening `HostTextOps`. Declared in this existing `ui.engine` block so `Scene.step_finish_ops`
+/// can list it in `needs` while keeping `editor/lines.blood` single-namespace and private.
+priv service EditorWrapOps {
+    fn source() -> EditorLineSource
+    fn wrap_editor(
+        font: ui.Font, bytes: [u8], width: f32, mode: WrapCollect, mut out: Vec<EditorLine>,
+    ) -> Option<EditorWrapResult>
+}
+
+/// Cursor and line-probe request bridging `editor/nav.blood` (`ui.engine`) and
+/// `field_stops.blood` (`ui`) without adding a service or widening public API.
+/// Intentionally non-`Copy` (> 64 bytes with cached `win`); passed only as `mut`.
+priv struct EditorStopCursor {
+    priv pass: u8 = 0u8
+    priv field_ix: u64 = 0u64
+    priv entered: bool = false
+    priv stage: u8 = 0u8
+    priv pos: u32 = 0u32
+    priv used_stops: u64 = 0u64
+    priv used_spans: u64 = 0u64
+    priv attempts: u64 = 0u64
+    priv win: EditorStopWindow = EditorStopWindow {}
+}
+
+@derive(Copy)
+priv struct EditorStopRequest {
+    priv eix: u64
+    priv line: u32
+    priv font: ui.Font
+    priv start: u64
+    priv len: u64
+    priv lo: u64
+    priv line_w: f32
+}
+
+priv fn font_bits_eq(a: ui.Font, b: ui.Font) -> bool { ui.step_same_font_bits(a, b) }
+
+priv fn editor_cluster_stops_exceed(span: [u8], limit: u64) -> bool {
+    ui.step_cluster_stops_exceed(span, limit)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_mark_scene_editor(mut d: Decl) { mark_last_scene_editor(mut d) }
+
+priv fn step_mix_margins(d: Decl, h0: u64) -> u64 {
+    if d.margin_count == 0u64 { return h0 }
+    let h = ui.mix_decl(h0, d.margin_count)
+    for i in 0u64..d.margins.len() {
+        let m = d.margins[i]
+        if m.start == 0.0 && m.end == 0.0 { continue }
+        let bits = m.start.to_bits().to_u64() | (m.end.to_bits().to_u64() << 32u64)
+        h = ui.mix_decl(ui.mix_decl(h, i), bits)
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_reset_editor_lines(mut l: Laid) { l.editor_lines.applied = false }
+
+@budget(max_heap_allocs: 0)
+priv fn step_editors_need_relayout(d: Decl, l: Laid) -> bool needs { EditorWrapOps } {
+    editor_lines_need_relayout(d, l, EditorWrapOps.source())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_live_editors_need_relayout(d: Decl, l: Laid, text: HostText) -> bool {
+    editor_lines_need_relayout(d, l, editor_host_source(text))
+}
+
+priv fn step_copy_editor_lines(l: Laid, mut shown: Shown, mut prev: Shown) {
+    copy_editor_lines_to_shown(l, mut shown, mut prev)
+}
+
+priv fn step_trim_editor_lines(mut l: Laid, mut shown: Shown, mut prev: Shown) {
+    trim_editor_lines(mut l, mut shown, mut prev)
+}
+
+priv fn step_trim_routing_editors(mut r: Routing) {
+    trim_routing_editors(mut r)
+}
+
+priv fn step_editor_stop_cursor() -> EditorStopCursor { EditorStopCursor {} }
+
+priv fn step_editor_routes_begin(
+    d: Decl, fields: [FieldBinding], eph: Ephemera, mut laid: Laid, shown: Shown,
+) -> bool {
+    editor_routes_begin(d, fields, eph, mut laid, shown)
+}
+
+priv fn step_editor_routes_next(
+    d: Decl, fields: [FieldBinding], eph: Ephemera,
+    mut laid: Laid, shown: Shown, mut cursor: EditorStopCursor,
+) -> Option<EditorStopRequest> {
+    editor_routes_next(d, fields, eph, mut laid, shown, mut cursor)
+}
+
+priv fn step_editor_routes_finish_line(
+    mut laid: Laid, req: EditorStopRequest, count: u64, bytes: [u64], xs: [f32],
+) {
+    editor_routes_finish_line(mut laid, req, count, bytes, xs)
+}
+
+priv fn step_editor_routes_end(
+    d: Decl, fields: [FieldBinding], laid: Laid, shown: Shown, mut routing: Routing,
+) {
+    editor_routes_end(d, fields, laid, shown, mut routing)
+}
+
+priv fn step_place_scene<Msg, T: TextSystem>(
+    mut memo: MemoBook<Msg>, d: Decl, vw: f32, vh: f32, text: T, try_memo: bool,
+    motion: Tracks, now: u64, mut sizes: SizeInputs, mut laid: Laid,
+) -> bool needs { HostTextOps, EditorWrapOps } {
+    if d.has_scene_editors {
+        if !try_memo || !solve_regions_if_ready_inner(mut memo, d, vw, vh, text, true, mut laid) {
+            place_frame_inner(d, vw, vh, text, motion, now, true, mut sizes, mut laid)
+        }
+        return laid.editor_lines.changed
+    }
+    if !try_memo || !solve_regions_if_ready_inner(mut memo, d, vw, vh, text, false, mut laid) {
+        place_frame_with(d, vw, vh, text, motion, now, mut sizes, mut laid)
+    }
+    clear_editor_lines_if_absent(mut laid.editor_lines)
+    laid.editor_lines.changed
+}
+
+priv fn step_refresh_editor_lines<T: TextSystem>(
+    d: Decl, motion: Tracks, sizes: SizeInputs, text: T, mut laid: Laid,
+) -> bool needs { HostTextOps, EditorWrapOps } {
+    if motion.sizing && sizes.active.len() > 0u64 {
+        refresh_editor_lines_capped(d, sizes.widths, text, true, EditorLineCaps {}, mut laid)
+    } else {
+        refresh_editor_lines_capped(d, d.w, text, true, EditorLineCaps {}, mut laid)
+    }
+}
+
+priv fn step_place_live_host(
+    d: Decl, vw: f32, vh: f32, sh: ui.Window, motion: Tracks, now: u64,
+    mut sizes: SizeInputs, mut laid: Laid,
+) needs { ui.WindowHost } {
+    if d.has_scene_editors {
+        let text = laid.begin_host(sh)
+        defer laid.end_host()
+        provide { LiveHostText(text), LiveEditorWrap(text) } {
+            place_frame_inner(d, vw, vh, NoText {}, motion, now, true, mut sizes, mut laid)
+        }
+        return
+    }
+    if motion.sizing && sizes.active.len() > 0u64 {
+        place_frame_host(d, vw, vh, sh, motion, now, mut sizes, mut laid)
+    } else {
+        place_host(d, vw, vh, sh, mut laid)
+    }
+    clear_editor_lines_if_absent(mut laid.editor_lines)
+}
+
+priv fn step_prepare_editor_chrome<T: TextSystem>(
+    d: Decl, fields: [FieldBinding], motion: Tracks, sizes: SizeInputs, text: T, eph: Ephemera,
+    mut laid: Laid, mut shown: Shown, mut prev: Shown,
+) needs { HostTextOps, EditorWrapOps } {
+    if motion.sizing && sizes.active.len() > 0u64 {
+        prepare_editor_chrome(d, fields, sizes.widths, text, eph, mut laid, mut shown, mut prev)
+    } else {
+        prepare_editor_chrome(d, fields, d.w, text, eph, mut laid, mut shown, mut prev)
+    }
+}
+
+priv fn step_prepare_live_editor_chrome(
+    d: Decl, fields: [FieldBinding], motion: Tracks, sizes: SizeInputs, text: HostText,
+    eph: Ephemera, mut laid: Laid, mut shown: Shown, mut prev: Shown,
+) needs { ui.WindowHost } {
+    provide { LiveHostText(text), LiveEditorWrap(text) } {
+        step_prepare_editor_chrome(
+            d, fields, motion, sizes, NoText {}, eph, mut laid, mut shown, mut prev,
+        )
+    }
+}
+
+priv fn step_refresh_live_editors(
+    d: Decl, motion: Tracks, sizes: SizeInputs, text: HostText, mut laid: Laid,
+) needs { ui.WindowHost } {
+    if !d.has_scene_editors {
+        clear_editor_lines_if_absent(mut laid.editor_lines)
+        return
+    }
+    provide { LiveHostText(text), LiveEditorWrap(text) } {
+        let _ = step_refresh_editor_lines(d, motion, sizes, NoText {}, mut laid)
+    }
+}
+
+priv fn step_finish_pure<Msg, S: ui.engine.Backend, T: TextSystem>(
+    mut w: ui.Scene<Msg>, mut shell: S, text: T, ctx: ui.StepCtx,
+) -> FrameKind {
+    provide { NoHostText, PureEditorWrap } {
+        ui.step_finish_pure_stops(mut w, mut shell, text, ctx)
+    }
+}
+
 fn step_finish_host<Msg, S: ui.engine.Backend>(
     mut w: ui.Scene<Msg>,
     mut shell: S,
     text: HostText,
     ctx: ui.StepCtx,
 ) -> FrameKind needs { ui.WindowHost } {
-    provide { LiveHostText(text) } {
+    provide { LiveHostText(text), LiveEditorWrap(text) } {
         ui.step_finish_host_stops(mut w, mut shell, text, NoText {}, ctx)
     }
 }
 
 namespace ui
+
+priv fn step_same_font_bits(a: ui.Font, b: ui.Font) -> bool { same_font_bits(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn mark_scene_editor(mut d: ui.engine.Decl) { ui.engine.step_mark_scene_editor(mut d) }
+
+@budget(max_heap_allocs: 0)
+priv fn live_editors_need_relayout(d: ui.engine.Decl, l: ui.engine.Laid, text: ui.engine.HostText) -> bool {
+    ui.engine.step_live_editors_need_relayout(d, l, text)
+}
+
+priv fn copy_laid_editor_lines(l: ui.engine.Laid, mut shown: ui.engine.Shown, mut prev: ui.engine.Shown) {
+    ui.engine.step_copy_editor_lines(l, mut shown, mut prev)
+}
+
+priv fn trim_laid_editor_lines(mut l: ui.engine.Laid, mut shown: ui.engine.Shown, mut prev: ui.engine.Shown) {
+    ui.engine.step_trim_editor_lines(mut l, mut shown, mut prev)
+}
+
+priv fn trim_routing_editor_lines(mut r: ui.engine.Routing) {
+    ui.engine.step_trim_routing_editors(mut r)
+}
+
+priv fn step_cluster_stops_exceed(span: [u8], limit: u64) -> bool {
+    cluster_stops_exceed(span, limit)
+}
+
+priv fn prepare_editor_routes<T: ui.engine.TextSystem>(
+    d: ui.engine.Decl, fields: [ui.engine.FieldBinding], text: T, eph: ui.engine.Ephemera,
+    mut scratch: LineStopScratch, mut laid: ui.engine.Laid, shown: ui.engine.Shown,
+    mut routing: ui.engine.Routing,
+) needs { ui.engine.HostTextOps, FieldStopHost } {
+    if !ui.engine.step_editor_routes_begin(d, fields, eph, mut laid, shown) { return }
+    let cursor = ui.engine.step_editor_stop_cursor()
+    while ui.engine.step_editor_routes_next(d, fields, eph, mut laid, shown, mut cursor)
+        is .Some(req)
+    {
+        let span = d.bytes.view_of()[req.start..req.start + req.len]
+        let count = measure_line_stops(mut scratch, text, req.font, span)
+        ui.engine.step_editor_routes_finish_line(
+            mut laid, req, count, scratch.bytes.view_of(), scratch.x.view_of(),
+        )
+    }
+    ui.engine.step_editor_routes_end(d, fields, laid, shown, mut routing)
+}
+
+priv fn prepare_live_editor_routes(
+    d: ui.engine.Decl, fields: [ui.engine.FieldBinding], text: ui.engine.HostText,
+    eph: ui.engine.Ephemera, mut scratch: LineStopScratch, mut laid: ui.engine.Laid,
+    shown: ui.engine.Shown, mut routing: ui.engine.Routing,
+) needs { ui.WindowHost } {
+    provide { ui.engine.LiveHostText(text), FieldStopHost.Live(text) } {
+        prepare_editor_routes(
+            d, fields, ui.OutlineText {}, eph, mut scratch, mut laid, shown, mut routing,
+        )
+    }
+}
+
+priv fn place_live_host(
+    d: ui.engine.Decl, vw: f32, vh: f32, sh: ui.Window, motion: ui.engine.Tracks, now: u64,
+    mut sizes: ui.engine.SizeInputs, mut laid: ui.engine.Laid,
+) needs { ui.WindowHost } {
+    ui.engine.step_place_live_host(d, vw, vh, sh, motion, now, mut sizes, mut laid)
+}
+
+priv fn prepare_live_editor_chrome(
+    d: ui.engine.Decl, fields: [ui.engine.FieldBinding], motion: ui.engine.Tracks,
+    sizes: ui.engine.SizeInputs, text: ui.engine.HostText, eph: ui.engine.Ephemera,
+    mut laid: ui.engine.Laid, mut shown: ui.engine.Shown, mut prev: ui.engine.Shown,
+) needs { ui.WindowHost } {
+    ui.engine.step_prepare_live_editor_chrome(
+        d, fields, motion, sizes, text, eph, mut laid, mut shown, mut prev,
+    )
+}
+
+priv fn refresh_live_editor_lines(
+    d: ui.engine.Decl, motion: ui.engine.Tracks, sizes: ui.engine.SizeInputs,
+    text: ui.engine.HostText, mut laid: ui.engine.Laid,
+) needs { ui.WindowHost } {
+    ui.engine.step_refresh_live_editors(d, motion, sizes, text, mut laid)
+}
 
 priv layer FieldStopHost.Pure: FieldStopHost {
     fn source() -> FieldStopSource { .Pure }
@@ -1338,13 +1665,19 @@ priv layer FieldStopHost.Live(text: ui.engine.HostText): FieldStopHost needs { u
     }
 }
 
+priv fn step_finish_pure_stops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem>(
+    mut w: ui.Scene<Msg>, mut shell: S, text: T, ctx: StepCtx,
+) -> ui.engine.FrameKind needs { ui.engine.HostTextOps, ui.engine.EditorWrapOps } {
+    provide { FieldStopHost.Pure } { w.step_finish_ops(mut shell, text, ctx) }
+}
+
 priv fn step_finish_host_stops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem>(
     mut w: ui.Scene<Msg>,
     mut shell: S,
     host_text: ui.engine.HostText,
     text: T,
     ctx: StepCtx,
-) -> ui.engine.FrameKind needs { ui.WindowHost, ui.engine.HostTextOps } {
+) -> ui.engine.FrameKind needs { ui.WindowHost, ui.engine.HostTextOps, ui.engine.EditorWrapOps } {
     provide { FieldStopHost.Live(host_text) } { w.step_finish_ops(mut shell, text, ctx) }
 }
 
@@ -1431,6 +1764,7 @@ priv fn decl_style_sig(d: ui.engine.Decl) -> u64 {
     h = mix_decl(h, d.live_boxes.len() ^ (d.paints.len() << 32u64))
     h = mix_decl(h, d.paint_texts.len())
     h = mix_decl(h, d.images.len() ^ (d.icons.len() << 32u64))
+    h = ui.engine.step_mix_margins(d, h)
     if d.style.len() != n || d.justify.len() != n || d.snap.len() != n || d.pad.len() != n
         || d.min_w.len() != n || d.max_w.len() != n || d.min_h.len() != n || d.max_h.len() != n {
         h = mix_decl(h, d.style.len() ^ (d.justify.len() << 32u64))
@@ -1531,7 +1865,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
     mut shell: S,
     text: T,
     ctx: StepCtx,
-) -> ui.engine.FrameKind needs { ui.engine.HostTextOps, FieldStopHost } {
+) -> ui.engine.FrameKind needs { ui.engine.HostTextOps, FieldStopHost, ui.engine.EditorWrapOps } {
     let kind = ctx.kind
     let hover_only = (ctx.flags & STEP_FLAG_HOVER_ONLY) != 0u8
     let did_fullscreen = (ctx.flags & STEP_FLAG_FULLSCREEN) != 0u8
@@ -1542,13 +1876,17 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
     if flushed_deferred_selection {
         kind = kind.join(ui.engine.FrameKind.Paint)
     }
+    if kind is ui.engine.FrameKind.Paint && ui.engine.step_editors_need_relayout(w.slab.v.decl, w.slab.laid) {
+        kind = kind.join(ui.engine.FrameKind.Relayout)
+    }
     let layout = build || kind is ui.engine.FrameKind.Relayout
     let paint = !(kind is ui.engine.FrameKind.Idle)
+    let editor_lines_changed = false
     if layout {
-        if !build || w.motion.sizing || !w.slab.v.place_regions_with(text, mut w.slab.laid) {
-            ui.engine.place_frame_with(w.slab.v.decl, w.slab.v.vw, w.slab.v.vh, text,
-                w.motion, w.now_ns, mut w.slab.sizes, mut w.slab.laid)
-        }
+        editor_lines_changed = ui.engine.step_place_scene(
+            mut w.slab.v.memo, w.slab.v.decl, w.slab.v.vw, w.slab.v.vh, text,
+            build && !w.motion.sizing, w.motion, w.now_ns, mut w.slab.sizes, mut w.slab.laid,
+        )
         if build && w.eph.clear_list_scrolls(w.slab.v.decl, w.now_ns) { w.scroll_moved = true }
         if w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, w.now_ns) { w.scroll_moved = true }
         w.slab.ran.push(ui.engine.Phase.Layout)
@@ -1564,12 +1902,17 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             mut w.field_stop_cache, w.slab.v.decl, w.slab.laid, text,
             stop_phase, mut w.slab.v.fields, mut w.slab.v.field_stops,
         )
+        if !layout {
+            editor_lines_changed = ui.engine.step_refresh_editor_lines(
+                w.slab.v.decl, w.motion, w.slab.sizes, text, mut w.slab.laid,
+            )
+        }
         let stop_len = w.slab.v.field_stops.len()
         if stop_len > 0 && stop_len <= FIELD_STOP_MAX_ROUTED {
             ui.engine.grow_vec(mut w.routing.scratch.stops, stop_len)
             w.latch.reserve(0, stop_len)
         }
-        let quiescent_same_pose = hover_only && !stops_changed
+        let quiescent_same_pose = hover_only && !stops_changed && !editor_lines_changed
             && can_reuse_shown_pose(w, kind, build, layout, flushed_deferred_selection, did_fullscreen)
         let fast_hover = quiescent_same_pose
             && w.prev_pose_gen == w.shown_pose_gen
@@ -1626,7 +1969,17 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             if w.slab.shown.has_hover_effects && focus_changed {
                 sync_scene_hover_sidecars(mut w)
             }
+            copy_laid_editor_lines(w.slab.laid, mut w.slab.shown, mut w.slab.prev)
             ui.engine.ensure_field_text(w.slab.v.fields.view_of(), w.eph, mut w.slab.shown)
+            ui.engine.step_prepare_editor_chrome(
+                w.slab.v.decl, w.slab.v.fields.view_of(), w.motion, w.slab.sizes, text, w.eph,
+                mut w.slab.laid, mut w.slab.shown, mut w.slab.prev,
+            )
+            prepare_editor_routes(
+                w.slab.v.decl, w.slab.v.fields.view_of(), text, w.eph,
+                mut w.field_stop_cache.editor_scratch, mut w.slab.laid, w.slab.shown,
+                mut w.routing,
+            )
             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
             let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
             w.scroll_moved = false
@@ -1658,6 +2011,11 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                         if w.auto_confirm && w.slab.v.decl.has_overlay && w.release_occluded() {
                             ui.engine.sync_focus_shown(w.slab.v.decl, w.eph, mut w.slab.shown)
                             sync_scene_hover_sidecars(mut w)
+                            prepare_editor_routes(
+                                w.slab.v.decl, w.slab.v.fields.view_of(), text, w.eph,
+                                mut w.field_stop_cache.editor_scratch, mut w.slab.laid,
+                                w.slab.shown, mut w.routing,
+                            )
                             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
                             ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
                         }
@@ -1979,6 +2337,7 @@ priv fn abort_dispatch_state<Msg>(mut w: ui.Scene<Msg>, floor: u64, clear_clip: 
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
+    w.edit_request_sel = ui.doc.Selection {}
     w.draft.rollback_simple_fields()
     w.draft.springs.undo()
     w.slab.v.rollback_simple_fields()
@@ -2237,7 +2596,7 @@ priv fn begin_key_or_defer_clipboard<Msg: std.Clone>(
         driver.phase = .AwaitKeyClipboard
         return .Done
     }
-    let plan = ui.input_begin(mut scene, event, driver.input_serial)
+    let plan = ui.input_begin_meta(mut scene, event, driver.input_serial, driver.input_meta)
     apply_input_plan(mut driver, mut scene, move plan)
 }
 
@@ -2315,6 +2674,7 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
     }
     if w.eph.input_hover is .Some(current) { let _ = w.eph.forget_ancestor(current) }
     d.next_drag = .None
+    w.eph.pending_edit_keep = .None
     d.flags = d.flags & (255u8 ^ (DRV_MIRROR_SEL | DRV_KEEP_EDIT | DRV_DRAG_START))
     d.probe_role = .None
     d.next_leave = .None
@@ -2498,6 +2858,7 @@ priv fn release_stashed_cancel<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind
     w.eph.input_ancestors.clear()
     w.input_pending_leave = .None
     w.eph.input_clicks.reset()
+    reset_field_select(mut w.eph)
     if left && ui.scene_reads_hover(w) {
         ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
     } else {
@@ -2802,6 +3163,7 @@ fn apply_input_plan<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, move plan: ui
                     let field = pending.field
                     let owner = pending.owner_before
                     let prev = pending.prev_decl
+                    let keep = w.eph.pending_edit_keep
                     if ui.begin_edit_field(mut w, field, pending.change) {
                         d.phase = .AfterEditDraw
                         d.edit_field = field
@@ -2809,7 +3171,12 @@ fn apply_input_plan<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, move plan: ui
                         d.edit_owner = owner
                         d.edit_prev = prev
                         .Draw
+                    } else if keep is .Some(.PointerSelect) {
+                        w.eph.pending_edit_keep = .None
+                        reset_field_select(mut w.eph)
+                        finish_input_or_sync(mut d, mut w)
                     } else {
+                        w.eph.pending_edit_keep = .None
                         d.phase = .Done
                         ui.input_finish(mut w, d.need)
                         .Done
@@ -2954,7 +3321,7 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
                 w.eph.input_clicks.reset()
                 leave_if_outside_hover(mut d, mut w)
                 let had_drag = w.eph.drag is .Some(_)
-                let plan = ui.input_begin(mut w, ev, d.input_serial)
+                let plan = ui.input_begin_meta(mut w, ev, d.input_serial, meta)
                 arm_leave_if_drag_cleared(mut d, mut w, had_drag)
                 return apply_input_plan(mut d, mut w, move plan)
             }
@@ -3085,6 +3452,7 @@ priv fn accept_input_down<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, grip: I
     let prev_drag = w.eph.drag
     w.eph.drag = .None
     let rel = w.eph.press_to(ui.Id.none())
+    reset_field_select(mut w.eph)
     ui.clear_pending_focus(mut w)
     let gid = ui.Id { bits: grip.owner.key }
     let foc = ui.focus_button(mut w.eph, gid)
@@ -3171,6 +3539,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
         ui.input_finish(mut w, .Idle)
         return (InputDriver {}, .Done)
     }
+    if ev is ui.Input.Down && !(meta.button is .Left) { reset_field_select_clicks(mut w.eph) }
     let pointer_lifted = w.eph.follow_pointer(ev, serial)
     if pointer_lifted && w.eph.hover_to(ui.Id.none()) {
         ui.clear_hover_only_paint(mut w)
@@ -3563,22 +3932,26 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             let skip: u8 = if phase is .AfterFieldEditDraw { DRV_SKIP } else { 0u8 }
             match ui.finish_edit_field_draft(mut w) {
                 .Reply { msg } => {
-                    d.flags = d.flags | DRV_EDITED | skip
+                    let mirror: u8 = if w.field_route(d.edit_field) is .Some(r) && r.kind is .MultiLine {
+                        DRV_MIRROR_SEL
+                    } else { 0u8 }
+                    d.flags = d.flags | DRV_EDITED | skip | mirror
                     d.phase = .AfterDraw
                     .On { msg: move msg }
                 }
                 .Consumed => {
-                    let mirror: u8 = if phase is .AfterFieldEditDraw && d.edit_op is ui.FieldOperation.Select {
-                        DRV_MIRROR_SEL
-                    } else {
-                        0u8
-                    }
-                    d.flags = d.flags | DRV_EDITED | DRV_KEEP_EDIT | skip | mirror
+                    d.flags = d.flags | DRV_EDITED | DRV_KEEP_EDIT | skip | DRV_MIRROR_SEL
                     d.phase = .AfterDraw
                     ui.begin_edit_refresh(mut w)
                     .Draw
                 }
                 .Ignored => {
+                    let was_ptr = w.eph.pending_edit_keep is .Some(.PointerSelect)
+                    w.eph.pending_edit_keep = .None
+                    if was_ptr { reset_field_select(mut w.eph) }
+                    if was_ptr && phase is .AfterEditDraw {
+                        if finish_or_continue_input(mut d, mut w) is .Some(p) { return p }
+                    }
                     d.phase = .Done
                     if phase is .AfterEditDraw {
                         ui.input_finish(mut w, d.need)
@@ -3665,7 +4038,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                         if st is .Some(ev) {
                             leave_if_outside_hover(mut d, mut w)
                             let had_drag = w.eph.drag is .Some(_)
-                            let plan = ui.input_begin(mut w, ev, d.input_serial)
+                            let plan = ui.input_begin_meta(mut w, ev, d.input_serial, d.input_meta)
                             arm_leave_if_drag_cleared(mut d, mut w, had_drag)
                             return apply_input_plan(mut d, mut w, move plan)
                         }
@@ -3726,6 +4099,9 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                     if handled {
                         w.input_stashed = .None
                         update_hover_for_input(mut d, mut w, x, y)
+                        if target.owner.key != w.eph.press.bits && drag_field_hit(mut w, x, y) {
+                            d.need = d.need.join(ui.engine.FrameKind.Paint)
+                        }
                         if reply is .Some(msg) {
                             d.hover_undo = .Hover { target, prev: prev_h }
                             d.phase = .AfterDraw
@@ -3820,16 +4196,52 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             if start_next_drag(mut d, mut w) is .Some(p) { return p }
             let phase_done = d.flags
             if (phase_done & DRV_SKIP) == 0u8 && (phase_done & DRV_EDITED) != 0u8 {
-                finish_field_change(mut w, d.edit_field, d.edit_op, d.edit_owner, d.edit_prev)
+                let mirror = (phase_done & DRV_MIRROR_SEL) != 0u8
+                    && consumed_selection_needs_mirror(w, d.edit_field, d.edit_op, w.edit_request_sel, d.edit_prev)
+                let prev: Option<DeclaredSelection> = if mirror { .None } else { d.edit_prev }
+                let keep = w.eph.pending_edit_keep
+                w.eph.pending_edit_keep = .None
+                let saved_fs = if keep is .Some(.PointerSelect) {
+                    std.mem.replace(mut w.eph.field_select, FieldSelect {})
+                } else {
+                    FieldSelect {}
+                }
+                finish_field_change(mut w, d.edit_field, d.edit_op, d.edit_owner, prev)
+                match keep {
+                    .None => ()
+                    .Some(.GoalX { rev, x }) => {
+                        if editor_select_accepted(
+                            w, d.edit_field, d.edit_owner, rev, w.edit_request_sel,
+                        ) {
+                            w.eph.caret_goal_x = .Some((d.edit_field, rev, x))
+                        }
+                    }
+                    .Some(.PointerSelect) => {
+                        if saved_fs.target is .Some(t) && t.owner.key == d.edit_field.bits
+                            && editor_select_accepted(
+                                w, d.edit_field, d.edit_owner, saved_fs.text_rev,
+                                w.edit_request_sel,
+                            )
+                        {
+                            let restored = move saved_fs
+                            if restored.pointer.down && w.eph.press != d.edit_field {
+                                restored.pointer.down = false
+                            }
+                            w.eph.field_select = move restored
+                        }
+                    }
+                }
                 if (phase_done & DRV_COMMIT_HAD) != 0u8 {
                     d.need = ui.input_finish_commit(mut w, true, true)
                 } else if d.edit_op is ui.FieldOperation.Commit {
                     d.need = ui.input_finish_commit(mut w, true, false)
                 }
-                d.flags = d.flags & (255u8 ^ (DRV_EDITED | DRV_COMMIT_HAD))
+                d.flags = d.flags & (255u8 ^ (DRV_EDITED | DRV_COMMIT_HAD | DRV_MIRROR_SEL))
             } else if (phase_done & DRV_SKIP) != 0u8 && (phase_done & DRV_MIRROR_SEL) != 0u8 {
                 d.flags = d.flags & (255u8 ^ DRV_MIRROR_SEL)
-                mirror_direct_field_selection(mut w, d.edit_field, d.edit_owner)
+                if consumed_selection_needs_mirror(w, d.edit_field, d.edit_op, w.edit_request_sel, d.edit_prev) {
+                    mirror_direct_field_selection(mut w, d.edit_field, d.edit_owner)
+                }
             }
             if finish_or_continue_input(mut d, mut w) is .Some(p) { return p }
             d.phase = .Done
@@ -4019,12 +4431,22 @@ pub fn Scene.dispatch_pick<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut a
     pump_input_app(mut w, mut app, mut drv, move pump)
 }
 
-/// Internal to `pkg/ui`: starts a scratch single-line field edit request if `id` is admitted.
+/// Internal to `pkg/ui`: starts a scratch field edit request if `id` is admitted.
+/// Multiline routes must belong to a displayed `View.editor` and carry its
+/// `EditorTarget` so a rebound or revoked pane cannot answer a stale probe;
+/// platform-owned multiline fields are rejected.
 fn begin_edit_field<Msg>(mut w: Scene<Msg>, id: ui.Id, change: ui.FieldChange) -> bool {
     w.hover_only_paint = false
     let .Some(route) = w.field_route(id) else { return false }
-    if !(route.kind is .SingleLine) { return false }
-    begin_request(mut w, ui.engine.FieldRequest { route, change: change.clone() })
+    let editor: Option<ui.engine.EditorTarget> = match route.kind {
+        .SingleLine => .None
+        .MultiLine => {
+            let .Some(link) = ui.engine.displayed_editor_target(w, id) else { return false }
+            .Some(link)
+        }
+    }
+    w.edit_request_sel = change.selection
+    begin_request(mut w, ui.engine.FieldRequest { route, change: change.clone(), editor })
     true
 }
 
@@ -4061,9 +4483,15 @@ fn finish_edit_field_draft<Msg>(mut w: Scene<Msg>) -> ui.engine.EditDraft<Msg> {
     }
 }
 
-/// Bridge a single-line field constructor using `draw` and `on`. The request
-/// is data only, already admitted by owner and epoch. Scratch owns its answer;
-/// it cannot change the frame's declaration, geometry, messages or focus.
+/// Bridge a single-line field or `View.editor` constructor using `draw` and `on`.
+/// The request is data only, already admitted by owner and epoch. Scratch owns
+/// its answer; it cannot change the frame's declaration, geometry, messages or
+/// focus. `id` must be focused (unlike `Scene.edit_document`). Multiline
+/// `View.editor` targets must still match the displayed `EditorTarget` and carry
+/// `change.basis == .Some(doc.rev())`; unstamped `basis: .None` and
+/// platform-owned multiline fields return `false`. Returning `true` means the
+/// probe was answered (for `View.editor`, `send` produced a message), not that
+/// committed text changed; inspect `SharedDocument.apply_change`'s delta.
 @inline
 pub fn Scene.edit_field_with<A, Msg: std.Clone + std.Storable>(
     mut w: Scene<Msg>,
@@ -4095,9 +4523,15 @@ pub fn Scene.edit_field_with<A, Msg: std.Clone + std.Storable>(
     drv.edited()
 }
 
-/// Bridge a single-line field constructor in the current image. The request
-/// is data only, already admitted by owner and epoch. Scratch owns its answer;
-/// it cannot change the frame's declaration, geometry, messages or focus.
+/// Bridge a single-line field or `View.editor` constructor in the current image.
+/// The request is data only, already admitted by owner and epoch. Scratch owns
+/// its answer; it cannot change the frame's declaration, geometry, messages or
+/// focus. `id` must be focused (unlike `Scene.edit_document`). Multiline
+/// `View.editor` targets must still match the displayed `EditorTarget` and carry
+/// `change.basis == .Some(doc.rev())`; unstamped `basis: .None` and
+/// platform-owned multiline fields return `false`. Returning `true` means the
+/// probe was answered (for `View.editor`, `send` produced a message), not that
+/// committed text changed; inspect `SharedDocument.apply_change`'s delta.
 pub fn Scene.edit_field<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut app: A, id: ui.Id, change: ui.FieldChange) -> bool {
     let (drv, pump) = ui.engine.InputDriver.begin_edit(mut w, id, change)
     pump_input_app(mut w, mut app, mut drv, move pump)
@@ -4229,35 +4663,83 @@ priv fn is_function_key_scalar(scalar: u32) -> bool {
     scalar >= 0xF700u32 && scalar <= 0xF8FFu32
 }
 
+@budget(max_heap_allocs: 0)
+priv fn doc_edge_key(key: ui.KeyIn, mods: ui.Mods) -> Option<(bool, bool)> {
+    edit_doc_edge(key, mods)
+}
+
 namespace ui.engine
 
-/// Reports whether an admitted, unoccluded, focused scene-edited single-line field (not behind a
-/// displayed full-viewport modal, and excluding `View.platform_field`) claims `(key, mods)` ahead
-/// of window and scope `View.key` shortcuts (after focus-owned `View.on_key` and non-`Hotkey`
-/// `View.on_input`). Mirrors `own_key` and `own_edit`, leaving `Tab`, `Enter`, `Escape`, and
-/// empty-selection copy/cut to `View.key`.
+@budget(max_heap_allocs: 0)
+priv fn displayed_editor_target<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<EditorTarget> {
+    for link in w.routing.displayed.editors {
+        if link.field == field { return .Some(link) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn editable_field_for_key<Msg>(w: ui.Scene<Msg>) -> Option<FieldBinding> {
+    focused_editable_field(w)
+}
+
+priv fn editor_move_for_key<Msg>(
+    mut w: ui.Scene<Msg>, f: FieldBinding, unit: Option<ui.CaretUnit>, go_right: bool, shift: bool,
+) -> Option<PendingField> {
+    editor_move_selection(mut w, f, unit, go_right, shift)
+}
+
+priv fn editor_collapse_for_key<Msg>(mut w: ui.Scene<Msg>, f: FieldBinding) -> Option<PendingField> {
+    editor_collapse_selection(mut w, f)
+}
+
+priv fn editor_vertical_for_key<Msg>(
+    mut w: ui.Scene<Msg>, f: FieldBinding, go_down: bool, shift: bool,
+) -> Option<PendingField> {
+    editor_vertical_selection(mut w, f, go_down, shift)
+}
+
+priv fn editor_pointer_select_for_input<Msg>(
+    mut w: ui.Scene<Msg>, id: ui.Id,
+) -> Option<PendingField> {
+    editor_pointer_select(mut w, id)
+}
+
+priv fn clear_caret_goal(mut e: Ephemera) { e.caret_goal_x = .None }
+priv fn clear_pending_edit_keep(mut e: Ephemera) { e.pending_edit_keep = .None }
+
+/// Reports whether an admitted, unoccluded, focused scene-edited field (single-line or
+/// `View.editor`, not behind a displayed full-viewport modal, and excluding `View.platform_field`)
+/// claims `(key, mods)` ahead of window and scope `View.key` shortcuts (after focus-owned
+/// `View.on_key` and non-`Hotkey` `View.on_input`). Mirrors `own_key` and `own_edit`, leaving
+/// `Tab`, `Escape`, single-line `Enter`, and empty-selection copy/cut to `View.key`.
 priv fn focused_field_claims_key<Msg>(scene: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> bool {
-    let .Some(field) = focused_single_field(scene) else { return false }
+    let .Some(field) = focused_editable_field(scene) else { return false }
     if !(field.input_owner is .Scene) { return false }
     if scene.routing.displayed.is_occluded(field.id) { return false }
     let .Some(route) = scene.field_route(field.id) else { return false }
-    if !(route.kind is .SingleLine) { return false }
+    if route.kind != field.kind { return false }
+    if route.kind is .MultiLine && displayed_editor_target(scene, field.id) != field.editor {
+        return false
+    }
     let layer = displayed_field_layer(scene.routing.displayed, route.target)
     if ui.is_behind_modal(scene.routing.displayed.top_modal, layer) { return false }
+    if field.kind is .MultiLine && ui.doc_edge_key(key, mods) is .Some(_) { return true }
     match ui.edit_key(key, mods) {
         .Move | .Delete | .SelectAll | .Paste | .Undo | .Redo => true
         .Copy | .Cut => focused_field_has_selection(scene, field)
-        .Pass => plain_field_key(key, mods)
+        .Pass => plain_field_key(key, mods, field.kind)
     }
 }
 
-priv fn plain_field_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
+priv fn plain_field_key(key: ui.KeyIn, mods: ui.Mods, kind: ui.authority.FieldKind) -> bool {
     if mods.cmd || mods.ctrl || mods.opt { return false }
     match key {
         .Space => true
+        .Enter => kind is .MultiLine
         .Char { ch } => !ui.is_function_key_scalar(ch)
-        .Up | .Down => std.os.macos()
-        .Tab | .Enter | .Escape | .Backspace | .Insert | .Delete
+        .Up | .Down => kind is .MultiLine || std.os.macos()
+        .Tab | .Escape | .Backspace | .Insert | .Delete
             | .Home | .End | .PageUp | .PageDown | .Left | .Right
             | .F | .Hotkey => false
     }
@@ -4309,9 +4791,13 @@ priv fn stale_confirmed_caret<Msg>(w: ui.Scene<Msg>) -> Option<ui.Id> {
     .Some(value.field)
 }
 
+priv fn route_is_scene_editable<Msg>(w: ui.Scene<Msg>, field: ui.Id, route: ui.authority.FieldRoute) -> bool {
+    route.kind is .SingleLine || ui.engine.displayed_editor_target(w, field) is .Some(_)
+}
+
 priv fn needs_field_refresh<Msg>(w: ui.Scene<Msg>) -> bool {
     let .Some(field) = stale_confirmed_caret(w) else { return false }
-    w.field_route(field) is .Some(route) && route.kind is .SingleLine
+    w.field_route(field) is .Some(route) && route_is_scene_editable(w, field, route)
 }
 
 priv fn needs_key_refresh<Msg>(w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> bool {
@@ -4319,8 +4805,17 @@ priv fn needs_key_refresh<Msg>(w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -
     if bound_owned_key_slot(w, key, mods) is .Some { return false }
     let edit = ui.edit_key(key, mods)
     if w.field_route(field) is .Some(route) {
-        if route.kind is .SingleLine {
-            return !(edit is .Pass) || ui.engine.plain_field_key(key, mods)
+        if route_is_scene_editable(w, field, route) {
+            if route.kind is .MultiLine {
+                if edit_doc_edge(key, mods) is .Some(_) { return true }
+                if key is .Escape && !mods.cmd && !mods.ctrl && !mods.opt
+                    && (w.eph.selection is .Some(_) || w.eph.deferred_selection is .Some(_))
+                    && bound_scope_key_slot(w, key, mods) is .None
+                {
+                    return true
+                }
+            }
+            return !(edit is .Pass) || ui.engine.plain_field_key(key, mods, route.kind)
         }
     } else if w.authority.right(field.bits) is .Some {
         return false
@@ -4338,9 +4833,16 @@ priv fn needs_key_refresh<Msg>(w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -
 /// step graphemes, Option (Control off macOS) words and Command line edges, Home/End jump to the
 /// edges, Shift extends, and Backspace/Delete remove the same units in the focused field.
 /// Tab / Shift+Tab cycle focus across visible enabled buttons, plain Enter or Space presses the
-/// focused one, Up/Down jump a single-line field to its edges on macOS, and Escape collapses a
-/// field's selection.
+/// focused one (Enter/Shift+Enter insert a newline in `View.editor`), Up/Down step a `View.editor`
+/// vertically on all OSes (and jump a single-line field to its edges on macOS), `edit_doc_edge`
+/// jumps a `View.editor` to document edges, and
+/// Escape collapses a field's selection.
 priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> (ui.engine.FrameKind, InputAction<Msg>) {
+    if ui.engine.editable_field_for_key(w) is .Some(f) && f.kind is .MultiLine {
+        if edit_doc_edge(key, mods) is .Some((to_end, extend)) {
+            return (.Idle, field_action(ui.engine.editor_move_for_key(mut w, f, .None, to_end, extend)))
+        }
+    }
     let edit = ui.edit_key(key, mods)
     if !(edit is .Pass) { return own_edit(mut w, edit) }
     if mods.cmd || mods.ctrl || mods.opt { return (ui.engine.FrameKind.Idle, .Done) }
@@ -4353,9 +4855,14 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (paint_if(moved || field_moved), .Done)
         }
         ui.KeyIn.Enter | ui.KeyIn.Space => {
-            if key is ui.KeyIn.Space && ui.engine.focused_single_field(w) is .Some {
+            if ui.engine.editable_field_for_key(w) is .Some(f) {
                 let field = w.eph.focus
-                return (.Idle, field_action(ui.engine.field_type(mut w, field, " ")))
+                if key is ui.KeyIn.Space {
+                    return (.Idle, field_action(ui.engine.field_type(mut w, field, " ")))
+                }
+                if f.kind is .MultiLine {
+                    return (.Idle, field_action(ui.engine.field_type(mut w, field, "\n")))
+                }
             }
             if !mods.shift && !(key is ui.KeyIn.Space && w.eph.caret is Option.Some) {
                 if w.control(w.eph.focus) is .Some(p) {
@@ -4371,7 +4878,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             if is_function_key_scalar(ch) {
                 return (ui.engine.FrameKind.Idle, .Done)
             }
-            if ui.engine.focused_single_field(w) is .Some {
+            if ui.engine.editable_field_for_key(w) is .Some {
                 let field = w.eph.focus
                 let text = std.text.from_scalar(ch)
                 return (.Idle, field_action(ui.engine.field_type(mut w, field, move text)))
@@ -4379,21 +4886,36 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (ui.engine.FrameKind.Idle, .Done)
         }
         ui.KeyIn.Up | ui.KeyIn.Down => {
-            if !std.os.macos() || ui.engine.focused_single_field(w) is .None { return (.Idle, .Done) }
-            (ui.engine.step_caret_key(mut w, .Line, key is ui.KeyIn.Down, mods.shift), .Done)
+            let go_down = key is ui.KeyIn.Down
+            if ui.engine.editable_field_for_key(w) is .Some(f) && f.kind is .MultiLine {
+                let p = ui.engine.editor_vertical_for_key(mut w, f, go_down, mods.shift)
+                return (.Idle, field_action(move p))
+            }
+            if !std.os.macos() || ui.engine.focused_single_field(w) is .None {
+                return (.Idle, .Done)
+            }
+            (ui.engine.step_caret_key(mut w, .Line, go_down, mods.shift), .Done)
         }
-        ui.KeyIn.Escape => (ui.engine.collapse_field_selection(mut w), .Done)
+        ui.KeyIn.Escape => {
+            if ui.engine.editable_field_for_key(w) is .Some(f) && f.kind is .MultiLine {
+                return (.Idle, field_action(ui.engine.editor_collapse_for_key(mut w, f)))
+            }
+            (ui.engine.collapse_field_selection(mut w), .Done)
+        }
         _ => (ui.engine.FrameKind.Idle, .Done)
     }
 }
 
-/// Applies one decoded editing chord to the focused single-line field. Clipboard, history and
+/// Applies one decoded editing chord to the focused routed field. Clipboard, history and
 /// deletion need an editable field; caret moves also walk a read-only field's caret.
 priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.FrameKind, InputAction<Msg>) {
     if edit is ui.EditKey.Move { unit, right, extend } {
+        if ui.engine.editable_field_for_key(w) is .Some(f) && f.kind is .MultiLine {
+            return (.Idle, field_action(ui.engine.editor_move_for_key(mut w, f, .Some(unit), right, extend)))
+        }
         return (ui.engine.step_caret_key(mut w, unit, right, extend), .Done)
     }
-    let .Some(f) = ui.engine.focused_single_field(w) else {
+    let .Some(f) = ui.engine.editable_field_for_key(w) else {
         // Backspace with no editable field keeps its old meaning: step the caret left.
         let back = match edit {
             ui.EditKey.Delete { unit, right } => unit is .Grapheme && !right
@@ -4402,6 +4924,7 @@ priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.Fram
         if back { return (ui.engine.step_caret_key(mut w, .Grapheme, false, false), .Done) }
         return (.Idle, .Done)
     }
+    if !(edit is .Copy) { ui.engine.clear_caret_goal(mut w.eph) }
     let field = f.id
     let pending: Option<ui.engine.PendingField> = match edit {
         ui.EditKey.SelectAll => ui.engine.field_select_all(w, field)
@@ -4572,6 +5095,7 @@ priv fn consume_fling_cancel_down<Msg>(
                     w.eph.pointer_y = y
                 }
                 w.eph.input_clicks.reset()
+                field_select_reset(mut w.eph)
                 return true
             }
             false
@@ -4913,6 +5437,12 @@ fn input_tick_need<Msg>(w: ui.Scene<Msg>) -> ui.engine.FrameKind {
 }
 
 fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> InputPlan<Msg> {
+    input_begin_meta(mut w, ev, serial, ui.engine.InputMeta { time_ns: w.now_ns })
+}
+
+priv fn input_begin_meta<Msg: std.Clone>(
+    mut w: Scene<Msg>, ev: Input, serial: u64, meta: ui.engine.InputMeta,
+) -> InputPlan<Msg> {
     let prev_hover_only = w.hover_only_paint
     let was_idle = w.pending is ui.engine.FrameKind.Idle
     w.hover_only_paint = false
@@ -4964,7 +5494,9 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             return .Ready { need: ui.engine.FrameKind.Idle, action: move act }
         }
         ui.Input.Move { x, y } => {
-            if w.eph.drag is .Some(_) && (!std.f32.is_finite(x) || !std.f32.is_finite(y)) {
+            if (w.eph.drag is .Some(_) || w.eph.field_select.pointer.down)
+                && (!std.f32.is_finite(x) || !std.f32.is_finite(y))
+            {
                 return .Ready { need: .Idle, action: .Done }
             }
             w.eph.pointer_x = x
@@ -4994,7 +5526,14 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                 if rel { w.hover_only_paint = false }
                 (hover_need.join(paint_if(rel)), .Done)
             } else {
-                (hover_need, .Done)
+                let selected = field_drag_hit(mut w, x, y)
+                if selected { w.hover_only_paint = false }
+                let act: InputAction<Msg> = if selected {
+                    field_action(ui.engine.editor_pointer_select_for_input(mut w, w.eph.focus))
+                } else {
+                    InputAction.Done
+                }
+                (hover_need.join(paint_if(selected)), move act)
             }
         }
         ui.Input.Down { x, y } => {
@@ -5006,6 +5545,8 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             w.eph.pointer_y = y
             let picked = w.pick(.Control, x, y)
             let id = if picked is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+            let extend = meta.mods.shift && !id.is_none() && w.eph.focus == id
+            if extend { let _ = ui.engine.flush_deferred_selection(mut w) }
             let keep = ui.engine.prior_field_sel(w, id)
             w.eph.grip = picked
             w.eph.grip_serial = serial
@@ -5014,7 +5555,11 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             let focused = focus_button(mut w.eph, id)
             w.eph.pointer_focus = !id.is_none()
             let modality = w.eph.pointer_focus != was_ptr
-            let placed = if id.is_none() { false } else { ui.engine.place_field_hit(mut w, id, x, keep) }
+            let placed = if id.is_none() {
+                false
+            } else {
+                field_press_hit(mut w, id, (x, y), keep, extend, meta.time_ns)
+            }
             let down_need = paint_if(pressed || focused || modality || placed)
             let next_grip: Option<ui.engine.DragGrip> = if picked is .Some(p)
                 && std.f32.is_finite(x) && std.f32.is_finite(y)
@@ -5044,7 +5589,12 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                 return .Ready { need: down_need, action: .Drag { key: ng.owner.key, event: drag_ev } }
             }
             w.eph.drag = .None
-            (down_need, .Done)
+            let act: InputAction<Msg> = if !id.is_none() && w.eph.field_select.target is .Some(_) {
+                field_action(ui.engine.editor_pointer_select_for_input(mut w, id))
+            } else {
+                InputAction.Done
+            }
+            (down_need, move act)
         }
         ui.Input.Cancel => {
             let active_drag = w.eph.drag
@@ -5157,6 +5707,7 @@ priv fn input_finish_commit<Msg>(mut w: Scene<Msg>, changed: bool, had: bool) ->
 }
 
 fn input_finish<Msg>(mut w: Scene<Msg>, need: ui.engine.FrameKind) {
+    ui.engine.clear_pending_edit_keep(mut w.eph)
     w.host_clip = .Local
     w.draft.input_request = .None
     w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
@@ -5164,6 +5715,7 @@ fn input_finish<Msg>(mut w: Scene<Msg>, need: ui.engine.FrameKind) {
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
+    w.edit_request_sel = ui.doc.Selection {}
     w.pending = w.pending.join(need)
 }
 

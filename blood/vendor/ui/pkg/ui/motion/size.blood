@@ -3,12 +3,12 @@
 namespace ui.engine
 
 @derive(Copy)
-struct SizedNode { id: ui.Id, row: u64 }
+pub struct SizedNode { pub id: ui.Id, pub row: u64 }
 
 pub struct SizeInputs {
-    widths: Vec<ui.Sizing>
-    heights: Vec<ui.Sizing>
-    active: Vec<SizedNode>
+    pub widths: Vec<ui.Sizing>
+    pub heights: Vec<ui.Sizing>
+    pub active: Vec<SizedNode>
 }
 
 pub fn SizeInputs.new(cap: u64) -> SizeInputs {
@@ -19,7 +19,7 @@ pub fn SizeInputs.new(cap: u64) -> SizeInputs {
     }
 }
 
-fn Tracks.axis(mut t: Tracks, id: ui.Id, p: ui.Prop, dim: ui.Sizing, x: f32, velocity: f32,
+pub fn Tracks.axis(mut t: Tracks, id: ui.Id, p: ui.Prop, dim: ui.Sizing, x: f32, velocity: f32,
     now: u64, transition: ui.Transition) {
     if t.is_pinned(id, p) { return }
     if dim is .Fixed(pt) {

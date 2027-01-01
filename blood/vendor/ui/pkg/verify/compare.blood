@@ -12,7 +12,9 @@ namespace verify
 /// Agreement returns `Proof.Sampled`; divergence returns `Proof.Violated` with
 /// `FailureKind.DiffDiverge`, `op == "compare"`, a compare-protocol tape witness, and
 /// `RenderedInput.Diff { input, fast, oracle }` captured from the accepted failing run without
-/// re-running `gen`, `fast`, or `full`. Replay/regress/vacuity semantics match `verify.check`.
+/// re-running `gen`, `fast`, or `full`. Replay/regress/vacuity semantics match `verify.check`;
+/// `std.tasks.fiber_seed(trial_seed)` runs once per trial before `gen` (not between `gen`, `fast`,
+/// and `full`).
 pub fn check_compare<I: std.Show, O: std.Eq + std.Show>(
     options: TrialOptions,
     gen: |mut std.Tape| -> I from {},
