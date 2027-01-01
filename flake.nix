@@ -37,19 +37,19 @@
     {
       packages = forAllSystems (pkgs:
         let
-          # Blood 0.0.29 no está en nixpkgs: se baja el release oficial
+          # Blood 0.0.30 no está en nixpkgs: se baja el release oficial
           # (`~/.local/blood/blood` en las máquinas de prueba es el mismo
           # binario) y el archivo del repositorio en el commit que fija
           # `blood/package.lock` para las dependencias oficiales `regex`,
           # `toml` e `image`.
           bloodTool = pkgs.fetchurl {
-            url = "https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-linux-x86_64.tar.gz";
-            hash = "sha256-m3lTfWCWdHl56h1j2SoUqs1KBBq44bTG6OdDKatCEIM=";
+            url = "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz";
+            hash = "sha256-Y0cJpd89zqC2kirW1IxCbP6SmH8UV8ShPmeKtJFc8as=";
           };
 
           bloodDepsSource = pkgs.fetchurl {
-            url = "https://github.com/anomalyco/blood/archive/e81cbcb1b714fe58b5f7105029795fb684385674.tar.gz";
-            hash = "sha256-kK2stWWgl6gzTDgZbkTlrM4NrYP9rh+NggU0KYHgY+k=";
+            url = "https://github.com/anomalyco/blood/archive/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309.tar.gz";
+            hash = "sha256-Ofle9gcAIJpN8a7q+97J/yRd9aqSpVJkb/kgvukiLtI=";
           };
 
           # El tarball trae un binario con intérprete GNU `/lib64/ld-linux-...`.
@@ -58,7 +58,7 @@
           # `std-store/sysroot.k2`; cambiar el binario invalida el std-store.
           # Por eso el build lo ejecuta sin tocar dentro de un chroot armado con
           # `unshare -Urm` en el sandbox (ver buildPhase de portBlood).
-          bloodToolchain = pkgs.runCommand "blood-0.0.29-linux-x86_64" { } ''
+          bloodToolchain = pkgs.runCommand "blood-0.0.30-linux-x86_64" { } ''
             mkdir -p "$out"
             tar -xzf ${bloodTool} -C "$out"
             chmod +x "$out/blood" "$out/blood-dev"
@@ -77,14 +77,14 @@
           # (`.ws-*`, `.git-*`, `.tag-*`) que `blood pkg fetch` deja en la
           # máquina. Sin red en el sandbox no se puede correr
           # `blood pkg lock`/`fetch`.
-          bloodPkgCache = pkgs.runCommand "blood-pkg-cache-v0.0.29" { } ''
+          bloodPkgCache = pkgs.runCommand "blood-pkg-cache-v0.0.30" { } ''
             mkdir -p "$out"
             tar -xzf ${bloodDepsSource} -C "$out"
-            cp -a "$out/blood-e81cbcb1b714fe58b5f7105029795fb684385674/pkg/regex" \
+            cp -a "$out/blood-c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/regex" \
                   "$out/42f8434bc39f7cae8ecae7c61b4977fda13f4e53e66e8e8e7f281e5a90e6071b"
-            cp -a "$out/blood-e81cbcb1b714fe58b5f7105029795fb684385674/pkg/toml" \
+            cp -a "$out/blood-c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/toml" \
                   "$out/e609907271f593f73a298009db1c7599a6af0f85f33134dc0a01f820fcc58b24"
-            cp -a "$out/blood-e81cbcb1b714fe58b5f7105029795fb684385674/pkg/image" \
+            cp -a "$out/blood-c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/image" \
                   "$out/8aaa27cadfc5679d94e1f2318e46d7585da73fc8a3e0a0219c65487ca7d1b53b"
             # `pkg/image` carries a nested `cabi` package (`package.blood` in a
             # subdirectory). `blood pkg fetch` only stages the root package; a
@@ -98,14 +98,14 @@
                 -exec test -f '{}/package.blood' \; -print0 | \
                 xargs -0 -r rm -r
             done
-            rm -rf "$out/blood-e81cbcb1b714fe58b5f7105029795fb684385674"
-            printf '%s' "711c9fdea50d713a0b8f0275943dad64f92f3d9f93ee37329ef228f0f19e66df" > "$out/.git-711c9fdea50d713a0b8f0275943dad64f92f3d9f93ee37329ef228f0f19e66df"
-            printf '%s' "b30daec5ee8d21d0bfbf036e48e96fb75e0da01b58447d5abb9134cb34535c8c" > "$out/.git-b30daec5ee8d21d0bfbf036e48e96fb75e0da01b58447d5abb9134cb34535c8c"
-            printf '%s' "cf638b9cca0d77379fd35f7fdbdbaab0c5868f701fa116b9871a5c8143307319" > "$out/.git-cf638b9cca0d77379fd35f7fdbdbaab0c5868f701fa116b9871a5c8143307319"
-            printf '%s' "0a5deb0a1ef59190e63506216f9d84a24ad54b830ce36ce4be83a1978535eeb5" > "$out/.tag-0a5deb0a1ef59190e63506216f9d84a24ad54b830ce36ce4be83a1978535eeb5"
-            printf '%s\npkg/regex\n' "d78ceaf3d2c0003c345b7df6dec17dbb49e38025e3827bee9266e4490d0c58c0" > "$out/.ws-d78ceaf3d2c0003c345b7df6dec17dbb49e38025e3827bee9266e4490d0c58c0"
-            printf '%s\npkg/image\n' "1c73ababe91cab990613b5250b9f432a9fa066d284ea258c97ccc9efcb32aaeb" > "$out/.ws-1c73ababe91cab990613b5250b9f432a9fa066d284ea258c97ccc9efcb32aaeb"
-            printf '%s\npkg/toml\n' "1a9962e53557a88fc6534bd66763e131c0585d89427203d01a084d9c19c651c1" > "$out/.ws-1a9962e53557a88fc6534bd66763e131c0585d89427203d01a084d9c19c651c1"
+            rm -rf "$out/blood-c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+            printf '%s' "44f3b670ac1f95c3829ecfb1ed8b14b013caa544916d302857333eabeb0f4a86" > "$out/.git-44f3b670ac1f95c3829ecfb1ed8b14b013caa544916d302857333eabeb0f4a86"
+            printf '%s' "57e552fe535dac069447879d268c3fac921ff840cd68c850f0d1b8f5ee6c5924" > "$out/.git-57e552fe535dac069447879d268c3fac921ff840cd68c850f0d1b8f5ee6c5924"
+            printf '%s' "a752132cd95d7a22d81ff571df6b97c48ae2a0d08c44dd5d4e858f27fa820a2f" > "$out/.git-a752132cd95d7a22d81ff571df6b97c48ae2a0d08c44dd5d4e858f27fa820a2f"
+            printf '%s' "141c3aa98c9dc6b01e97390607c68c815dc7594058fcb11b525c1534c6c1acfd" > "$out/.tag-141c3aa98c9dc6b01e97390607c68c815dc7594058fcb11b525c1534c6c1acfd"
+            printf '%s\npkg/regex\n' "e083595465600073f621ab22cc5916e6fd1337f612f9b6dddbfcec2ea5c8859e" > "$out/.ws-e083595465600073f621ab22cc5916e6fd1337f612f9b6dddbfcec2ea5c8859e"
+            printf '%s\npkg/image\n' "b81763c31bb40a4004cda3068577247cfee9ce5f2cf1fc3c11bf66680c2da81e" > "$out/.ws-b81763c31bb40a4004cda3068577247cfee9ce5f2cf1fc3c11bf66680c2da81e"
+            printf '%s\npkg/toml\n' "69ad6211a4f60a3d47397e4c7803a614a5f6d56cf74209eecfe173cde789b50a" > "$out/.ws-69ad6211a4f60a3d47397e4c7803a614a5f6d56cf74209eecfe173cde789b50a"
           '';
 
           # El paquete Blood necesita las mismas libs en ejecución que el Rust,
@@ -173,7 +173,7 @@
                   set -e
                   export HOME=/tmp
                   # La caché del store es read-only y de otro usuario; Blood
-                  # 0.0.29 la rechaza por ownership. Copia local:
+                  # 0.0.30 la rechaza por ownership. Copia local:
                   cp -r ${bloodPkgCache} /tmp/pkgcache
                   chmod -R u+w /tmp/pkgcache
                   export BLOOD_PKG_CACHE=/tmp/pkgcache
